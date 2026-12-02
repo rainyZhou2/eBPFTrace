@@ -108,6 +108,17 @@ void Exporter::export_batch(std::stop_token st, const model::Batch& b) {
 }
 
 void Exporter::push(std::stop_token st, const etrace::v1::PushRequest& req) {
+	push(st, req, &etrace::v1::IngestService::Stub::Push);
+}
+
+void Exporter::export_facts(std::stop_token st, const causality::v1::FactBatch& batch) {
+	if (batch.ByteSizeLong() > static_cast<size_t>(opts_.max_send_msg_bytes)) {
+		throw PermanentError("causality fact batch exceeds the configured send limit");
+	}
+	push(st, batch, &etrace::v1::IngestService::Stub::PushFacts);
+}
+
+void Exporter::push(std::stop_token st, const auto& req, auto rpc) {
 	etrace::v1::PushResponse resp;
 	grpc::ClientContext ctx;
 	ctx.set_deadline(std::chrono::system_clock::now() + opts_.timeout);
@@ -115,7 +126,7 @@ void Exporter::push(std::stop_token st, const etrace::v1::PushRequest& req) {
 		ctx.AddMetadata("authorization", "Bearer " + opts_.token);
 	}
 	std::stop_callback cancel(st, [&ctx] { ctx.TryCancel(); });
-	auto status = stub_->Push(&ctx, req, &resp);
+	auto status = ((*stub_).*rpc)(&ctx, req, &resp);
 	if (status.ok()) {
 		return;
 	}

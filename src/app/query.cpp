@@ -3,6 +3,7 @@
 #include <utility>
 
 #include "platform/lifecycle.h"
+#include "query/diagnosis.h"
 #include "query/http.h"
 #include "query/service.h"
 #include "query/ui.h"
@@ -16,7 +17,7 @@ void decode_fields(config::Fields& f, Config& c) {
 	f("http", c.http)("max_range", c.max_range)("trace_lookback", c.trace_lookback)(
 	        "max_chain_depth", c.max_chain_depth)("max_events", c.max_events)(
 	        "trust_forwarded_for", c.trust_forwarded_for)("auth", c.auth)("rate_limit", c.rate_limit)(
-	        "storage", c.storage)("trace_backend", c.trace_backend);
+	        "storage", c.storage)("trace_backend", c.trace_backend)("causality_tenant", c.causality_tenant);
 }
 
 void Config::validate() const {
@@ -28,6 +29,10 @@ void Config::validate() const {
 	effective.allow_mtls = http.tls.enabled && http.tls.require_client_cert;
 	effective.check();
 	rate_limit.validate();
+	if (!causality_tenant.empty() && (causality_tenant.size() > 128 || !storage::supports_causality(storage) ||
+	                                  auth.allow_unauthenticated || !http.tls.enabled)) {
+		throw Error("diagnosis API requires tenant-scoped authentication, TLS and enabled ClickHouse storage");
+	}
 }
 
 void run(std::stop_token st, const Config& cfg) {
@@ -51,6 +56,11 @@ void run(std::stop_token st, const Config& cfg) {
 	etrace::query::Handler handler(svc, backend.get(), std::move(handler_options), log);
 	http::Server srv("query-http", cfg.http, log);
 	handler.routes(srv.server());
+	std::optional<etrace::query::DiagnosisRoutes> diagnoses;
+	if (!cfg.causality_tenant.empty()) {
+		diagnoses.emplace(dynamic_cast<causality::Repository&>(*store), cfg.causality_tenant, log);
+		diagnoses->routes(srv.server());
+	}
 	etrace::query::ui::routes(srv.server());
 
 	telemetry::Admin admin(cfg.common.admin, reg, log);

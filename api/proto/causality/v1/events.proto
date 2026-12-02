@@ -1,0 +1,259 @@
+syntax = "proto3";
+
+package etrace.causality.v1;
+
+message EventId {
+  string source_instance = 1;
+  uint64 sequence = 2;
+}
+
+message Identity {
+  string kind = 1;
+  bytes opaque_id = 2;
+  uint64 generation = 3;
+  string scope = 4;
+  bool partial = 5;
+}
+
+message ClockStamp {
+  string domain = 1;
+  uint64 raw_ns = 2;
+  optional sint64 normalized_ns = 3;
+  optional uint64 uncertainty_ns = 4;
+  uint64 calibration_epoch = 5;
+}
+
+enum Relation {
+  RELATION_UNSPECIFIED = 0;
+  SCHED_WAKE = 1;
+  SCHED_DISPATCH = 2;
+  LOCK_RELEASE = 3;
+  CUDA_STREAM_ORDER = 4;
+  CUDA_EVENT_RECORD = 5;
+  COLLECTIVE_PHASE = 6;
+  OBSERVED_ASSOCIATION = 7;
+  INFERRED_ASSOCIATION = 8;
+  RDMA_COMPLETION = 9;
+}
+
+message Dependency {
+  EventId prerequisite = 1;
+  Relation relation = 2;
+  Identity resource = 3;
+}
+
+message Event {
+  EventId id = 1;
+  uint32 schema_version = 2;
+  string host_id = 3;
+  string job_id = 4;
+  ClockStamp stamp = 5;
+  Identity actor = 6;
+  repeated Identity resources = 7;
+  bytes trace_id = 8;
+  bytes span_id = 9;
+  uint64 policy_epoch = 10;
+  uint32 flags = 11;
+  repeated Dependency dependencies = 12;
+  string provider = 13;
+  bool point_predecessors_complete = 14;
+  oneof payload {
+    StateTransition transition = 20;
+    WaitCondition wait = 21;
+    DeviceActivity activity = 22;
+    CollectiveActivity collective = 23;
+    CoverageGap gap = 24;
+    ExecutionSlice execution = 25;
+    ResourceLifecycle lifecycle = 26;
+    Synchronization synchronization = 27;
+    RdmaActivity rdma = 28;
+    CapabilitySnapshot capabilities = 29;
+    ObservedInterval observation = 30;
+    DeviceStall device_stall = 31;
+  }
+}
+
+enum State {
+  STATE_UNSPECIFIED = 0;
+  RUNNING = 1;
+  BLOCKED = 2;
+  RUNNABLE = 3;
+  EXITED = 4;
+  UNKNOWN = 5;
+}
+
+message StateTransition {
+  State previous = 1;
+  State next = 2;
+  string reason = 3;
+  optional uint32 cpu = 4;
+  string wait_id = 5;
+  string runnable_id = 6;
+}
+
+enum Predicate {
+  PREDICATE_UNSPECIFIED = 0;
+  ALL = 1;
+  ANY = 2;
+  QUORUM = 3;
+  OPAQUE = 4;
+}
+
+enum Outcome {
+  OUTCOME_UNSPECIFIED = 0;
+  SATISFIED = 1;
+  TIMED_OUT = 2;
+  CANCELLED = 3;
+  ERROR = 4;
+}
+
+message WaitCondition {
+  string wait_id = 1;
+  Predicate mode = 2;
+  repeated Identity prerequisites = 3;
+  Outcome outcome = 4;
+  optional uint32 quorum = 5;
+  ClockStamp end = 6;
+  Relation completion_relation = 7;
+}
+
+message DeviceActivity {
+  string activity_kind = 1;
+  uint64 correlation_id = 2;
+  ClockStamp end = 3;
+  optional uint64 stream_sequence = 4;
+  optional uint64 launch_instance = 5;
+  bool predecessors_complete = 6;
+}
+
+enum Phase {
+  PHASE_UNSPECIFIED = 0;
+  HOST_ARRIVAL = 1;
+  ENQUEUED = 2;
+  DEVICE_READY = 3;
+  TRANSFER = 4;
+  DEVICE_COMPLETE = 5;
+}
+
+message Operation {
+  string name = 1;
+  uint64 count = 2;
+  string dtype = 3;
+  optional uint32 root = 4;
+  string direction = 5;
+}
+
+message CollectiveActivity {
+  Operation operation = 1;
+  uint64 sequence = 2;
+  uint32 rank = 3;
+  Phase phase = 4;
+  uint64 bytes = 5;
+  string group_uuid = 6;
+  uint64 membership_epoch = 7;
+  repeated uint32 members = 8;
+  Outcome outcome = 9;
+  string sequence_namespace = 10;
+  Identity device = 11;
+}
+
+message CoverageGap {
+  uint64 first_missing = 1;
+  uint64 last_missing = 2;
+  string reason = 3;
+}
+
+enum WorkKind {
+  WORK_KIND_UNSPECIFIED = 0;
+  CPU_EXECUTION = 1;
+  CPU_RUNNABLE = 2;
+  RESOURCE_SERVICE = 3;
+  TARGET_BOUNDARY = 4;
+}
+
+message ExecutionSlice {
+  WorkKind kind = 1;
+  ClockStamp end = 2;
+  bool predecessors_complete = 3;
+}
+
+message ResourceLifecycle {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    CREATE = 1;
+    DESTROY = 2;
+  }
+  Identity resource = 1;
+  Action action = 2;
+}
+
+message Synchronization {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    RELEASE = 1;
+    ACQUIRE = 2;
+    CUDA_EVENT_COMPLETE = 3;
+    CUDA_EVENT_GATE = 4;
+  }
+  Action action = 1;
+  Outcome outcome = 2;
+  string matched_operation = 3;
+}
+
+message RdmaActivity {
+  enum Action {
+    ACTION_UNSPECIFIED = 0;
+    POST = 1;
+    COMPLETION = 2;
+    WAITER_RESUME = 3;
+  }
+  Action action = 1;
+  Outcome outcome = 2;
+}
+
+message SourceCapability {
+  string name = 1;
+  bool active = 2;
+  string version = 3;
+  string unavailable_reason = 4;
+  bool configurable = 5;
+  uint32 estimated_events_per_second = 6;
+  repeated string prerequisites = 7;
+  repeated string resolves = 8;
+  string exclusivity_group = 9;
+}
+
+message CapabilitySnapshot {
+  repeated SourceCapability sources = 1;
+}
+
+message ObservedInterval {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    OFF_CPU_BLOCKED = 1;
+    OFF_CPU_PREEMPTED = 2;
+    GPU_HOST_WAIT = 3;
+  }
+  Kind kind = 1;
+  ClockStamp end = 2;
+}
+
+message DeviceStall {
+  ClockStamp end = 1;
+  Identity device = 2;
+  Identity physical_device = 3;
+  EventId upstream_phase = 4;
+  EventId blocked_phase = 5;
+  bool activity_coverage_complete = 6;
+}
+
+message WindowInput {
+  string tenant = 1;
+  string job_id = 2;
+  sint64 begin_ns = 3;
+  sint64 end_ns = 4;
+  EventId target = 5;
+  uint64 revision = 6;
+  repeated Event events = 7;
+  bool truncated = 8;
+}

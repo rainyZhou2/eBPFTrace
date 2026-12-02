@@ -1,0 +1,23 @@
+syntax = "proto3";
+
+package etrace.causality.v1;
+
+import "causality/v1/events.proto";
+import "causality/v1/diagnosis.proto";
+
+message FactBatch {
+  string batch_id = 1;
+  repeated Event events = 2;
+}
+
+message DiagnosisRequest {
+  string job_id = 1;
+  sint64 begin_ns = 2;
+  sint64 end_ns = 3;
+  EventId target = 4;
+}
+
+message SimulationRequest {
+  uint64 graph_revision = 1;
+  repeated Intervention interventions = 2;
+}

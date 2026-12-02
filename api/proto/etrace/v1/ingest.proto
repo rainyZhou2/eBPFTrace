@@ -2,8 +2,11 @@ syntax = "proto3";
 
 package etrace.v1;
 
+import "causality/v1/service.proto";
+
 service IngestService {
   rpc Push(PushRequest) returns (PushResponse);
+  rpc PushFacts(etrace.causality.v1.FactBatch) returns (PushResponse);
 }
 
 message PushRequest {

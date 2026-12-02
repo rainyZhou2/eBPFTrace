@@ -4,9 +4,11 @@
 #include <vector>
 
 #include "app/agent.h"
+#include "app/causality.h"
 #include "app/collector.h"
 #include "app/common.h"
 #include "app/doctor.h"
+#include "app/graph_worker.h"
 #include "app/query.h"
 #include "platform/config.h"
 #include "platform/flags.h"
@@ -21,6 +23,9 @@ void usage() {
 	          << "  agent      run the node agent\n"
 	          << "  collector  run the ingest collector\n"
 	          << "  query      run the query API\n"
+	          << "  graph-worker      process durable causality diagnoses\n"
+	          << "  causality-replay  analyze a recorded window without a backend\n"
+	          << "  causality-push    send a typed fact batch to the collector\n"
 	          << "  doctor     record this host for a while and write a report (no backend needed)\n"
 	          << "  version    print version\n";
 }
@@ -89,6 +94,15 @@ int main(int argc, char** argv) {
 	}
 	if (name == "collector") {
 		return serve<app::collector::Config>(name, args, app::collector::run);
+	}
+	if (name == "graph-worker") {
+		return serve<app::graph_worker::Config>(name, args, app::graph_worker::run);
+	}
+	if (name == "causality-replay") {
+		return app::causality_cli::replay(args, std::cout, std::cerr);
+	}
+	if (name == "causality-push") {
+		return serve<app::causality_cli::PushConfig>(name, args, app::causality_cli::push);
 	}
 	if (name == "query") {
 		return serve<app::query::Config>(name, args, app::query::run);

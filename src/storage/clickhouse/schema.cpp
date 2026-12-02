@@ -140,8 +140,8 @@ void decode_fields(config::Fields& f, Options& o) {
 	        "cluster", o.cluster)("username", o.username)("password", o.password)("ttl_days", o.ttl_days)(
 	        "dial_timeout", o.dial_timeout)("query_timeout", o.query_timeout)(
 	        "max_execution_time", o.max_execution_time)("max_memory_usage", o.max_memory_usage)(
-	        "max_rows_to_group_by", o.max_rows_to_group_by)("max_open_conns", o.max_open_conns)("auto_migrate",
-	                                                                                            o.auto_migrate);
+	        "max_rows_to_group_by", o.max_rows_to_group_by)("max_open_conns", o.max_open_conns)(
+	        "auto_migrate", o.auto_migrate)("causality_enabled", o.causality_enabled);
 }
 
 std::vector<std::string> schema_statements(const Options& o) {
@@ -172,6 +172,36 @@ std::vector<std::string> schema_statements(const Options& o) {
 		if (!o.cluster.empty()) {
 			stmts.push_back(
 			        std::format("ALTER TABLE {}.{}{} {}", db, quote_ident(t.name), on_cluster, add));
+		}
+	}
+	if (o.causality_enabled) {
+		const std::vector<TableDef> causal{
+		        {"causality_events_v1",
+		         "tenant String, job String, host String, source String, sequence UInt64, event_time Int64, "
+		         "normalized UInt8, capability UInt8, received_ns Int64 DEFAULT "
+		         "toUnixTimestamp64Nano(now64(9)), "
+		         "stored_at DateTime DEFAULT now(), data String",
+		         "PARTITION BY toDate(stored_at) ORDER BY (tenant, job, event_time, source, sequence)",
+		         "TTL stored_at + INTERVAL 1 DAY"},
+		        {"causality_diagnoses_v1",
+		         "tenant String, id String, job String, begin_ns Int64, end_ns Int64, kind UInt8, revision "
+		         "UInt64, cutoff Int64, data String, "
+		         "input_hash String, stored_at DateTime DEFAULT now()",
+		         "PARTITION BY toDate(stored_at) ORDER BY (tenant, id, kind, revision)",
+		         "TTL stored_at + INTERVAL 7 DAY"},
+		};
+		for (const auto& t : causal) {
+			auto local = db + "." + quote_ident(o.local_name(t.name));
+			stmts.push_back(std::format("CREATE TABLE IF NOT EXISTS {}{} ({}) ENGINE = {} {} {} {}", local,
+			                            on_cluster, t.columns, engine, t.order, t.extra, settings));
+			if (!o.cluster.empty()) {
+				auto shard = t.name == "causality_events_v1" ? "job" : "id";
+				stmts.push_back(
+				        std::format("CREATE TABLE IF NOT EXISTS {}.{}{} AS {} ENGINE = Distributed({}, "
+				                    "{}, {}, cityHash64(tenant, {}))",
+				                    db, quote_ident(t.name), on_cluster, local, quote_ident(o.cluster),
+				                    db, quote_ident(o.local_name(t.name)), shard));
+			}
 		}
 	}
 	return stmts;

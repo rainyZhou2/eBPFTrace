@@ -1,0 +1,115 @@
+syntax = "proto3";
+
+package etrace.causality.v1;
+
+import "causality/v1/events.proto";
+
+enum EvidenceGrade {
+  EVIDENCE_GRADE_UNSPECIFIED = 0;
+  SEMANTIC = 1;
+  OBSERVED = 2;
+  INFERRED = 3;
+  UNKNOWN_EVIDENCE = 4;
+  CONFLICT = 5;
+}
+
+message DurationBounds {
+  uint64 lower_ns = 1;
+  optional uint64 upper_ns = 2;
+}
+
+message DependencyEdge {
+  EventId prerequisite = 1;
+  EventId dependent = 2;
+  Relation relation = 3;
+  EvidenceGrade grade = 4;
+  string rule = 5;
+  repeated EventId evidence_refs = 6;
+  string reason = 7;
+  DurationBounds separation = 8;
+}
+
+message CriticalPath {
+  DurationBounds duration = 1;
+  repeated EventId critical_nodes = 2;
+}
+
+message RankPhase {
+  uint32 rank = 1;
+  Phase phase = 2;
+  EventId evidence = 3;
+}
+
+message CollectiveSummary {
+  string group_uuid = 1;
+  uint64 membership_epoch = 2;
+  uint64 sequence = 3;
+  repeated uint32 missing_ranks = 4;
+  repeated RankPhase phases = 5;
+  bool descriptor_conflict = 6;
+  DurationBounds host_arrival_skew = 7;
+  DurationBounds device_ready_skew = 8;
+  repeated DependencyEdge propagation = 9;
+  string sequence_namespace = 10;
+  bool incomplete = 11;
+}
+
+message Coverage {
+  uint32 accepted_events = 1;
+  uint32 duplicate_events = 2;
+  uint32 conflicting_ids = 3;
+  uint32 sources_with_gaps = 4;
+  uint32 rejected_events = 5;
+}
+
+message GraphNode {
+  EventId event = 1;
+  string host = 2;
+  string provider = 3;
+  ClockStamp begin = 4;
+  ClockStamp end = 5;
+  string kind = 6;
+}
+
+message ProbePlan {
+  string host = 1;
+  string provider = 2;
+  repeated string sources = 3;
+  repeated string covered_gaps = 4;
+  uint32 estimated_events_per_second = 5;
+  uint32 ttl_seconds = 6;
+  EventId capability_evidence = 7;
+}
+
+message Diagnosis {
+  string status = 1;
+  uint64 graph_revision = 2;
+  EventId target = 3;
+  Coverage coverage = 4;
+  string clock_quality = 5;
+  repeated EventId root_candidates = 6;
+  repeated EventId evidence_refs = 7;
+  repeated string unknown_reasons = 8;
+  bool truncated = 9;
+  repeated DependencyEdge edges = 10;
+  CriticalPath critical_path = 11;
+  repeated CollectiveSummary collectives = 12;
+  optional uint64 thread_blocked_ns = 13;
+  optional uint64 peer_gpu_impact_ns = 14;
+  optional uint64 critical_path_delay_ns = 15;
+  string tenant = 16;
+  string job_id = 17;
+  repeated GraphNode nodes = 18;
+  ProbePlan suggested_probe_plan = 19;
+}
+
+message Intervention {
+  EventId event = 1;
+  uint64 reduction_ns = 2;
+}
+
+message Simulation {
+  string status = 1;
+  optional uint64 benefit_ns = 2;
+  uint64 graph_revision = 3;
+}

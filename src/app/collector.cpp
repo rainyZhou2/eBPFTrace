@@ -13,7 +13,7 @@ namespace etrace::app::collector {
 void decode_fields(config::Fields& f, Config& c) {
 	decode_common(f, c.common);
 	f("grpc", c.grpc)("tokens", c.tokens)("allow_unauthenticated", c.allow_unauthenticated)("dedup", c.dedup)(
-	        "limits", c.limits)("storage", c.storage);
+	        "limits", c.limits)("storage", c.storage)("causality_tenant", c.causality_tenant);
 }
 
 etrace::collector::AuthConfig Config::auth_config() const {
@@ -27,6 +27,11 @@ void Config::validate() const {
 	}
 	grpc.validate();
 	auth_config().validate();
+	if (!causality_tenant.empty() && (causality_tenant.size() > 128 || !storage::supports_causality(storage) ||
+	                                  allow_unauthenticated || !grpc.tls.enabled)) {
+		throw Error(
+		        "causality ingest requires tenant-scoped authentication, TLS and enabled ClickHouse storage");
+	}
 }
 
 void run(std::stop_token st, const Config& cfg) {
@@ -44,7 +49,10 @@ void run(std::stop_token st, const Config& cfg) {
 	auto to_limit = [](int n) { return n > 0 ? static_cast<size_t>(n) : size_t{0}; };
 	wire::Limits wire_limits{to_limit(cfg.limits.max_samples_per_batch), to_limit(cfg.limits.max_events_per_batch),
 	                         to_limit(cfg.limits.max_frames_per_stack), to_limit(cfg.limits.max_chain_hops)};
-	etrace::collector::GrpcHandler handler(svc, std::move(auth), wire_limits, log);
+	etrace::collector::GrpcHandler handler(
+	        svc, std::move(auth), wire_limits, log,
+	        cfg.causality_tenant.empty() ? nullptr : dynamic_cast<causality::FactWriter*>(store.get()),
+	        cfg.causality_tenant);
 
 	grpcx::Server srv(cfg.grpc, log);
 	srv.register_service(&handler);

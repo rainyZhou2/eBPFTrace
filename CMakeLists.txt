@@ -75,16 +75,34 @@ endfunction()
 set(PROTO_DIR ${CMAKE_SOURCE_DIR}/api/proto)
 set(PROTO_OUT ${CMAKE_BINARY_DIR}/gen)
 file(MAKE_DIRECTORY ${PROTO_OUT})
+set(CAUSALITY_PROTO_DIR ${PROTO_DIR}/causality/v1)
+set(CAUSALITY_PROTO_OUT ${PROTO_OUT}/causality/v1)
+set(CAUSALITY_PROTO_FILES)
+set(CAUSALITY_PROTO_SRCS)
+set(CAUSALITY_PROTO_HEADERS)
+foreach(name events diagnosis service)
+  list(APPEND CAUSALITY_PROTO_FILES ${CAUSALITY_PROTO_DIR}/${name}.proto)
+  list(APPEND CAUSALITY_PROTO_SRCS ${CAUSALITY_PROTO_OUT}/${name}.pb.cc)
+  list(APPEND CAUSALITY_PROTO_HEADERS ${CAUSALITY_PROTO_OUT}/${name}.pb.h)
+endforeach()
+add_custom_command(
+  OUTPUT ${CAUSALITY_PROTO_SRCS} ${CAUSALITY_PROTO_HEADERS}
+  COMMAND $<TARGET_FILE:protobuf::protoc> -I ${PROTO_DIR} --cpp_out=${PROTO_OUT} ${CAUSALITY_PROTO_FILES}
+  DEPENDS ${CAUSALITY_PROTO_FILES}
+  VERBATIM)
+add_library(etrace_causality_proto STATIC ${CAUSALITY_PROTO_SRCS})
+target_include_directories(etrace_causality_proto PUBLIC ${PROTO_OUT})
+target_link_libraries(etrace_causality_proto PUBLIC protobuf::libprotobuf)
 set(PROTO_SRCS ${PROTO_OUT}/etrace/v1/ingest.pb.cc ${PROTO_OUT}/etrace/v1/ingest.grpc.pb.cc)
 add_custom_command(
   OUTPUT ${PROTO_SRCS} ${PROTO_OUT}/etrace/v1/ingest.pb.h ${PROTO_OUT}/etrace/v1/ingest.grpc.pb.h
   COMMAND $<TARGET_FILE:protobuf::protoc> -I ${PROTO_DIR} --cpp_out=${PROTO_OUT} --grpc_out=${PROTO_OUT}
           --plugin=protoc-gen-grpc=$<TARGET_FILE:gRPC::grpc_cpp_plugin> ${PROTO_DIR}/etrace/v1/ingest.proto
-  DEPENDS ${PROTO_DIR}/etrace/v1/ingest.proto
+  DEPENDS ${PROTO_DIR}/etrace/v1/ingest.proto ${CAUSALITY_PROTO_FILES}
   VERBATIM)
 add_library(etrace_proto STATIC ${PROTO_SRCS})
 target_include_directories(etrace_proto PUBLIC ${PROTO_OUT})
-target_link_libraries(etrace_proto PUBLIC protobuf::libprotobuf gRPC::grpc++)
+target_link_libraries(etrace_proto PUBLIC etrace_causality_proto protobuf::libprotobuf gRPC::grpc++)
 
 # BPF programs, compiled for the build host's architecture and embedded.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
@@ -110,28 +128,32 @@ etrace_embed(UI_JS etrace::query::ui::assets app_js ${CMAKE_SOURCE_DIR}/src/quer
 etrace_embed(UI_CSS etrace::query::ui::assets app_css ${CMAKE_SOURCE_DIR}/src/query/ui/app.css)
 
 etrace_library(etrace_platform
-  SOURCES src/platform/time.cpp src/platform/log.cpp src/platform/config.cpp src/platform/backoff.cpp
+  SOURCES src/platform/time.cpp src/platform/digest.cpp src/platform/log.cpp src/platform/config.cpp src/platform/backoff.cpp
           src/platform/spool.cpp src/platform/lifecycle.cpp src/platform/flags.cpp src/platform/url.cpp
           src/platform/tls.cpp src/platform/http.cpp src/platform/telemetry.cpp src/platform/grpc.cpp
           src/platform/auth.cpp src/platform/ratelimit.cpp src/platform/compress.cpp
   DEPS yaml-cpp::yaml-cpp httplib::httplib nlohmann_json::nlohmann_json prometheus-cpp::core gRPC::grpc++
        OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB)
 
+etrace_library(etrace_causality
+  SOURCES src/core/causality/facts.cpp src/causality/window.cpp src/causality/rules.cpp src/causality/engine.cpp
+          src/analysis/collective.cpp src/analysis/critical_path.cpp src/analysis/stall.cpp src/analysis/probe_plan.cpp
+  DEPS etrace_causality_proto)
 etrace_library(etrace_model SOURCES src/model/model.cpp DEPS etrace_platform)
 etrace_library(etrace_wire SOURCES src/wire/wire.cpp DEPS etrace_model etrace_proto)
 etrace_library(etrace_storage SOURCES src/storage/storage.cpp src/storage/memory/memory.cpp DEPS etrace_model)
 etrace_library(etrace_storage_clickhouse
-  SOURCES src/storage/clickhouse/clickhouse.cpp src/storage/clickhouse/schema.cpp
-  DEPS etrace_storage etrace_clickhouse_cpp)
+  SOURCES src/storage/clickhouse/clickhouse.cpp src/storage/clickhouse/schema.cpp src/storage/clickhouse/causality.cpp
+  DEPS etrace_storage etrace_clickhouse_cpp etrace_causality_proto)
 etrace_library(etrace_storage_drivers SOURCES src/storage/drivers.cpp DEPS etrace_storage etrace_storage_clickhouse)
 etrace_library(etrace_tracing SOURCES src/tracing/tracing.cpp src/tracing/jaeger.cpp DEPS etrace_platform)
 etrace_library(etrace_query
   SOURCES src/query/flame.cpp src/query/pprof.cpp src/query/json.cpp src/query/service.cpp src/query/http.cpp
-          src/query/auth.cpp src/query/ui.cpp ${UI_INDEX} ${UI_JS} ${UI_CSS}
-  DEPS etrace_storage etrace_tracing)
+          src/query/auth.cpp src/query/diagnosis.cpp src/query/ui.cpp ${UI_INDEX} ${UI_JS} ${UI_CSS}
+  DEPS etrace_storage etrace_tracing etrace_causality)
 etrace_library(etrace_collector
-  SOURCES src/collector/service.cpp src/collector/grpc.cpp src/collector/auth.cpp
-  DEPS etrace_storage etrace_wire)
+  SOURCES src/collector/service.cpp src/collector/grpc.cpp src/collector/auth.cpp src/collector/causality/legacy.cpp
+  DEPS etrace_storage etrace_wire etrace_causality)
 etrace_library(etrace_symbol
   SOURCES src/symbol/elf.cpp src/symbol/table.cpp src/symbol/resolver.cpp src/symbol/debuginfod.cpp
   DEPS etrace_platform)
@@ -148,9 +170,10 @@ etrace_library(etrace_agent
 etrace_library(etrace_doctor
   SOURCES src/doctor/checks.cpp src/doctor/session.cpp src/doctor/report.cpp src/doctor/render.cpp
   DEPS etrace_agent etrace_query)
+etrace_library(etrace_graph_worker SOURCES src/graph_worker/worker.cpp DEPS etrace_causality etrace_platform)
 etrace_library(etrace_app
-  SOURCES src/app/common.cpp src/app/agent.cpp src/app/collector.cpp src/app/query.cpp src/app/doctor.cpp
-  DEPS etrace_agent etrace_collector etrace_query etrace_doctor etrace_storage_drivers)
+  SOURCES src/app/common.cpp src/app/agent.cpp src/app/collector.cpp src/app/query.cpp src/app/doctor.cpp src/app/graph_worker.cpp src/app/causality.cpp
+  DEPS etrace_agent etrace_collector etrace_query etrace_doctor etrace_storage_drivers etrace_graph_worker)
 target_compile_definitions(etrace_app PRIVATE ETRACE_VERSION="${ETRACE_VERSION}")
 
 add_executable(etrace src/main.cpp)
@@ -168,6 +191,11 @@ if(ETRACE_BUILD_TESTS)
   target_link_libraries(etrace_tests PRIVATE etrace_app GTest::gtest GTest::gtest_main)
   include(GoogleTest)
   gtest_discover_tests(etrace_tests DISCOVERY_MODE PRE_TEST)
+
+  add_executable(etrace_causality_tests test/causality/engine.cpp)
+  target_compile_options(etrace_causality_tests PRIVATE ${ETRACE_WARNINGS})
+  target_link_libraries(etrace_causality_tests PRIVATE etrace_causality)
+  add_test(NAME causality_engine COMMAND etrace_causality_tests)
 
   # Loads BPF programs; run it privileged in the host PID namespace.
   add_executable(etrace_kernel_tests test/kernel/offcpu_kernel_test.cpp)

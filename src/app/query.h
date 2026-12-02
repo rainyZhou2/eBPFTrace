@@ -21,6 +21,7 @@ struct Config {
 	etrace::query::AuthConfig auth;
 	ratelimit::Policy rate_limit;
 	config::Plugin storage;
+	std::string causality_tenant;
 	config::Plugin trace_backend;
 
 	Config() { common.admin.listen = ":9433"; }

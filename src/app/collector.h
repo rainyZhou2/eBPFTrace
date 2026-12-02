@@ -20,6 +20,7 @@ struct Config {
 	etrace::collector::DedupConfig dedup;
 	etrace::collector::Limits limits;
 	config::Plugin storage;
+	std::string causality_tenant;
 
 	Config() { common.admin.listen = ":9432"; }
 	void validate() const;

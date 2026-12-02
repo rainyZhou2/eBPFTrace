@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "platform/config.h"
+#include "storage/causality.h"
 #include "storage/storage.h"
 
 namespace clickhouse {
@@ -36,6 +37,7 @@ struct Options {
 	uint64_t max_rows_to_group_by = 2000000;
 	int max_open_conns = 16;
 	bool auto_migrate = true;
+	bool causality_enabled = false;
 
 	void validate() const;
 	std::string local_name(const std::string& t) const { return cluster.empty() ? t : t + "_local"; }
@@ -50,7 +52,7 @@ std::vector<std::string> schema_statements(const Options& o);
 
 // Store writes to and reads from ClickHouse over the native protocol, with
 // a bounded pool of connections spread round robin over addrs.
-class Store : public storage::Store {
+class Store : public storage::Store, public causality::Repository {
 public:
 	explicit Store(Options o);
 	~Store() override;
@@ -68,8 +70,28 @@ public:
 	void migrate();
 	void execute(const std::string& sql);
 
+	void write_facts(std::string_view tenant, const causality::v1::FactBatch& batch) override;
+	void submit(std::string_view tenant, std::string_view id,
+	            const causality::v1::DiagnosisRequest& request) override;
+	std::vector<causality::v1::Event> capabilities(std::string_view tenant, std::string_view node) override;
+	bool cancel(std::string_view tenant, std::string_view id) override;
+	std::optional<causality::v1::Diagnosis> diagnosis(std::string_view tenant, std::string_view id,
+	                                                  std::optional<uint64_t> revision) override;
+	std::vector<causality::Job> pending(std::string_view tenant, size_t limit) override;
+	causality::v1::WindowInput load(std::string_view tenant, const causality::Job& job, size_t max_events,
+	                                size_t max_bytes) override;
+	void publish(std::string_view tenant, const causality::Job& job, const causality::v1::Diagnosis& diagnosis,
+	             std::string_view input_hash) override;
+
 private:
 	class Lease;
+	std::string qualified(std::string_view name) const;
+	std::string command_state(std::string_view tenant, std::string_view id, uint8_t kind);
+	void append_diagnosis(std::string_view tenant, std::string_view id, uint8_t kind, uint64_t revision,
+	                      int64_t cutoff, const std::string& data,
+	                      const causality::v1::DiagnosisRequest* request = nullptr,
+	                      std::string_view input_hash = {});
+
 	friend class Lease;
 	std::unique_ptr<::clickhouse::Client> connect(Duration dial, Duration io);
 	Lease acquire();

@@ -23,9 +23,11 @@ class Exporter : public agent::Exporter {
 public:
 	explicit Exporter(Options o);
 	void export_batch(std::stop_token st, const model::Batch& b) override;
+	void export_facts(std::stop_token st, const causality::v1::FactBatch& batch);
 
 private:
 	void push(std::stop_token st, const etrace::v1::PushRequest& req);
+	void push(std::stop_token st, const auto& request, auto rpc);
 
 	Options opts_;
 	std::shared_ptr<grpc::Channel> channel_;

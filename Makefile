@@ -30,7 +30,7 @@ build:
 		cp /build/etrace /out/etrace-linux-$(HOST_ARCH)
 
 test: scenarios
-	$(IN_BUILDER) sh -c '$(CONFIGURE) >/dev/null && ninja -C /build etrace_tests && /build/etrace_tests'
+	$(IN_BUILDER) sh -c '$(CONFIGURE) >/dev/null && ninja -C /build etrace_tests etrace_causality_tests && /build/etrace_tests && /build/etrace_causality_tests'
 
 # Copies the BPF test binary out of the build volume for test/kernel/qemu.
 kernel-bin:

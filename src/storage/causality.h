@@ -1,0 +1,44 @@
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+#include "causality/v1/diagnosis.pb.h"
+#include "core/causality/ingest.h"
+#include "platform/error.h"
+
+namespace etrace::causality {
+
+inline constexpr int64_t kMaxWindowNs = 3600LL * 1000000000;
+
+struct Job {
+	std::string id;
+	v1::DiagnosisRequest request;
+	uint64_t revision = 0;
+	int64_t input_cutoff = 0;
+	std::string previous_input_hash;
+};
+
+class RequestConflict : public Error {
+public:
+	RequestConflict() : Error("idempotency key is already bound to another request") {}
+};
+
+class Repository : public FactWriter {
+public:
+	virtual void submit(std::string_view tenant, std::string_view id, const v1::DiagnosisRequest& request) = 0;
+	virtual std::vector<v1::Event> capabilities(std::string_view tenant, std::string_view node) = 0;
+	virtual bool cancel(std::string_view tenant, std::string_view id) = 0;
+	virtual std::optional<v1::Diagnosis> diagnosis(std::string_view tenant, std::string_view id,
+	                                               std::optional<uint64_t> revision = {}) = 0;
+	virtual std::vector<Job> pending(std::string_view tenant, size_t limit) = 0;
+	virtual v1::WindowInput load(std::string_view tenant, const Job& job, size_t max_events, size_t max_bytes) = 0;
+	virtual void publish(std::string_view tenant, const Job& job, const v1::Diagnosis& diagnosis,
+	                     std::string_view input_hash) = 0;
+};
+
+}  // namespace etrace::causality

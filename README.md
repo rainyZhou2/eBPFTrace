@@ -21,6 +21,7 @@
   <a href="#how-it-works">How it works</a> ·
   <a href="#architecture">Architecture</a> ·
   <a href="#cluster-deployment">Deployment</a> ·
+  <a href="#causality-diagnostics">Causality diagnostics</a> ·
   <a href="docs/README.zh-CN.md">简体中文</a>
 </p>
 
@@ -51,6 +52,7 @@ api  futex_wait
 - [Cluster deployment](#cluster-deployment)
 - [Instrumenting applications](#instrumenting-applications)
 - [Querying data](#querying-data)
+- [Causality diagnostics](#causality-diagnostics)
 - [Development](#development)
 - [Project status and limitations](#project-status-and-limitations)
 - [Contributing](#contributing)
@@ -205,7 +207,7 @@ flowchart LR
   browser["browser / API client"] --> query
 ```
 
-One binary provides every component: `etrace agent | collector | query | doctor | version`.
+One `etrace` binary runs the agent, collector, query service, and standalone `doctor` report. The optional `graph-worker`, `causality-push`, and `causality-replay` commands support [causality diagnostics](#causality-diagnostics).
 
 - **agent** runs on every node. It loads the eBPF source, runs the processor chain (container metadata, symbolization), and ships batches to the collector.
 - **collector** authenticates agents with a token, enforces batch limits, deduplicates, and writes to storage.
@@ -260,12 +262,14 @@ kubectl -n etrace create secret generic etrace-secrets \
   --from-literal=query-password="$(openssl rand -hex 16)" \
   --from-literal=clickhouse-user=default \
   --from-literal=clickhouse-password='<clickhouse-password>'
-kubectl apply -f deploy/k8s/
+kubectl apply -f deploy/k8s/agent.yaml -f deploy/k8s/collector.yaml -f deploy/k8s/query.yaml
 ```
 
 The collector refuses to start without `tokens`; the agent refuses to send a token over plaintext unless its TLS block sets `allow_insecure: true`. The query service requires a bearer token or HTTP Basic credentials for `/api/*`; the browser UI prompts for Basic auth when `query-user` and `query-password` are configured.
 
 The collector creates the ClickHouse tables on start (`auto_migrate: true`); the query service does not. Set `CLICKHOUSE_CLUSTER` to a cluster name to create replicated and distributed tables.
+
+To add the optional graph worker, follow [Enable causality diagnostics](#enable-causality-diagnostics).
 
 ### Configuration
 
@@ -341,6 +345,43 @@ All endpoints accept the same filters: `from`, `to`, `node`, `comm`, `pid`, `con
 
 The agent can push to Grafana Pyroscope instead of the eTrace collector with `exporter.driver: pyroscope` (`url`, `service_name`, optional `tenant_id` and basic auth). Each batch is one push with one series per task identity, labelled `node`, `comm`, `namespace`, `pod`, `container` and the agent's static labels, under the profile type `offcpu:off_cpu:nanoseconds`. GPU waits are pushed as separate series under `gpu:gpu_wait:nanoseconds`, so they do not add to the off-CPU profile. Pushes are at least once: a retry after a lost response stores the window twice. OTLP profiles are not exported because the signal is still in development.
 
+## Causality diagnostics
+
+The opt-in diagnosis pipeline reconstructs an evidence-backed dependency graph for a completed job window. The collector writes versioned Protobuf facts to ClickHouse. A separate graph worker loads a bounded input for the tenant, job attempt, and window, then publishes immutable diagnosis revisions. The query service serves the published results over HTTP.
+
+![Illustrated flow from collector and ClickHouse through the graph worker to the diagnosis API](docs/assets/causality-flow.en.gif)
+
+### Enable causality diagnostics
+
+1. Use a dedicated ClickHouse database per tenant. The existing off-CPU and trace APIs rely on database isolation. The diagnosis API also filters by tenant.
+2. Set the same top-level `causality_tenant` and `storage.options.causality_enabled: true` on the collector and query service. Both require TLS and authentication. Restrict ingest and query credentials to the jobs in that tenant's deployment.
+3. Create the tables with a migration account or a collector with `storage.options.auto_migrate: true`. Set the worker's `ETRACE_CAUSALITY_TENANT` and ClickHouse connection variables to match the same tenant and database. Run one worker per tenant with `etrace graph-worker -config configs/graph-worker.yaml`. On Kubernetes, create the `etrace-causality` Secret with `tenant`, `clickhouse-address`, `clickhouse-database`, and optionally `clickhouse-cluster`, then apply the single-replica [worker manifest](deploy/k8s/graph-worker.yaml). See the [worker configuration](configs/graph-worker.yaml) for the connection variables.
+4. Send a binary `FactBatch` from a trusted collector client via `IngestService.PushFacts`, or run `etrace causality-push -config <file>`. Its `input` field points to the batch file and its `collector` block uses the gRPC exporter configuration with TLS enabled. An existing off-CPU agent can set `job_attempt` in its resource labels. The collector then stores thread waits, preemption, and GPU host waits as observed intervals. These intervals lack stable resource generations and clock uncertainty bounds, so the solver limits the claims it can make. See the [ingest RPC](api/proto/etrace/v1/ingest.proto) and [fact schema](api/proto/causality/v1/service.proto).
+
+For offline replay, run `etrace causality-replay -input window.pb` on a binary [`WindowInput`](api/proto/causality/v1/events.proto). It runs the same solver and prints the diagnosis as JSON.
+
+### Submit and inspect a diagnosis
+
+Send an authenticated `POST /api/v1/diagnoses` with an `Idempotency-Key` header and a [`DiagnosisRequest`](api/proto/causality/v1/service.proto) as Protobuf JSON. Set `job_id`, the completed window's `begin_ns` and `end_ns` as Unix nanosecond strings, and the target event's `source_instance` and `sequence` in `target`. The window must start within the last 24 hours and span at most one hour. Reusing the same key and request identifies the same diagnosis job. The API returns `202 Accepted`, the diagnosis ID, and a `Location` header to poll.
+
+| Endpoint | Returns or does |
+|---|---|
+| `GET /api/v1/capabilities?node=<host>` | Recently reported collector capabilities for the host |
+| `GET /api/v1/diagnoses/{id}` | Status, coverage, and current graph revision |
+| `GET /api/v1/diagnoses/{id}/graph?type=nodes` | Graph nodes or edges (`type=edges`). Pass `graph_revision` and `next_offset` from the response as `revision` and `offset` on the next request. |
+| `GET /api/v1/diagnoses/{id}/critical-path` | Critical-path bounds and tied nodes, when supported by the evidence |
+| `GET /api/v1/diagnoses/{id}/collectives` | Collective member coverage, phase skew, and supported propagation links |
+| `POST /api/v1/diagnoses/{id}/cancel` | Records a cancellation |
+| `POST /api/v1/diagnoses/{id}/simulate` | Validates the published revision and interventions. Returns `model_unvalidated` while the intervention model awaits production calibration. |
+
+ClickHouse retains facts for one day and diagnosis jobs and reports for seven days. The worker periodically rescans active windows for late or newly visible facts. When the diagnosis content is unchanged, it advances the scan watermark.
+
+### Evidence and current limits
+
+Device, communication, and lock rules require stable resource identities and verifiable event bindings. Estimating peer GPU impact requires evidence of cross-rank propagation and full coverage of device idle time. Reports may include probe plans with dependencies, budgets, and TTLs. Live rollout and automatic cleanup are pending.
+
+Native CUPTI, NCCL, and RDMA collectors, full Linux scheduling and resource-state capture, multi-replica worker coordination, the diagnosis UI, and validation on real devices and kernels with fault injection are still pending.
+
 ## Development
 
 ### Test
@@ -385,7 +426,7 @@ Container images are still built locally with `make image`.
 
 ```
 api/proto            wire contract (protobuf, gRPC)
-src/main.cpp         single binary: agent | collector | query | doctor
+src/main.cpp         entry point for all etrace commands
 src/model            domain types shared by all components
 src/wire             protobuf <-> model conversion
 src/agent            pipeline, plugin contracts (plugin.h), driver factories
@@ -395,6 +436,8 @@ src/agent            pipeline, plugin contracts (plugin.h), driver factories
   exporter/*         collector client, Pyroscope
 src/collector        ingest service and gRPC handler
 src/query            query service, flamegraph/pprof rendering, HTTP API, web UI
+src/causality        diagnosis graph solver
+src/graph_worker     loads facts and publishes diagnosis revisions
 src/storage          storage contract, memory and ClickHouse drivers
 src/symbol           ELF reader, kallsyms, /proc/pid/maps, symbol tables, build IDs, debuginfod
 src/unwind           .eh_frame parser producing address-sorted unwind rows
@@ -412,7 +455,7 @@ test/scenario        workloads with known chains for kernel tests
 test/e2e/stack       Docker Compose end-to-end stack
 deploy/k8s           DaemonSet, Deployments, Services, PDB, HPA
 configs              reference configs
-docs                 Chinese README
+docs                 Chinese README and README illustrations
 build                builder and runtime Dockerfiles, vcpkg overlays
 ```
 
@@ -431,7 +474,7 @@ eTrace is pre-1.0. CI covers unit tests on amd64 and arm64, ClickHouse driver te
 - **GPU launch names are best effort.** Above `gpu.max_launch_rate` the launch probes are detached and waits carry no kernel name. Graph launches are named `CUDA graph`, not the graph's kernels.
 - **Hosted CI runs TCG, not KVM.** The QEMU job uses two vCPUs. Self-hosted runners with `/dev/kvm` are faster and less timing-sensitive.
 - **arm64 kernel runtime tests are not in CI.** arm64 builds and unit tests are covered; the QEMU kernel matrix is amd64 only.
-- **No published overhead benchmarks yet.** Measure on your workload before fleet-wide deployment.
+- **Overhead depends on the workload.** The [published microbenchmark](#measured-overhead) measures wait capture on a mutex/futex workload. Measure on your own workload before fleet-wide deployment.
 - **OTLP profiles are not exported.** pprof, collapsed, and Pyroscope are supported.
 
 ## Contributing

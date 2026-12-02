@@ -21,6 +21,7 @@
   <a href="#工作原理">工作原理</a> ·
   <a href="#架构">架构</a> ·
   <a href="#集群部署">集群部署</a> ·
+  <a href="#异构资源因果分析">因果分析</a> ·
   <a href="../README.md">English</a>
 </p>
 
@@ -51,6 +52,7 @@ api  futex_wait
 - [集群部署](#集群部署)
 - [应用接入](#应用接入)
 - [查询数据](#查询数据)
+- [异构资源因果分析](#异构资源因果分析)
 - [开发](#开发)
 - [项目状态与已知限制](#项目状态与已知限制)
 - [参与贡献](#参与贡献)
@@ -146,7 +148,7 @@ CUDA 驱动默认调度下，等待 GPU 的线程会在 CPU 上自旋，不进�
 - 通过 runtime 启动的 kernel 用 host stub 符号化，stub 携带 kernel 的（mangled）名字；通过 driver 启动的 kernel 用返回 handle 的 module lookup 命名，因此在 agent 附加之前拿到的 handle 会显示为 ``[gpu kernel]`[unknown]``。graph 启动显示为 `CUDA graph`。
 - launch 探针会在每次启动时触发。如果扫描周期内全机 launch 速率超过 `gpu.max_launch_rate`（默认 20000/s），探针会被永久摘除；等待仍会计时，但不再带 kernel 名。状态通过 `etrace_offcpu_gpu_launch_tracking` 导出。
 - 等待用合成的内层栈帧命名：`[gpu]` 加 CUDA 调用，然后是 ``[gpu kernel]`<name>``；如果进程在上一次 GPU 等待之后、本次等待之前发起了 NCCL 集合通信，还会加上 ``[gpu]`waiting on ncclAllReduce``，表示线程在等网络和其他 rank。
-- 当前主机没有 NVIDIA 驱动（`nvidia-smi` 不存在），因此没有在真实 GPU 上测量 NCCL 归因准确率；这里不发布合成或伪造的数字。验证协议和所需环境见 [benchmark/nccl](benchmark/nccl/README.md)，请在双 GPU 主机上运行后再公布准确率。
+- 当前主机没有 NVIDIA 驱动（`nvidia-smi` 不存在），因此没有在真实 GPU 上测量 NCCL 归因准确率；这里不发布合成或伪造的数字。验证协议和所需环境见 [benchmark/nccl](../benchmark/nccl/README.md)，请在双 GPU 主机上运行后再公布准确率。
 - 这些等待的 reason 是 `gpu`，会出现在与 off-CPU 相同的火焰图、causes、events 和 span 视图中。事件还携带 `gpu_stream` 和 `gpu_launches`，即该 stream 自上一次等待以来排队的 kernel。
 
 ### Trace 关联
@@ -189,7 +191,7 @@ sudo bpftool prog show
 | 全量，`sample_percent=100` | 335,998,103 | 288,703,204 | 单核 0.43–0.52% |
 | 常驻，`sample_percent=10` | 329,601,589 | 321,907,378 | 单核 0.40–0.42% |
 
-全量模式的平均吞吐回退是 **14.1%**；对未带 trace 的栈按 10% 采样后降到 **2.3%**。常驻模式保留完整的时间和计数聚合，但栈归属和未带 trace 的事件是采样的；带 trace 的事件始终保留。agent cgroup CPU 不包含 BPF 执行时间，因此吞吐差值是应公布的开销；`kernel.bpf_stats_enabled` 可单独观察内核侧执行时间。方法、原始数据和可复现脚本见 [benchmark/overhead](benchmark/overhead/README.md)。该微基准隔离等待捕获成本，数据库和训练负载的结果会不同。
+全量模式的平均吞吐回退是 **14.1%**；对未带 trace 的栈按 10% 采样后降到 **2.3%**。常驻模式保留完整的时间和计数聚合，但栈归属和未带 trace 的事件是采样的；带 trace 的事件始终保留。agent cgroup CPU 不包含 BPF 执行时间，因此吞吐差值是应公布的开销；`kernel.bpf_stats_enabled` 可单独观察内核侧执行时间。方法、原始数据和可复现脚本见 [benchmark/overhead](../benchmark/overhead/README.md)。该微基准隔离等待捕获成本，数据库和训练负载的结果会不同。
 
 ## 架构
 
@@ -205,7 +207,7 @@ flowchart LR
   browser["浏览器 / API 客户端"] --> query
 ```
 
-所有组件共用一个二进制：`etrace agent | collector | query | doctor | version`。
+agent、collector、query 和单机诊断命令 `doctor` 共用一个 `etrace` 二进制。可选命令 `graph-worker`、`causality-push` 和 `causality-replay` 用于[异构资源因果分析](#异构资源因果分析)。
 
 - **agent** 运行在每个节点上。它加载 eBPF source，执行 processor 链（容器元数据、符号化），并把 batch 发往 collector。
 - **collector** 用 token 鉴权 agent、执行 batch 限额、去重，并写入存储。
@@ -260,12 +262,14 @@ kubectl -n etrace create secret generic etrace-secrets \
   --from-literal=query-password="$(openssl rand -hex 16)" \
   --from-literal=clickhouse-user=default \
   --from-literal=clickhouse-password='<clickhouse-password>'
-kubectl apply -f deploy/k8s/
+kubectl apply -f deploy/k8s/agent.yaml -f deploy/k8s/collector.yaml -f deploy/k8s/query.yaml
 ```
 
 collector 在未配置 token 时拒绝启动；agent 在明文通道发送 token 时，必须显式设置 `allow_insecure: true`。query 的 `/api/*` 需要 bearer token 或 HTTP Basic；配置了 `query-user` 和 `query-password` 时，浏览器 UI 会弹出 Basic 登录框。
 
 collector 启动时会创建 ClickHouse 表（`auto_migrate: true`）；query 不会。把 `CLICKHOUSE_CLUSTER` 设为集群名可创建 replicated 与 distributed 表。
+
+如需部署 graph worker，请按[启用因果分析](#启用因果分析)单独配置。
 
 ### 配置
 
@@ -341,6 +345,43 @@ query 服务在 HTTP 端口的 `/` 提供浏览器 UI：过滤器（时间范围
 
 agent 可以用 `exporter.driver: pyroscope`（`url`、`service_name`，可选 `tenant_id` 和 basic auth）直接推送到 Grafana Pyroscope，而不经过 eTrace collector。每个 batch 一次推送，按任务身份生成 series，label 为 `node`、`comm`、`namespace`、`pod`、`container` 以及 agent 的静态 labels，profile 类型为 `offcpu:off_cpu:nanoseconds`。GPU 等待作为单独的 series 推送到 `gpu:gpu_wait:nanoseconds`，不会累加到 off-CPU profile。推送是至少一次语义：响应丢失后的重试会把同一窗口存两次。OTLP profiles 尚未导出，因为该 signal 仍在开发中。
 
+## 异构资源因果分析
+
+启用后，eTrace 可为已结束的作业时间窗口构建带证据的依赖图。Collector 接收版本化 Protobuf 事实并写入 ClickHouse。独立的 graph worker 按租户、作业尝试和时间窗口读取有界输入，发布不可变的诊断版本。Query 通过 HTTP 返回已发布的结果。
+
+![因果分析流程示意，展示从 Collector 和 ClickHouse 到 graph worker 和诊断 API 的链路](assets/causality-flow.zh-CN.gif)
+
+### 启用因果分析
+
+1. 为每个租户部署分配独立的 ClickHouse 数据库。现有 off-CPU 和 trace API 按数据库隔离，诊断 API 还会按租户过滤。
+2. 在 Collector 与 Query 配置中设置相同的顶层 `causality_tenant`，并启用 `storage.options.causality_enabled: true`。两个入口都要求 TLS 和认证。采集和查询凭据仅授权该租户部署下的作业。
+3. 由迁移账号或启用 `storage.options.auto_migrate: true` 的 Collector 创建表。将 worker 的 `ETRACE_CAUSALITY_TENANT` 和 ClickHouse 连接变量设为同一租户和数据库，每个租户运行一个 `etrace graph-worker -config configs/graph-worker.yaml` 实例。在 Kubernetes 中创建 `etrace-causality` Secret，填写 `tenant`、`clickhouse-address`、`clickhouse-database` 和可选的 `clickhouse-cluster`，再应用[单副本 worker 清单](../deploy/k8s/graph-worker.yaml)。连接变量见 [worker 配置](../configs/graph-worker.yaml)。
+4. 可信采集端可通过 `IngestService.PushFacts` 写入二进制 `FactBatch`，也可运行 `etrace causality-push -config <文件>`。其中 `input` 指向批次文件，`collector` 使用 gRPC exporter 的配置并启用 TLS。已有 off-CPU agent 可在资源标签中设置 `job_attempt`，Collector 会将线程等待、抢占和 GPU 宿主线程等待写成观测区间。由于这些区间缺少稳定的资源代际和时钟误差上界，求解器会按证据限制结论。参见[采集 RPC](../api/proto/etrace/v1/ingest.proto)和[事实协议](../api/proto/causality/v1/service.proto)。
+
+离线复现时，执行 `etrace causality-replay -input window.pb`。输入是二进制 [`WindowInput`](../api/proto/causality/v1/events.proto)，命令使用同一求解器并输出 JSON 诊断结果。
+
+### 提交并查看诊断
+
+向 `POST /api/v1/diagnoses` 发送已认证的请求，附上 `Idempotency-Key` 请求头，正文使用 [`DiagnosisRequest`](../api/proto/causality/v1/service.proto) 的 Protobuf JSON 表示。填写 `job_id`、已结束窗口的 `begin_ns` 与 `end_ns`（Unix 纳秒字符串），以及 `target` 内目标事件的 `source_instance` 和 `sequence`。窗口须在过去 24 小时内开始，时长最多一小时。相同键和相同请求会定位到同一诊断任务。接口返回 `202 Accepted`、诊断 ID 和可供轮询的 `Location` 响应头。
+
+| 接口 | 用途 |
+|---|---|
+| `GET /api/v1/capabilities?node=<host>` | 获取该主机近期上报的采集器能力快照 |
+| `GET /api/v1/diagnoses/{id}` | 查看状态、证据覆盖和当前图版本 |
+| `GET /api/v1/diagnoses/{id}/graph?type=nodes` | 查看图的节点或边（`type=edges`）。下一页将响应中的 `graph_revision` 和 `next_offset` 分别作为 `revision` 和 `offset` 传入。 |
+| `GET /api/v1/diagnoses/{id}/critical-path` | 查看证据支持的关键路径上下界及并列节点 |
+| `GET /api/v1/diagnoses/{id}/collectives` | 查看集合通信成员覆盖、阶段偏斜和证据支持的传播关系 |
+| `POST /api/v1/diagnoses/{id}/cancel` | 持久化取消状态 |
+| `POST /api/v1/diagnoses/{id}/simulate` | 校验已发布版本和干预请求。生产数据的干预模型尚待校准，当前返回 `model_unvalidated`。 |
+
+ClickHouse 保留事实一天、诊断任务和报告七天。Worker 定期复扫活跃窗口，纳入迟到或延迟可见的事实。诊断内容无变化时，worker 只推进扫描水位。
+
+### 证据要求与当前限制
+
+设备、通信和锁规则需要稳定的资源身份和可核实的事件绑定。估计对其他 rank 的 GPU 影响，需要跨 rank 传播和完整设备空闲时间的证据。报告可包含带依赖、预算和 TTL 的探针计划，线上下发和自动回收仍待接入。
+
+原生 CUPTI、NCCL 和 RDMA 采集器、完整 Linux 调度和资源状态采集、多副本 worker 协调、诊断 UI，以及在真实设备和内核上的故障注入验证仍待完成。
+
 ## 开发
 
 ### 测试
@@ -385,7 +426,7 @@ git push origin v0.1.0
 
 ```
 api/proto            通信协议（protobuf、gRPC）
-src/main.cpp         单一二进制入口：agent | collector | query | doctor
+src/main.cpp         etrace 各命令的统一入口
 src/model            各组件共享的领域类型
 src/wire             protobuf 与 model 之间的转换
 src/agent            流水线、插件契约（plugin.h）、驱动工厂
@@ -395,6 +436,8 @@ src/agent            流水线、插件契约（plugin.h）、驱动工厂
   exporter/*         collector 客户端、Pyroscope
 src/collector        接入服务与 gRPC handler
 src/query            查询服务、火焰图/pprof 渲染、HTTP API、Web UI
+src/causality        诊断图求解器
+src/graph_worker     加载事实并发布诊断版本
 src/storage          存储契约、memory 与 ClickHouse 驱动
 src/symbol           ELF 读取、kallsyms、/proc/pid/maps、符号表、build ID、debuginfod
 src/unwind           .eh_frame 解析器，产出按地址排序的回溯行
@@ -412,7 +455,7 @@ test/scenario        内核测试用的已知唤醒链负载
 test/e2e/stack       Docker Compose 端到端环境
 deploy/k8s           DaemonSet、Deployment、Service、PDB、HPA
 configs              参考配置
-docs                 中文 README
+docs                 中文 README 与 README 配图
 build                构建与运行 Dockerfile、vcpkg overlay
 ```
 
@@ -431,7 +474,7 @@ eTrace 仍处于 1.0 之前。当前 CI 覆盖 amd64/arm64 单元测试、ClickH
 - **GPU kernel 名是尽力而为。** 超过 `gpu.max_launch_rate` 后 launch 探针会被摘除，等待不再带 kernel 名。graph 启动显示为 `CUDA graph`，而不是 graph 内的 kernel。
 - **托管 CI 使用 TCG，不是 KVM。** QEMU 任务使用 2 个 vCPU。带有 `/dev/kvm` 的 self-hosted runner 会更快，也更不受时序影响。
 - **arm64 内核运行时测试尚未进入 CI。** arm64 的构建和单元测试已覆盖，但 QEMU kernel matrix 目前只有 amd64。
-- **还没有公开的开销基准。** 全机部署前请在自己的负载上测量。
+- **开销取决于负载。** [已公开的微基准](#实测开销)测量 mutex/futex 负载上的等待采集开销。集群部署前请用自己的负载测量。
 - **不导出 OTLP profiles。** 目前支持 pprof、collapsed 和 Pyroscope。
 
 ## 参与贡献

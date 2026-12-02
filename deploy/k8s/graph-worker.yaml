@@ -1,0 +1,95 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: etrace-graph-worker
+  namespace: etrace
+data:
+  graph-worker.yaml: |
+    admin:
+      listen: ":9434"
+    tenant: "${ETRACE_CAUSALITY_TENANT:?causality tenant is required}"
+    poll_interval: 2s
+    storage:
+      driver: clickhouse
+      options:
+        addrs: ["${CLICKHOUSE_ADDR:?ClickHouse address is required}"]
+        database: "${CLICKHOUSE_DATABASE:?ClickHouse database is required}"
+        cluster: "${CLICKHOUSE_CLUSTER}"
+        username: "${CLICKHOUSE_USER}"
+        password: "${CLICKHOUSE_PASSWORD}"
+        causality_enabled: true
+        auto_migrate: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: etrace-graph-worker
+  namespace: etrace
+spec:
+  clusterIP: None
+  selector:
+    app: etrace-graph-worker
+  ports:
+    - name: admin
+      port: 9434
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: etrace-graph-worker
+  namespace: etrace
+spec:
+  replicas: 1
+  serviceName: etrace-graph-worker
+  selector:
+    matchLabels:
+      app: etrace-graph-worker
+  template:
+    metadata:
+      labels:
+        app: etrace-graph-worker
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 45
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+      containers:
+        - name: graph-worker
+          image: etrace:latest
+          args: ["graph-worker", "-config", "/etc/etrace/graph-worker.yaml"]
+          ports:
+            - name: admin
+              containerPort: 9434
+          env:
+            - name: ETRACE_CAUSALITY_TENANT
+              valueFrom: {secretKeyRef: {name: etrace-causality, key: tenant}}
+            - name: CLICKHOUSE_ADDR
+              valueFrom: {secretKeyRef: {name: etrace-causality, key: clickhouse-address}}
+            - name: CLICKHOUSE_DATABASE
+              valueFrom: {secretKeyRef: {name: etrace-causality, key: clickhouse-database}}
+            - name: CLICKHOUSE_CLUSTER
+              valueFrom: {secretKeyRef: {name: etrace-causality, key: clickhouse-cluster, optional: true}}
+            - name: CLICKHOUSE_USER
+              valueFrom: {secretKeyRef: {name: etrace-secrets, key: clickhouse-user}}
+            - name: CLICKHOUSE_PASSWORD
+              valueFrom: {secretKeyRef: {name: etrace-secrets, key: clickhouse-password}}
+          readinessProbe:
+            httpGet: {path: /readyz, port: admin}
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet: {path: /healthz, port: admin}
+            timeoutSeconds: 3
+          resources:
+            requests: {cpu: 200m, memory: 256Mi}
+            limits: {memory: 1Gi}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities: {drop: ["ALL"]}
+          volumeMounts:
+            - {name: configuration, mountPath: /etc/etrace, readOnly: true}
+      volumes:
+        - name: configuration
+          configMap:
+            name: etrace-graph-worker

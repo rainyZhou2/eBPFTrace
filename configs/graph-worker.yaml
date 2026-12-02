@@ -1,0 +1,14 @@
+admin:
+  listen: ":9434"
+tenant: "${ETRACE_CAUSALITY_TENANT:?causality tenant is required}"
+poll_interval: 2s
+storage:
+  driver: clickhouse
+  options:
+    addrs: ["${CLICKHOUSE_ADDR:?ClickHouse address is required}"]
+    database: "${CLICKHOUSE_DATABASE:?ClickHouse database is required}"
+    cluster: "${CLICKHOUSE_CLUSTER}"
+    username: "${CLICKHOUSE_USER}"
+    password: "${CLICKHOUSE_PASSWORD}"
+    causality_enabled: true
+    auto_migrate: false

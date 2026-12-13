@@ -1,0 +1,51 @@
+#pragma once
+
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <stop_token>
+#include <string>
+#include <unordered_map>
+#include <vector>
+
+#include "causality/v1/service.pb.h"
+#include "core/causality/clock.h"
+#include "core/causality/contracts.h"
+
+namespace etrace::agent {
+
+struct FactPipelineConfig {
+	std::string host_id;
+	std::string job_id;
+	uint64_t reorder_window_ns = 50000000;
+	size_t max_buffered_events = 16384;
+	size_t max_batch_events = 2048;
+};
+
+// Thread-safe bounded event sink that assigns monotonic per-source sequences,
+// applies clock calibration, reorders events within a bounded watermark window,
+// and emits explicit CoverageGap records on capacity drops.
+class FactPipeline final : public causality::IEventSink {
+public:
+	explicit FactPipeline(FactPipelineConfig cfg);
+
+	causality::Status emit(causality::v1::Event event) override;
+	causality::Status flush(std::stop_token st) override;
+
+	void add_clock_sample(const std::string& domain, causality::ClockSample sample);
+	std::vector<causality::v1::FactBatch> drain_batches(int64_t now_ns);
+	uint64_t dropped_count() const noexcept { return dropped_.load(std::memory_order_relaxed); }
+
+private:
+	FactPipelineConfig cfg_;
+	mutable std::mutex mu_;
+	causality::ClockCalibrator calibrator_;
+	causality::ReorderWindow reorder_;
+	std::unordered_map<std::string, uint64_t> seq_by_source_;
+	std::atomic<uint64_t> dropped_{0};
+	uint64_t pending_gap_first_ = 0;
+	uint64_t pending_gap_last_ = 0;
+	uint64_t batch_counter_ = 0;
+};
+
+}  // namespace etrace::agent

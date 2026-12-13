@@ -17,6 +17,7 @@ struct DagNode {
 struct Path {
 	std::optional<uint64_t> duration;
 	std::vector<size_t> critical;
+	std::vector<uint64_t> slack_ns;
 	std::set<size_t> cyclic_or_downstream;
 };
 

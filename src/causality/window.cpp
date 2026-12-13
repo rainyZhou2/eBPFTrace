@@ -74,6 +74,14 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 		if (event->has_collective()) {
 			collectives.add(*event);
 		}
+		if (valid(event->actor())) {
+			resource_index_[key(event->actor())].push_back(event);
+		}
+		for (const auto& res : event->resources()) {
+			if (valid(res)) {
+				resource_index_[key(res)].push_back(event);
+			}
+		}
 		if (!event->has_lifecycle()) {
 			continue;
 		}
@@ -94,6 +102,20 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 	coverage.set_accepted_events(static_cast<uint32_t>(events.size()));
 	coverage.set_conflicting_ids(static_cast<uint32_t>(conflicts.size()));
 	coverage.set_sources_with_gaps(static_cast<uint32_t>(gaps.size()));
+}
+
+const v1::Event* Window::find_event(const EventKey& id) const {
+	auto it = events.find(id);
+	return it == events.end() ? nullptr : it->second;
+}
+
+std::vector<const v1::Event*> Window::events_for_resource(const ResourceKey& resource) const {
+	auto it = resource_index_.find(resource);
+	return it == resource_index_.end() ? std::vector<const v1::Event*>{} : it->second;
+}
+
+bool Window::collective_binds(const v1::Event& before, const v1::Event& after, const v1::Identity& resource) const {
+	return collectives.binds(before, after, resource);
 }
 
 bool Window::lifecycle_allows(const v1::Event& event, const v1::Identity& resource) const {

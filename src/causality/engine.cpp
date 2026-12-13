@@ -8,6 +8,7 @@
 #include "analysis/critical_path.h"
 #include "analysis/probe_plan.h"
 #include "analysis/stall.h"
+#include "causality/resource_graph.h"
 #include "causality/rules.h"
 #include "causality/window.h"
 
@@ -273,6 +274,11 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget) {
 		}
 	}
 	measure_stalls(out, input, window.events, evidence);
+	ResourceGraph rg;
+	rg.build(window);
+	for (const auto& cycle : rg.detect_cycles()) {
+		reasons.insert(cycle.confirmed ? "confirmed_wait_for_cycle" : "candidate_wait_for_cycle");
+	}
 	if (!reasons.empty()) {
 		std::map<std::string_view, const v1::Event*> latest;
 		for (const auto& [_, event] : window.events) {

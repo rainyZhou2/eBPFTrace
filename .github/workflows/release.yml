@@ -69,6 +69,7 @@ jobs:
       - name: Collect the artifacts
         uses: actions/download-artifact@v4
         with:
+          pattern: etrace-linux-*
           path: dist
           merge-multiple: true
 

@@ -136,8 +136,11 @@ etrace_library(etrace_platform
        OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB)
 
 etrace_library(etrace_causality
-  SOURCES src/core/causality/facts.cpp src/causality/window.cpp src/causality/rules.cpp src/causality/engine.cpp
-          src/analysis/collective.cpp src/analysis/critical_path.cpp src/analysis/stall.cpp src/analysis/probe_plan.cpp
+  SOURCES src/core/causality/facts.cpp src/core/causality/clock.cpp
+          src/causality/window.cpp src/causality/rules.cpp src/causality/resource_graph.cpp
+          src/causality/interval_bounds.cpp src/causality/engine.cpp
+          src/analysis/collective.cpp src/analysis/critical_path.cpp src/analysis/stall.cpp
+          src/analysis/probe_plan.cpp src/analysis/counterfactual.cpp
   DEPS etrace_causality_proto)
 etrace_library(etrace_model SOURCES src/model/model.cpp DEPS etrace_platform)
 etrace_library(etrace_wire SOURCES src/wire/wire.cpp DEPS etrace_model etrace_proto)
@@ -160,8 +163,14 @@ etrace_library(etrace_symbol
 etrace_library(etrace_unwind SOURCES src/unwind/unwind.cpp DEPS etrace_symbol)
 etrace_library(etrace_agent
   SOURCES src/agent/pipeline.cpp src/agent/plugins.cpp src/agent/policy.cpp
+          src/agent/policy/cai.cpp src/agent/policy/control_loop.cpp
           src/agent/exporter/grpc.cpp src/agent/exporter/pyroscope.cpp
           src/agent/processor/container.cpp src/agent/processor/symbolize.cpp
+          src/agent/source/capability.cpp src/agent/source/fact_pipeline.cpp
+          src/agent/source/scheduler/state_machine.cpp src/agent/source/scheduler/quota_source.cpp
+          src/agent/source/synchronization/futex_lock.cpp src/agent/source/memory/vm_reclaim.cpp
+          src/agent/source/block/blk_io.cpp src/agent/source/rdma/verbs_rdma.cpp
+          src/agent/source/gpu/cuda_semantics.cpp
           src/agent/source/offcpu/options.cpp src/agent/source/offcpu/decode.cpp src/agent/source/offcpu/bpf_object.cpp
           src/agent/source/offcpu/uprobes.cpp src/agent/source/offcpu/gpu.cpp src/agent/source/offcpu/unwinder.cpp
           src/agent/source/offcpu/source.cpp
@@ -170,7 +179,9 @@ etrace_library(etrace_agent
 etrace_library(etrace_doctor
   SOURCES src/doctor/checks.cpp src/doctor/session.cpp src/doctor/report.cpp src/doctor/render.cpp
   DEPS etrace_agent etrace_query)
-etrace_library(etrace_graph_worker SOURCES src/graph_worker/worker.cpp DEPS etrace_causality etrace_platform)
+etrace_library(etrace_graph_worker
+  SOURCES src/graph_worker/worker.cpp src/graph_worker/k8s_lease.cpp
+  DEPS etrace_causality etrace_platform)
 etrace_library(etrace_app
   SOURCES src/app/common.cpp src/app/agent.cpp src/app/collector.cpp src/app/query.cpp src/app/doctor.cpp src/app/graph_worker.cpp src/app/causality.cpp
   DEPS etrace_agent etrace_collector etrace_query etrace_doctor etrace_storage_drivers etrace_graph_worker)
@@ -196,6 +207,11 @@ if(ETRACE_BUILD_TESTS)
   target_compile_options(etrace_causality_tests PRIVATE ${ETRACE_WARNINGS})
   target_link_libraries(etrace_causality_tests PRIVATE etrace_causality)
   add_test(NAME causality_engine COMMAND etrace_causality_tests)
+
+  add_executable(etrace_replay_tests test/replay/causality_matrix_test.cpp)
+  target_compile_options(etrace_replay_tests PRIVATE ${ETRACE_WARNINGS})
+  target_link_libraries(etrace_replay_tests PRIVATE etrace_app GTest::gtest GTest::gtest_main)
+  add_test(NAME causality_replay_matrix COMMAND etrace_replay_tests)
 
   # Loads BPF programs; run it privileged in the host PID namespace.
   add_executable(etrace_kernel_tests test/kernel/offcpu_kernel_test.cpp)

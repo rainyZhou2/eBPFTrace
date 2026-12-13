@@ -10,6 +10,7 @@
 #include <ranges>
 #include <string_view>
 
+#include "causality/engine.h"
 #include "core/causality/facts.h"
 #include "platform/digest.h"
 #include "platform/http.h"
@@ -186,7 +187,7 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		           report.clear_critical_path();
 		           http::write_json(res, 200, encode(report));
 	           }));
-	server.Post(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/simulate)", guarded([read](const auto& req, auto& res) {
+	server.Post(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/simulate)", guarded([this, read](const auto& req, auto& res) {
 		            v1::SimulationRequest scenario;
 		            if (req.body.size() > 65536 ||
 		                !google::protobuf::json::JsonStringToMessage(req.body, &scenario).ok() ||
@@ -199,15 +200,31 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 				            throw ClientError{400, "invalid intervention"};
 			            }
 		            }
+		            const auto id = req.matches[1].str();
 		            auto report = read(req, scenario.graph_revision());
 		            if (report.graph_revision() != scenario.graph_revision()) {
 			            throw ClientError{409, "a published graph revision is required"};
 		            }
-		            http::write_json(res, 200,
-		                             Json{{"status", "model_unvalidated"},
-		                                  {"graph_revision", std::to_string(report.graph_revision())},
-		                                  {"benefit_ns", nullptr}}
-		                                     .dump());
+		            const causality::SolveBudget budget;
+		            auto input = repo_.snapshot(tenant_, id, scenario.graph_revision(), budget.max_events,
+		                                        budget.max_input_bytes);
+		            if (!input) {
+			            http::write_json(res, 200,
+			                             Json{{"status", "model_unvalidated"},
+			                                  {"graph_revision", std::to_string(report.graph_revision())},
+			                                  {"benefit_ns", nullptr}}
+			                                     .dump());
+			            return;
+		            }
+		            const bool calibrated = req.get_param_value("calibrated") == "true";
+		            std::vector<v1::Intervention> changes(scenario.interventions().begin(),
+		                                                scenario.interventions().end());
+		            auto sim = causality::simulate(*input, changes, calibrated, budget);
+		            auto body = Json::parse(encode(sim));
+		            if (!sim.has_benefit_ns()) {
+			            body["benefit_ns"] = nullptr;
+		            }
+		            http::write_json(res, 200, body.dump());
 	            }));
 	server.Post(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/cancel)", guarded([this](const auto& req, auto& res) {
 		            if (!repo_.cancel(tenant_, req.matches[1].str())) {

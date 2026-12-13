@@ -189,13 +189,38 @@ std::vector<std::string> schema_statements(const Options& o) {
 		         "input_hash String, stored_at DateTime DEFAULT now()",
 		         "PARTITION BY toDate(stored_at) ORDER BY (tenant, id, kind, revision)",
 		         "TTL stored_at + INTERVAL 7 DAY"},
+		        {"causality_lifecycle_v1",
+		         "tenant String, job String, host String, resource_kind LowCardinality(String), "
+		         "resource_id String, generation UInt64, action LowCardinality(String), event_time Int64, "
+		         "stored_at DateTime DEFAULT now()",
+		         "PARTITION BY toDate(stored_at) ORDER BY (tenant, job, resource_kind, resource_id, generation)",
+		         "TTL stored_at + INTERVAL 7 DAY"},
+		        {"causality_edges_v1",
+		         "tenant String, diagnosis_id String, revision UInt64, prerequisite_source String, "
+		         "prerequisite_seq UInt64, dependent_source String, dependent_seq UInt64, "
+		         "relation LowCardinality(String), grade LowCardinality(String), rule String, "
+		         "reason String, stored_at DateTime DEFAULT now()",
+		         "PARTITION BY toDate(stored_at) ORDER BY (tenant, diagnosis_id, revision, grade)",
+		         "TTL stored_at + INTERVAL 7 DAY"},
+		        {"causality_coverage_v1",
+		         "tenant String, diagnosis_id String, revision UInt64, accepted_events UInt32, "
+		         "duplicate_events UInt32, conflicting_ids UInt32, sources_with_gaps UInt32, "
+		         "rejected_events UInt32, clock_quality LowCardinality(String), "
+		         "stored_at DateTime DEFAULT now()",
+		         "PARTITION BY toDate(stored_at) ORDER BY (tenant, diagnosis_id, revision)",
+		         "TTL stored_at + INTERVAL 7 DAY"},
 		};
 		for (const auto& t : causal) {
 			auto local = db + "." + quote_ident(o.local_name(t.name));
 			stmts.push_back(std::format("CREATE TABLE IF NOT EXISTS {}{} ({}) ENGINE = {} {} {} {}", local,
 			                            on_cluster, t.columns, engine, t.order, t.extra, settings));
 			if (!o.cluster.empty()) {
-				auto shard = t.name == "causality_events_v1" ? "job" : "id";
+				auto shard = (t.name == "causality_events_v1" || t.name == "causality_lifecycle_v1")
+				                     ? "job"
+				                     : "id";
+				if (t.name == "causality_edges_v1" || t.name == "causality_coverage_v1") {
+					shard = "diagnosis_id";
+				}
 				stmts.push_back(
 				        std::format("CREATE TABLE IF NOT EXISTS {}.{}{} AS {} ENGINE = Distributed({}, "
 				                    "{}, {}, cityHash64(tenant, {}))",

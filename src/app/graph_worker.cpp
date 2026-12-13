@@ -1,16 +1,39 @@
 #include "app/graph_worker.h"
 
+#include <cstdlib>
+#include <memory>
+
+#include "graph_worker/k8s_lease.h"
 #include "graph_worker/worker.h"
 #include "platform/lifecycle.h"
+#include "platform/url.h"
 #include "storage/drivers.h"
 
 namespace etrace::app::graph_worker {
 
+void decode_fields(config::Fields& f, LeaseConfig& c) {
+	f("k8s_enabled", c.k8s_enabled)("worker_id", c.worker_id)("ttl", c.ttl)(
+	        "k8s_api_server", c.k8s_api_server)("k8s_namespace", c.k8s_namespace)(
+	        "k8s_token_file", c.k8s_token_file)("k8s_ca_file", c.k8s_ca_file)("k8s_timeout", c.k8s_timeout);
+}
+
+void LeaseConfig::validate() const {
+	if (ttl < 5s || ttl > 10min) {
+		throw Error("lease ttl must be between 5s and 10m");
+	}
+	if (k8s_timeout < 100ms || k8s_timeout > 1min) {
+		throw Error("k8s_timeout must be between 100ms and 1m");
+	}
+	if (!k8s_api_server.empty() && !parse_http_url(k8s_api_server)) {
+		throw Error("k8s_api_server must be an http(s) URL");
+	}
+}
+
 void decode_fields(config::Fields& f, Config& c) {
 	decode_common(f, c.common);
 	f("storage", c.storage)("tenant", c.tenant)("poll_interval", c.poll_interval)(
-	        "max_events", c.budget.max_events)("max_edges", c.budget.max_edges)("max_input_bytes",
-	                                                                            c.budget.max_input_bytes);
+	        "max_events", c.budget.max_events)("max_edges", c.budget.max_edges)(
+	        "max_input_bytes", c.budget.max_input_bytes)("lease", c.lease);
 }
 
 void Config::validate() const {
@@ -22,17 +45,48 @@ void Config::validate() const {
 	    budget.max_input_bytes > 32 * 1024 * 1024) {
 		throw Error("invalid graph worker budget");
 	}
+	lease.validate();
 }
 
 void run(std::stop_token stop, const Config& c) {
 	auto log = log::make(c.common.log, "etrace-graph-worker");
 	auto storage = storage::open(c.storage);
 	auto& repository = dynamic_cast<causality::Repository&>(*storage);
+
+	std::string worker_id = c.lease.worker_id;
+	if (worker_id.empty()) {
+		const char* host = std::getenv("HOSTNAME");
+		worker_id = (host && *host) ? std::string(host) : "etrace-graph-worker";
+	}
+	causality::WorkerOptions worker_opts{
+	        .worker_id = worker_id,
+	        .lease_ttl = c.lease.ttl,
+	        .batch_limit = 8,
+	};
+
+	std::unique_ptr<causality::InClusterLeaseHttpClient> k8s_http;
+	std::unique_ptr<causality::LeaseCoordinator> coordinator;
+	if (c.lease.k8s_enabled) {
+		k8s_http = std::make_unique<causality::InClusterLeaseHttpClient>(causality::K8sClientConfig{
+		        .api_server = c.lease.k8s_api_server,
+		        .ns = c.lease.k8s_namespace,
+		        .token_file = c.lease.k8s_token_file,
+		        .ca_cert_file = c.lease.k8s_ca_file,
+		        .timeout = c.lease.k8s_timeout,
+		});
+		coordinator = std::make_unique<causality::K8sLeaseCoordinator>(*k8s_http, k8s_http->ns());
+		log.info("graph worker HA lease enabled",
+		         {{"worker_id", worker_id}, {"namespace", k8s_http->ns()}});
+	} else {
+		coordinator = std::make_unique<causality::LocalLeaseCoordinator>();
+	}
+
 	telemetry::Registry registry;
 	telemetry::Admin admin(c.common.admin, registry, log);
 	admin.add_readiness_check("storage", [&](Duration timeout) { storage->ping(timeout); });
 	lifecycle::FuncComponent worker("graph-worker", [&](std::stop_token st) {
-		causality::run_worker(st, repository, c.tenant, c.poll_interval, c.budget, log);
+		causality::run_worker(st, repository, *coordinator, c.tenant, c.poll_interval, c.budget, worker_opts,
+		                      log);
 	});
 	lifecycle::FuncComponent health("admin", [&](std::stop_token st) { admin.run(st); });
 	lifecycle::run(stop, c.common.shutdown_timeout, {&health, &worker}, {[&] { storage->close(); }});

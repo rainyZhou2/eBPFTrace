@@ -213,6 +213,42 @@ std::optional<causality::v1::Diagnosis> Store::diagnosis(std::string_view tenant
 	return result;
 }
 
+std::optional<causality::v1::WindowInput> Store::snapshot(std::string_view tenant, std::string_view id,
+                                                          uint64_t revision, size_t max_events, size_t max_bytes) {
+	if (revision == 0) {
+		return std::nullopt;
+	}
+	const auto request_data = command_state(tenant, id, kRequest);
+	if (request_data.empty()) {
+		return std::nullopt;
+	}
+	Where w;
+	ch::Query query(std::format(
+	        "SELECT cutoff FROM {} WHERE tenant = {} AND id = {} AND kind = {} AND revision = {} LIMIT 1{}",
+	        qualified(kDiagnosesTable), w.param("String", std::string(tenant)), w.param("String", std::string(id)),
+	        kResult, revision, query_settings()));
+	query.SetParams(w.params);
+	std::optional<int64_t> cutoff;
+	query.OnData([&](const ch::Block& b) {
+		if (b.GetRowCount() > 0) {
+			cutoff = number_at<int64_t>(b[0], 0);
+		}
+	});
+	auto c = acquire();
+	c->Select(query);
+	c.done();
+	if (!cutoff) {
+		return std::nullopt;
+	}
+	causality::Job job{
+	        .id = std::string(id),
+	        .request = decode_message<causality::v1::DiagnosisRequest>(request_data),
+	        .revision = revision,
+	        .input_cutoff = *cutoff,
+	};
+	return load(tenant, job, max_events, max_bytes);
+}
+
 std::vector<causality::v1::Event> Store::capabilities(std::string_view tenant, std::string_view node) {
 	Where w;
 	const auto t = w.param("String", std::string(tenant));
@@ -324,6 +360,72 @@ void Store::publish(std::string_view tenant, const causality::Job& job, const ca
 	} else {
 		append_diagnosis(tenant, job.id, kResult, job.revision, job.input_cutoff, diagnosis.SerializeAsString(),
 		                 nullptr, input_hash);
+
+		auto cov_table = qualified("causality_coverage_v1");
+		ch::Block cov_block;
+		append_scalar<ch::ColumnString>(cov_block, "tenant", std::string(tenant));
+		append_scalar<ch::ColumnString>(cov_block, "diagnosis_id", job.id);
+		append_scalar<ch::ColumnUInt64>(cov_block, "revision", job.revision);
+		append_scalar<ch::ColumnUInt32>(cov_block, "accepted_events", diagnosis.coverage().accepted_events());
+		append_scalar<ch::ColumnUInt32>(cov_block, "duplicate_events", diagnosis.coverage().duplicate_events());
+		append_scalar<ch::ColumnUInt32>(cov_block, "conflicting_ids", diagnosis.coverage().conflicting_ids());
+		append_scalar<ch::ColumnUInt32>(cov_block, "sources_with_gaps", diagnosis.coverage().sources_with_gaps());
+		append_scalar<ch::ColumnUInt32>(cov_block, "rejected_events", diagnosis.coverage().rejected_events());
+		append_scalar<ch::ColumnString>(cov_block, "clock_quality", diagnosis.clock_quality());
+		auto c = acquire();
+		c->BeginInsert("INSERT INTO " + cov_table +
+		               " (tenant, diagnosis_id, revision, accepted_events, duplicate_events, conflicting_ids, "
+		               "sources_with_gaps, rejected_events, clock_quality) VALUES");
+		c->SendInsertBlock(cov_block);
+		c->EndInsert();
+		c.done();
+
+		if (diagnosis.edges_size() > 0) {
+			auto edge_table = qualified("causality_edges_v1");
+			auto e_tenant = std::make_shared<ch::ColumnString>();
+			auto e_id = std::make_shared<ch::ColumnString>();
+			auto e_rev = std::make_shared<ch::ColumnUInt64>();
+			auto e_psrc = std::make_shared<ch::ColumnString>();
+			auto e_pseq = std::make_shared<ch::ColumnUInt64>();
+			auto e_dsrc = std::make_shared<ch::ColumnString>();
+			auto e_dseq = std::make_shared<ch::ColumnUInt64>();
+			auto e_rel = std::make_shared<ch::ColumnString>();
+			auto e_grade = std::make_shared<ch::ColumnString>();
+			auto e_rule = std::make_shared<ch::ColumnString>();
+			auto e_reason = std::make_shared<ch::ColumnString>();
+			for (const auto& edge : diagnosis.edges()) {
+				e_tenant->Append(std::string(tenant));
+				e_id->Append(job.id);
+				e_rev->Append(job.revision);
+				e_psrc->Append(edge.prerequisite().source_instance());
+				e_pseq->Append(edge.prerequisite().sequence());
+				e_dsrc->Append(edge.dependent().source_instance());
+				e_dseq->Append(edge.dependent().sequence());
+				e_rel->Append(causality::v1::Relation_Name(edge.relation()));
+				e_grade->Append(causality::v1::EvidenceGrade_Name(edge.grade()));
+				e_rule->Append(edge.rule());
+				e_reason->Append(edge.reason());
+			}
+			ch::Block edge_block;
+			edge_block.AppendColumn("tenant", e_tenant);
+			edge_block.AppendColumn("diagnosis_id", e_id);
+			edge_block.AppendColumn("revision", e_rev);
+			edge_block.AppendColumn("prerequisite_source", e_psrc);
+			edge_block.AppendColumn("prerequisite_seq", e_pseq);
+			edge_block.AppendColumn("dependent_source", e_dsrc);
+			edge_block.AppendColumn("dependent_seq", e_dseq);
+			edge_block.AppendColumn("relation", e_rel);
+			edge_block.AppendColumn("grade", e_grade);
+			edge_block.AppendColumn("rule", e_rule);
+			edge_block.AppendColumn("reason", e_reason);
+			auto ec = acquire();
+			ec->BeginInsert("INSERT INTO " + edge_table +
+			                " (tenant, diagnosis_id, revision, prerequisite_source, prerequisite_seq, "
+			                "dependent_source, dependent_seq, relation, grade, rule, reason) VALUES");
+			ec->SendInsertBlock(edge_block);
+			ec->EndInsert();
+			ec.done();
+		}
 	}
 }
 

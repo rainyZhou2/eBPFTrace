@@ -197,7 +197,80 @@
     });
   }
 
-  var loaders = { flame: loadFlame, causes: loadCauses, events: loadEvents, trace: loadTrace };
+  function fillTable(tableId, rows, cols) {
+    var tb = document.querySelector("#" + tableId + " tbody");
+    tb.textContent = "";
+    rows.forEach(function (r) {
+      var tr = document.createElement("tr");
+      cols(r).forEach(function (c) {
+        var td = el("td", c.text, c.num ? "num" : "");
+        if (c.code) td.classList.add("mono");
+        tr.appendChild(td);
+      });
+      tb.appendChild(tr);
+    });
+  }
+
+  function evLabel(id) { return id ? (id.source_instance + "#" + id.sequence) : ""; }
+
+  function loadCausality() {
+    var id = (document.getElementById("diag-id").value || "").trim();
+    var sum = document.getElementById("diag-summary");
+    var imp = document.getElementById("diag-impact");
+    if (!id) {
+      sum.textContent = "Enter a diagnosis id from POST /api/v1/diagnoses";
+      imp.textContent = "";
+      fillTable("diag-timeline", [], function () { return []; });
+      fillTable("diag-graph", [], function () { return []; });
+      fillTable("diag-collectives", [], function () { return []; });
+      return Promise.resolve();
+    }
+    var base = "/api/v1/diagnoses/" + encodeURIComponent(id);
+    return Promise.all([
+      getJSON(base, new URLSearchParams()),
+      getJSON(base + "/graph", new URLSearchParams({ type: "nodes", limit: "200" })),
+      getJSON(base + "/graph", new URLSearchParams({ type: "edges", limit: "200" })),
+      getJSON(base + "/collectives", new URLSearchParams()),
+    ]).then(function (all) {
+      var diag = all[0], nodes = all[1].nodes || [], edges = all[2].edges || [], colls = (all[3].collectives || []);
+      sum.textContent = "status=" + diag.status + " rev=" + diag.graph_revision + " clock=" + diag.clock_quality + (diag.truncated ? " TRUNCATED" : "");
+      imp.textContent = JSON.stringify({
+        root_candidates: diag.root_candidates || [],
+        unknown_reasons: diag.unknown_reasons || [],
+        coverage: diag.coverage || {},
+        critical_path_delay_ns: diag.critical_path_delay_ns,
+        thread_blocked_ns: diag.thread_blocked_ns,
+        peer_gpu_impact_ns: diag.peer_gpu_impact_ns,
+      }, null, 2);
+      fillTable("diag-timeline", nodes, function (n) {
+        return [
+          { text: evLabel(n.event), code: true }, { text: n.kind || "" },
+          { text: n.host || "" }, { text: n.provider || "" },
+          { text: (n.begin && n.begin.raw_ns) || "", num: true },
+          { text: (n.end && n.end.raw_ns) || "open", num: true },
+        ];
+      });
+      fillTable("diag-graph", edges, function (e) {
+        return [
+          { text: evLabel(e.prerequisite), code: true },
+          { text: evLabel(e.dependent), code: true },
+          { text: e.relation || "" }, { text: e.grade || "" },
+          { text: e.rule || "" }, { text: e.reason || "" },
+        ];
+      });
+      fillTable("diag-collectives", colls, function (c) {
+        return [
+          { text: c.group_uuid || "", code: true }, { text: c.sequence || "", num: true },
+          { text: (c.missing_ranks || []).join(",") },
+          { text: c.host_arrival_skew ? (c.host_arrival_skew.lower_ns + ".." + (c.host_arrival_skew.upper_ns || "?")) : "" },
+          { text: c.device_ready_skew ? (c.device_ready_skew.lower_ns + ".." + (c.device_ready_skew.upper_ns || "?")) : "" },
+          { text: c.incomplete ? "yes" : "no" },
+        ];
+      });
+    });
+  }
+
+  var loaders = { flame: loadFlame, causes: loadCauses, events: loadEvents, trace: loadTrace, causality: loadCausality };
 
   function refresh() {
     showError("");
@@ -219,6 +292,7 @@
   form.elements.range.addEventListener("change", function () { selectTab(tab); });
   document.getElementById("flame-search").addEventListener("input", function () { if (flameRoot) drawFlame(flameRoot); });
   document.getElementById("trace-go").addEventListener("click", refresh);
+  document.getElementById("diag-go").addEventListener("click", refresh);
   document.querySelector("#detail .close").addEventListener("click", function () { document.getElementById("detail").close(); });
   window.addEventListener("resize", function () { if (tab === "flame" && flameRoot) drawFlame(flameRoot); });
 

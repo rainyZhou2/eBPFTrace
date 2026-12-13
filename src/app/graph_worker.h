@@ -9,12 +9,28 @@
 
 namespace etrace::app::graph_worker {
 
+struct LeaseConfig {
+	bool k8s_enabled = false;
+	std::string worker_id;
+	Duration ttl = 30s;
+	std::string k8s_api_server;
+	std::string k8s_namespace;
+	std::string k8s_token_file = "/var/run/secrets/kubernetes.io/serviceaccount/token";
+	std::string k8s_ca_file = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt";
+	Duration k8s_timeout = 5s;
+
+	void validate() const;
+};
+
+void decode_fields(config::Fields& f, LeaseConfig& c);
+
 struct Config {
 	Common common;
 	config::Plugin storage;
 	std::string tenant;
 	Duration poll_interval = 2s;
 	causality::SolveBudget budget;
+	LeaseConfig lease;
 
 	Config() { common.admin.listen = ":9434"; }
 	void validate() const;

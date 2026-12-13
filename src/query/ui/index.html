@@ -14,6 +14,7 @@
     <button data-tab="causes">Wait paths</button>
     <button data-tab="events">Events</button>
     <button data-tab="trace">Trace</button>
+    <button data-tab="causality">Causality</button>
   </nav>
 </header>
 
@@ -66,6 +67,22 @@
   <section id="trace" class="tab">
     <div class="toolbar"><input id="trace-id" placeholder="trace id (32 hex)" size="36"> <button id="trace-go">Show</button> <span id="trace-note" class="meta"></span></div>
     <table><thead><tr><th>span</th><th>service</th><th class="num">duration</th><th class="num">off-CPU</th><th class="num">self off-CPU</th></tr></thead><tbody></tbody></table>
+  </section>
+
+  <section id="causality" class="tab">
+    <div class="toolbar">
+      <input id="diag-id" placeholder="diagnosis id" size="40">
+      <button id="diag-go" type="button">Load</button>
+      <span id="diag-summary" class="meta"></span>
+    </div>
+    <h3>1. Evidence, Unknowns &amp; Impact Report</h3>
+    <pre id="diag-impact" class="meta"></pre>
+    <h3>2. Target Execution Timeline</h3>
+    <table id="diag-timeline"><thead><tr><th>event</th><th>kind</th><th>host</th><th>provider</th><th class="num">begin_ns</th><th class="num">end_ns</th></tr></thead><tbody></tbody></table>
+    <h3>3. Causal Resource Graph</h3>
+    <table id="diag-graph"><thead><tr><th>prerequisite</th><th>dependent</th><th>relation</th><th>grade</th><th>rule</th><th>reason</th></tr></thead><tbody></tbody></table>
+    <h3>4. Cross-Rank Phase Matrix</h3>
+    <table id="diag-collectives"><thead><tr><th>group</th><th class="num">seq</th><th>missing ranks</th><th>arrival skew</th><th>device skew</th><th>incomplete</th></tr></thead><tbody></tbody></table>
   </section>
 
   <div id="error" hidden></div>

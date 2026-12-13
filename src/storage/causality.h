@@ -35,6 +35,11 @@ public:
 	virtual bool cancel(std::string_view tenant, std::string_view id) = 0;
 	virtual std::optional<v1::Diagnosis> diagnosis(std::string_view tenant, std::string_view id,
 	                                               std::optional<uint64_t> revision = {}) = 0;
+	virtual std::optional<v1::WindowInput> snapshot(std::string_view /*tenant*/, std::string_view /*id*/,
+	                                                uint64_t /*revision*/, size_t /*max_events*/,
+	                                                size_t /*max_bytes*/) {
+		return std::nullopt;
+	}
 	virtual std::vector<Job> pending(std::string_view tenant, size_t limit) = 0;
 	virtual v1::WindowInput load(std::string_view tenant, const Job& job, size_t max_events, size_t max_bytes) = 0;
 	virtual void publish(std::string_view tenant, const Job& job, const v1::Diagnosis& diagnosis,

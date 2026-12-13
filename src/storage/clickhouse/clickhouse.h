@@ -77,6 +77,9 @@ public:
 	bool cancel(std::string_view tenant, std::string_view id) override;
 	std::optional<causality::v1::Diagnosis> diagnosis(std::string_view tenant, std::string_view id,
 	                                                  std::optional<uint64_t> revision) override;
+	std::optional<causality::v1::WindowInput> snapshot(std::string_view tenant, std::string_view id,
+	                                                   uint64_t revision, size_t max_events,
+	                                                   size_t max_bytes) override;
 	std::vector<causality::Job> pending(std::string_view tenant, size_t limit) override;
 	causality::v1::WindowInput load(std::string_view tenant, const causality::Job& job, size_t max_events,
 	                                size_t max_bytes) override;

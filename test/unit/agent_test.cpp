@@ -293,7 +293,8 @@ TEST(Gpu, MatchSymbols) {
 	EXPECT_EQ(match_nccl("ncclAllReduce_v2"), 0);
 	EXPECT_EQ(api_name(0), "");
 	EXPECT_EQ(api_name(200), "");
-	EXPECT_EQ(match_api("cuStreamSynchronize_ptsz") >> 8, 1u) << "argument 0 is the stream";
+	EXPECT_EQ((match_api("cuStreamSynchronize_ptsz") >> 8) & 0xff, 1u) << "argument 0 is the stream";
+	EXPECT_NE(match_api("cuStreamSynchronize_ptsz"), match_api("cuStreamSynchronize"));
 	EXPECT_EQ(match_api("cudaEventSynchronize") >> 8, 2u) << "argument 0 is the event";
 	EXPECT_EQ(match_api("cuCtxSynchronize") >> 8, 0u);
 }
@@ -304,6 +305,10 @@ TEST(Gpu, ProbesFromDynamicSymbols) {
 	std::string dir = std::string(ETRACE_SOURCE_DIR) + "/test/scenario/";
 	std::set<std::string> enter, exit;
 	for (const auto& p : gpu::probes(dir + "libcuda.so.1")) {
+		if (p.prog == gpu::kEventRecordProg) {
+			EXPECT_EQ(p.symbol, "cuEventRecord");
+			continue;
+		}
 		(p.retprobe ? exit : enter).insert(p.symbol);
 		EXPECT_NE(p.cookie, 0u) << p.symbol;
 	}
@@ -318,9 +323,12 @@ TEST(Gpu, ProbesFromDynamicSymbols) {
 	}
 	EXPECT_EQ(launch, (std::map<std::string, std::string>{{"cuLaunchKernel", "on_gpu_launch 1"},
 	                                                      {"cuGraphLaunch", "on_gpu_launch 5"},
-	                                                      {"cuEventRecord", "on_gpu_event_record 0"},
 	                                                      {"cuModuleGetFunction", "on_gpu_fn_enter 0"},
 	                                                      {"cuModuleGetFunction ret", "on_gpu_fn_exit 0"}}));
+	auto wait = gpu::probes(dir + "libcuda.so.1");
+	EXPECT_TRUE(std::any_of(wait.begin(), wait.end(), [](const auto& p) {
+		return p.symbol == "cuEventRecord" && p.prog == gpu::kEventRecordProg && !p.retprobe;
+	}));
 	auto rt = gpu::launch_probes(dir + "libcudart.so.12");
 	EXPECT_TRUE(std::any_of(rt.begin(), rt.end(),
 	                        [](const auto& p) { return p.symbol == "cudaLaunchKernel" && p.cookie == 3; }));

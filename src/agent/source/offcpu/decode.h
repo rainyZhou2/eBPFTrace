@@ -129,32 +129,22 @@ struct RawGpuWait {
 	uint64_t ts;
 	uint64_t sp;
 	uint64_t ustack;
-	uint64_t obj;
+	uint64_t stream;
+	uint64_t kernel;
+	uint32_t launches;
+	uint8_t kernel_kind;
+	uint8_t nccl_op;
+	uint8_t reserved[2];
 	RawTrace trace;
 	uint32_t tgid;
 	uint8_t api;
 	uint8_t depth;
 	uint8_t has_trace;
 	uint8_t has_chain;
-	uint8_t argkind;
 	uint8_t sampled;
-	uint8_t pad[6];
+	uint8_t pad[7];
 	RawChain chain;
 };
-
-// RawLaunch mirrors struct launch, the last kernel queued on a stream or by
-// a process.
-struct RawLaunch {
-	uint64_t kernel;
-	uint64_t ts;
-	uint32_t tid;
-	uint32_t count;
-	uint8_t kind;
-	uint8_t pad[7];
-};
-
-inline constexpr uint8_t kGpuArgStream = 1;
-inline constexpr uint8_t kGpuArgEvent = 2;
 
 // StackLookup returns the instruction pointers of a stack id, or an empty
 // list when the id is unknown.
@@ -181,12 +171,9 @@ model::OffCPUEvent to_event(const RawEvent& e, int64_t mono_to_wall, const Stack
 // there is no wakeup chain yet.
 model::OffCPUEvent to_blocked(const RawStart& st, uint32_t tid, const std::string& comm, uint64_t now_mono,
                               int64_t mono_to_wall, const StackLookup& lookup);
-// to_gpu_blocked describes a thread still inside a GPU wait, like
-// to_blocked. launch is the kernel queued last on what the call waits for,
-// if any, and stream the stream it waits on.
+// An in-flight wait uses the same attribution snapshot as its completion.
 model::OffCPUEvent to_gpu_blocked(const RawGpuWait& w, uint32_t tid, const std::string& comm, uint64_t now_mono,
-                                  int64_t mono_to_wall, const StackLookup& lookup, const KernelLookup& kernels,
-                                  const RawLaunch* launch, uint64_t stream);
+                                  int64_t mono_to_wall, const StackLookup& lookup, const KernelLookup& kernels);
 model::Stack join_stacks(const StackLookup& lookup, uint64_t kernel_id, uint64_t user_id);
 std::vector<uint64_t> stack_ips(const RawStack& s);
 

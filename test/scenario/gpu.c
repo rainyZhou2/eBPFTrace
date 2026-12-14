@@ -26,6 +26,8 @@ typedef struct {
 } dim3;
 
 int ncclAllReduce(const void *send, void *recv, unsigned long count, int type, int op, void *comm, void *s);
+int cudaStreamCreate(void **out);
+int cudaStreamCreateWithFlags(void **out, unsigned flags);
 int cuModuleGetFunction(void **out, void *m, const char *name);
 int cuLaunchKernel(void *f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,
 		   unsigned shmem, void *s, void **params, void **extra);
@@ -82,13 +84,16 @@ int main(int argc, char **argv)
 		return 0;
 	}
 
+	void *a, *b;
+	cudaStreamCreateWithFlags(&a, 0);
+	cudaStreamCreate(&b);
 	cuModuleGetFunction(&f, (void *)0x1000, "flash_attn_fwd");
-	cuLaunchKernel(f, 1, 1, 1, 1, 1, 1, 0, (void *)0x5000, NULL, NULL);
-	cuStreamSynchronize((void *)0x5000);
+	cuLaunchKernel(f, 1, 1, 1, 1, 1, 1, 0, a, NULL, NULL);
+	cuStreamSynchronize(a);
 
 	for (int i = 0; i < 3; i++)
-		cudaLaunchKernel((const void *)matmul_kernel, one, one, NULL, 0, (void *)0x6000);
-	cudaEventRecord((void *)0x77, (void *)0x6000);
+		cudaLaunchKernel((const void *)matmul_kernel, one, one, NULL, 0, b);
+	cudaEventRecord((void *)0x77, b);
 	cudaEventSynchronize((void *)0x77);
 
 	ncclAllReduce(NULL, NULL, 0, 0, 0, NULL, NULL);

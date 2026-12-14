@@ -109,6 +109,18 @@ CUresult cuLaunchKernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz, uns
 
 static volatile int last_error;
 
+EXPORT int cudaStreamCreate(CUstream *out)
+{
+	*out = (CUstream)0x6000;
+	return 0;
+}
+
+EXPORT int cudaStreamCreateWithFlags(CUstream *out, unsigned flags)
+{
+	*out = (CUstream)(uintptr_t)(flags ? 0x6000 : 0x5000);
+	return 0;
+}
+
 /* Like the real runtime, records the driver result after each call, so the
  * driver call is nested rather than a tail call. */
 EXPORT int cudaStreamSynchronize(CUstream s)

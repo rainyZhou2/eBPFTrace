@@ -38,6 +38,17 @@ constexpr std::array<std::string_view, 7> kNcclOps = {
         "ncclAllReduce", "ncclBroadcast", "ncclReduce", "ncclAllGather", "ncclReduceScatter", "ncclSend", "ncclRecv",
 };
 
+// A null stream means PTDS only for per-thread entry points. Preserve the
+// raw handle in events and carry this distinction separately in the cookie.
+uint64_t stream_mode(std::string_view name) {
+	return name.ends_with("_ptsz") || name.ends_with("_ptds") ? 1ULL << 16 : 0;
+}
+
+constexpr std::array<std::string_view, 5> kCreates = {"cudaStreamCreate", "cudaStreamCreateWithFlags",
+                                                      "cudaStreamCreateWithPriority", "cuStreamCreate",
+                                                      "cuStreamCreateWithPriority"};
+constexpr std::array<std::string_view, 2> kDestroys = {"cudaStreamDestroy", "cuStreamDestroy"};
+
 // Launch calls and their argument layout cookies, as in the BPF program.
 struct Launch {
 	std::string_view name;
@@ -123,7 +134,7 @@ uint64_t match_api(std::string_view sym) {
 	} else if (name.ends_with("EventSynchronize")) {
 		arg = kArgEvent;
 	}
-	return i | arg << 8;
+	return i | arg << 8 | stream_mode(sym);
 }
 
 uint8_t match_nccl(std::string_view sym) {
@@ -143,7 +154,16 @@ std::vector<uprobes::Probe> probes(const std::string& path) {
 			out.push_back({kEnterProg, name, false, api});
 			out.push_back({kExitProg, name, true, api});
 		} else if (auto op = match_nccl(name)) {
-			out.push_back({kNcclProg, name, false, op});
+			// Index of the stream parameter in each NCCL signature, in kNcclOps order.
+			constexpr std::array<uint64_t, kNcclOps.size()> stream_arg = {6, 6, 7, 5, 6, 5, 5};
+			out.push_back({kNcclProg, name, false, op | (stream_arg[op - 1] << 8)});
+		} else if (auto create = index(kCreates, name, true)) {
+			out.push_back({kCreateProg, name, false, create == 1 ? 0ULL : 1ULL});
+			out.push_back({kCreateRetProg, name, true, 0});
+		} else if (index(kDestroys, name, true)) {
+			out.push_back({kDestroyProg, name, false, 0});
+		} else if (index(kEventRecords, name, true)) {
+			out.push_back({kEventRecordProg, name, false, stream_mode(name)});
 		} else {
 			continue;
 		}
@@ -164,7 +184,7 @@ std::vector<uprobes::Probe> launch_probes(const std::string& path) {
 		size_t before = out.size();
 		for (const auto& l : kLaunches) {
 			if (same_call(l.name, name, true)) {
-				out.push_back({kLaunchProg, name, false, l.layout});
+				out.push_back({kLaunchProg, name, false, l.layout | stream_mode(name)});
 				if (l.layout == kLayoutCuda || l.layout == kLayoutCudaEx ||
 				    l.layout == kLayoutCudaGraph) {
 					out.push_back({kLaunchRetProg, name, true, 0});
@@ -172,9 +192,7 @@ std::vector<uprobes::Probe> launch_probes(const std::string& path) {
 				break;
 			}
 		}
-		if (index(kEventRecords, name, true)) {
-			out.push_back({kEventRecordProg, name, false, 0});
-		} else if (index(kFnLookups, name, true)) {
+		if (index(kFnLookups, name, true)) {
 			out.push_back({kFnEnterProg, name, false, 0});
 			out.push_back({kFnExitProg, name, true, 0});
 		}

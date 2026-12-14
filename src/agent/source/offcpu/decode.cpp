@@ -148,21 +148,15 @@ model::OffCPUEvent to_blocked(const RawStart& st, uint32_t tid, const std::strin
 }
 
 model::OffCPUEvent to_gpu_blocked(const RawGpuWait& w, uint32_t tid, const std::string& comm, uint64_t now_mono,
-                                  int64_t mono_to_wall, const StackLookup& lookup, const KernelLookup& kernels,
-                                  const RawLaunch* launch, uint64_t stream) {
+                                  int64_t mono_to_wall, const StackLookup& lookup, const KernelLookup& kernels) {
 	model::OffCPUEvent e;
 	e.task = model::Task{w.tgid, tid, comm, "", {}};
-	gpu::Wait g{w.api, 0, 0, 0};
-	if (launch) {
-		g.kernel_kind = launch->kind;
-		g.kernel = launch->kernel;
-		e.gpu.launches = launch->count;
-	}
+	gpu::Wait g{w.api, w.nccl_op, w.kernel_kind, w.kernel};
 	e.stack = wait_stack(lookup, kBpfReasonGpu, 0, w.ustack, g, w.tgid, kernels);
 	e.start = from_unix_nano(static_cast<int64_t>(w.ts) + mono_to_wall);
 	e.end = from_unix_nano(static_cast<int64_t>(now_mono) + mono_to_wall);
 	e.reason = model::OffCPUReason::gpu;
-	e.gpu.stream = stream;
+	e.gpu = model::GPUWait{w.stream, w.launches};
 	if (w.has_trace) {
 		e.trace = trace_of(w.trace);
 	}

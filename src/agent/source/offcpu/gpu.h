@@ -15,6 +15,9 @@ namespace etrace::agent::offcpu::gpu {
 inline constexpr const char* kEnterProg = "on_gpu_enter";
 inline constexpr const char* kExitProg = "on_gpu_exit";
 inline constexpr const char* kNcclProg = "on_nccl_enter";
+inline constexpr const char* kCreateProg = "on_stream_create";
+inline constexpr const char* kCreateRetProg = "on_stream_created";
+inline constexpr const char* kDestroyProg = "on_stream_destroy";
 inline constexpr const char* kLaunchProg = "on_gpu_launch";
 inline constexpr const char* kLaunchRetProg = "on_gpu_launch_ret";
 inline constexpr const char* kEventRecordProg = "on_gpu_event_record";
@@ -47,15 +50,15 @@ std::string_view nccl_name(uint8_t cookie);
 // match_api returns the cookie of a host-blocking CUDA call exported under
 // sym, or 0. Versioned and per-thread-stream variants (_v2, _ptsz, _ptds)
 // map to the base call. The cookie's second byte says whether argument 0 is
-// the stream or event waited on.
+// the stream or event waited on. Bit 16 selects per-thread null streams.
 uint64_t match_api(std::string_view sym);
 uint8_t match_nccl(std::string_view sym);
 
 // probes lists the GPU wait probes for the dynamic symbols of the ELF file
 // at path; symbols that alias one address are probed once.
 std::vector<uprobes::Probe> probes(const std::string& path);
-// launch_probes lists the launch tracking probes: kernel and graph launches,
-// event records, and driver function lookups.
+// Event bindings stay with the wait probes when launch tracking is disabled.
+// Launch probes cover kernel and graph launches and function lookups.
 std::vector<uprobes::Probe> launch_probes(const std::string& path);
 
 // frames returns the synthetic innermost frames that name a GPU wait: the

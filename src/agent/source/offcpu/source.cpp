@@ -96,11 +96,11 @@ void Source::configure(BpfObject& obj) {
 	obj.set_const<uint64_t>("slow_event_ns", ns(opts_.slow_event));
 	obj.set_const<uint32_t>("chain_depth", static_cast<uint32_t>(opts_.chain_depth));
 	obj.set_const<uint64_t>("gpu_min_wait_ns", ns(opts_.gpu.min_wait));
-	for (const auto* p : {gpu::kEnterProg, gpu::kExitProg, gpu::kNcclProg}) {
+	for (const auto* p : {gpu::kEnterProg, gpu::kExitProg, gpu::kNcclProg, gpu::kCreateProg, gpu::kCreateRetProg,
+	                      gpu::kDestroyProg, gpu::kEventRecordProg}) {
 		obj.set_autoload(p, gpu_);
 	}
-	for (const auto* p :
-	     {gpu::kLaunchProg, gpu::kLaunchRetProg, gpu::kEventRecordProg, gpu::kFnEnterProg, gpu::kFnExitProg}) {
+	for (const auto* p : {gpu::kLaunchProg, gpu::kLaunchRetProg, gpu::kFnEnterProg, gpu::kFnExitProg}) {
 		obj.set_autoload(p, gpu_ && opts_.gpu.launches);
 	}
 }
@@ -490,8 +490,6 @@ std::optional<std::string> Source::task_comm(uint32_t tgid, uint32_t tid) const 
 	return comm;
 }
 
-// gpu_blocked lists the open GPU waits, named by the kernel queued last on
-// what each waits for, and records their threads in tids.
 void Source::gpu_blocked(uint64_t now, int64_t offset, const StackLookup& lookup, std::vector<model::OffCPUEvent>& out,
                          std::set<uint32_t>& tids) {
 	std::map<std::pair<uint32_t, uint64_t>, std::string> names;
@@ -500,8 +498,6 @@ void Source::gpu_blocked(uint64_t now, int64_t offset, const StackLookup& lookup
 		kernels = kernel_lookup(names);
 	}
 	int waits = obj_->map_fd("gpu_waits");
-	int by_stream = obj_->map_fd("stream_launches"), by_proc = obj_->map_fd("proc_launches"),
-	    events = obj_->map_fd("event_streams");
 	uint32_t tid = 0, next = 0;
 	const void* prev = nullptr;
 	while (bpf_map_get_next_key(waits, prev, &next) == 0) {
@@ -519,24 +515,7 @@ void Source::gpu_blocked(uint64_t now, int64_t offset, const StackLookup& lookup
 		if (!comm) {
 			continue;
 		}
-		uint64_t stream = 0;
-		RawHandleKey hk{w.tgid, 0, w.obj};
-		if (w.argkind == kGpuArgStream) {
-			stream = w.obj;
-		} else if (w.argkind == kGpuArgEvent && bpf_map_lookup_elem(events, &hk, &stream) != 0) {
-			stream = 0;
-		}
-		RawLaunch l{};
-		bool found;
-		if (w.argkind != 0 && stream > 2) {
-			hk.handle = stream;
-			found = bpf_map_lookup_elem(by_stream, &hk, &l) == 0;
-		} else {
-			found = bpf_map_lookup_elem(by_proc, &w.tgid, &l) == 0;
-		}
-		found = found && l.ts <= w.ts;
-		out.push_back(
-		        to_gpu_blocked(w, tid, *comm, now, offset, lookup, kernels, found ? &l : nullptr, stream));
+		out.push_back(to_gpu_blocked(w, tid, *comm, now, offset, lookup, kernels));
 	}
 	if (errno != ENOENT) {
 		throw Error(std::format("iterate GPU waits: {}", std::strerror(errno)));

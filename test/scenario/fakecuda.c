@@ -121,6 +121,25 @@ EXPORT int cudaStreamCreateWithFlags(CUstream *out, unsigned flags)
 	return 0;
 }
 
+EXPORT int cudaStreamDestroy(CUstream s)
+{
+	sink = (uintptr_t)s;
+	return 0;
+}
+
+EXPORT int cudaStreamSynchronize_ptsz(CUstream s)
+{
+	last_error = cuStreamSynchronize(s);
+	return last_error;
+}
+
+EXPORT int cudaHostAlloc(void **out, size_t n, unsigned flags)
+{
+	sink = (uintptr_t)out + n + flags;
+	sleep_ms(40);
+	return 0;
+}
+
 /* Like the real runtime, records the driver result after each call, so the
  * driver call is nested rather than a tail call. */
 EXPORT int cudaStreamSynchronize(CUstream s)
@@ -151,6 +170,19 @@ EXPORT int cudaLaunchKernel(const void *func, dim3 grid, dim3 block, void **args
 	return last_error;
 }
 
+EXPORT int __cudaGetKernel(void **out, const void *stub)
+{
+	sink = (uintptr_t)stub;
+	*out = (void *)0xabcd0000;
+	return 0;
+}
+
+EXPORT int __cudaLaunchKernel(const void *handle, dim3 grid, dim3 block, void **args, size_t shmem, CUstream s)
+{
+	last_error = cudaLaunchKernel(handle, grid, block, args, shmem, s);
+	return last_error;
+}
+
 /* Like the real runtime, launches the graph through the driver. */
 EXPORT int cudaGraphLaunch(CUgraphExec e, CUstream s)
 {
@@ -158,6 +190,18 @@ EXPORT int cudaGraphLaunch(CUgraphExec e, CUstream s)
 	return last_error;
 }
 #elif defined(FAKE_NCCL)
+EXPORT int ncclBroadcast(const void *send, void *recv, unsigned long count, int type, int root, void *comm, CUstream s)
+{
+	sink = (uintptr_t)send + (uintptr_t)recv + count + type + root + (uintptr_t)comm + (uintptr_t)s;
+	return 0;
+}
+
+EXPORT int ncclSend(const void *send, unsigned long count, int type, int peer, void *comm, CUstream s)
+{
+	sink = (uintptr_t)send + count + type + peer + (uintptr_t)comm + (uintptr_t)s;
+	return 0;
+}
+
 EXPORT int ncclAllReduce(const void *send, void *recv, unsigned long count, int type, int op, void *comm,
 			 CUstream s)
 {

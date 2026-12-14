@@ -26,8 +26,15 @@ typedef struct {
 } dim3;
 
 int ncclAllReduce(const void *send, void *recv, unsigned long count, int type, int op, void *comm, void *s);
+int ncclBroadcast(const void *send, void *recv, unsigned long count, int type, int root, void *comm, void *s);
+int ncclSend(const void *send, unsigned long count, int type, int peer, void *comm, void *s);
 int cudaStreamCreate(void **out);
 int cudaStreamCreateWithFlags(void **out, unsigned flags);
+int cudaStreamDestroy(void *s);
+int cudaStreamSynchronize_ptsz(void *s);
+int cudaHostAlloc(void **out, size_t n, unsigned flags);
+int __cudaGetKernel(void **out, const void *stub);
+int __cudaLaunchKernel(const void *handle, dim3 grid, dim3 block, void **args, size_t shmem, void *s);
 int cuModuleGetFunction(void **out, void *m, const char *name);
 int cuLaunchKernel(void *f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,
 		   unsigned shmem, void *s, void **params, void **extra);
@@ -46,6 +53,61 @@ __attribute__((noinline)) void matmul_kernel(void)
 	__asm__ volatile("");
 }
 
+/* Match nvcc's host stub symbol when the first __cudaGetKernel preceded attachment. */
+__attribute__((noinline)) void cached_launch(void *s) __asm__("_Z29__device_stub__Z10short_tailyy");
+void cached_launch(void *s)
+{
+	dim3 one = { 1, 1, 1 };
+	__cudaLaunchKernel((void *)0xabcd1000, one, one, NULL, 0, s);
+	__asm__ volatile("" ::: "memory");
+}
+
+static void isolation(void)
+{
+	void *a, *b, *handle;
+	dim3 one = { 1, 1, 1 };
+	cudaStreamCreateWithFlags(&a, 0);
+	cudaStreamCreateWithFlags(&b, 1);
+	ncclAllReduce(NULL, NULL, 1, 0, 0, (void *)0xabc, a);
+	ncclBroadcast(NULL, NULL, 1, 0, 0, (void *)0xdef, b);
+	cudaStreamSynchronize(a);
+	cudaStreamSynchronize(b);
+	ncclSend(NULL, 1, 0, 1, (void *)0xabc, a);
+	cudaHostAlloc(NULL, 0, 0);
+	cudaEventRecord((void *)0x77, a);
+	cudaEventSynchronize((void *)0x77);
+	cudaStreamSynchronize(a);
+	cudaLaunchKernel((const void *)matmul_kernel, one, one, NULL, 0, a);
+	cudaGraphLaunch((void *)0x1234, b);
+	cudaStreamSynchronize((void *)1);
+	cudaLaunchKernel((const void *)matmul_kernel, one, one, NULL, 0, (void *)2);
+	cudaGraphLaunch((void *)0x1234, b);
+	cudaStreamSynchronize_ptsz(NULL);
+	cudaStreamDestroy(a);
+	cudaStreamCreateWithFlags(&a, 0);
+	__cudaGetKernel(&handle, (const void *)matmul_kernel);
+	__cudaLaunchKernel(handle, one, one, NULL, 0, a);
+	cudaStreamSynchronize(a);
+	cached_launch(a);
+	cudaStreamSynchronize(a);
+	ncclSend(NULL, 1, 0, 1, (void *)0xabc, b);
+	cudaStreamDestroy(b);
+	cudaStreamCreateWithFlags(&b, 1);
+	cudaStreamSynchronize(b);
+
+	/* An event cannot wait for a collective submitted after its record. */
+	cudaEventRecord((void *)0x88, b);
+	ncclSend(NULL, 1, 0, 1, (void *)0xabc, b);
+	cudaEventSynchronize((void *)0x88);
+	cudaStreamSynchronize(b);
+
+	/* Synchronization provides no evidence to select one communicator. */
+	ncclAllReduce(NULL, NULL, 1, 0, 0, (void *)0xabc, b);
+	ncclBroadcast(NULL, NULL, 1, 0, 0, (void *)0xdef, b);
+	cudaStreamSynchronize(b);
+	cudaEventSynchronize((void *)0x99);
+}
+
 int main(int argc, char **argv)
 {
 	void *f = NULL;
@@ -56,6 +118,11 @@ int main(int argc, char **argv)
 	fflush(stdout);
 	if (read(0, &c, 1) != 1)
 		return 1;
+
+	if (argc > 1 && strcmp(argv[1], "isolation") == 0) {
+		isolation();
+		goto done;
+	}
 
 	if (argc > 1 && strcmp(argv[1], "graph") == 0) {
 		/* Runtime and driver graph launches, each followed by its own
@@ -100,6 +167,7 @@ int main(int argc, char **argv)
 	cudaStreamSynchronize(NULL);
 	cuCtxSynchronize();
 
+done:
 	printf("done\n");
 	fflush(stdout);
 	if (read(0, &c, 1) != 1)

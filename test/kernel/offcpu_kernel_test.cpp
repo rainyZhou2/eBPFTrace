@@ -413,6 +413,55 @@ TEST(Kernel, GpuWaits) {
 	}
 }
 
+TEST(Kernel, GpuStreamIsolation) {
+	REQUIRE_BPF();
+	auto bin = env("ETRACE_SCENARIO_GPU");
+	if (bin.empty()) {
+		GTEST_SKIP() << "ETRACE_SCENARIO_GPU not set";
+	}
+	Child c({bin, "isolation"});
+	ASSERT_FALSE(c.line().empty());
+	Options o;
+	o.target_pid = c.pid();
+	o.trace_context.enabled = false;
+	o.unwind.mode = kUnwindFramePointer;
+	o.slow_event = 20ms;
+	Harness h(o);
+	h.src->sync_gpu_probes();
+	ASSERT_EQ(h.src->gpu_libraries_probed(), 3u);
+	ASSERT_EQ(h.src->gpu_launch_libraries_probed(), 2u);
+	c.send('g');
+	ASSERT_EQ(c.line(), "done\n");
+	auto b = h.collect();
+	symbol::ProcResolver resolver({});
+	std::vector<std::string> got;
+	for (const auto& e : b.events) {
+		if (e.reason == model::OffCPUReason::gpu && e.task.tid == c.pid()) {
+			got.push_back(describe_gpu_wait(e, resolver));
+		}
+	}
+	c.send('q');
+	auto [st, out] = c.wait();
+	ASSERT_EQ(st, 0) << out;
+	const std::vector<std::string> want{
+	        "cudaStreamSynchronize  ncclAllReduce 0x5000 0",
+	        "cudaStreamSynchronize  ncclBroadcast 0x6000 0",
+	        "cudaHostAlloc  0x0 0",
+	        "cudaEventSynchronize  ncclSend 0x5000 0",
+	        "cudaStreamSynchronize  0x5000 0",
+	        "cudaStreamSynchronize matmul_kernel 0x1 1",
+	        "cudaStreamSynchronize matmul_kernel 0x0 1",
+	        "cudaStreamSynchronize matmul_kernel 0x5000 1",
+	        "cudaStreamSynchronize short_tail 0x5000 1",
+	        "cudaStreamSynchronize  0x6000 0",
+	        "cudaEventSynchronize  0x6000 0",
+	        "cudaStreamSynchronize  ncclSend 0x6000 0",
+	        "cudaStreamSynchronize  0x6000 0",
+	        "cudaEventSynchronize  0x0 0",
+	};
+	EXPECT_EQ(got, want);
+}
+
 // A runtime graph launch calls the driver itself. Only the runtime call may
 // be counted; the nested driver launch must not add a second graph to the
 // stream. A direct driver graph launch still counts once. The test uses the

@@ -1,6 +1,7 @@
 #include "agent/source/offcpu/gpu.h"
 
 #include <array>
+#include <charconv>
 #include <set>
 
 #include "symbol/elf.h"
@@ -54,13 +55,14 @@ struct Launch {
 	std::string_view name;
 	uint64_t layout;
 };
-constexpr std::array<Launch, 6> kLaunches = {{
+constexpr std::array<Launch, 7> kLaunches = {{
         {"cuLaunchKernel", 1},
         {"cuLaunchKernelEx", 2},
         {"cudaLaunchKernel", 3},
         {"cudaLaunchKernelExC", 4},
         {"cuGraphLaunch", 5},
         {"cudaGraphLaunch", 6},
+        {"__cudaLaunchKernel", 7},
 }};
 
 // Runtime launch layouts: these calls can call the driver themselves, so
@@ -68,6 +70,7 @@ constexpr std::array<Launch, 6> kLaunches = {{
 constexpr uint64_t kLayoutCuda = 3;
 constexpr uint64_t kLayoutCudaEx = 4;
 constexpr uint64_t kLayoutCudaGraph = 6;
+constexpr uint64_t kLayoutCudaHandle = 7;
 
 constexpr std::array<std::string_view, 4> kEventRecords = {"cuEventRecord", "cuEventRecordWithFlags", "cudaEventRecord",
                                                            "cudaEventRecordWithFlags"};
@@ -186,14 +189,14 @@ std::vector<uprobes::Probe> launch_probes(const std::string& path) {
 			if (same_call(l.name, name, true)) {
 				out.push_back({kLaunchProg, name, false, l.layout | stream_mode(name)});
 				if (l.layout == kLayoutCuda || l.layout == kLayoutCudaEx ||
-				    l.layout == kLayoutCudaGraph) {
+				    l.layout == kLayoutCudaGraph || l.layout == kLayoutCudaHandle) {
 					out.push_back({kLaunchRetProg, name, true, 0});
 				}
 				break;
 			}
 		}
-		if (index(kFnLookups, name, true)) {
-			out.push_back({kFnEnterProg, name, false, 0});
+		if (index(kFnLookups, name, true) || name == "__cudaGetKernel") {
+			out.push_back({kFnEnterProg, name, false, name == "__cudaGetKernel" ? 1ULL : 0ULL});
 			out.push_back({kFnExitProg, name, true, 0});
 		}
 		if (out.size() != before) {
@@ -201,6 +204,32 @@ std::vector<uprobes::Probe> launch_probes(const std::string& path) {
 		}
 	}
 	return out;
+}
+
+std::string caller_kernel(std::string_view symbol) {
+	// nvcc places the device mangling inside the host function identifier,
+	// e.g. _Z29__device_stub__Z10short_tailyy. Never label an arbitrary caller.
+	auto identifier = [](std::string_view s) -> std::string_view {
+		size_t size = 0;
+		auto [end, ec] = std::from_chars(s.data(), s.data() + s.size(), size);
+		if (ec != std::errc() || size > static_cast<size_t>(s.data() + s.size() - end)) {
+			return {};
+		}
+		return {end, size};
+	};
+	if (symbol.starts_with("_Z")) {
+		symbol = identifier(symbol.substr(2));
+	}
+	constexpr std::string_view prefix = "__device_stub__Z";
+	if (!symbol.starts_with(prefix)) {
+		return {};
+	}
+	auto device = symbol.substr(prefix.size());
+	auto name = identifier(device);
+	if (name.empty()) {
+		return {};
+	}
+	return std::string(name);
 }
 
 model::Stack frames(const Wait& w, const std::string& kernel_name) {
@@ -212,6 +241,7 @@ model::Stack frames(const Wait& w, const std::string& kernel_name) {
 		case kKernelStub:
 			out.push_back(model::Frame{w.kernel, "", "", model::FrameKind::gpu_kernel});
 			break;
+		case kKernelCaller:
 		case kKernelFunc:
 			out.push_back(model::Frame{0, kernel_name.empty() ? "[unknown]" : kernel_name,
 			                           model::kGpuKernelModule, model::FrameKind::gpu_kernel});

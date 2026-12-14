@@ -20,6 +20,7 @@
 #include "agent/source/offcpu/options.h"
 #include "agent/source/offcpu/unwinder.h"
 #include "agent/source/offcpu/uprobes.h"
+#include "symbol/resolver.h"
 
 struct ring_buffer;
 
@@ -70,7 +71,7 @@ private:
 	void sync_gpu();
 	uint64_t launch_hits();
 	StackLookup stack_lookup(std::unordered_map<uint64_t, std::vector<uint64_t>>& cache) const;
-	KernelLookup kernel_lookup(std::map<std::pair<uint32_t, uint64_t>, std::string>& cache) const;
+	KernelLookup kernel_lookup();
 	std::optional<std::string> task_comm(uint32_t tgid, uint32_t tid) const;
 	void gpu_blocked(uint64_t now, int64_t offset, const StackLookup& lookup, std::vector<model::OffCPUEvent>& out,
 	                 std::set<uint32_t>& tids);
@@ -103,6 +104,7 @@ private:
 	std::unique_ptr<uprobes::Manager> probes_;
 	std::jthread probe_thread_;
 	std::unique_ptr<uprobes::Manager> gpu_probes_;
+	std::unique_ptr<symbol::ProcResolver> launch_resolver_;
 	// launch_probes_ is reset once the launch rate exceeds the limit;
 	// gpu_mu_ guards it and the rate state.
 	std::mutex gpu_mu_;

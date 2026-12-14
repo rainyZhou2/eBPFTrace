@@ -154,6 +154,7 @@ struct gpu_wait {
 #define LAUNCH_CUDA_EX 4  /* cudaLaunchKernelExC(config, stub, args) */
 #define LAUNCH_CU_GRAPH 5  /* cuGraphLaunch(exec, stream) */
 #define LAUNCH_CUDA_GRAPH 6  /* cudaGraphLaunch(exec, stream) */
+#define LAUNCH_CUDA_HANDLE 7 /* __cudaLaunchKernel(cudaKernel_t, dim3, dim3, args, shmem, stream) */
 #define LAUNCH_CONFIG_STREAM 32 /* offset of the stream in both launch configs */
 
 /* What a recorded kernel identifier is. A runtime stub is the host address
@@ -162,6 +163,7 @@ struct gpu_wait {
 #define KERNEL_STUB 1
 #define KERNEL_FUNC 2
 #define KERNEL_GRAPH 3
+#define KERNEL_CALLER 4
 
 /* A runtime launch calls the driver itself. The launch entry probe opens a
  * scope in the calling thread and the matching uretprobe closes it; a driver
@@ -203,6 +205,7 @@ struct kernel_name {
 struct fn_lookup {
 	__u64 out;
 	__u64 name;
+	__u64 stub;
 };
 
 struct stream_create {
@@ -311,6 +314,7 @@ DEFINE_MAP(gpu_waits, BPF_MAP_TYPE_LRU_HASH, __u32, struct gpu_wait, 4096);
 DEFINE_MAP(nccl_marks, BPF_MAP_TYPE_LRU_HASH, struct handle_key, struct nccl_mark, 16384);
 DEFINE_MAP(stream_creates, BPF_MAP_TYPE_LRU_HASH, __u32, struct stream_create, 4096);
 DEFINE_MAP(blocking_streams, BPF_MAP_TYPE_LRU_HASH, struct handle_key, __u8, 16384);
+DEFINE_MAP(runtime_stubs, BPF_MAP_TYPE_LRU_HASH, struct handle_key, __u64, 16384);
 DEFINE_MAP(stream_launches, BPF_MAP_TYPE_LRU_HASH, struct handle_key, struct launch, 16384);
 DEFINE_MAP(proc_launches, BPF_MAP_TYPE_LRU_HASH, __u32, struct launch, 4096);
 DEFINE_MAP(event_streams, BPF_MAP_TYPE_LRU_HASH, struct handle_key, struct event_binding, 16384);
@@ -1409,6 +1413,26 @@ int on_gpu_launch(void *ctx)
 		kind = KERNEL_STUB;
 		open_scope = 1;
 		break;
+	case LAUNCH_CUDA_HANDLE: {
+		struct handle_key hk = { .tgid = tgid, .handle = uprobe_arg(ctx, 0) };
+		__u64 *stub = bpf_map_lookup_elem(&runtime_stubs, &hk);
+		stream = uprobe_arg(ctx, 7);
+		open_scope = 1;
+		if (stub) {
+			kernel = *stub;
+			kind = KERNEL_STUB;
+		} else {
+			/* The runtime caches the handle once per host stub. When
+			 * attaching late, only the launch caller is observable. */
+#if defined(__TARGET_ARCH_x86)
+			bpf_probe_read_user(&kernel, sizeof(kernel), (void *)((__u64 *)ctx)[UPROBE_SP]);
+#else
+			kernel = ((__u64 *)ctx)[30]; /* x30, the link register */
+#endif
+			kind = KERNEL_CALLER;
+		}
+		break;
+	}
 	case LAUNCH_CUDA_EX:
 		cfg = uprobe_arg(ctx, 0);
 		bpf_probe_read_user(&stream, sizeof(stream), (void *)(cfg + LAUNCH_CONFIG_STREAM));
@@ -1442,6 +1466,9 @@ int on_gpu_launch(void *ctx)
 			open.depth++;
 			open.ts = now;
 			bpf_map_update_elem(&launch_scope, &tid, &open, BPF_ANY);
+			/* __cudaLaunchKernel can tail-call cudaLaunchKernel. */
+			if (open.depth > 1)
+				return 0;
 		} else {
 			struct launch_scope init = { .depth = 1, .ts = now };
 			bpf_map_update_elem(&launch_scope, &tid, &init, BPF_NOEXIST);
@@ -1525,7 +1552,17 @@ int on_gpu_fn_enter(void *ctx)
 		return 0;
 
 	__u32 tid = cur->pid;
-	struct fn_lookup fl = { .out = uprobe_arg(ctx, 0), .name = uprobe_arg(ctx, 2) };
+	/* Materialize both fixed register offsets before testing the cookie.
+	 * A variable offset into pt_regs is rejected by the verifier. */
+	__u64 stub = uprobe_arg(ctx, 1);
+	__u64 name = uprobe_arg(ctx, 2);
+	barrier_var(stub);
+	barrier_var(name);
+	struct fn_lookup fl = { .out = uprobe_arg(ctx, 0) };
+	if (bpf_get_attach_cookie(ctx))
+		fl.stub = stub;
+	else
+		fl.name = name;
 	bpf_map_update_elem(&fn_lookups, &tid, &fl, BPF_ANY);
 	return 0;
 }
@@ -1541,9 +1578,16 @@ int on_gpu_fn_exit(void *ctx)
 
 	struct handle_key hk = { .tgid = id >> 32 };
 	struct kernel_name n = {};
-	if (!bpf_probe_read_user(&hk.handle, sizeof(hk.handle), (void *)fl->out) && hk.handle &&
-	    bpf_probe_read_user_str(n.name, sizeof(n.name), (void *)fl->name) > 0)
-		bpf_map_update_elem(&kernel_names, &hk, &n, BPF_ANY);
+	if (!(__u32)((__u64 *)ctx)[UPROBE_RC] &&
+	    !bpf_probe_read_user(&hk.handle, sizeof(hk.handle), (void *)fl->out) && hk.handle) {
+		if (fl->stub) {
+			__u64 stub = fl->stub;
+			if (bpf_map_update_elem(&runtime_stubs, &hk, &stub, BPF_ANY))
+				record_drop(DROP_GPU);
+		} else if (bpf_probe_read_user_str(n.name, sizeof(n.name), (void *)fl->name) > 0) {
+			bpf_map_update_elem(&kernel_names, &hk, &n, BPF_ANY);
+		}
+	}
 	bpf_map_delete_elem(&fn_lookups, &tid);
 	return 0;
 }

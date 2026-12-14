@@ -12,6 +12,7 @@
 #include <limits>
 #include <sstream>
 #include <thread>
+#include <tuple>
 
 #include "agent/source/offcpu/gpu.h"
 #include "platform/sync.h"
@@ -351,11 +352,20 @@ StackLookup Source::stack_lookup(std::unordered_map<uint64_t, std::vector<uint64
 	};
 }
 
-// kernel_lookup reads driver function names that on_gpu_fn_exit recorded.
-KernelLookup Source::kernel_lookup(std::map<std::pair<uint32_t, uint64_t>, std::string>& cache) const {
+KernelLookup Source::kernel_lookup() {
 	int fd = obj_->map_fd("kernel_names");
-	return [fd, &cache](uint32_t tgid, uint64_t handle) -> std::string {
-		auto [it, inserted] = cache.try_emplace({tgid, handle});
+	using Key = std::tuple<uint32_t, uint64_t, uint8_t>;
+	return [this, fd, cache = std::map<Key, std::string>{}](uint32_t tgid, uint64_t handle,
+	                                                        uint8_t kind) mutable -> std::string {
+		auto [it, inserted] = cache.try_emplace(Key{tgid, handle, kind});
+		if (inserted && kind == gpu::kKernelCaller) {
+			if (!launch_resolver_) {
+				launch_resolver_ =
+				        std::make_unique<symbol::ProcResolver>(symbol::Config{.proc_root = proc_root_});
+			}
+			it->second = gpu::caller_kernel(launch_resolver_->user(tgid, handle).function);
+			return it->second;
+		}
 		if (inserted) {
 			RawHandleKey key{tgid, 0, handle};
 			RawKernelName n{};
@@ -382,10 +392,9 @@ void Source::collect(model::Batch& b) {
 
 	std::unordered_map<uint64_t, std::vector<uint64_t>> stacks;
 	auto lookup = stack_lookup(stacks);
-	std::map<std::pair<uint32_t, uint64_t>, std::string> names;
 	KernelLookup kernels;
 	if (gpu_ && opts_.gpu.launches) {
-		kernels = kernel_lookup(names);
+		kernels = kernel_lookup();
 	}
 	int chains_fd = obj_->map_fd("chains");
 	std::unordered_map<uint64_t, std::optional<RawChain>> chains;
@@ -492,10 +501,9 @@ std::optional<std::string> Source::task_comm(uint32_t tgid, uint32_t tid) const 
 
 void Source::gpu_blocked(uint64_t now, int64_t offset, const StackLookup& lookup, std::vector<model::OffCPUEvent>& out,
                          std::set<uint32_t>& tids) {
-	std::map<std::pair<uint32_t, uint64_t>, std::string> names;
 	KernelLookup kernels;
 	if (opts_.gpu.launches) {
-		kernels = kernel_lookup(names);
+		kernels = kernel_lookup();
 	}
 	int waits = obj_->map_fd("gpu_waits");
 	uint32_t tid = 0, next = 0;

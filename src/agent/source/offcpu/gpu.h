@@ -28,6 +28,10 @@ inline constexpr const char* kFnExitProg = "on_gpu_fn_exit";
 inline constexpr uint8_t kKernelStub = 1;
 inline constexpr uint8_t kKernelFunc = 2;
 inline constexpr uint8_t kKernelGraph = 3;
+inline constexpr uint8_t kKernelCaller = 4;
+
+// Recover a cached CUDA 13 launch from its nvcc-generated host stub, if identifiable.
+std::string caller_kernel(std::string_view symbol);
 
 // kGpuModule is the module of synthetic GPU frames.
 inline constexpr const char* kGpuModule = "[gpu]";

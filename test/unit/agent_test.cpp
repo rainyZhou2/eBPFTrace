@@ -339,6 +339,52 @@ TEST(Gpu, ProbesFromDynamicSymbols) {
 	                        [](const auto& p) { return p.symbol == "cudaGraphLaunch" && p.retprobe; }));
 }
 
+TEST(Gpu, CachedLaunchRequiresRecognizableNvccStub) {
+	using agent::offcpu::gpu::caller_kernel;
+	EXPECT_EQ(caller_kernel("_Z29__device_stub__Z10short_tailyy"), "short_tail");
+	EXPECT_TRUE(caller_kernel("_Z7enqueuev").empty());
+	EXPECT_TRUE(caller_kernel("_Z1024__device_stub__Z1av").empty());
+	EXPECT_TRUE(caller_kernel("__device_stub__Z999truncated").empty());
+}
+
+TEST(Gpu, BlockedAndCompletedUseTheSameStreamSnapshot) {
+	using namespace agent::offcpu;
+	RawGpuWait wait{};
+	wait.ts = 100;
+	wait.tgid = 10;
+	wait.api = gpu::match_api("cudaStreamSynchronize");
+	wait.stream = 0x5000;
+	wait.launches = 3;
+	wait.kernel_kind = gpu::kKernelCaller;
+	wait.kernel = 0x4000;
+	wait.nccl_op = gpu::match_nccl("ncclAllReduce");
+	KernelLookup names = [](uint32_t pid, uint64_t address, uint8_t kind) {
+		EXPECT_EQ(pid, 10u);
+		EXPECT_EQ(address, 0x4000u);
+		EXPECT_EQ(kind, gpu::kKernelCaller);
+		return std::string("short_tail");
+	};
+	auto e = to_gpu_blocked(wait, 11, "train", 200, 0, {}, names);
+	ASSERT_EQ(e.stack.size(), 3u);
+	EXPECT_EQ(e.stack[0].symbol(), "[gpu]`waiting on ncclAllReduce");
+	EXPECT_EQ(e.stack[1].symbol(), "[gpu kernel]`short_tail");
+	EXPECT_EQ(e.stack[2].symbol(), "[gpu]`cudaStreamSynchronize");
+	EXPECT_EQ(e.gpu, (model::GPUWait{0x5000, 3}));
+
+	RawEvent done{};
+	done.reason = kBpfReasonGpu;
+	done.tgid = wait.tgid;
+	done.gpu_api = wait.api;
+	done.gpu_op = wait.nccl_op;
+	done.gpu_kernel_kind = wait.kernel_kind;
+	done.gpu_kernel = wait.kernel;
+	done.gpu_stream = wait.stream;
+	done.gpu_launches = wait.launches;
+	auto completed = to_event(done, 0, {}, names);
+	EXPECT_EQ(model::symbols(completed.stack), model::symbols(e.stack));
+	EXPECT_EQ(completed.gpu, e.gpu);
+}
+
 TEST(Gpu, DecodeNamesTheWait) {
 	using namespace agent::offcpu;
 	std::map<uint64_t, std::vector<uint64_t>> stacks{{7, {0x10, 0x20}}};
@@ -370,7 +416,8 @@ TEST(Gpu, DecodeNamesTheWait) {
 	e.gpu_kernel = 0xf00d;
 	e.gpu_stream = 0x5000;
 	e.gpu_launches = 3;
-	KernelLookup names = [](uint32_t tgid, uint64_t h) {
+	KernelLookup names = [](uint32_t tgid, uint64_t h, uint8_t kind) {
+		EXPECT_EQ(kind, gpu::kKernelFunc);
 		return tgid == 9 && h == 0xf00d ? std::string("flash_attn_fwd") : std::string();
 	};
 	auto ev = to_event(e, 0, lookup, names);

@@ -149,9 +149,8 @@ struct RawGpuWait {
 // StackLookup returns the instruction pointers of a stack id, or an empty
 // list when the id is unknown.
 using StackLookup = std::function<const std::vector<uint64_t>&(uint64_t id)>;
-// KernelLookup returns the name of a CUDA driver function handle of a
-// process, or "" when it was obtained before the agent attached.
-using KernelLookup = std::function<std::string(uint32_t tgid, uint64_t handle)>;
+// Resolve a driver handle or a CUDA 13 launch caller in the target process.
+using KernelLookup = std::function<std::string(uint32_t tgid, uint64_t handle, uint8_t kind)>;
 
 model::OffCPUReason reason(uint8_t r);
 std::string cstr(const char* b, size_t n);

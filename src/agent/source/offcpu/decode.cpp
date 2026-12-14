@@ -38,8 +38,8 @@ model::Stack wait_stack(const StackLookup& lookup, uint8_t r, uint64_t kstack, u
 	auto st = join_stacks(lookup, kstack, ustack);
 	if (r == kBpfReasonGpu) {
 		std::string name;
-		if (w.kernel_kind == gpu::kKernelFunc && kernels) {
-			name = kernels(tgid, w.kernel);
+		if ((w.kernel_kind == gpu::kKernelFunc || w.kernel_kind == gpu::kKernelCaller) && kernels) {
+			name = kernels(tgid, w.kernel, w.kernel_kind);
 		}
 		auto g = gpu::frames(w, name);
 		st.insert(st.begin(), g.begin(), g.end());

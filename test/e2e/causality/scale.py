@@ -1,0 +1,193 @@
+"""Exercise a fixed two-agent CPU workload through the private Compose network."""
+import contextlib
+import json
+import os
+from pathlib import Path
+import re
+import ssl
+import statistics
+import time
+import urllib.error
+import urllib.request
+import uuid
+
+from etrace_flight_recorder import EventSender
+
+
+rows = int(os.environ["SCALE_ROWS"])
+trials = int(os.environ["SCALE_TRIALS"])
+windows = int(os.environ["SCALE_WINDOWS"])
+layout = os.environ.get("SCALE_LAYOUT", "shared")
+if layout not in ("shared", "disjoint"):
+    raise ValueError("unknown scale layout")
+if not (2 <= rows <= 50000 and 5 <= trials <= 100 and 1 <= windows <= min(16, rows)):
+    raise ValueError("invalid scale dimensions")
+tls = ssl.create_default_context(cafile="/keys/ca.pem")
+
+
+def read(request):
+    with urllib.request.urlopen(request, context=tls, timeout=6) as response:
+        return response.read(8 << 20).decode()
+
+
+def api(path, body=None):
+    headers = {"Authorization": "Bearer " + os.environ["ETRACE_QUERY_TOKEN"],
+               "Content-Type": "application/json", "Idempotency-Key": uuid.uuid4().hex}
+    payload = json.dumps(body).encode() if body else None
+    return json.loads(read(urllib.request.Request("https://query:8080/api/v1/" + path, payload, headers)))
+
+
+def until(probe):
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        result = probe()
+        if result:
+            return result
+        time.sleep(.05)
+    raise TimeoutError(probe.__name__)
+
+
+def metrics(service, port):
+    data = read(f"http://{service}:{port}/metrics")
+    return {line.split()[0]: float(line.split()[1]) for line in data.splitlines()
+            if line.startswith("etrace_") and len(line.split()) == 2 and "{" not in line}
+
+
+def ready():
+    try:
+        return metrics("worker", 9434) and all(metrics(f"agent{i}", 9431) for i in range(2))
+    except urllib.error.URLError as error:
+        if not isinstance(error.reason, ConnectionRefusedError):
+            raise
+        return False
+
+
+def query_storage(sql):
+    req = urllib.request.Request("http://clickhouse:8123/", sql.encode(),
+                                 {"X-ClickHouse-User": "etrace",
+                                  "X-ClickHouse-Key": os.environ["CLICKHOUSE_PASSWORD"]})
+    return read(req)
+
+
+def at_server(begin, end):
+    sql = ("SELECT uniqExact(tuple(source,sequence)), max(received_ns), sum(length(data)), uniqExact(host) "
+           "FROM etrace.causality_events_v1 WHERE tenant='isolated' AND job='training-1' "
+           f"AND event_time >= {begin} AND event_time < {end} AND capability=0")
+    count, last, size, hosts = map(int, query_storage(sql).split())
+    if count > rows:
+        raise AssertionError("unexpected extra facts in the measured window")
+    return (last, size) if count == rows and hosts == 2 else None
+
+
+def sample(index):
+    before = metrics("worker", 9434)
+    agents = [metrics(f"agent{i}", 9431) for i in range(2)]
+    started = time.time_ns()
+    batches = windows if layout == "disjoint" else 1
+    per_batch = windows // batches
+    ranges = []
+    for index_in_batch in range(batches):
+        begin = started - 1_000_000_000 + index_in_batch * rows * 1000
+        ranges.append((begin, begin + rows * 1000))
+    with contextlib.ExitStack() as stack:
+        senders = [[stack.enter_context(EventSender(f"/sockets/a{i}.sock", job_id="training-1",
+                                                    clock_error_ns=1)) for i in range(2)] for _ in ranges]
+        for i in range(rows):
+            for j, (begin, _) in enumerate(ranges):
+                stamp = begin + i * 1000 + 10
+                if not senders[j][i % 2].emit_latency("TTFT", stamp, stamp + 500):
+                    raise RuntimeError(f"socket backpressure at window {j}, input {i}")
+                if (i * batches + j + 1) % 10 == 0:
+                    time.sleep(.002)
+    size = 0
+    requests = []
+    for begin, end in ranges:
+        arrival, received = until(lambda: at_server(begin, end))
+        size += received
+        targets = api(f"targets?job_id=training-1&begin_ns={end-per_batch*1000}&end_ns={end}")["targets"]
+        assert len(targets) == per_batch, targets
+        for target in targets:
+            payload = dict(job_id="training-1", begin_ns=str(begin), end_ns=str(end), target=target["event"])
+            requests.append((payload, arrival))
+    submit = time.time_ns()
+    pending = {}
+    submitted = {}
+    arrivals = {}
+    for request, arrival in requests:
+        sent = time.time_ns()
+        result = api("diagnoses", request)
+        if not re.fullmatch("[0-9a-f]{64}", result["id"]):
+            raise ValueError("invalid diagnosis id")
+        submitted[result["id"]] = sent
+        pending[result["id"]] = request["target"]
+        arrivals[result["id"]] = arrival
+    assert len(pending) == windows
+    visible = {}
+
+    def progress():
+        # Share the 20 requests/s query budget across all outstanding targets.
+        for offset, (key, target) in enumerate(list(pending.items())):
+            if offset:
+                time.sleep(.05)
+            answer = api("diagnoses/" + key)
+            if answer["status"] == "QUEUED":
+                continue
+            assert answer["status"] in ("COMPLETE", "PARTIAL") and answer["target"] == target, answer
+            assert int(answer["coverage"]["accepted_events"]) == rows and not answer["truncated"], answer
+            visible[key] = (time.time_ns() - arrivals[key]) / 1e6
+            del pending[key]
+        return not pending
+
+    until(progress)
+    ids = ",".join(f"'{key}'" for key in submitted)
+    sql = ("SELECT id, min(cutoff), uniqExact(tuple(input_hash,data)) "
+           "FROM etrace.causality_diagnoses_v1 WHERE tenant='isolated' AND kind=2 AND revision=1 "
+           f"AND id IN ({ids}) GROUP BY id")
+    poll_delay = {}
+    for line in query_storage(sql).splitlines():
+        key, cutoff, variants = line.split()
+        assert int(variants) == 1 and int(cutoff) >= submitted[key], line
+        poll_delay[key] = (int(cutoff) - submitted[key]) / 1e6
+    assert poll_delay.keys() == submitted.keys()
+    phases = ("input", "solver", "persist")
+
+    def collected():
+        after = metrics("worker", 9434)
+        for phase in phases:
+            key = "etrace_worker_" + phase + "_seconds_count"
+            if after.get(key, 0) - before.get(key, 0) < windows:
+                return None
+        return after
+
+    after = until(collected)
+    stage = {}
+    for phase in phases:
+        prefix = "etrace_worker_" + phase + "_seconds_"
+        count = after.get(prefix + "count", 0) - before.get(prefix + "count", 0)
+        total = after.get(prefix + "sum", 0) - before.get(prefix + "sum", 0)
+        stage[phase] = {"observations": count, "total_ms": round(total * 1000, 3)}
+        assert count >= windows, (phase, count)
+    delta = 0
+    for i in range(2):
+        current = metrics(f"agent{i}", 9431)
+        key = "etrace_agent_fact_payload_bytes_total"
+        delta += current[key] - agents[i][key]
+        assert current.get("etrace_agent_fact_gaps_total", 0) == agents[i].get("etrace_agent_fact_gaps_total", 0)
+    last = max(arrivals.values())
+    assert started <= min(arrivals.values()) <= last <= submit and delta > 0
+    print(json.dumps(dict(trial=index, rows=rows, windows=windows, layout=layout,
+                          total_rows=rows*batches, input_bytes=size, payload_bytes=delta,
+                          ingestion_ms=(last-started)/1e6, submission_lag_ms=(submit-last)/1e6,
+                          worker=stage, submit_to_poll_ms=[poll_delay[k] for k in submitted],
+                          arrival_to_query_ms=[visible[k] for k in submitted])), flush=True)
+    return max(visible.values())
+
+
+until(lambda: all(Path(f"/sockets/a{i}.sock").is_socket() for i in range(2)))
+until(ready)
+samples = sorted(sample(i) for i in range(trials))
+p95 = samples[(95 * trials - 1) // 100]
+print(json.dumps(dict(median_ms=statistics.median(samples), p95_ms=p95,
+                      p99_ms=samples[(99 * trials - 1) // 100], samples=trials)))
+if p95 > 5000:
+    raise SystemExit("arrival-to-query gate failed")

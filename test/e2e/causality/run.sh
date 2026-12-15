@@ -2,12 +2,23 @@
 set -eu
 cd "$(dirname "$0")"
 export HOST_ARCH="${HOST_ARCH:-$(uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')}"
+selected=0
+for flag in "${ETRACE_KERNEL:-0}" "${ETRACE_CPU_BENCH:-0}" "${ETRACE_SCALE:-0}" "${ETRACE_HA:-0}" "${ETRACE_REPLICATED:-0}" "${ETRACE_FAILURES:-0}"; do
+    case "$flag" in 1) selected=$((selected + 1)) ;; 0) ;; *) exit 2 ;; esac
+done
+if [ "$selected" -gt 1 ]; then echo "Select one causality test mode" >&2; exit 2; fi
 if [ "${ETRACE_KERNEL:-0}" = 1 ] || [ "${ETRACE_CPU_BENCH:-0}" = 1 ]; then export COMPOSE_FILE=compose.yaml:kernel.yaml; fi
+if [ "${ETRACE_SCALE:-0}" = 1 ]; then export COMPOSE_FILE=compose.yaml:scale.yaml; fi
 if [ "${ETRACE_HA:-0}" = 1 ]; then export COMPOSE_FILE=compose.yaml:ha.yaml; fi
 if [ "${ETRACE_REPLICATED:-0}" = 1 ]; then
     export COMPOSE_FILE=compose.yaml:replicas.yaml
 fi
-export COMPOSE_PROJECT_NAME="et-causal-$$"
+export COMPOSE_PROJECT_NAME="et-causal-$(openssl rand -hex 8)"
+if [ "${ETRACE_HA:-0}" = 1 ]; then
+    test "$COMPOSE_FILE" = compose.yaml:ha.yaml
+    test "$(kubectl config current-context)" = "kind-${KIND_EXPERIMENTAL_DOCKER_NETWORK:?}"
+    case "$KIND_EXPERIMENTAL_DOCKER_NETWORK" in etrace-ha-*) ;; *) exit 1 ;; esac
+fi
 export KEYS="$(mktemp -d)"
 export CLICKHOUSE_PASSWORD="$(openssl rand -hex 20)"
 export ETRACE_INGEST_TOKEN="$(openssl rand -hex 20)"
@@ -32,6 +43,7 @@ if [ "${ETRACE_REPLICATED:-0}" = 1 ]; then
     done
 fi
 cleanup() {
+    if [ "${paused:-0}" = 1 ]; then docker compose unpause worker || echo "Worker unpause failed" >&2; fi
     docker compose down --volumes --timeout 10
     rm -f "$KEYS/ca.pem" "$KEYS/server.pem" "$KEYS/server.key" "$KEYS/query.yaml" "$KEYS/agent.yaml" "$KEYS/collector.yaml" "$KEYS/worker.yaml"
     rmdir "$KEYS"
@@ -73,24 +85,81 @@ fi
 run_client() {
     docker compose run --rm --no-deps -e ETRACE_FAILURES="${ETRACE_FAILURES:-0}" client
 }
+wait_marker() {
+    docker compose exec -T agent1 sh -ec '
+        for i in $(seq 1 180); do
+            if test -s "/sockets/$1"; then exit 0; fi
+            sleep .25
+        done
+        exit 1' sh "$1"
+}
+read_results() {
+    docker compose exec -T "$1" sh -ec '
+        if test -n "$2"; then
+            clickhouse-client --user etrace --password "$CLICKHOUSE_PASSWORD" --receive_timeout 30 --query "SYSTEM SYNC REPLICA etrace.causality_diagnoses_v1_local"
+        fi
+        clickhouse-client --user etrace --password "$CLICKHOUSE_PASSWORD" --receive_timeout 20 --query "$1"
+    ' sh "SELECT tenant,id,revision,anyIf(input_hash,kind=2) AS input_sha256,
+            lower(hex(SHA256(anyIf(data,kind=2)))) AS output_sha256,
+            lower(hex(SHA256(concat(anyIf(input_hash,kind=2),anyIf(data,kind=2))))) AS publication_sha256,
+            minIf(cutoff,kind=2) AS input_cutoff,
+            uniqExactIf(tuple(input_hash,data,cutoff),kind=2) AS variants,
+            maxIf(toUInt32OrZero(input_hash),kind=5) AS retries
+          FROM etrace.causality_diagnoses_v1$2 WHERE kind IN (2,5,6)
+          GROUP BY tenant,id,revision ORDER BY tenant,id,revision FORMAT JSONEachRow" "$2"
+}
 if [ "${ETRACE_HA:-0}" = 1 ]; then
     run_client &
     client=$!
-    docker compose exec -T agent1 sh -ec '
-        for i in $(seq 1 180); do
-            if test -s /sockets/committed; then exit 0; fi
-            sleep .25
-        done
-        exit 1' || { docker compose logs --tail 10 worker; exit 1; }
-    docker compose kill -s SIGKILL worker
+    wait_marker committed || { docker compose logs --tail 10 worker; exit 1; }
+    docker compose pause worker
+    paused=1
     docker compose up -d --no-deps replacement
+    replacement="$(docker compose ps -q replacement)"
+    test -n "$replacement"
+    docker network disconnect "$KIND_EXPERIMENTAL_DOCKER_NETWORK" "$replacement"
     docker compose exec -T agent1 touch /sockets/replaced
+    wait_marker pending
+    docker network connect "$KIND_EXPERIMENTAL_DOCKER_NETWORK" "$replacement"
+    wait_marker revised
+    docker compose kill -s SIGKILL replacement
+    docker compose unpause worker
+    paused=0
+    docker compose exec -T agent1 touch /sockets/resumed
     wait "$client" || { docker compose logs --tail 10 replacement; exit 1; }
 else
     run_client || {
         docker compose logs --tail 15 agent0 agent1 collector query worker
         exit 1
     }
+fi
+if [ "${ETRACE_HA:-0}" = 1 ] || [ "${ETRACE_REPLICATED:-0}" = 1 ] || [ "${ETRACE_FAILURES:-0}" = 1 ]; then
+    suffix=""
+    if [ "${ETRACE_REPLICATED:-0}" = 1 ]; then suffix="_local"; fi
+    results="$(read_results clickhouse "$suffix")"
+    printf '%s\n' "$results" | python3 -c '
+import json, sys
+rows = [json.loads(line) for line in sys.stdin]
+assert len(rows) >= 2
+assert len({r["id"] for r in rows}) == 1
+for revision, row in enumerate(rows, 1):
+    assert row["tenant"] == "isolated" and int(row["revision"]) == revision, row
+    assert int(row["variants"]) == 1 and len(row["input_sha256"]) == len(row["output_sha256"]) == 64, row
+    print(json.dumps(row, sort_keys=True))
+'
+fi
+if [ "${ETRACE_HA:-0}" = 1 ]; then
+    kubectl --request-timeout=15s -n etrace get leases -o json | python3 -c '
+import json, sys
+items = json.load(sys.stdin)["items"]
+assert len(items) == 1
+latest = json.loads(sys.argv[1].splitlines()[-1])
+commit = json.loads(items[0]["metadata"]["annotations"]["etrace.io/publication"])
+assert commit["revision"] == int(latest["revision"]) >= 2 and commit["token"] >= 2
+assert commit["cutoff"] == int(latest["input_cutoff"])
+assert commit["digest"] == latest["publication_sha256"]
+print("PASS: visible revision, cutoff and publication digest match Kubernetes Lease CAS")
+' "$results"
 fi
 if [ "${ETRACE_REPLICATED:-0}" = 1 ]; then
     docker compose exec -T replica sh -ec '
@@ -100,5 +169,7 @@ if [ "${ETRACE_REPLICATED:-0}" = 1 ]; then
             rows=$(clickhouse-client --user etrace --password "$CLICKHOUSE_PASSWORD" --query "SELECT count() FROM $table")
             test "$rows" -gt 0
         done'
-    echo "PASS: second ClickHouse replica received facts, requests, results and pinned inputs"
+    replica_results="$(read_results replica _local)"
+    test "$results" = "$replica_results"
+    echo "PASS: replicas agree on tenant, revision and all input and result digests"
 fi

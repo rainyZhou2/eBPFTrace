@@ -1,7 +1,11 @@
 """Two agents, one tenant, a controlled collective, and a real ClickHouse backend."""
+import base64
 import json
+import multiprocessing
 import os
+import socket
 import ssl
+import tempfile
 import time
 import urllib.request
 import urllib.error
@@ -35,10 +39,10 @@ def eventually(fn):
     raise RuntimeError(f"timeout waiting for {fn.__name__}, last error {error}")
 
 
-def emit(rank, phase, t):
-    op = Collective("g1", 1, 7, rank, (0, 1), "all_reduce", 32, "float32", 128)
+def emit(rank, phase, t, group_id="g1", epoch=1, error=1000):
+    op = Collective(group_id, epoch, 7, rank, (0, 1), "all_reduce", 32, "float32", 128)
     with EventSender(f"/sockets/a{rank}.sock", job_id="training-1",
-                     clock_error_ns=1000) as sender:
+                     clock_error_ns=error) as sender:
         assert sender.emit(op, phase, t), sender.dropped
 
 
@@ -69,8 +73,11 @@ if os.environ.get("ETRACE_FAILURES") == "1":
     print("PASS: persisted fact delivered after collector outage, agent crash and database restart")
 
 base = time.time_ns() - 1_000_000_000
-emit(0, "HOST_ARRIVAL", base)
 emit(0, "DEVICE_READY", base+10_000_000)
+if os.environ.get("ETRACE_KERNEL") == "1":
+    emit(1, "HOST_ARRIVAL", base+1_000_000, group_id="parallel")
+    emit(1, "HOST_ARRIVAL", base+2_000_000, epoch=2)
+emit(0, "HOST_ARRIVAL", base)
 emit(0, "TRANSFER", base+50_000_000)
 start, end = str(base-1_000_000_000), str(base+500_000_000)
 
@@ -126,7 +133,8 @@ def published():
 first = eventually(published)
 assert first["status"] == "PARTIAL", first
 def group(d):
-    return next(c for c in d["collectives"] if c["group_uuid"] == "g1")
+    return next(c for c in d["collectives"] if c["group_uuid"] == "g1" and
+                c["membership_epoch"] == "1" and c["sequence"] == "7")
 
 
 assert group(api(path + "/collectives"))["missing_ranks"] == [1]
@@ -136,6 +144,26 @@ if os.environ.get("ETRACE_HA") == "1":
     eventually(lambda: os.path.isfile("/sockets/replaced"))
 emit(1, "HOST_ARRIVAL", base+40_000_000)
 emit(1, "DEVICE_READY", base+45_000_000)
+
+if os.environ.get("ETRACE_HA") == "1":
+    def late_visible():
+        rows = api(f"targets?job_id=training-1&begin_ns={start}&end_ns={end}")["targets"]
+        return any(r.get("phase") == "DEVICE_READY" and r.get("rank") == 1 for r in rows)
+
+    eventually(late_visible)
+    def poll_pending():
+        with urllib.request.urlopen("http://replacement:9434/metrics", timeout=3) as response:
+            return next((int(float(line.split()[1])) for line in response.read().decode().splitlines()
+                         if line.startswith("etrace_worker_pending ")), 0)
+
+    peak_pending = eventually(poll_pending)
+    for _ in range(3):
+        time.sleep(.6)
+        assert api(path)["graph_revision"] == first["graph_revision"]
+        peak_pending = max(peak_pending, poll_pending())
+    recovery_start = time.monotonic_ns()
+    with open("/sockets/pending", "x", encoding="ascii") as marker:
+        marker.write(result["id"])
 
 
 def arrived():
@@ -147,10 +175,20 @@ def arrived():
 
 final = eventually(arrived)
 assert int(final["graph_revision"]) > int(first["graph_revision"])
+if os.environ.get("ETRACE_HA") == "1":
+    print(json.dumps(dict(fault="lease_disconnect", diagnosis_id=result["id"], revision=final["graph_revision"],
+                          peak_pending_batch=peak_pending, recovery_ns=time.monotonic_ns()-recovery_start)))
+    with open("/sockets/revised", "x", encoding="ascii") as marker:
+        marker.write(final["graph_revision"])
+    eventually(lambda: os.path.isfile("/sockets/resumed"))
+    time.sleep(2)
+    assert api(path + "/collectives") == final
+    assert api(path + "?revision=" + first["graph_revision"]) == first
 assert group(api(path + "/collectives?revision=" + first["graph_revision"]))["missing_ranks"] == [1]
 c = group(final)
 assert int(c["host_arrival_skew"]["lower_ns"]) == 39998000, c
 assert int(c["device_ready_skew"]["upper_ns"]) == 35002000, c
+assert len(c["phases"]) == 5 and not c["descriptor_conflict"], c
 assert not c["propagation"], "skew alone cannot prove a cross-rank wait"
 assert api(path + "/graph?type=nodes&revision=" + first["graph_revision"])["nodes"]
 scenario = dict(graph_revision=final["graph_revision"], interventions=[dict(event=request["target"], reduction_ns="1")])
@@ -158,6 +196,13 @@ simulation = api(path + "/simulate?calibrated=true", scenario)
 assert simulation["status"] == "model_unvalidated" and simulation["benefit_ns"] is None, simulation
 assert api(path + "/cancel", {})["status"] == "CANCELLED"
 assert api(path)["status"] == "CANCELLED"
+if os.environ.get("ETRACE_HA") == "1":
+    emit(1, "TRANSFER", base+60_000_000)
+    eventually(lambda: any(r.get("phase") == "TRANSFER" and r.get("rank") == 1
+                           for r in api(f"targets?job_id=training-1&begin_ns={start}&end_ns={end}")["targets"]))
+    time.sleep(2)
+    assert api(path)["status"] == "CANCELLED"
+    assert api(path + "/followups")["children"] == []
 print("PASS: scoped TLS ingest, two ranks, partial -> late revision, skew, calibration guard, cancellation")
 
 
@@ -201,8 +246,9 @@ if os.environ.get("ETRACE_KERNEL") == "1":
             return next((t for t in arrivals if t["collective_sequence"] == "9"), None)
 
     target = eventually(kernel_target)
-    eventually(lambda: any(t.get("group") == "linux" and t.get("phase") == "DEVICE_READY"
-                           for t in api(arrival_page)["targets"]))
+    ready_event = eventually(lambda: next((t["event"] for t in api(arrival_page)["targets"]
+                                         if t.get("group") == "linux" and t.get("phase") == "DEVICE_READY"
+                                         and t["collective_sequence"] == "9" and t["rank"] == 0), None))
     peer = Collective("linux", 1, int(target["collective_sequence"]), 1, (0, 1),
                       "all_reduce", 32, "float32", 128)
     with EventSender("/sockets/a1.sock", job_id="training-1", clock_error_ns=1000000) as sender:
@@ -240,7 +286,9 @@ if os.environ.get("ETRACE_KERNEL") == "1":
         return (observation["capabilities"]["telemetry"]["policy_state"] == "TARGETED"
                 and set(plan["sources"]) <= active(observation))
 
-    assert set(plan["sources"]) <= {"block_io", "vm_reclaim", "cgroup_quota", "pthread_lock", "futex_sync"}
+    assert set(plan["sources"]) <= {"block_io", "sched_detail", "cgroup_quota", "pthread_lock", "futex_sync"}
+    if "cgroup_quota" in plan["sources"]:
+        assert "sched_detail" in plan["sources"]
     assert plan["sources"]
     eventually(plan_enabled)
     children = eventually(lambda: api(path + "/followups", token=reader)["children"])
@@ -265,12 +313,32 @@ if os.environ.get("ETRACE_KERNEL") == "1":
     receiver_report = eventually(published)
     rev = receiver_report["graph_revision"]
     received = api(path + "/collectives?revision=" + rev)["collectives"]
-    assert any(c["group_uuid"] == "linux" and len(c["propagation"]) == 1 for c in received), received[:2]
+    summary = next(c for c in received if c["group_uuid"] == "linux" and
+                   c["sequence"] == "9" and c["membership_epoch"] == "1")
+    propagation, = summary["propagation"]
+    assert propagation["prerequisite"] == ready_event and propagation["dependent"] == destination, propagation
+    assert propagation["grade"] == "SEMANTIC" and propagation["relation"] == "COLLECTIVE_PHASE"
     graph = api(path + "/graph?type=edges&limit=500&revision=" + rev)
     relations = {e["relation"] for e in graph["edges"] if e["grade"] == "SEMANTIC"}
     assert {"COLLECTIVE_PHASE", "THREAD_ORDER", "SCHED_WAKE"} <= relations, (relations, receiver_report)
     assert receiver_report["root_candidates"] and int(receiver_report["thread_blocked_ns"]) > 0, receiver_report
     assert receiver_report["peer_gpu_impact_ns"] is None
+    with open("/sockets/controller.json", encoding="ascii") as marker:
+        truth = json.load(marker)
+    assert truth["direction"] == "0->1" and truth["request"] == "linux:1:9"
+    nodes = api(path + "/graph?type=nodes&limit=500&revision=" + rev)["nodes"]
+    first_cause = receiver_report["ranked_causes"][0]
+    assert first_cause["event"] == receiver_report["root_candidates"][0] and first_cause["grade"] == "SEMANTIC"
+    root = next(node for node in nodes if node["event"] == first_cause["event"])
+    assert root["host"] == truth["host"] and root["operation"] == "CPU_RUNNABLE", root
+    assert base64.b64decode(root["actor"]["opaque_id"]).decode() == f'{truth["task"]}:{truth["task"]}'
+    assert int(root["actor"]["generation"]) == truth["generation"] > 0
+    assert int(root["begin"]["raw_ns"]) >= truth["end_ns"] > truth["start_ns"]
+    chain = first_cause["path"]
+    assert chain[0] == root["event"] and chain[-3:] == [target["event"], ready_event, destination], chain
+    assert all(any(e["prerequisite"] == a and e["dependent"] == b and e["grade"] == "SEMANTIC"
+                   for e in graph["edges"]) for a, b in zip(chain, chain[1:])), chain
+    print(json.dumps(dict(cpu_truth=truth, root=root["event"], revision=rev)))
     print("PASS: remote transfer target -> protocol binding -> Linux root, no invented GPU impact")
     assert api(path + "/cancel", {})["status"] == "CANCELLED"
 
@@ -291,3 +359,46 @@ if os.environ.get("ETRACE_KERNEL") == "1":
     nodes = api(path + "/graph?type=nodes&revision=" + report["graph_revision"])["nodes"]
     assert any(n["kind"] == "TTFT" and n["event"] == report["target"] for n in nodes), nodes[:1]
     print("PASS: local TTFT threshold -> durable job -> read-only discovery of automatic diagnosis")
+
+    base = time.time_ns() - 1_000_000_000
+    for epoch in (1, 2):
+        sender_process = multiprocessing.get_context("fork").Process(
+            target=emit, args=(0, "HOST_ARRIVAL", base, "restart", epoch, 1_000_000))
+        sender_process.start()
+        sender_process.join(5)
+        if sender_process.is_alive():
+            sender_process.kill()
+            sender_process.join(5)
+        assert sender_process.exitcode == 0
+        sender_process.close()
+    with tempfile.TemporaryDirectory() as directory, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as relay:
+        address = directory + "/relay"
+        relay.bind(address)
+        relay.settimeout(3)
+        op = Collective("restart", 2, 7, 1, (0, 1), "all_reduce", 32, "float32", 128)
+        with EventSender(address, job_id="training-1", clock_error_ns=1_000_000) as sender:
+            assert sender.emit(op, "HOST_ARRIVAL", base + 500_000)
+        frame = relay.recv(65536)
+        for _ in range(2):
+            assert relay.sendto(frame, "/sockets/a1.sock") == len(frame)
+
+    start, end = str(base - 50_000_000), str(base + 50_000_000)
+
+    def restarted():
+        rows = api(f"targets?job_id=training-1&begin_ns={start}&end_ns={end}")["targets"]
+        arrivals = [row for row in rows if row.get("group") == "restart"]
+        if len(arrivals) >= 3:
+            assert len(arrivals) == 3, arrivals
+            return next(row["event"] for row in arrivals if row["rank"] == 1)
+
+    headers["Idempotency-Key"] = "restart-overlap"
+    req = dict(job_id="training-1", begin_ns=start, end_ns=end, target=eventually(restarted))
+    path = "diagnoses/" + api("diagnoses", req)["id"]
+    revision = eventually(published)["graph_revision"]
+    groups = api(path + "/collectives?revision=" + revision)["collectives"]
+    restarted_group = next(item for item in groups if item["group_uuid"] == "restart")
+    assert restarted_group["membership_epoch"] == "2" and not restarted_group["descriptor_conflict"]
+    assert not restarted_group["propagation"] and len(restarted_group["phases"]) == 2
+    assert restarted_group["host_arrival_skew"] == {"lower_ns": "0", "upper_ns": "2500000"}
+    assert api(path + "/cancel", {})["status"] == "CANCELLED"
+    print("PASS: restarted publisher, isolated epochs, identical retransmission and overlapping clocks")

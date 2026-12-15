@@ -1,0 +1,11 @@
+services:
+  client:
+    command: [python, -B, /scale.py]
+    environment:
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?}
+      SCALE_ROWS: ${SCALE_ROWS:-10000}
+      SCALE_TRIALS: ${SCALE_TRIALS:-5}
+      SCALE_LAYOUT: ${SCALE_LAYOUT:-shared}
+      SCALE_WINDOWS: ${SCALE_WINDOWS:-1}
+    volumes:
+      - ./scale.py:/scale.py:ro

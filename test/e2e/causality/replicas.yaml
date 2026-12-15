@@ -11,6 +11,7 @@ services:
     environment: {REPLICA_NAME: replica}
     volumes:
       - ./cluster.xml:/etc/clickhouse-server/config.d/cluster.xml:ro
+      - replica-data:/var/lib/clickhouse
     depends_on:
       clickhouse: {condition: service_healthy}
   collector:
@@ -20,3 +21,7 @@ services:
     command: [etrace, graph-worker, -config, /keys/worker.yaml]
     volumes:
       - ${KEYS:?}/worker.yaml:/keys/worker.yaml:ro
+  client:
+    environment: {ETRACE_REPLICATED: "1"}
+volumes:
+  replica-data: {}

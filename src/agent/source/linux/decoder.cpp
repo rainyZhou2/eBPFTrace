@@ -1,18 +1,16 @@
 #include "agent/source/linux/decoder.h"
 
-#include <linux/futex.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
-#include <cerrno>
 #include <chrono>
 #include <format>
 #include <map>
 #include <unordered_map>
 #include <utility>
 
-#include "agent/source/linux/catalog.h"
+#include "agent/source/linux/attribution.h"
 #include "agent/source/linux/cgroup.h"
 #include "agent/source/scheduler/state_machine.h"
 
@@ -20,45 +18,50 @@ namespace etrace::agent::linux_source {
 namespace {
 namespace v1 = causality::v1;
 using scheduler::ThreadKey;
-constexpr size_t max_entries = 16384;
 
 void stamp(v1::ClockStamp* out, uint64_t ns) {
 	out->set_domain("monotonic");
 	out->set_raw_ns(ns);
 }
 
-void resource(v1::Event& event, std::string_view kind, const std::string& label, uint64_t gen = 0) {
-	auto* id = event.add_resources();
-	id->set_kind(std::string(kind));
-	id->set_opaque_id(label);
-	id->set_scope(event.host_id());
-	id->set_generation(gen);
-	id->set_partial(!gen);
+enum class LockKind { mutex, rw, spin };
+
+LockKind family(unsigned kind) {
+	if (kind >= LS_SPIN_INIT && kind <= LS_SPIN_UNLOCK_END)
+		return LockKind::spin;
+	if (kind >= LS_RW_INIT && kind <= LS_RW_UNLOCK_END)
+		return LockKind::rw;
+	return LockKind::mutex;
 }
 
-void execution(v1::Event& e, v1::WorkKind kind, uint64_t end) {
-	auto* slice = e.mutable_execution();
-	slice->set_kind(kind);
-	stamp(slice->mutable_end(), end);
-}
-
-void wait(v1::Event& e, const std::string& id, uint64_t end, v1::Outcome result,
-          v1::Relation relation = v1::RELATION_UNSPECIFIED) {
-	auto* w = e.mutable_wait();
-	w->set_wait_id(id);
-	w->set_outcome(result);
-	w->set_mode(relation == v1::RELATION_UNSPECIFIED ? v1::OPAQUE : v1::ALL);
-	w->set_completion_relation(relation);
-	stamp(w->mutable_end(), end);
-	if (relation == v1::SCHED_WAKE) {
-		*w->add_prerequisites() = e.actor();
-	} else if (relation == v1::LOCK_RELEASE) {
-		*w->add_prerequisites() = e.resources(0);
+unsigned lock_action(unsigned kind) {
+	switch (kind) {
+		case LS_RW_INIT:
+		case LS_SPIN_INIT:
+			return LS_INIT;
+		case LS_RW_DESTROY:
+		case LS_SPIN_DESTROY:
+			return LS_DESTROY;
+		case LS_READ_LOCK:
+		case LS_WRITE_LOCK:
+		case LS_SPIN_LOCK:
+			return LS_LOCK;
+		case LS_RW_UNLOCK:
+		case LS_SPIN_UNLOCK:
+			return LS_UNLOCK;
+		default:
+			return kind;
 	}
 }
 
-std::string operation(const linux_record& r) {
-	return std::format("{}:{}:{}:{}", r.tgid, r.tid, r.start, r.ts);
+bool entering_lock(unsigned kind) {
+	return kind == LS_INIT || kind == LS_LOCK || kind == LS_UNLOCK || kind == LS_DESTROY ||
+	       (kind >= LS_RW_INIT && kind <= LS_SPIN_UNLOCK && (kind - LS_RW_INIT) % 2 == 0);
+}
+
+void lock_mode(v1::Event& e, unsigned kind) {
+	if (kind == LS_SPIN_LOCK || kind == LS_READ_LOCK || kind == LS_WRITE_LOCK)
+		resource(e, "lock_mode", kind == LS_SPIN_LOCK ? "spin" : kind == LS_READ_LOCK ? "read" : "write");
 }
 
 struct Thread {
@@ -68,13 +71,15 @@ struct Thread {
 	linux_record call{};
 	linux_record lock{};
 	uint64_t generation = 0;
-	linux_record memory{};
-	unsigned nesting = 0;
+	linux_record placement{};
+	std::vector<linux_record> services;
 };
 
 struct Lock {
 	uint64_t generation;
 	std::string identity;
+	LockKind family;
+	unsigned owner_mode = 0;
 	ThreadKey owner;
 	uint64_t unlocking = 0;
 	linux_record handoff{};
@@ -83,12 +88,21 @@ struct Lock {
 	std::string token;
 };
 
+struct Bio {
+	linux_record begin;
+	uint64_t completed = 0;
+	bool merged = false;
+};
+
 struct Observations {
 	scheduler::StateMachine scheduler;
 	std::unordered_map<ThreadKey, Thread, scheduler::ThreadKeyHash> threads;
 	std::map<std::pair<uint32_t, uint64_t>, Lock> locks;
 	std::map<std::pair<uint32_t, uint64_t>, linux_record> requests;
-	std::map<std::pair<uint32_t, uint64_t>, uint64_t> throttled;
+	Runqueues queues;
+	std::map<uint32_t, std::vector<linux_record>> interrupts;
+	std::map<uint64_t, Bio> bios;
+	size_t pending = 0;
 };
 
 }  // namespace
@@ -99,6 +113,7 @@ struct Decoder::State {
 	const uint64_t tick = 1000000000ULL / std::max(1L, sysconf(_SC_CLK_TCK));
 	uint64_t epoch = 0;
 	Observations data;
+	Membership labels;
 	bool invalid = false;
 	uint32_t sent = 0;
 	std::chrono::steady_clock::time_point reset{};
@@ -125,6 +140,16 @@ struct Decoder::State {
 			actor->set_opaque_id(std::format("{}:{}", r->tgid, r->tid));
 			actor->set_generation(r->start / tick * tick);
 			actor->set_partial(!actor->generation());
+			if (source != sched && source != detail)
+				return e;
+			if (r->cgroup && r->cgroup_generation)
+				resource(e, "cgroup", std::to_string(r->cgroup), r->cgroup_generation);
+			if (r->cgroup && labels.id == r->cgroup) {
+				if (!labels.container.empty())
+					resource(e, "container_id", labels.container);
+				if (!labels.pod_uid.empty())
+					resource(e, "pod_uid", labels.pod_uid);
+			}
 		}
 		return e;
 	}
@@ -194,6 +219,30 @@ struct Decoder::State {
 		auto e = event(sched, r.ts, &r);
 		if (r.cgroup)
 			resource(e, "cgroup_cpu", std::to_string(r.cgroup));
+		if (r.flags & LS_PRIORITY)
+			resource(e, "sched_priority", std::to_string(r.priority));
+		if (source_id(r.kind) == detail) {
+			e.mutable_id()->set_source_instance(std::string(names[detail]));
+			auto* tr = e.mutable_transition();
+			tr->set_previous(sm.state(k));
+			tr->set_next(sm.state(k));
+			if (r.kind == LS_PI_PRIORITY) {
+				tr->set_reason("sched_pi_setprio");
+				if (r.object)
+					resource(e, "pi_donor_priority", std::to_string(r.peer_priority));
+			} else {
+				tr->set_reason(r.kind == LS_MIGRATE ? "sched_migrate_task" : "cgroup_attach_task");
+				if (r.kind == LS_MIGRATE)
+					tr->set_cpu(r.queue_cpu);
+				state.placement.flags &= ~LS_PLACED;
+				if (r.kind == LS_CGROUP_MOVE && r.value)
+					for (auto& [key, thread] : data.threads)
+						if (key.tgid == k.tgid)
+							thread.placement.flags &= ~LS_PLACED;
+			}
+			send(detail, std::move(e));
+			return;
+		}
 		if (r.kind == LS_WAKING) {
 			auto* tr = e.mutable_transition();
 			tr->set_previous(sm.state(k));
@@ -206,6 +255,7 @@ struct Decoder::State {
 		}
 		if (r.kind == LS_FORK || r.kind == LS_EXEC) {
 			sm.erase(k);
+			discard_calls(state);
 			state = {};
 			if (r.kind == LS_EXEC) {
 				data.locks.clear();
@@ -230,7 +280,9 @@ struct Decoder::State {
 			case LS_SLEEP:
 			case LS_PREEMPT:
 				rec = sm.on_switch_out(k, r.ts, r.kind == LS_PREEMPT, r.cpu);
-				reason = r.kind == LS_PREEMPT ? "sched_preempt" : "sched_block";
+				reason = r.kind != LS_PREEMPT          ? "sched_block"
+				         : r.flags & LS_SWITCH_PREEMPT ? "sched_preempt"
+				                                       : "sched_runnable_switch";
 				break;
 			case LS_EXIT:
 				rec = sm.on_exit(k, r.ts);
@@ -246,12 +298,18 @@ struct Decoder::State {
 		tr->set_previous(rec.previous);
 		tr->set_next(rec.next);
 		tr->set_reason(reason);
-		tr->set_cpu(r.cpu);
+		if (r.kind == LS_WAKE || r.kind == LS_NEW) {
+			if (r.flags & LS_PLACED)
+				tr->set_cpu(r.queue_cpu);
+		} else {
+			tr->set_cpu(r.cpu);
+		}
 		if (rec.next == v1::BLOCKED) {
 			state.wait_id = operation(r);
 			tr->set_wait_id(state.wait_id);
 		}
 		if (rec.next == v1::RUNNABLE) {
+			state.placement = r;
 			state.runnable = operation(r);
 			tr->set_runnable_id(state.runnable);
 			if (rec.previous == v1::BLOCKED)
@@ -269,6 +327,10 @@ struct Decoder::State {
 				send(sched, std::move(interval));
 			} else if (rec.previous == v1::RUNNING ||
 			           (rec.previous == v1::RUNNABLE && rec.next == v1::RUNNING)) {
+				if (rec.previous == v1::RUNNABLE)
+					data.queues.describe(state.placement, r, interval);
+				else
+					resource(interval, "cpu", std::to_string(r.cpu));
 				execution(interval, rec.previous == v1::RUNNING ? v1::CPU_EXECUTION : v1::CPU_RUNNABLE,
 				          r.ts);
 				send(sched, std::move(interval));
@@ -283,6 +345,7 @@ struct Decoder::State {
 				std::erase_if(data.locks, [&](const auto& item) { return item.first.first == k.tgid; });
 			}
 			sm.erase(k);
+			discard_calls(state);
 			data.threads.erase(k);
 		}
 	}
@@ -296,49 +359,43 @@ struct Decoder::State {
 		if (!begin.ts || begin.ts > r.ts)
 			return;
 		auto e = event(futex, begin.ts, &r);
-		const int op = static_cast<int>(begin.value) & FUTEX_CMD_MASK;
-		const bool priv = (begin.value & FUTEX_PRIVATE_FLAG) != 0;
-		resource(e, priv ? "private_futex" : "shared_futex", operation(begin));
-		if (op == FUTEX_WAIT || op == FUTEX_WAIT_BITSET) {
-			const auto result = r.value == 0                           ? v1::SATISFIED
-			                    : r.value == -ETIMEDOUT                ? v1::TIMED_OUT
-			                    : r.value == -EINTR || r.value == -512 ? v1::CANCELLED
-			                                                           : v1::ERROR;
-			wait(e, operation(begin), r.ts, result);
-		} else {
-			resource(e, op == FUTEX_WAKE || op == FUTEX_WAKE_BITSET ? "futex_wake" : "futex_unknown",
-			         std::format("{}:{}", op, r.value));
-			execution(e, v1::RESOURCE_SERVICE, r.ts);
-		}
+		futex_call(e, begin, r);
 		send(futex, std::move(e));
 	}
 
 	void acquire(const linux_record& begin, uint64_t end, Lock& lock) {
-		auto e = event(mutex, end, &begin);
+		auto source = source_id(begin.kind);
+		auto e = event(source, end, &begin);
 		resource(e, "lock", lock.identity, lock.generation);
+		lock_mode(e, begin.kind);
 		auto* sync = e.mutable_synchronization();
 		sync->set_action(v1::Synchronization::ACQUIRE);
 		sync->set_outcome(v1::SATISFIED);
-		if (lock.release >= begin.ts && lock.release <= end && !lock.token.empty()) {
-			auto w = event(mutex, begin.ts, &begin);
+		if (lock.release >= begin.ts && lock.release <= end && !lock.token.empty() &&
+		    !(lock.owner_mode == LS_READ_LOCK && begin.kind == LS_READ_LOCK)) {
+			auto w = event(source, begin.ts, &begin);
 			*w.add_resources() = e.resources(0);
+			lock_mode(w, begin.kind);
 			wait(w, lock.token, end, v1::SATISFIED, v1::LOCK_RELEASE);
-			send(mutex, std::move(w));
+			send(source, std::move(w));
 			sync->set_matched_operation(lock.token);
 		}
 		lock.token.clear();
 		lock.owner = {begin.tgid, begin.tid, begin.start};
-		send(mutex, std::move(e));
+		lock.owner_mode = begin.kind;
+		send(source, std::move(e));
 	}
 
 	void lock_event(const linux_record& r, const ThreadKey& key, Thread& thread) {
-		if (r.kind == LS_INIT || r.kind == LS_DESTROY || r.kind == LS_LOCK || r.kind == LS_UNLOCK) {
+		const auto source = source_id(r.kind);
+		if (entering_lock(r.kind)) {
 			if (thread.lock.ts)
-				miss(mutex, "nested_mutex_call");
+				miss(source, "nested_mutex_call");
 			thread.lock = r;
 			auto it = data.locks.find({r.tgid, r.object});
 			thread.generation = it == data.locks.end() ? 0 : it->second.generation;
-			if (r.kind == LS_UNLOCK && it != data.locks.end() && it->second.owner == key) {
+			if (lock_action(r.kind) == LS_UNLOCK && it != data.locks.end() && it->second.owner == key &&
+			    it->second.family == family(r.kind)) {
 				it->second.unlocking = r.ts;
 			}
 			return;
@@ -347,39 +404,50 @@ struct Decoder::State {
 		if (!begin.ts || begin.kind + 1 != r.kind || !begin.object || r.ts < begin.ts)
 			return;
 		auto addr = std::pair{r.tgid, uint64_t(begin.object)};
-		auto e = event(mutex, r.ts, &r);
-		if (r.kind == LS_INIT_END && !r.value) {
+		auto e = event(source, r.ts, &r);
+		const auto action = lock_action(begin.kind);
+		if (action == LS_INIT && !r.value) {
 			data.locks.erase(addr);
 			if (!begin.value) {
 				if (data.locks.size() >= max_entries) {
-					miss(mutex, "lock_capacity");
+					miss(source, "lock_capacity");
 					return;
 				}
-				data.locks.try_emplace(addr, Lock{r.ts, operation(begin)});
+				data.locks.try_emplace(addr, Lock{r.ts, operation(begin), family(begin.kind)});
 				thread.generation = r.ts;
 			}
 		}
 		auto it = data.locks.find(addr);
-		Lock* lock =
-		        it != data.locks.end() && it->second.generation == thread.generation ? &it->second : nullptr;
+		Lock* lock = it != data.locks.end() && it->second.generation == thread.generation &&
+		                             it->second.family == family(begin.kind)
+		                     ? &it->second
+		                     : nullptr;
+		if (lock && !r.value &&
+		    ((action == LS_LOCK && lock->owner.tid && !lock->unlocking) ||
+		     (action == LS_UNLOCK && lock->owner != key))) {
+			// Multiple concurrent readers or an unseen acquisition invalidate exclusive ownership.
+			data.locks.erase(it);
+			lock = nullptr;
+		}
 		resource(e, "lock", lock ? lock->identity : operation(begin), lock ? lock->generation : 0);
-		if (r.kind == LS_INIT_END || r.kind == LS_DESTROY_END) {
+		lock_mode(e, begin.kind);
+		if (action == LS_INIT || action == LS_DESTROY) {
 			if (r.value || !lock)
 				return;
 			auto* life = e.mutable_lifecycle();
 			*life->mutable_resource() = e.resources(0);
-			life->set_action(r.kind == LS_INIT_END ? v1::ResourceLifecycle::CREATE
-			                                       : v1::ResourceLifecycle::DESTROY);
-			if (r.kind == LS_DESTROY_END)
+			life->set_action(action == LS_INIT ? v1::ResourceLifecycle::CREATE
+			                                   : v1::ResourceLifecycle::DESTROY);
+			if (action == LS_DESTROY)
 				data.locks.erase(it);
-			send(mutex, std::move(e));
+			send(source, std::move(e));
 			return;
 		}
-		if (lock && r.kind == LS_LOCK_END && !r.value) {
+		if (lock && action == LS_LOCK && !r.value) {
 			// The waiter may return on another CPU before the unlock uretprobe.
 			if (lock->unlocking) {
 				if (lock->handoff.ts) {
-					miss(mutex, "ambiguous_mutex_handoff");
+					miss(source, "ambiguous_mutex_handoff");
 					return;
 				}
 				lock->handoff = begin;
@@ -389,20 +457,20 @@ struct Decoder::State {
 			return acquire(begin, r.ts, *lock);
 		}
 		auto* sync = e.mutable_synchronization();
-		sync->set_action(r.kind == LS_LOCK_END ? v1::Synchronization::ACQUIRE : v1::Synchronization::RELEASE);
+		sync->set_action(action == LS_LOCK ? v1::Synchronization::ACQUIRE : v1::Synchronization::RELEASE);
 		sync->set_outcome(r.value ? v1::ERROR : v1::SATISFIED);
-		if (r.kind == LS_UNLOCK_END && lock && lock->owner == key && lock->unlocking == begin.ts) {
+		if (action == LS_UNLOCK && lock && lock->owner == key && lock->unlocking == begin.ts) {
 			lock->unlocking = 0;
 			if (r.value) {
 				if (lock->handoff.ts)
-					miss(mutex, "failed_unlock_handoff");
+					miss(source, "failed_unlock_handoff");
 			} else {
 				lock->token = operation(begin);
 				lock->release = begin.ts;
 				lock->owner = {};
 				sync->set_matched_operation(lock->token);
 				stamp(e.mutable_stamp(), begin.ts);
-				send(mutex, std::move(e));
+				send(source, std::move(e));
 				if (lock->handoff.ts) {
 					auto handoff = std::exchange(lock->handoff, {});
 					acquire(handoff, lock->handoff_end, *lock);
@@ -410,24 +478,95 @@ struct Decoder::State {
 				return;
 			}
 		}
-		send(mutex, std::move(e));
+		send(source, std::move(e));
 	}
 
-	void memory_event(const linux_record& r, Thread& state) {
-		if (r.kind == LS_RECLAIM) {
-			if (state.nesting++ == 0)
-				state.memory = r;
+	void discard_calls(Thread& thread) {
+		for (const auto& call : thread.services) {
+			if (call.kind == LS_BIO_WAIT)
+				data.bios.erase(call.object);
+		}
+		data.pending -= thread.services.size();
+		thread.services.clear();
+	}
+
+	void service(const linux_record& r, Thread& thread, SourceId source) {
+		auto& stack = thread.services;
+		const bool entering = r.kind == LS_FAULT || r.kind == LS_RECLAIM || r.kind == LS_NUMA ||
+		                      r.kind == LS_MEMCG || r.kind == LS_COMPACT || r.kind == LS_BIO_WAIT ||
+		                      r.kind == LS_TCP_WAIT || r.kind == LS_COND_TIMED || r.kind == LS_COND_WAIT ||
+		                      r.kind == LS_COND_SIGNAL || r.kind == LS_COND_BROADCAST;
+		if (entering) {
+			if (stack.size() >= 16 || data.pending >= max_entries) {
+				miss(source, "service_nesting_or_capacity");
+				return;
+			}
+			if (r.kind == LS_BIO_WAIT && (!r.object || !data.bios.emplace(r.object, Bio{r}).second)) {
+				miss(source, "ambiguous_bio");
+				return;
+			}
+			if ((r.kind == LS_COND_WAIT || r.kind == LS_COND_TIMED) && r.sequence)
+				data.locks.erase({r.tgid, r.sequence});
+			stack.push_back(r);
+			++data.pending;
 			return;
 		}
-		if (!state.nesting || --state.nesting)
+		if (stack.empty())
 			return;
-		auto begin = state.memory;
-		auto e = event(reclaim, begin.ts, &r);
-		resource(e, "direct_reclaim", operation(begin), begin.ts);
-		if (begin.cgroup)
-			resource(e, "cgroup_memory", std::to_string(begin.cgroup));
+		auto begin = stack.back();
+		if (begin.kind + 1 != r.kind) {
+			discard_calls(thread);
+			miss(source, "unpaired_service");
+			return;
+		}
+		stack.pop_back();
+		--data.pending;
+		if (begin.kind == LS_RECLAIM &&
+		    std::ranges::any_of(stack, [](const auto& item) { return item.kind == LS_RECLAIM; }))
+			return;
+		auto e = event(source, begin.ts, &begin);
+		if (begin.kind == LS_BIO_WAIT) {
+			auto entry = data.bios.extract(begin.object);
+			if (entry.empty())
+				return;
+			auto& state = entry.mapped();
+			resource(e, "bio", operation(begin), begin.ts);
+			if (!state.merged && state.completed && state.completed <= r.ts)
+				resource(e, "bio_completed", operation(begin), state.completed);
+			wait(e, operation(begin), r.ts, r.value ? v1::ERROR : v1::SATISFIED);
+		} else {
+			service_interval(e, begin, r);
+		}
+		send(source, std::move(e));
+	}
+
+	void interrupt(const linux_record& r) {
+		auto it = data.interrupts.find(r.cpu);
+		if (r.kind == LS_IRQ || r.kind == LS_SOFTIRQ) {
+			if (data.pending >= max_entries || (it != data.interrupts.end() && it->second.size() >= 16)) {
+				miss(irq, "interrupt_nesting_or_capacity");
+				return;
+			}
+			data.interrupts[r.cpu].push_back(r);
+			++data.pending;
+			return;
+		}
+		if (it == data.interrupts.end())
+			return;
+		auto begin = it->second.back();
+		it->second.pop_back();
+		--data.pending;
+		if (it->second.empty())
+			data.interrupts.erase(it);
+		if (begin.kind + 1 != r.kind || begin.object != r.object || begin.ts > r.ts) {
+			miss(irq, "interrupt_mismatch");
+			return;
+		}
+		auto e = event(irq, begin.ts);
+		resource(e, begin.kind == LS_IRQ ? "irq" : "softirq", std::format("{}:{}", r.cpu, r.object), begin.ts);
+		resource(e, "cpu", std::to_string(r.cpu));
 		execution(e, v1::RESOURCE_SERVICE, r.ts);
-		send(reclaim, std::move(e));
+		send(irq, std::move(e));
 	}
 
 	void block_event(const linux_record& r) {
@@ -455,35 +594,56 @@ struct Decoder::State {
 			return;
 		auto e = event(block, begin.ts);
 		resource(e, "block_request", std::format("{}:{}", r.cpu, begin.ts), begin.ts);
+		auto bio = data.bios.find(begin.sequence);
+		if (bio != data.bios.end() && !bio->second.merged && bio->second.begin.ts <= begin.ts)
+			resource(e, "bio", operation(bio->second.begin), bio->second.begin.ts);
 		execution(e, v1::RESOURCE_SERVICE, r.ts);
 		requests.erase(it);
 		send(block, std::move(e));
 	}
 
 	void throttle_event(const linux_record& r) {
-		auto key = std::pair{r.cpu, uint64_t(r.cgroup)};
 		if (r.kind == LS_THROTTLE) {
-			if (data.throttled.size() >= max_entries) {
-				miss(quota_id, "throttle_capacity");
-				return;
-			}
-			data.throttled[key] = r.ts;
+			if (!data.queues.throttle(r))
+				miss(quota_id, "ambiguous_or_full_throttle_table");
 			return;
 		}
-		auto start = data.throttled.extract(key);
-		if (!start || start.mapped() >= r.ts)
-			return;
-		auto e = event(quota_id, start.mapped());
-		resource(e, "cgroup_cpu", std::to_string(r.cgroup));
-		resource(e, "cfs_rq_candidate", std::to_string(r.cpu));
-		execution(e, v1::RESOURCE_SERVICE, r.ts);
-		send(quota_id, std::move(e));
+		auto e = event(quota_id, r.ts);
+		if (data.queues.unthrottle(r, e))
+			send(quota_id, std::move(e));
 	}
 
 	void consume(const linux_record& r) {
+		if (r.kind < LS_IN || r.kind >= LS_KIND_LIMIT || !r.ts) {
+			miss(sched, "invalid_linux_record");
+			return;
+		}
 		auto source = source_id(r.kind);
 		if (!admitted(source, r.ts))
 			return;
+		if (source == irq)
+			return interrupt(r);
+		if (r.kind == LS_BIO_DONE || r.kind == LS_BIO_MERGE) {
+			auto it = data.bios.find(r.object);
+			if (it != data.bios.end()) {
+				if (r.kind == LS_BIO_MERGE || it->second.completed || r.ts < it->second.begin.ts ||
+				    r.value)
+					it->second.merged = true;
+				else
+					it->second.completed = r.ts;
+			}
+			return;
+		}
+		if (r.kind == LS_TCP_RETRANSMIT) {
+			if (!r.object)
+				return;
+			auto e = event(tcp, r.ts);
+			socket_info(e, r);
+			resource(e, "tcp_retransmit", std::to_string(r.object), r.ts);
+			execution(e, v1::RESOURCE_SERVICE, r.ts);
+			send(tcp, std::move(e));
+			return;
+		}
 		if (source == block)
 			return block_event(r);
 		if (source == quota_id)
@@ -502,13 +662,24 @@ struct Decoder::State {
 		thread.last = r.ts;
 		switch (source) {
 			case sched:
+			case detail:
 				return schedule(r, key, thread);
 			case futex:
 				return futex_event(r, thread);
+			case pthread_sync:
+				if (r.kind >= LS_COND_WAIT)
+					return service(r, thread, source);
+				[[fallthrough]];
 			case mutex:
 				return lock_event(r, key, thread);
 			case reclaim:
-				return memory_event(r, thread);
+			case fault:
+			case compaction:
+			case numa:
+			case memcg:
+			case bio:
+			case tcp:
+				return service(r, thread, source);
 			default:
 				return;
 		}
@@ -521,6 +692,10 @@ Decoder::~Decoder() = default;
 
 void Decoder::consume(const linux_record& record) {
 	state_->consume(record);
+}
+
+void Decoder::membership(Membership membership) {
+	state_->labels = std::move(membership);
 }
 
 void Decoder::configure(uint64_t epoch, uint32_t events_per_second) {

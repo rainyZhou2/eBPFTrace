@@ -70,8 +70,7 @@ void QuotaSchedulerSource::stop() noexcept {
 }
 
 causality::Status QuotaSchedulerSource::emit_transition(const TransitionRecord& rec, const std::string& reason,
-                                                        const std::string& wait_id,
-                                                        const std::string& runnable_id) {
+                                                        const std::string& wait_id, const std::string& runnable_id) {
 	if (!rec.valid || !sink_) {
 		return causality::Status::Ok();
 	}
@@ -116,8 +115,8 @@ causality::Status QuotaSchedulerSource::on_switch_in(const ThreadKey& k, uint64_
 	return emit_transition(rec, "sched_switch_in", "", runnable_id);
 }
 
-causality::Status QuotaSchedulerSource::on_switch_out(const ThreadKey& k, uint64_t ts_ns, bool runnable,
-                                                      uint32_t cpu, const std::string& wait_or_runnable_id) {
+causality::Status QuotaSchedulerSource::on_switch_out(const ThreadKey& k, uint64_t ts_ns, bool runnable, uint32_t cpu,
+                                                      const std::string& wait_or_runnable_id) {
 	if (!running_.load(std::memory_order_acquire)) {
 		return causality::Status::Unavailable("scheduler source not running");
 	}
@@ -126,8 +125,8 @@ causality::Status QuotaSchedulerSource::on_switch_out(const ThreadKey& k, uint64
 		std::lock_guard lock(mu_);
 		rec = sm_.on_switch_out(k, ts_ns, runnable, cpu);
 	}
-	return emit_transition(rec, runnable ? "sched_preempt" : "sched_block",
-	                       runnable ? "" : wait_or_runnable_id, runnable ? wait_or_runnable_id : "");
+	return emit_transition(rec, runnable ? "sched_preempt" : "sched_block", runnable ? "" : wait_or_runnable_id,
+	                       runnable ? wait_or_runnable_id : "");
 }
 
 causality::Status QuotaSchedulerSource::on_wakeup(const ThreadKey& k, uint64_t ts_ns, const std::string& wait_id) {
@@ -142,11 +141,15 @@ causality::Status QuotaSchedulerSource::on_wakeup(const ThreadKey& k, uint64_t t
 	return emit_transition(rec, "sched_wakeup", wait_id, "");
 }
 
-causality::Status QuotaSchedulerSource::on_cgroup_throttle(const ThreadKey& k, const CgroupQuotaSnapshot& quota,
+causality::Status QuotaSchedulerSource::on_cgroup_throttle(const ThreadKey&, const CgroupQuotaSnapshot& quota,
                                                            uint64_t begin_ns, uint64_t end_ns) {
 	if (!running_.load(std::memory_order_acquire) || !sink_) {
 		return causality::Status::Unavailable("scheduler source not running");
 	}
+	if (!quota_available_)
+		return causality::Status::Unavailable("quota observations unavailable");
+	if (!quota.cgroup_id || begin_ns >= end_ns)
+		return causality::Status::Invalid("invalid quota observation");
 	causality::v1::Event ev;
 	ev.mutable_id()->set_source_instance(std::format("{}-sched", cfg_.host_id));
 	ev.set_schema_version(1);
@@ -157,19 +160,21 @@ causality::Status QuotaSchedulerSource::on_cgroup_throttle(const ThreadKey& k, c
 	ev.mutable_stamp()->set_domain("monotonic");
 	ev.mutable_stamp()->set_raw_ns(begin_ns);
 
-	*ev.mutable_actor() = thread_identity(k, cfg_.host_id);
 	auto* cg = ev.add_resources();
 	cg->set_kind("cgroup_cpu");
 	cg->set_opaque_id(std::to_string(quota.cgroup_id));
-	cg->set_generation(1);
 	cg->set_scope(cfg_.host_id);
-	cg->set_partial(!quota.cfs_throttled_active);
+	cg->set_partial(true);
+	auto* counters = ev.add_resources();
+	counters->set_kind("cpu_stat_snapshot");
+	counters->set_opaque_id(std::format("{}:{}", quota.nr_throttled, quota.throttled_usec));
+	counters->set_scope(cfg_.host_id);
+	counters->set_partial(true);
 
 	auto* slice = ev.mutable_execution();
-	slice->set_kind(causality::v1::CPU_RUNNABLE);
+	slice->set_kind(causality::v1::RESOURCE_SERVICE);
 	slice->mutable_end()->set_domain("monotonic");
 	slice->mutable_end()->set_raw_ns(end_ns);
-	slice->set_predecessors_complete(quota.cfs_throttled_active);
 	return sink_->emit(std::move(ev));
 }
 

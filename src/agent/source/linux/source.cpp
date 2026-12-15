@@ -15,6 +15,7 @@
 #include <format>
 #include <fstream>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <thread>
 
@@ -51,7 +52,16 @@ constexpr std::array<ProbeGroup, names.size()> groups{{
         {{"ls_mutex"}, 600, "missing_lock_release"},
         {{"ls_reclaim", "ls_reclaim_end"}, 300, "incomplete_execution_model"},
         {{"ls_issue", "ls_complete", "ls_requeue"}, 300, "incomplete_execution_model"},
-        {{"ls_throttle", "ls_unthrottle"}, 100, "incomplete_wait_predicate"},
+        {{"ls_throttle", "ls_throttled", "ls_unthrottle"}, 100, "incomplete_wait_predicate"},
+        {{"ls_migrate", "ls_cgroup_move", "ls_pi_priority"}, 200, "missing_runqueue_placement"},
+        {{"ls_pthread_sync"}, 600, "missing_lock_release"},
+        {{"ls_fault", "ls_fault_end"}, 1000, "missing_page_fault"},
+        {{"ls_compact", "ls_compact_end"}, 100, "missing_compaction"},
+        {{"ls_numa", "ls_numa_end"}, 300, "missing_numa_fault"},
+        {{"ls_memcg", "ls_memcg_end"}, 200, "missing_memcg_reclaim"},
+        {{"ls_bio_wait", "ls_bio_end", "ls_bio_done", "ls_frontmerge", "ls_backmerge"}, 300, "missing_io_wait"},
+        {{"ls_irq", "ls_irq_end", "ls_softirq", "ls_softirq_end"}, 800, "missing_interrupt_context"},
+        {{"ls_tcp_wait", "ls_tcp_end", "ls_retransmit", "ls_tcp_destroy"}, 300, "missing_socket_wait"},
 }};
 
 CapabilitySet capabilities_for(std::string_view error) {
@@ -61,12 +71,12 @@ CapabilitySet capabilities_for(std::string_view error) {
 		auto& cap = set.sources.emplace_back();
 		cap.set_name(std::string(names[i]));
 		cap.set_unavailable_reason(std::string(error));
-		cap.set_version("core/1");
+		cap.set_version("core/2");
 		cap.set_estimated_events_per_second(groups[i].cost);
 		cap.add_resolves(groups[i].resolves);
 		if (i != sched)
 			cap.add_prerequisites(std::string(names[sched]));
-		if (i == mutex)
+		if (i == mutex || i == pthread_sync)
 			cap.add_resolves("unverified_resource_lifetime");
 	}
 	return set;
@@ -104,6 +114,22 @@ bool trace_arity(const btf* types, const char* name, unsigned expected) {
 	return proto && btf_is_func_proto(proto) && btf_vlen(proto) == expected + 1;
 }
 
+bool first_pointer(const btf* types, const char* name, std::string_view expected) {
+	auto id = btf__find_by_name_kind(types, name, BTF_KIND_FUNC);
+	if (id < 0)
+		return false;
+	auto* fn = btf__type_by_id(types, id);
+	auto* proto = fn ? btf__type_by_id(types, fn->type) : nullptr;
+	if (!proto || !btf_is_func_proto(proto) || !btf_vlen(proto))
+		return false;
+	auto* ptr = btf__type_by_id(types, btf_params(proto)->type);
+	if (!ptr || !btf_is_ptr(ptr))
+		return false;
+	auto* arg = btf__type_by_id(types, ptr->type);
+	const char* type = arg && btf_is_struct(arg) ? btf__name_by_offset(types, arg->name_off) : nullptr;
+	return type && expected == type;
+}
+
 class Probes {
 public:
 	explicit Probes(uint32_t pid) : pid_(pid) {}
@@ -122,17 +148,35 @@ public:
 		};
 		if (library_.empty() ||
 		    libbpf_probe_bpf_helper(BPF_PROG_TYPE_KPROBE, BPF_FUNC_get_attach_cookie, nullptr) != 1) {
-			disable(mutex, pid_ ? "missing_pthread_library_or_cookie" : "requires_target_pid");
+			for (auto group : {mutex, pthread_sync})
+				disable(group, pid_ ? "missing_pthread_library_or_cookie" : "requires_target_pid");
 		}
 		if (!trace_arity(types.get(), "btf_trace_block_rq_issue", 1) ||
 		    !trace_arity(types.get(), "btf_trace_block_rq_requeue", 1) ||
 		    !trace_arity(types.get(), "btf_trace_block_rq_complete", 3)) {
 			disable(block, "unverified_block_request_abi");
 		}
-		if (btf__find_by_name_kind(types.get(), "throttle_cfs_rq", BTF_KIND_FUNC) < 0 ||
-		    btf__find_by_name_kind(types.get(), "unthrottle_cfs_rq", BTF_KIND_FUNC) < 0) {
+		if (!first_pointer(types.get(), "throttle_cfs_rq", "cfs_rq") ||
+		    !first_pointer(types.get(), "unthrottle_cfs_rq", "cfs_rq"))
 			disable(quota_id, "missing_cfs_hooks");
-		}
+		if (!trace_arity(types.get(), "btf_trace_sched_migrate_task", 2) ||
+		    !trace_arity(types.get(), "btf_trace_cgroup_attach_task", 4) ||
+		    !trace_arity(types.get(), "btf_trace_sched_pi_setprio", 2))
+			disable(detail, "unverified_sched_detail_abi");
+		if (!first_pointer(types.get(), "handle_mm_fault", "vm_area_struct"))
+			disable(fault, "missing_handle_mm_fault");
+		if (!first_pointer(types.get(), "do_numa_page", "vm_fault"))
+			disable(numa, "missing_do_numa_page");
+		if (!first_pointer(types.get(), "submit_bio_wait", "bio") ||
+		    !trace_arity(types.get(), "btf_trace_block_bio_complete", 2) ||
+		    !trace_arity(types.get(), "btf_trace_block_bio_frontmerge", 1) ||
+		    !trace_arity(types.get(), "btf_trace_block_bio_backmerge", 1))
+			disable(bio, "unverified_bio_abi");
+		if (!first_pointer(types.get(), "sk_wait_data", "sock") ||
+		    (!trace_arity(types.get(), "btf_trace_tcp_retransmit_skb", 2) &&
+		     !trace_arity(types.get(), "btf_trace_tcp_retransmit_skb", 3)) ||
+		    !trace_arity(types.get(), "btf_trace_tcp_destroy_sock", 1))
+			disable(tcp, "unverified_socket_abi");
 		if (!try_load(allowed)) {
 			Enabled verified;
 			verified.set(sched);
@@ -153,6 +197,19 @@ public:
 		control_ = map_fd("control");
 		records = map_fd("records");
 		losses = map_fd("losses");
+		bpf_map* map;
+		const auto cpus = std::max(libbpf_num_possible_cpus(), 1);
+		bpf_object__for_each_map(map, object_.get()) {
+			const uint64_t entries = bpf_map__max_entries(map);
+			const auto type = bpf_map__type(map);
+			if (type == BPF_MAP_TYPE_RINGBUF) {
+				payload_bytes_ += entries;
+			} else {
+				const uint64_t copies = type == BPF_MAP_TYPE_PERCPU_ARRAY ? cpus : 1;
+				payload_bytes_ +=
+				        entries * (bpf_map__key_size(map) + copies * bpf_map__value_size(map));
+			}
+		}
 		for (size_t i = 0; i < groups.size(); ++i) {
 			auto& cap = caps.sources[i];
 			if (allowed.test(i)) {
@@ -177,7 +234,7 @@ public:
 				}
 			}
 		}
-		publish(1);
+		publish(1, {});
 	}
 
 	void configure(Enabled selected, uint64_t revision) {
@@ -187,7 +244,7 @@ public:
 				pending[i] = attach(i);
 			}
 		}
-		publish(revision);
+		publish(revision, selected);
 		for (size_t i = 1; i < groups.size(); ++i) {
 			if (!selected.test(i)) {
 				links_[i].clear();
@@ -200,6 +257,29 @@ public:
 	void detach() noexcept {
 		for (auto& group : links_)
 			group.clear();
+	}
+
+	Usage usage(ring_buffer* ring) const {
+		Usage out;
+		out.map_bytes = payload_bytes_;
+		if (auto* buffer = ring_buffer__ring(ring, 0); buffer && ring__size(buffer)) {
+			auto bytes = ring__avail_data_size(buffer);
+			out.ring_saturation = std::min(1.0, static_cast<double>(bytes) / ring__size(buffer));
+		}
+		bpf_program* program;
+		bpf_object__for_each_program(program, object_.get()) {
+			const int fd = bpf_program__fd(program);
+			if (fd < 0)
+				continue;
+			bpf_prog_info info{};
+			uint32_t size = sizeof(info);
+			if (bpf_prog_get_info_by_fd(fd, &info, &size)) {
+				out.bpf_runtime_ns = 0;
+				break;
+			}
+			out.bpf_runtime_ns += info.run_time_ns;
+		}
+		return out;
 	}
 
 	int records = -1;
@@ -254,16 +334,31 @@ private:
 			auto* program = bpf_object__find_program_by_name(object_.get(), name);
 			if (!program)
 				throw std::runtime_error("missing_bpf_program");
-			if (index != mutex) {
+			if (index != mutex && index != pthread_sync) {
 				add(bpf_program__attach(program), name);
 				continue;
 			}
-			constexpr std::array<std::pair<const char*, unsigned>, 4> symbols{
+			constexpr std::array<std::pair<const char*, unsigned>, 4> mutex_symbols{
 			        {{"pthread_mutex_init", LS_INIT},
 			         {"pthread_mutex_destroy", LS_DESTROY},
 			         {"pthread_mutex_lock", LS_LOCK},
 			         {"pthread_mutex_unlock", LS_UNLOCK}}};
-			for (auto [symbol, kind] : symbols) {
+			constexpr std::array<std::pair<const char*, unsigned>, 13> sync_symbols{
+			        {{"pthread_rwlock_init", LS_RW_INIT},
+			         {"pthread_rwlock_destroy", LS_RW_DESTROY},
+			         {"pthread_rwlock_rdlock", LS_READ_LOCK},
+			         {"pthread_rwlock_wrlock", LS_WRITE_LOCK},
+			         {"pthread_rwlock_unlock", LS_RW_UNLOCK},
+			         {"pthread_spin_init", LS_SPIN_INIT},
+			         {"pthread_spin_destroy", LS_SPIN_DESTROY},
+			         {"pthread_spin_lock", LS_SPIN_LOCK},
+			         {"pthread_spin_unlock", LS_SPIN_UNLOCK},
+			         {"pthread_cond_wait", LS_COND_WAIT},
+			         {"pthread_cond_timedwait", LS_COND_TIMED},
+			         {"pthread_cond_signal", LS_COND_SIGNAL},
+			         {"pthread_cond_broadcast", LS_COND_BROADCAST}}};
+			using Symbols = std::span<const std::pair<const char*, unsigned>>;
+			for (auto [symbol, kind] : index == mutex ? Symbols(mutex_symbols) : Symbols(sync_symbols)) {
 				for (bool ret : {false, true}) {
 					bpf_uprobe_opts options{};
 					options.sz = sizeof(options);
@@ -279,14 +374,20 @@ private:
 		return links;
 	}
 
-	void publish(uint64_t revision) {
+	void publish(uint64_t revision, Enabled selected) {
 		uint32_t key = 0;
 		linux_config config{pid_, pid_ ? 0U : static_cast<uint32_t>(getpid()), revision};
+		if (selected.test(detail)) {
+			config.flags |= LS_DETAIL;
+			if (selected.test(quota_id) && !stat_only_)
+				config.flags |= LS_HIERARCHY;
+		}
 		if (bpf_map_update_elem(control_, &key, &config, BPF_ANY))
 			throw std::runtime_error("bpf_control_failed");
 	}
 
 	uint32_t pid_;
+	uint64_t payload_bytes_ = 0;
 	int control_ = -1;
 	bool stat_only_ = false;
 	bool extended_ = false;
@@ -316,7 +417,10 @@ struct Source::Runtime {
 		ring.reset(ring_buffer__new(probes.records, sample, this, nullptr));
 		if (!ring)
 			throw std::runtime_error("linux_ring_buffer_create_failed");
+		usage = probes.usage(ring.get());
 		policy.limit = baseline;
+		if (target)
+			decoder.membership(sampler.membership(target));
 	}
 
 	Status configure(const causality::ProbePolicy& change) {
@@ -395,14 +499,19 @@ struct Source::Runtime {
 				return;
 			adopt_policy();
 		}
-		if (r.kind < LS_IN || r.kind > LS_UNTHROTTLE || !current.enabled.test(source_id(r.kind)))
+		if (r.kind < LS_IN || r.kind >= LS_KIND_LIMIT || !current.enabled.test(source_id(r.kind)))
 			return;
 		if (current.enabled.test(quota_id)) {
 			if (r.tgid && pids.size() < 32)
 				pids.insert(r.tgid);
-			if (r.kind <= LS_EXIT && r.cgroup && cgroups.size() < 256)
-				cgroups.insert(r.cgroup);
-			if (r.kind >= LS_THROTTLE && target && !cgroups.contains(r.cgroup))
+			if (r.kind <= LS_EXIT && r.cgroup) {
+				if (cgroups.size() < 256)
+					cgroups.insert(r.cgroup);
+				for (auto group : r.ancestors)
+					if (group && cgroups.size() < 256)
+						cgroups.insert(group);
+			}
+			if (source_id(r.kind) == quota_id && target && !cgroups.contains(r.cgroup))
 				return;
 		}
 		decoder.consume(r);
@@ -422,7 +531,14 @@ struct Source::Runtime {
 	void run(std::stop_token stop) noexcept {
 		try {
 			auto sample_at = Clock::now();
+			auto usage_at = sample_at;
 			while (!stop.stop_requested()) {
+				if (Clock::now() >= usage_at) {
+					auto snapshot = probes.usage(ring.get());
+					usage_at = Clock::now() + 250ms;
+					std::lock_guard lock(mu);
+					usage = snapshot;
+				}
 				chunk = 0;
 				int rc = ring_buffer__poll(ring.get(), 50);
 				if (rc < 0 && rc != -EINTR && rc != -EAGAIN)
@@ -446,6 +562,8 @@ struct Source::Runtime {
 				if (now < sample_at)
 					continue;
 				sample_at = now + 1s;
+				if (target)
+					decoder.membership(sampler.membership(target));
 				if (current.enabled.test(quota_id)) {
 					if (target)
 						pids.insert(target);
@@ -501,6 +619,7 @@ struct Source::Runtime {
 	Decoder decoder;
 	QuotaSampler sampler;
 	Ring ring{nullptr, ring_buffer__free};
+	Usage usage;
 	Policy policy, current;
 	uint64_t observed = 0;
 	unsigned chunk = 0;
@@ -521,6 +640,14 @@ causality::CapabilitySet Source::capabilities() const {
 		return inactive_;
 	std::lock_guard guard(runtime_->mu);
 	return runtime_->caps;
+}
+
+Usage Source::usage() const {
+	std::lock_guard lock(mutex_);
+	if (!runtime_)
+		return {};
+	std::lock_guard guard(runtime_->mu);
+	return runtime_->usage;
 }
 
 Status Source::start(const causality::SourceConfig& cfg, causality::IEventSink& sink) {

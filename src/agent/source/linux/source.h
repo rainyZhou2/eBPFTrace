@@ -7,12 +7,19 @@
 
 namespace etrace::agent::linux_source {
 
+struct Usage {
+	uint64_t bpf_runtime_ns = 0;
+	uint64_t map_bytes = 0;
+	double ring_saturation = 0;
+};
+
 // The sink must outlive stop() and must not call start or stop from its callback.
 class Source final : public causality::IEventSource {
 public:
 	explicit Source(uint32_t target_pid);
 	~Source() override;
 	causality::CapabilitySet capabilities() const override;
+	Usage usage() const;
 	causality::Status start(const causality::SourceConfig& cfg, causality::IEventSink& sink) override;
 	causality::Status reconfigure(const causality::ProbePolicy& policy) override;
 	void stop() noexcept override;

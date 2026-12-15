@@ -29,12 +29,74 @@ enum linux_kind {
 	LS_REQUEUE,
 	LS_THROTTLE,
 	LS_UNTHROTTLE,
+	LS_MIGRATE,
+	LS_CGROUP_MOVE,
+	LS_PI_PRIORITY,
+	LS_RW_INIT,
+	LS_RW_INIT_END,
+	LS_RW_DESTROY,
+	LS_RW_DESTROY_END,
+	LS_READ_LOCK,
+	LS_READ_LOCK_END,
+	LS_WRITE_LOCK,
+	LS_WRITE_LOCK_END,
+	LS_RW_UNLOCK,
+	LS_RW_UNLOCK_END,
+	LS_SPIN_INIT,
+	LS_SPIN_INIT_END,
+	LS_SPIN_DESTROY,
+	LS_SPIN_DESTROY_END,
+	LS_SPIN_LOCK,
+	LS_SPIN_LOCK_END,
+	LS_SPIN_UNLOCK,
+	LS_SPIN_UNLOCK_END,
+	LS_COND_WAIT,
+	LS_COND_WAIT_END,
+	LS_COND_TIMED,
+	LS_COND_TIMED_END,
+	LS_COND_SIGNAL,
+	LS_COND_SIGNAL_END,
+	LS_COND_BROADCAST,
+	LS_COND_BROADCAST_END,
+	LS_FAULT,
+	LS_FAULT_END,
+	LS_COMPACT,
+	LS_COMPACT_END,
+	LS_NUMA,
+	LS_NUMA_END,
+	LS_MEMCG,
+	LS_MEMCG_END,
+	LS_BIO_WAIT,
+	LS_BIO_WAIT_END,
+	LS_BIO_DONE,
+	LS_BIO_MERGE,
+	LS_IRQ,
+	LS_IRQ_END,
+	LS_SOFTIRQ,
+	LS_SOFTIRQ_END,
+	LS_TCP_WAIT,
+	LS_TCP_WAIT_END,
+	LS_TCP_RETRANSMIT,
+	LS_KIND_LIMIT,
 };
+
+enum linux_flags {
+	LS_PLACED = 1,
+	LS_THROTTLED = 2,
+	LS_PRIORITY = 4,
+	LS_SWITCH_PREEMPT = 8,
+	LS_FUTEX_WAITV = 16,
+	LS_DETAIL = 32,
+	LS_HIERARCHY = 64,
+};
+
+enum { LS_MAX_ANCESTORS = 6 };
 
 struct linux_config {
 	__u32 target;
 	__u32 exclude;
 	__u64 revision;
+	__u32 flags;
 };
 
 struct linux_record {
@@ -49,4 +111,13 @@ struct linux_record {
 	__u32 tid;
 	__u32 cpu;
 	__u32 kind;
+	__u32 flags;
+	__u32 queue_cpu;
+	__u32 priority;
+	__u32 peer_priority;
+	__u64 sequence;
+	__u64 peer_start;
+	__u64 ancestors[LS_MAX_ANCESTORS];
+	__u64 ancestor_generations[LS_MAX_ANCESTORS];
+	__u64 cgroup_generation;
 };

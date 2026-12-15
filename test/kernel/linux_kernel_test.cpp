@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 #include <linux/futex.h>
+#include <netinet/in.h>
 #include <sys/eventfd.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -33,6 +36,56 @@ public:
 	causality::Status flush(std::stop_token) override { return causality::Status::Ok(); }
 };
 
+struct Socket {
+	int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
+	~Socket() {
+		if (fd >= 0)
+			close(fd);
+	}
+	Socket() = default;
+	Socket(const Socket&) = delete;
+	Socket& operator=(const Socket&) = delete;
+};
+
+int exercise_services() {
+	pthread_rwlock_t rw;
+	pthread_spinlock_t spin;
+	if (pthread_rwlock_init(&rw, nullptr) || pthread_rwlock_rdlock(&rw) || pthread_rwlock_unlock(&rw) ||
+	    pthread_rwlock_wrlock(&rw) || pthread_rwlock_unlock(&rw) || pthread_rwlock_destroy(&rw))
+		return 7;
+	if (pthread_spin_init(&spin, PTHREAD_PROCESS_PRIVATE) || pthread_spin_lock(&spin) ||
+	    pthread_spin_unlock(&spin) || pthread_spin_destroy(&spin))
+		return 8;
+	pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+	pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
+	timespec expired{1, 0};
+	if (pthread_mutex_lock(&mu) || pthread_cond_timedwait(&cond, &mu, &expired) != ETIMEDOUT ||
+	    pthread_mutex_unlock(&mu) || pthread_cond_broadcast(&cond) || pthread_cond_destroy(&cond) ||
+	    pthread_mutex_destroy(&mu))
+		return 9;
+	auto* page = mmap(nullptr, 65536, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	if (page == MAP_FAILED)
+		return 10;
+	*static_cast<volatile char*>(page) = 1;
+	if (munmap(page, 65536))
+		return 11;
+	Socket server, client;
+	sockaddr_in address{.sin_family = AF_INET, .sin_addr = {htonl(INADDR_LOOPBACK)}};
+	auto* addr = reinterpret_cast<sockaddr*>(&address);
+	socklen_t size = sizeof(address);
+	if (bind(server.fd, addr, size) || getsockname(server.fd, addr, &size) || listen(server.fd, 1) ||
+	    connect(client.fd, addr, size))
+		return 12;
+	timeval timeout{0, 15000};
+	uint64_t cookie = 0;
+	size = sizeof(cookie);
+	if (getsockopt(client.fd, SOL_SOCKET, SO_COOKIE, &cookie, &size) || !cookie ||
+	    setsockopt(client.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)))
+		return 13;
+	char byte;
+	return recv(client.fd, &byte, 1, 0) == -1 && errno == EAGAIN ? 0 : 14;
+}
+
 int exercise_mutex() {
 	pthread_mutex_t mutex;
 	if (pthread_mutex_init(&mutex, nullptr) || pthread_mutex_lock(&mutex))
@@ -50,8 +103,9 @@ int exercise_mutex() {
 		return 4;
 	int value = 0;
 	timespec timeout{0, 5000000};
-	return syscall(SYS_futex, &value, FUTEX_WAIT_PRIVATE, 0, &timeout, nullptr, 0) == -1 && errno == ETIMEDOUT ? 0
-	                                                                                                           : 5;
+	if (syscall(SYS_futex, &value, FUTEX_WAIT_PRIVATE, 0, &timeout, nullptr, 0) != -1 || errno != ETIMEDOUT)
+		return 5;
+	return exercise_services();
 }
 
 class Workload {
@@ -61,7 +115,7 @@ public:
 			return;
 		pid_ = fork();
 		if (pid_ == 0) {
-			alarm(10);
+			alarm(30);
 			eventfd_t token;
 			_exit(eventfd_read(start_, &token) ? 6 : exercise_mutex());
 		}
@@ -109,8 +163,11 @@ TEST(LinuxKernel, CollectsRealDispatchFutexAndMutexWithScopedProbes) {
 	ASSERT_TRUE(std::getline(stat, line));
 	Capture sink;
 	Source source(target);
+	EXPECT_EQ(source.usage().map_bytes, 0u);
 	auto status = source.start({.host_id = "test", .job_id = "job", .max_events_per_second = 20000}, sink);
 	ASSERT_TRUE(status.ok()) << status.message;
+	auto started = source.usage();
+	EXPECT_GT(started.map_bytes, 4u * 1024 * 1024);
 	auto capabilities = source.capabilities();
 	std::vector<std::string> selected;
 	for (auto& cap : capabilities.sources) {
@@ -125,6 +182,11 @@ TEST(LinuxKernel, CollectsRealDispatchFutexAndMutexWithScopedProbes) {
 	status = source.reconfigure({.policy_epoch = 1, .enabled_sources = selected, .max_events_per_second = 20000});
 	ASSERT_TRUE(status.ok()) << status.message;
 	ASSERT_EQ(workload.run(), 0);
+	auto usage = source.usage();
+	EXPECT_EQ(usage.map_bytes, started.map_bytes);
+	EXPECT_GE(usage.ring_saturation, 0.0);
+	EXPECT_LE(usage.ring_saturation, 1.0);
+	EXPECT_GE(usage.bpf_runtime_ns, started.bpf_runtime_ns);
 	std::this_thread::sleep_for(150ms);
 	EXPECT_TRUE(source.reconfigure({.policy_epoch = 2, .enabled_sources = {}}).ok());
 	for (const auto& cap : source.capabilities().sources) {
@@ -133,6 +195,7 @@ TEST(LinuxKernel, CollectsRealDispatchFutexAndMutexWithScopedProbes) {
 		}
 	}
 	source.stop();
+	EXPECT_EQ(source.usage().map_bytes, 0u);
 	std::istringstream fields(line.substr(line.rfind(')') + 1));
 	std::string field;
 	for (int i = 3; i <= 22; ++i)
@@ -154,14 +217,38 @@ TEST(LinuxKernel, CollectsRealDispatchFutexAndMutexWithScopedProbes) {
 		EXPECT_TRUE(std::ranges::any_of(
 		        sink.events, [](auto& e) { return e.wait().completion_relation() == v1::LOCK_RELEASE; }));
 	}
+	auto observed = [&](std::string_view kind, std::string_view label = {}) {
+		return std::ranges::any_of(sink.events, [&](const auto& e) {
+			return std::ranges::any_of(e.resources(), [&](const auto& r) {
+				return r.kind() == kind && (label.empty() || r.opaque_id() == label);
+			});
+		});
+	};
+	EXPECT_TRUE(observed("sched_priority"));
+	if (std::ranges::find(selected, "pthread_sync") != selected.end()) {
+		EXPECT_TRUE(observed("lock_mode", "spin"));
+		EXPECT_TRUE(observed("lock_mode", "write"));
+		EXPECT_TRUE(observed("lock_mode", "read"));
+		EXPECT_TRUE(observed("condvar_wait"));
+		EXPECT_TRUE(observed("condvar_broadcast"));
+	}
+	if (std::ranges::find(selected, "vm_fault") != selected.end()) {
+		EXPECT_TRUE(observed("fault_result", "minor"));
+	}
+	if (std::ranges::find(selected, "tcp_socket") != selected.end()) {
+		EXPECT_TRUE(observed("tcp_wait_data"));
+		EXPECT_TRUE(observed("socket_cookie"));
+	}
 }
 
 TEST(LinuxKernel, ProbeTtlReturnsToBaselineAndRefusesStalePolicy) {
 	if (geteuid() != 0 || !std::filesystem::exists("/sys/kernel/btf/vmlinux")) {
 		GTEST_SKIP() << "requires kernel BTF, root and host PID namespace";
 	}
+	Workload workload;
+	ASSERT_GT(workload.pid(), 0);
 	Capture sink;
-	Source source(getpid());
+	Source source(workload.pid());
 	auto status = source.start({.host_id = "test", .job_id = "job"}, sink);
 	ASSERT_TRUE(status.ok()) << status.message;
 	auto active = [&] {
@@ -179,8 +266,10 @@ TEST(LinuxKernel, ProbeTtlReturnsToBaselineAndRefusesStalePolicy) {
 	EXPECT_EQ(source.reconfigure({.policy_epoch = 5, .enabled_sources = {"futex_sync"}}).code,
 	          causality::StatusCode::conflict);
 	std::jthread observer([&] {
-		for (int i = 0; i < 16; ++i)
+		for (int i = 0; i < 16; ++i) {
 			EXPECT_FALSE(source.capabilities().sources.empty());
+			EXPECT_LE(source.usage().ring_saturation, 1.0);
+		}
 	});
 	std::jthread concurrent([&] { source.stop(); });
 	source.stop();

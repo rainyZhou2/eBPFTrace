@@ -7,12 +7,39 @@
 #include "agent/source/linux/cgroup.h"
 #include "agent/source/linux/decoder.h"
 #include "agent/source/linux/source.h"
+#include "agent/source/scheduler/quota_source.h"
 #include "agent/source/scheduler/state_machine.h"
 #include "testutil.h"
 
 namespace etrace::agent::linux_source {
 namespace {
 namespace v1 = causality::v1;
+
+bool has(const v1::Event& e, std::string_view kind, std::string_view label = {}) {
+	return std::ranges::any_of(e.resources(), [&](const auto& id) {
+		return id.kind() == kind && (label.empty() || id.opaque_id() == label);
+	});
+}
+
+linux_record placed(unsigned kind, uint64_t ts) {
+	return {.ts = ts,
+	        .start = 500000000,
+	        .object = (22ULL << 32) | 23,
+	        .cgroup = 33,
+	        .tgid = 20,
+	        .tid = 21,
+	        .cpu = 4,
+	        .kind = kind,
+	        .flags = LS_PLACED | LS_PRIORITY | LS_DETAIL | LS_HIERARCHY,
+	        .queue_cpu = 4,
+	        .priority = 120,
+	        .peer_priority = 100,
+	        .sequence = 10,
+	        .peer_start = 400000000,
+	        .ancestors = {12, 2},
+	        .ancestor_generations = {30, 20},
+	        .cgroup_generation = 44};
+}
 
 struct LinuxSourceTest : ::testing::Test, causality::IEventSink {
 	std::vector<v1::Event> events;
@@ -191,6 +218,351 @@ TEST_F(LinuxSourceTest, QuotaCountersAndUnverifiedCfsIntervalsDoNotImplyThreadOw
 		EXPECT_FALSE(e.execution().predecessors_complete());
 	}
 	EXPECT_EQ(events.back().execution().end().raw_ns(), 120u);
+}
+
+TEST_F(LinuxSourceTest, SnapshotAdapterCannotClaimThreadQuotaWithoutVerifiedRunqueue) {
+	scheduler::QuotaSchedulerSource source(true, true);
+	ASSERT_TRUE(source.start(config, *this).ok());
+	scheduler::ThreadKey key{20, 21, 500000000};
+	scheduler::CgroupQuotaSnapshot sample{12, 4, 50, true};
+	ASSERT_TRUE(source.on_cgroup_throttle(key, sample, 100, 200).ok());
+	EXPECT_FALSE(source.on_cgroup_throttle(key, sample, 200, 100).ok());
+	source.stop();
+	ASSERT_EQ(events.size(), 1u);
+	const auto& e = events.front();
+	EXPECT_FALSE(e.has_actor());
+	EXPECT_TRUE(e.resources(0).partial());
+	EXPECT_TRUE(has(e, "cgroup_cpu", "12"));
+	EXPECT_EQ(e.execution().kind(), v1::RESOURCE_SERVICE);
+	EXPECT_FALSE(e.execution().predecessors_complete());
+}
+
+TEST_F(LinuxSourceTest, MissingOrSpuriousSocketWakeDoesNotImplySuccessfulReceive) {
+	feed(LS_TCP_WAIT, 10);
+	feed(LS_TCP_WAIT_END, 20, 0, 0);
+	ASSERT_EQ(events.size(), 1u);
+	EXPECT_NE(events.front().wait().outcome(), v1::SATISFIED);
+	EXPECT_EQ(events.front().wait().mode(), v1::OPAQUE);
+}
+
+TEST_F(LinuxSourceTest, MismatchedInterruptAndServiceNestingReportCoverageGaps) {
+	feed(LS_IRQ, 10, 2);
+	feed(LS_IRQ_END, 12, 3);
+	decoder.lost(14, 0, {});
+	feed(LS_FAULT, 20);
+	feed(LS_RECLAIM_END, 22);
+	decoder.lost(24, 0, {});
+	ASSERT_EQ(events.size(), 2u);
+	EXPECT_TRUE(events[0].gap().reason().starts_with("interrupt_mismatch"));
+	EXPECT_TRUE(events[1].gap().reason().starts_with("unpaired_service"));
+}
+
+TEST_F(LinuxSourceTest, VerifiedThrottleBindsOnlyRunnableOnOriginalRunqueueWithMatchingAncestor) {
+	auto wake = placed(LS_WAKE, 100);
+	wake.cpu = 7;
+	decoder.consume(wake);
+	decoder.consume({.ts = 110,
+	                 .cgroup = 12,
+	                 .cpu = 4,
+	                 .kind = LS_THROTTLE,
+	                 .flags = LS_THROTTLED,
+	                 .cgroup_generation = 30});
+	decoder.consume({.ts = 140,
+	                 .cgroup = 12,
+	                 .cpu = 4,
+	                 .kind = LS_UNTHROTTLE,
+	                 .flags = LS_THROTTLED,
+	                 .cgroup_generation = 30});
+	decoder.consume(placed(LS_IN, 150));
+	ASSERT_GE(events.size(), 3u);
+	EXPECT_EQ(events.front().transition().cpu(), 4u);
+	int exact = 0;
+	for (const auto& e : events) {
+		for (const auto& r : e.resources()) {
+			if (r.kind() == "cfs_rq_throttle") {
+				EXPECT_FALSE(r.partial());
+				EXPECT_EQ(r.generation(), 110u);
+				EXPECT_EQ(r.opaque_id(), "12:4");
+				EXPECT_TRUE(has(e, "cpu", "4"));
+				++exact;
+			}
+		}
+	}
+	EXPECT_EQ(exact, 2);
+	EXPECT_TRUE(has(events.back(), "cgroup_cpu", "33"));
+	EXPECT_TRUE(has(events.back(), "cgroup_ancestor", "12"));
+	EXPECT_FALSE(events.back().execution().predecessors_complete());
+}
+
+TEST_F(LinuxSourceTest, IncompletePlacementOrMigrationCannotAttributeThrottleOrCompetition) {
+	for (int mode = 0; mode < 7; ++mode) {
+		decoder.configure(mode + 1, 1000);
+		auto begin = placed(LS_PREEMPT, 100);
+		auto finish = placed(LS_IN, 150);
+		auto throttle = linux_record{.ts = 110,
+		                             .cgroup = 12,
+		                             .cpu = 4,
+		                             .kind = LS_THROTTLE,
+		                             .flags = LS_THROTTLED,
+		                             .cgroup_generation = 30};
+		if (mode == 0)
+			begin.flags &= ~LS_PLACED;
+		if (mode == 1)
+			finish.ancestors[0] = 13;
+		if (mode == 2)
+			throttle.cpu = 5;
+		if (mode == 3)
+			throttle.flags = 0;
+		if (mode == 4)
+			finish.cgroup = 13;
+		decoder.consume(begin);
+		decoder.consume(throttle);
+		if (mode == 5)
+			decoder.consume(placed(LS_MIGRATE, 120));
+		if (mode == 6)
+			decoder.consume(placed(LS_CGROUP_MOVE, 120));
+		throttle.ts = 140;
+		throttle.kind = LS_UNTHROTTLE;
+		decoder.consume(throttle);
+		decoder.consume(finish);
+		ASSERT_EQ(events.back().execution().kind(), v1::CPU_RUNNABLE);
+		EXPECT_FALSE(has(events.back(), "cfs_rq_throttle")) << mode;
+		EXPECT_FALSE(has(events.back(), "cpu_competitor")) << mode;
+		EXPECT_EQ(events.back().stamp().raw_ns(), 100u);
+	}
+}
+
+TEST_F(LinuxSourceTest, CompetitorRequiresAdjacentSwitchesAndStablePeerBirth) {
+	for (int mode = 0; mode < 4; ++mode) {
+		decoder.configure(mode + 1, 1000);
+		auto begin = placed(LS_PREEMPT, 100);
+		begin.flags |= LS_SWITCH_PREEMPT;
+		auto finish = placed(LS_IN, 200);
+		finish.sequence = mode == 1 ? 12 : 11;
+		if (mode == 2)
+			++finish.peer_start;
+		decoder.consume(begin);
+		if (mode == 3)
+			decoder.consume(placed(LS_MIGRATE, 150));
+		decoder.consume(finish);
+		auto& e = events.back();
+		EXPECT_EQ(has(e, "cpu_competitor", "22:23"), mode == 0);
+		EXPECT_TRUE(has(e, "sched_priority", "120"));
+		EXPECT_EQ(has(e, "competitor_priority", "100"), mode == 0);
+	}
+}
+
+TEST_F(LinuxSourceTest, NestedMemoryServicesAndFaultOutcomesAreDistinctAndThreadScoped) {
+	feed(LS_FAULT, 100);
+	feed(LS_RECLAIM, 110);
+	feed(LS_COMPACT, 120);
+	feed(LS_MEMCG, 130);
+	feed(LS_MEMCG_END, 140);
+	feed(LS_COMPACT_END, 150);
+	feed(LS_RECLAIM_END, 160);
+	feed(LS_NUMA, 170);
+	feed(LS_NUMA_END, 180);
+	feed(LS_FAULT_END, 190, 0, 4);
+	ASSERT_EQ(events.size(), 5u);
+	EXPECT_TRUE(has(events[0], "memcg_reclaim"));
+	EXPECT_TRUE(has(events[1], "compaction"));
+	EXPECT_TRUE(has(events[2], "direct_reclaim"));
+	EXPECT_TRUE(has(events[3], "numa_fault"));
+	EXPECT_TRUE(has(events[4], "page_fault"));
+	EXPECT_TRUE(has(events[4], "fault_result", "major"));
+	EXPECT_EQ(events[4].stamp().raw_ns(), 100u);
+	for (auto [flags, outcome] : {std::pair{0, "minor"}, {1028, "retry"}, {1, "error"}, {2048, "fallback"}}) {
+		feed(LS_FAULT, 200 + events.size() * 10);
+		feed(LS_FAULT_END, 201 + events.size() * 10, 0, flags);
+		EXPECT_TRUE(has(events.back(), "fault_result", outcome));
+		EXPECT_EQ(events.back().actor().opaque_id(), "20:21");
+	}
+}
+
+TEST_F(LinuxSourceTest, PiRequeueAndWaitvKeepDistinctOpaqueOutcomes) {
+	feed(LS_FUTEX, 10, 0, FUTEX_LOCK_PI_PRIVATE);
+	feed(LS_FUTEX_END, 12, 0, -ETIMEDOUT);
+	feed(LS_FUTEX, 14, 0, FUTEX_WAIT_REQUEUE_PI);
+	feed(LS_FUTEX_END, 16, 0, -EINTR);
+	decoder.consume(
+	        {.ts = 18, .start = 500000000, .tgid = 20, .tid = 21, .kind = LS_FUTEX, .flags = LS_FUTEX_WAITV});
+	feed(LS_FUTEX_END, 20, 0, 2);
+	ASSERT_EQ(events.size(), 3u);
+	EXPECT_TRUE(has(events[0], "futex_operation", "lock_pi"));
+	EXPECT_EQ(events[0].wait().outcome(), v1::TIMED_OUT);
+	EXPECT_TRUE(has(events[1], "futex_operation", "wait_requeue_pi"));
+	EXPECT_EQ(events[1].wait().outcome(), v1::CANCELLED);
+	EXPECT_TRUE(has(events[2], "futex_operation", "waitv"));
+	EXPECT_EQ(events[2].wait().outcome(), v1::SATISFIED);
+	for (const auto& e : events)
+		EXPECT_EQ(e.wait().mode(), v1::OPAQUE);
+}
+
+TEST_F(LinuxSourceTest, RwLockAndSpinDispatchRequireObservedOwnersAndDoNotConfuseCondvarBroadcast) {
+	for (auto kind : {LS_RW_INIT, LS_SPIN_INIT}) {
+		bool spin = kind == LS_SPIN_INIT;
+		auto acquire = spin ? LS_SPIN_LOCK : LS_WRITE_LOCK;
+		auto release = spin ? LS_SPIN_UNLOCK : LS_RW_UNLOCK;
+		decoder.configure(spin ? 2 : 1, 1000);
+		events.clear();
+		feed(kind, 10, 3456);
+		feed(kind + 1, 11);
+		feed(acquire, 12, 3456);
+		feed(acquire + 1, 13);
+		feed(acquire, 14, 3456, 0, 22);
+		feed(release, 15, 3456);
+		feed(release + 1, 16);
+		feed(acquire + 1, 17, 0, 0, 22);
+		ASSERT_TRUE(std::ranges::any_of(events, [&](auto& e) {
+			return e.wait().completion_relation() == v1::LOCK_RELEASE &&
+			       has(e, "lock_mode", spin ? "spin" : "write");
+		}));
+	}
+	events.clear();
+	feed(LS_COND_TIMED, 20, 12345);
+	feed(LS_COND_BROADCAST, 25, 12345, 0, 22);
+	feed(LS_COND_BROADCAST_END, 26, 0, 0, 22);
+	feed(LS_COND_TIMED_END, 28, 0, ETIMEDOUT);
+	ASSERT_EQ(events.size(), 2u);
+	EXPECT_TRUE(has(events.front(), "condvar_broadcast"));
+	EXPECT_EQ(events.back().wait().outcome(), v1::TIMED_OUT);
+	EXPECT_EQ(events.back().wait().mode(), v1::OPAQUE);
+}
+
+TEST_F(LinuxSourceTest, BioCompletionAndSynchronousWaitShareOpaqueInstanceButMergeInvalidatesBinding) {
+	for (bool merge : {false, true}) {
+		decoder.configure(merge ? 2 : 1, 1000);
+		events.clear();
+		feed(LS_BIO_WAIT, 10, 456);
+		if (merge)
+			feed(LS_BIO_MERGE, 11, 456);
+		decoder.consume({.ts = 12, .object = 999, .value = 1024, .cpu = 4, .kind = LS_ISSUE, .sequence = 456});
+		feed(LS_COMPLETE, 13, 999, 1024);
+		feed(LS_BIO_DONE, 14, 456);
+		feed(LS_BIO_WAIT_END, 15);
+		ASSERT_FALSE(events.empty());
+		EXPECT_EQ(has(events.front(), "bio"), !merge);
+		EXPECT_FALSE(events.front().has_actor());
+		EXPECT_TRUE(has(events.back(), "bio"));
+		EXPECT_EQ(events.back().wait().mode(), v1::OPAQUE);
+		EXPECT_EQ(events.back().actor().opaque_id(), "20:21");
+		EXPECT_EQ(has(events.back(), "bio_completed"), !merge);
+	}
+}
+
+TEST_F(LinuxSourceTest, InterruptsAreNestedTerminalObservationsWithoutWakerInference) {
+	feed(LS_SOFTIRQ, 10, 3);
+	feed(LS_IRQ, 11, 23);
+	feed(LS_IRQ_END, 13, 23);
+	feed(LS_SOFTIRQ_END, 14, 3);
+	ASSERT_EQ(events.size(), 2u);
+	EXPECT_TRUE(has(events[0], "irq", "4:23"));
+	EXPECT_TRUE(has(events[1], "softirq", "4:3"));
+	for (auto& e : events) {
+		EXPECT_FALSE(e.has_actor());
+		EXPECT_EQ(e.execution().kind(), v1::RESOURCE_SERVICE);
+		EXPECT_EQ(e.dependencies_size(), 0);
+	}
+}
+
+TEST_F(LinuxSourceTest, TcpSocketWaitUsesCookieAndRttWithNoRequestLevelBinding) {
+	feed(LS_TCP_WAIT, 10, 365, 250);
+	decoder.consume({.ts = 13, .object = 365, .value = 310, .kind = LS_TCP_RETRANSMIT});
+	feed(LS_TCP_WAIT_END, 14, 0, 1);
+	ASSERT_EQ(events.size(), 2u);
+	EXPECT_TRUE(has(events.front(), "tcp_retransmit"));
+	EXPECT_FALSE(events.front().has_actor());
+	EXPECT_TRUE(has(events.back(), "socket_cookie", "365"));
+	EXPECT_TRUE(has(events.back(), "tcp_srtt_us", "250"));
+	EXPECT_EQ(events.back().wait().mode(), v1::OPAQUE);
+	feed(LS_TCP_WAIT, 20);
+	feed(LS_TCP_WAIT_END, 21, 0, -EINTR);
+	EXPECT_FALSE(has(events.back(), "socket_cookie"));
+	EXPECT_EQ(events.back().wait().outcome(), v1::CANCELLED);
+}
+
+TEST_F(LinuxSourceTest, CgroupIdentityChecksCurrentInodeAndRetainsOnlyVerifiedContainerHints) {
+	etrace::testing::TempDir root;
+	using etrace::testing::write_file;
+	std::string container(64, 'a');
+	std::string path =
+	        "/kubepods-pod01234567_89ab_cdef_0123_456789abcdef.slice/cri-containerd-" + container + ".scope";
+	write_file(root / "proc/12/cgroup", "0::" + path + "\n");
+	write_file(root / ("cg" + path + "/cpu.max"), "max 100000\n");
+	QuotaSampler sampler(root / "proc", root / "cg");
+	auto labels = sampler.membership(12);
+	ASSERT_NE(labels.id, 0u);
+	decoder.membership(labels);
+	auto entering = placed(LS_IN, 100);
+	entering.cgroup = labels.id;
+	entering.cgroup_generation = 91;
+	decoder.consume(entering);
+	ASSERT_FALSE(events.empty());
+	EXPECT_TRUE(has(events.front(), "pod_uid", "01234567-89ab-cdef-0123-456789abcdef"));
+	EXPECT_TRUE(has(events.front(), "container_id", container));
+	EXPECT_TRUE(std::ranges::any_of(events.front().resources(), [](auto& r) {
+		return r.kind() == "cgroup" && r.generation() == 91 && !r.partial();
+	}));
+	++entering.cgroup;
+	entering.ts = 110;
+	decoder.consume(entering);
+	EXPECT_FALSE(has(events.back(), "container_id"));
+	write_file(root / "proc/12/cgroup", "0::/../../escape\n");
+	EXPECT_EQ(sampler.membership(12).id, 0u);
+}
+
+TEST_F(LinuxSourceTest, ReusedLeafCannotConsumeAnEarlierThrottle) {
+	auto begin = placed(LS_WAKE, 100);
+	auto end = placed(LS_IN, 150);
+	begin.cgroup_generation = 5;
+	end.cgroup_generation = 6;
+	decoder.consume(begin);
+	decoder.consume({.ts = 110,
+	                 .cgroup = 33,
+	                 .cpu = 4,
+	                 .kind = LS_THROTTLE,
+	                 .flags = LS_THROTTLED,
+	                 .cgroup_generation = 5});
+	decoder.consume({.ts = 140,
+	                 .cgroup = 33,
+	                 .cpu = 4,
+	                 .kind = LS_UNTHROTTLE,
+	                 .flags = LS_THROTTLED,
+	                 .cgroup_generation = 5});
+	decoder.consume(end);
+	ASSERT_FALSE(events.empty());
+	EXPECT_FALSE(has(events.back(), "cfs_rq_throttle"));
+}
+
+TEST_F(LinuxSourceTest, CondvarTimeoutAndOverlappingReadersInvalidateOwnership) {
+	feed(LS_RW_INIT, 10, 12);
+	feed(LS_RW_INIT_END, 11);
+	feed(LS_READ_LOCK, 12, 12);
+	feed(LS_READ_LOCK_END, 13);
+	feed(LS_READ_LOCK, 14, 12, 0, 22);
+	feed(LS_READ_LOCK_END, 15, 0, 0, 22);
+	feed(LS_WRITE_LOCK, 16, 12, 0, 23);
+	feed(LS_RW_UNLOCK, 17, 12);
+	feed(LS_RW_UNLOCK_END, 18);
+	feed(LS_WRITE_LOCK_END, 19, 0, 0, 23);
+	EXPECT_TRUE(events.back().resources(0).partial());
+	feed(LS_INIT, 20, 13);
+	feed(LS_INIT_END, 21);
+	feed(LS_LOCK, 22, 13);
+	feed(LS_LOCK_END, 23);
+	decoder.consume({.ts = 24,
+	                 .start = 500000000,
+	                 .object = 14,
+	                 .tgid = 20,
+	                 .tid = 21,
+	                 .kind = LS_COND_TIMED,
+	                 .sequence = 13});
+	feed(LS_COND_TIMED_END, 25, 0, ETIMEDOUT);
+	feed(LS_UNLOCK, 26, 13);
+	feed(LS_UNLOCK_END, 27);
+	EXPECT_TRUE(events.back().resources(0).partial());
+	for (auto& e : events)
+		EXPECT_NE(e.wait().completion_relation(), v1::LOCK_RELEASE);
 }
 
 TEST_F(LinuxSourceTest, ExitDestroysThreadAndStopsOpenCalls) {

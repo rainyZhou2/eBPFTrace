@@ -9,6 +9,7 @@
 namespace etrace::agent::linux_source {
 
 struct QuotaSample;
+struct Membership;
 
 class Decoder {
 public:
@@ -16,6 +17,7 @@ public:
 	~Decoder();
 	void consume(const linux_record& record);
 	void quota(const QuotaSample& sample);
+	void membership(Membership membership);
 	void lost(uint64_t now, uint64_t count, std::string_view reason);
 	void configure(uint64_t epoch, uint32_t events_per_second);
 

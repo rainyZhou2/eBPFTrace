@@ -16,6 +16,12 @@ struct QuotaCounters {
 	uint64_t throttled_us;
 };
 
+struct Membership {
+	uint64_t id = 0;
+	std::string container;
+	std::string pod_uid;
+};
+
 struct QuotaSample {
 	uint64_t id;
 	uint64_t begin;
@@ -30,6 +36,7 @@ std::optional<QuotaCounters> parse_quota(std::string_view maximum, std::string_v
 class QuotaSampler {
 public:
 	explicit QuotaSampler(std::string proc_root, std::string cgroup_root = "/sys/fs/cgroup");
+	Membership membership(uint32_t pid) const;
 	std::vector<QuotaSample> poll(uint32_t pid, uint64_t now);
 
 private:

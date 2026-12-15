@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <cstdlib>
 #include <thread>
 
@@ -97,6 +98,20 @@ TEST_F(WindowStorage, LateDeliveryGapCoversItsOriginalWindow) {
 	auto input = store->load("tenant", job, 10, 8192);
 	EXPECT_GT(causality::solve(input).coverage().sources_with_gaps(), 0);
 }
+TEST_F(WindowStorage, AcceptedEventsIncludeInWindowCapabilitySnapshots) {
+	*batch.add_events() = make("zz", 1);
+	auto status = make("capabilities", 1, 20);
+	status.mutable_capabilities()->mutable_telemetry()->set_policy_state("STATIC");
+	*batch.add_events() = status;
+	store->write_facts("tenant", batch);
+	auto input = store->load("tenant", job, 10, 8192);
+	ASSERT_EQ(input.events_size(), 2);
+	EXPECT_EQ(std::ranges::count_if(input.events(), [](const auto& e) { return e.has_capabilities(); }), 1);
+	const auto result = causality::solve(input);
+	EXPECT_EQ(result.coverage().accepted_events(), 2u);
+	EXPECT_EQ(result.coverage().rejected_events(), 0u);
+}
+
 TEST_F(WindowStorage, TenantBacklogCannotStarveOrPopulateAnotherTenantsWindow) {
 	for (char suffix = 'a'; suffix <= 'f'; ++suffix)
 		store->submit("busy", std::string(64, suffix), job.request);

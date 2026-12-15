@@ -79,6 +79,16 @@ def at_server(begin, end):
     return (last, size) if count == rows and hosts == 2 else None
 
 
+def verify_input(begin, end, cutoff, accepted):
+    sql = ("SELECT uniqExactIf(tuple(source,sequence),capability=0), "
+           "uniqExactIf(tuple(source,sequence),capability=1) FROM etrace.causality_events_v1 "
+           "WHERE tenant='isolated' AND job='training-1' AND normalized=1 "
+           f"AND event_time >= {begin} AND event_time < {end} AND received_ns <= {cutoff}")
+    facts, snapshots = map(int, query_storage(sql).split())
+    assert facts == rows and facts + snapshots == accepted, (facts, snapshots, accepted)
+    return snapshots
+
+
 def sample(index):
     before = metrics("worker", 9434)
     agents = [metrics(f"agent{i}", 9431) for i in range(2)]
@@ -113,6 +123,7 @@ def sample(index):
     pending = {}
     submitted = {}
     arrivals = {}
+    periods = {}
     for request, arrival in requests:
         sent = time.time_ns()
         result = api("diagnoses", request)
@@ -121,8 +132,10 @@ def sample(index):
         submitted[result["id"]] = sent
         pending[result["id"]] = request["target"]
         arrivals[result["id"]] = arrival
+        periods[result["id"]] = (int(request["begin_ns"]), int(request["end_ns"]))
     assert len(pending) == windows
     visible = {}
+    accepted = {}
 
     def progress():
         # Share the 20 requests/s query budget across all outstanding targets.
@@ -133,7 +146,10 @@ def sample(index):
             if answer["status"] == "QUEUED":
                 continue
             assert answer["status"] in ("COMPLETE", "PARTIAL") and answer["target"] == target, answer
-            assert int(answer["coverage"]["accepted_events"]) == rows and not answer["truncated"], answer
+            coverage = answer["coverage"]
+            assert not answer["truncated"] and int(answer["graph_revision"]) == 1, answer
+            assert not any(int(coverage[k]) for k in ("conflicting_ids", "rejected_events", "sources_with_gaps")), coverage
+            accepted[key] = int(coverage["accepted_events"])
             visible[key] = (time.time_ns() - arrivals[key]) / 1e6
             del pending[key]
         return not pending
@@ -144,10 +160,12 @@ def sample(index):
            "FROM etrace.causality_diagnoses_v1 WHERE tenant='isolated' AND kind=2 AND revision=1 "
            f"AND id IN ({ids}) GROUP BY id")
     poll_delay = {}
+    snapshots = {}
     for line in query_storage(sql).splitlines():
         key, cutoff, variants = line.split()
         assert int(variants) == 1 and int(cutoff) >= submitted[key], line
         poll_delay[key] = (int(cutoff) - submitted[key]) / 1e6
+        snapshots[key] = verify_input(*periods[key], int(cutoff), accepted[key])
     assert poll_delay.keys() == submitted.keys()
     phases = ("input", "solver", "persist")
 
@@ -177,6 +195,7 @@ def sample(index):
     assert started <= min(arrivals.values()) <= last <= submit and delta > 0
     print(json.dumps(dict(trial=index, rows=rows, windows=windows, layout=layout,
                           total_rows=rows*batches, input_bytes=size, payload_bytes=delta,
+                          capability_rows=[snapshots[k] for k in submitted],
                           ingestion_ms=(last-started)/1e6, submission_lag_ms=(submit-last)/1e6,
                           worker=stage, submit_to_poll_ms=[poll_delay[k] for k in submitted],
                           arrival_to_query_ms=[visible[k] for k in submitted])), flush=True)

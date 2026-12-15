@@ -9,7 +9,7 @@ benchmark/linux/run.sh > /tmp/linux-pressure.ndjson
 python3 benchmark/linux/summarize.py --gate < /tmp/linux-pressure.ndjson
 ```
 
-The harness rotates three modes for six rounds by default, giving each mode two trials at each position in the cycle. Set `CYCLES` to change the number of rounds and `BUILD_VOLUME` for an isolated build. Control runs without attaching BPF. Baseline enables scheduler collection. Targeted enables each configurable group with a 50,000 event/s limit. Unavailable groups are printed to stderr. Each measured child pins itself and a peer to one allowed CPU. After warming the arithmetic loop, both threads run 600 fixed computations each. The primary thread touches fresh anonymous pages, synchronizes ten anonymous temporary file writes and yields on every iteration. Both threads share an initialized mutex, which the peer periodically holds while asleep.
+The harness rotates the starting mode for six rounds by default. Set `CYCLES` to change the number of rounds and `BUILD_VOLUME` for an isolated build. Control runs without attaching BPF. Baseline enables scheduler collection. Targeted enables each configurable group with a 50,000 event/s limit. Unavailable groups are printed to stderr. Each measured child pins itself and a peer to one allowed CPU. After warming the arithmetic loop, both threads run 600 fixed computations each. The primary thread touches fresh anonymous pages, synchronizes ten anonymous temporary file writes and yields on every iteration. Both threads share an initialized mutex, which the peer periodically holds while asleep.
 
 The child reports its own work checksum, elapsed time and primary loop latency. Throughput counts primary operations over the full two-thread makespan. The collector measures its process CPU during the workload, its peak RSS including startup and the change in cgroup `nr_throttled`. Startup and kernel link teardown are outside the latency window. A counting sink consumes decoded facts without storage or network. A failed workload, reported source gap or missing scheduler output invalidates the comparison.
 
@@ -18,6 +18,22 @@ The child reports its own work checksum, elapsed time and primary loop latency. 
 Each cycle rotates through control, baseline, single, adaptive and targeted. Single enables only pthread mutex capture. Adaptive sends the same mutex gap through plan selection, local authorization and the controller. It samples process CPU, map bytes, ring saturation and available runtime statistics during the workload and withdraws the plan afterwards. Both narrow modes must observe all 1,200 acquisitions in every trial. Scheduling affects contention, so observed handoffs are reported separately. Each acquisition is a decoded fact. The benchmark does not score whether a particular release caused a wait.
 
 The gate requires six or more equal rounds, identical checksums, no reported gaps, scheduler records, and sampled adaptive cycles. Median baseline throughput loss must stay within 2%, its p99 increase within 3%, and narrow capture loss within 5%. The full stress group is reported separately. Use `--legacy` only to read archived three-way samples. Missing BPF statistics are null. Ring saturation is the last sample, map bytes are allocated payload capacity and RSS is collector high-water memory. The separate Compose scale test measures acknowledged payloads.
+
+### M19 measurements on 2026-12-15
+
+Docker Desktop ran LinuxKit arm64 under the limits above. Each column compares the median with its own control. The [original trials](20261215-baseline.jsonl) use `956647a`. The [intermediate trials](20261215-preliminary.jsonl) predate per-trial acquisition counts and periodic controller checks. The [final trials](20261215-verified.jsonl) use the collector changes in `7967f1d` and harness in `cc1e7bc`. All three series contain six fresh containers per mode. Use `--legacy` for the original file and `--gate` for the final file. The intermediate format lacks the coverage fields required by the gate.
+
+| Mode | Original ops/s | Intermediate ops/s | Final ops/s | Final throughput change | Final p99 change | Maximum collector RSS KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Control | 466.67 | 450.96 | 457.43 | — | — | 16,660 |
+| Baseline | 448.36 | 436.64 | 468.34 | +2.39% | +1.37% | 16,600 |
+| Single | — | 433.36 | 435.10 | −4.88% | +2.20% | 16,704 |
+| Adaptive | — | 443.11 | 443.17 | −3.12% | +4.09% | 14,924 |
+| All available | 434.60 | 405.07 | 428.04 | −6.42% | +4.58% | 16,440 |
+
+Baseline missed its throughput limit in both earlier series (−3.92% and −3.17%). The final series met the baseline and narrow thresholds. The sign change shows how much this short workload varies. The all-probe stress loss exceeds the 5% narrow threshold. Avoid enabling all groups routinely. The gate compares unrounded medians, then rounds for display.
+
+Both narrow modes recorded 1,200 acquisitions in every final trial and three matched handoffs over six trials. Adaptive completed 38 policy checks. All modes had zero reported gaps. The workload does not label the exact number of contended handoffs, so acquisition coverage cannot establish handoff recall. The kernel lacked `do_numa_page`, BPF runtime statistics were disabled and kernel runtime remains unknown. The maximum reported map payload was 5,734,524 bytes. No host sysctl changed.
 
 ## Earlier three-way validation on 2026-12-15
 

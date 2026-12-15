@@ -1,10 +1,283 @@
 #include <gtest/gtest.h>
+#include <atomic>
 #include <thread>
 #include "graph_worker/heartbeat.h"
+#include "graph_worker/worker.h"
 #include "platform/sync.h"
 namespace etrace {
 namespace {
-TEST(WorkerRenewal, RenewsDuringProcessingAndStopsOnFencingLoss) {
+namespace v1 = causality::v1;
+using namespace causality;
+
+class PublicationLease final : public LeaseCoordinator {
+public:
+	Publication committed;
+	int commits = 0;
+	std::atomic<bool> held = true;
+	bool lose_after_commit = false;
+	std::optional<Lease> acquire(std::string_view key, std::string_view holder, Duration ttl) override {
+		return Lease{std::string(key), std::string(holder), 1, std::chrono::steady_clock::now() + ttl,
+		             committed};
+	}
+	bool renew(const Lease&, Duration) override { return held; }
+	bool valid(const Lease&) const override { return held; }
+	void release(const Lease&) override {}
+	bool commit(const Lease&, const Publication& next) override {
+		++commits;
+		if (committed.revision == next.revision && committed.digest != next.digest)
+			return false;
+		committed = next;
+		if (lose_after_commit)
+			held = false;
+		return true;
+	}
+};
+
+class WorkerRenewal : public ::testing::Test, public Repository {
+protected:
+	Job job;
+	v1::WindowInput input;
+	PublicationLease lease;
+	std::stop_source stop;
+	std::vector<Artifact> saved;
+	std::optional<v1::Diagnosis> visible;
+	bool polled = false, canceled = false;
+	int loads = 0, writes = 0;
+	int64_t retry_at = -1;
+	std::string failure;
+	double successes = 0;
+	enum class Fault { none, cancel, lost_reply, hidden, conflict, lose_after_save };
+	Fault fault = Fault::none;
+
+	void SetUp() override {
+		job.id = std::string(64, 'a');
+		job.revision = 1;
+		job.request.set_job_id("job");
+		job.request.set_begin_ns(1);
+		job.request.set_end_ns(100);
+		job.request.mutable_target()->set_source_instance("host");
+		job.request.mutable_target()->set_sequence(1);
+		job.input_cutoff = unix_nano(now());
+		input.set_tenant("tenant");
+		input.set_job_id("job");
+		input.set_begin_ns(1);
+		input.set_end_ns(100);
+		*input.mutable_target() = job.request.target();
+	}
+	void attempt(Fault mode = Fault::none) {
+		fault = mode;
+		stop = {};
+		polled = false;
+		failure.clear();
+		retry_at = -1;
+		telemetry::Registry metrics(false);
+		WorkerOptions options{.max_attempts = 2, .registry = &metrics};
+		run_worker(stop.get_token(), *this, lease, "tenant", 1ms, {}, options, log::Logger::discard());
+		successes = metrics.counter("etrace_worker_publications_total").Value();
+	}
+	std::vector<Job> pending(std::string_view, size_t) override {
+		if (polled) {
+			stop.request_stop();
+			return {};
+		}
+		polled = true;
+		return {job};
+	}
+	v1::WindowInput load(std::string_view, const Job& requested, size_t, size_t) override {
+		++loads;
+		input.set_revision(requested.revision);
+		return input;
+	}
+	void save_artifact(std::string_view, std::string_view, uint64_t, int64_t, ArtifactKind,
+	                   const Artifact& item) override {
+		saved = {item};
+		if (fault == Fault::lose_after_save)
+			lease.held = false;
+	}
+	std::vector<Artifact> artifacts(std::string_view, std::string_view, uint64_t revision, int64_t cutoff,
+	                                ArtifactKind, size_t) override {
+		EXPECT_EQ(revision, lease.committed.revision);
+		EXPECT_EQ(cutoff, lease.committed.cutoff);
+		return saved;
+	}
+	std::optional<v1::Diagnosis> diagnosis(std::string_view tenant, std::string_view id,
+	                                       std::optional<uint64_t> revision) override {
+		EXPECT_EQ(tenant, "tenant");
+		EXPECT_EQ(id, job.id);
+		EXPECT_EQ(revision, job.revision);
+		if (canceled) {
+			v1::Diagnosis result;
+			result.set_status("CANCELLED");
+			return result;
+		}
+		return visible;
+	}
+	void publish(std::string_view, const Job&, const v1::Diagnosis& result, std::string_view) override {
+		++writes;
+		if (fault == Fault::cancel) {
+			canceled = true;
+			return;
+		}
+		if (fault == Fault::hidden)
+			return;
+		visible = result;
+		if (fault == Fault::conflict)
+			visible->set_job_id("wrong");
+		if (fault == Fault::lost_reply)
+			throw Error("lost publication acknowledgement");
+	}
+	bool cancelled(std::string_view, std::string_view) override { return canceled; }
+	void fail_job(std::string_view, const Job&, std::string_view reason, int64_t retry) override {
+		failure = reason;
+		retry_at = retry;
+	}
+	void write_facts(std::string_view, const v1::FactBatch&) override { FAIL(); }
+	void submit(std::string_view, std::string_view, const v1::DiagnosisRequest&) override { FAIL(); }
+	bool cancel(std::string_view, std::string_view) override { throw Error("unexpected cancel"); }
+	std::vector<Followup> followups(std::string_view, std::string_view, std::string_view) override { return {}; }
+	std::vector<v1::Event> capabilities(std::string_view, std::string_view, std::string_view) override {
+		return {};
+	}
+	v1::PlanAssignment probe_plan(std::string_view, const v1::PlanRequest&) override { return {}; }
+};
+
+TEST(WorkerLease, LocalRetryPinsInputAndRejectsExpiredHolder) {
+	LocalLeaseCoordinator coord;
+	auto first = coord.acquire("job", "a", 30s);
+	ASSERT_TRUE(first);
+	const Publication record{1, 123, std::string(64, 'a')};
+	ASSERT_TRUE(coord.commit(*first, record));
+	coord.release(*first);
+	auto retry = coord.acquire("job", "b", 30s);
+	ASSERT_TRUE(retry);
+	EXPECT_EQ(retry->committed.digest, record.digest);
+	EXPECT_EQ(retry->committed.cutoff, record.cutoff);
+	EXPECT_FALSE(coord.commit(*first, record));
+	EXPECT_FALSE(coord.commit(*retry, {1, 124, record.digest}));
+	EXPECT_FALSE(coord.commit(*retry, {1, 123, std::string(64, 'b')}));
+	EXPECT_TRUE(coord.commit(*retry, record));
+	coord.release(*retry);
+}
+
+TEST_F(WorkerRenewal, StalePollCannotBypassRetryOrTerminalFailure) {
+	visible.emplace();
+	visible->set_status("RETRYING");
+	visible->set_attempt(1);
+	visible->set_retry_after_ns(unix_nano(now() + 30s));
+	attempt();
+	EXPECT_EQ(writes, 0);
+	EXPECT_EQ(lease.commits, 0);
+	ASSERT_TRUE(visible);
+	visible->set_status("FAILED");
+	visible->set_retry_after_ns(0);
+	attempt();
+	EXPECT_EQ(writes, 0);
+	EXPECT_TRUE(failure.empty());
+}
+TEST_F(WorkerRenewal, CancellationAfterLastFenceDoesNotCountAsPublished) {
+	attempt(Fault::cancel);
+	ASSERT_EQ(writes, 1);
+	EXPECT_TRUE(canceled);
+	EXPECT_FALSE(visible);
+	EXPECT_EQ(successes, 0);
+	EXPECT_TRUE(failure.empty());
+}
+TEST_F(WorkerRenewal, MatchesLostAcknowledgementAndSkipsVisibleReplay) {
+	attempt(Fault::lost_reply);
+	ASSERT_TRUE(visible);
+	EXPECT_EQ(successes, 1);
+	EXPECT_TRUE(failure.empty());
+	attempt();
+	EXPECT_EQ(writes, 1);
+	EXPECT_EQ(successes, 0);
+	EXPECT_TRUE(failure.empty());
+}
+TEST_F(WorkerRenewal, CommittedSnapshotMustArriveBeforeRecovery) {
+	attempt(Fault::hidden);
+	ASSERT_EQ(saved.size(), 1u);
+	EXPECT_EQ(successes, 0);
+	EXPECT_EQ(failure, "publication_unconfirmed");
+	auto pinned = saved;
+	saved.clear();
+	++job.input_cutoff;
+	attempt();
+	EXPECT_EQ(loads, 1);
+	EXPECT_EQ(writes, 1);
+	EXPECT_EQ(failure, "committed_snapshot_unavailable");
+	EXPECT_GT(retry_at, 0);
+	++job.attempts;
+	attempt();
+	EXPECT_EQ(retry_at, 0);
+	saved = pinned;
+	attempt();
+	EXPECT_TRUE(failure.empty());
+	EXPECT_EQ(successes, 1);
+	EXPECT_EQ(loads, 1);
+}
+TEST_F(WorkerRenewal, RejectsConflictAndDivergentCommittedDigest) {
+	attempt(Fault::conflict);
+	EXPECT_EQ(successes, 0);
+	EXPECT_EQ(failure, "publication_conflict");
+	EXPECT_EQ(retry_at, 0);
+	visible.reset();
+	lease.committed.digest = std::string(64, '0');
+	attempt();
+	EXPECT_EQ(failure, "committed_digest_mismatch");
+	EXPECT_EQ(retry_at, 0);
+	EXPECT_EQ(lease.commits, 1);
+	EXPECT_EQ(writes, 1);
+}
+TEST_F(WorkerRenewal, UncommittedSnapshotDoesNotPinNewHolder) {
+	attempt(Fault::lose_after_save);
+	EXPECT_EQ(lease.commits, 0);
+	EXPECT_EQ(writes, 0);
+	lease.held = true;
+	++job.input_cutoff;
+	attempt();
+	EXPECT_EQ(loads, 2);
+	EXPECT_EQ(lease.committed.cutoff, job.input_cutoff);
+	EXPECT_EQ(successes, 1);
+}
+TEST_F(WorkerRenewal, LostLeaseAfterCommitRecoversOnlyPinnedInput) {
+	lease.lose_after_commit = true;
+	attempt();
+	ASSERT_EQ(lease.commits, 1);
+	ASSERT_EQ(writes, 0);
+	ASSERT_EQ(successes, 0);
+	auto digest = lease.committed.digest;
+	auto cutoff = lease.committed.cutoff;
+	lease.lose_after_commit = false;
+	lease.held = true;
+	++job.input_cutoff;
+	input.set_truncated(true);
+	attempt();
+	EXPECT_EQ(successes, 1);
+	EXPECT_EQ(loads, 1);
+	EXPECT_EQ(writes, 1);
+	EXPECT_EQ(lease.committed.cutoff, cutoff);
+	EXPECT_EQ(lease.committed.digest, digest);
+	++lease.committed.revision;
+	attempt();
+	EXPECT_EQ(writes, 1);
+	EXPECT_EQ(loads, 1);
+	EXPECT_EQ(successes, 0);
+}
+TEST_F(WorkerRenewal, RejectsTamperedSnapshotAndExpiredRecoveryBudget) {
+	attempt(Fault::hidden);
+	ASSERT_EQ(saved.size(), 1u);
+	auto pinned = saved;
+	saved.front().digest = std::string(64, 'a');
+	attempt();
+	EXPECT_EQ(failure, "committed_snapshot_invalid");
+	EXPECT_EQ(retry_at, 0);
+	saved = pinned;
+	lease.committed.cutoff = unix_nano(now() - 5min);
+	attempt();
+	EXPECT_EQ(failure, "committed_recovery_timeout");
+	EXPECT_EQ(retry_at, 0);
+	EXPECT_EQ(writes, 1);
+}
+TEST_F(WorkerRenewal, RenewsDuringProcessingAndStopsOnFencingLoss) {
 	causality::LocalLeaseCoordinator local;
 	auto held = local.acquire("partition", "worker", 300ms);
 	ASSERT_TRUE(held);
@@ -19,7 +292,7 @@ TEST(WorkerRenewal, RenewsDuringProcessingAndStopsOnFencingLoss) {
 	EXPECT_FALSE(keep.finish());
 	EXPECT_TRUE(local.valid(*next));
 }
-TEST(WorkerRenewal, EndsBeforeGuardReleasesLease) {
+TEST_F(WorkerRenewal, EndsBeforeGuardReleasesLease) {
 	causality::LocalLeaseCoordinator local;
 	auto held = local.acquire("queue", "w", 5s);
 	ASSERT_TRUE(held);

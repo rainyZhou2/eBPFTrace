@@ -159,6 +159,64 @@ TEST_F(WindowStorage, CalibrationRemainsBoundAfterQueryRestart) {
 	attempt({}, 2, false);
 }
 
+TEST_F(WindowStorage, MissingRequestOrLaggingRevisionIsNotAContentConflict) {
+	auto lagging = [&] {
+		try {
+			store->publish("tenant", job, {}, "hash");
+			FAIL() << "missing request or previous revision was silently accepted";
+		} catch (const causality::RequestConflict&) {
+			FAIL() << "temporary invisibility must be retryable";
+		} catch (const Error& failure) {
+			EXPECT_NE(std::string(failure.what()).find("not visible"), std::string::npos);
+		}
+	};
+	lagging();
+	store->submit("tenant", job.id, job.request);
+	job.revision = 2;
+	lagging();
+}
+
+TEST_F(WindowStorage, CancelBeforeVisibilityPreservesCancellation) {
+	store->submit("tenant", job.id, job.request);
+	*batch.add_events() = make("zz", 1);
+	store->write_facts("tenant", batch);
+	auto input = store->load("tenant", job, 10, 8192);
+	auto result = causality::solve(input);
+	input.clear_revision();
+	ASSERT_TRUE(store->cancel("tenant", job.id));
+	store->publish("tenant", job, result, sha256_hex(input.SerializeAsString()));
+	auto observed = store->diagnosis("tenant", job.id, {});
+	ASSERT_TRUE(observed);
+	EXPECT_EQ(observed->status(), "CANCELLED");
+}
+TEST_F(WindowStorage, FailedRevisionDoesNotHideEarlierSuccess) {
+	store->submit("tenant", job.id, job.request);
+	*batch.add_events() = make("zz", 1);
+	store->write_facts("tenant", batch);
+	auto input = store->load("tenant", job, 10, 8192);
+	auto result = causality::solve(input);
+	input.clear_revision();
+	auto hash = sha256_hex(input.SerializeAsString());
+	store->publish("tenant", job, result, hash);
+	job.revision = 2;
+	job.previous_input_hash = hash;
+	store->fail_job("tenant", job, "publication_unconfirmed", unix_nano(now()) + 10000000000LL);
+	auto retry = store->diagnosis("tenant", job.id, 2);
+	ASSERT_TRUE(retry);
+	EXPECT_EQ(retry->status(), "RETRYING");
+	EXPECT_EQ(retry->attempt(), 1);
+	job.attempts++;
+	store->fail_job("tenant", job, "publication_unconfirmed", 0);
+	auto failed = store->diagnosis("tenant", job.id, 2);
+	ASSERT_TRUE(failed);
+	EXPECT_EQ(failed->status(), "FAILED");
+	EXPECT_EQ(failed->attempt(), 2);
+	auto latest = store->diagnosis("tenant", job.id, {});
+	ASSERT_TRUE(latest);
+	EXPECT_EQ(latest->SerializeAsString(), result.SerializeAsString());
+	EXPECT_FALSE(store->diagnosis("other", job.id, 2));
+	EXPECT_FALSE(store->diagnosis("tenant", job.id, 3));
+}
 TEST_F(WindowStorage, CancellationStopsDescendantPlansAndScopedReads) {
 	store->submit("tenant", job.id, job.request);
 	auto cmd = job.request;

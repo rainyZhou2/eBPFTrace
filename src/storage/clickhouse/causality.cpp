@@ -306,17 +306,16 @@ std::optional<causality::v1::Diagnosis> Store::diagnosis(std::string_view tenant
 		c->Select(query);
 		c.done();
 	}
-	if (!found && revision) {
-		return {};
-	}
 	if (!found) {
 		result.set_status("QUEUED");
 		Where state;
+		auto filter = revision ? std::format(" AND revision={}", *revision) : std::string{};
 		ch::Query progress(
-		        std::format("SELECT data FROM {} WHERE tenant={} AND id={} AND kind IN (5,6) ORDER BY kind "
-		                    "DESC, stored_at DESC, cutoff DESC LIMIT 1{}",
+		        std::format("SELECT data FROM {} WHERE tenant={} AND id={} AND kind IN (5,6){} ORDER BY "
+		                    "revision DESC, kind DESC, toUInt32OrZero(input_hash) DESC, stored_at DESC, cutoff "
+		                    "DESC LIMIT 1{}",
 		                    qualified(kDiagnosesTable), state.param("String", std::string(tenant)),
-		                    state.param("String", std::string(id)), query_settings()));
+		                    state.param("String", std::string(id)), filter, query_settings()));
 		progress.SetParams(state.params);
 		progress.OnData([&](const ch::Block& b) {
 			if (b.GetRowCount())
@@ -325,6 +324,8 @@ std::optional<causality::v1::Diagnosis> Store::diagnosis(std::string_view tenant
 		auto c = acquire();
 		c->Select(progress);
 		c.done();
+		if (revision && result.status() == "QUEUED")
+			return {};
 	}
 	return result;
 }
@@ -362,7 +363,12 @@ std::optional<causality::v1::WindowInput> Store::snapshot(std::string_view tenan
 		return std::nullopt;
 	}
 	auto request = decode_message<causality::v1::DiagnosisRequest>(request_data);
-	auto immutable = artifacts(tenant, id, revision, *cutoff, causality::ArtifactKind::input, 2);
+	std::vector<causality::Artifact> immutable;
+	try {
+		immutable = artifacts(tenant, id, revision, *cutoff, causality::ArtifactKind::input, 2);
+	} catch (const causality::SnapshotRetentionExceeded&) {
+		return {};
+	}
 	if (!immutable.empty()) {
 		for (auto& item : immutable) {
 			if (item.digest != fingerprint)
@@ -376,7 +382,8 @@ std::optional<causality::v1::WindowInput> Store::snapshot(std::string_view tenan
 			for (auto& e : input.sequence_context())
 				bytes += e.ByteSizeLong();
 			if (bytes > max_bytes || input.truncated() || input.tenant() != tenant ||
-			    input.job_id() != request.job_id() ||
+			    input.job_id() != request.job_id() || input.begin_ns() != request.begin_ns() ||
+			    input.end_ns() != request.end_ns() ||
 			    static_cast<size_t>(input.events_size()) + input.lifecycle_context_size() +
 			                    input.sequence_context_size() >
 			            max_events ||
@@ -442,7 +449,8 @@ std::vector<causality::Job> Store::pending(std::string_view tenant, size_t limit
 	        " maxIf(cutoff,kind=5) AS retry_at,maxIf(revision,kind=5) AS retried_revision,"
 	        " argMaxIf(toUInt32OrZero(input_hash),tuple(revision,toUInt32OrZero(input_hash)),kind=5) AS attempts,"
 	        " min(stored_at) AS submitted_at FROM {0} WHERE tenant = {1}"
-	        " GROUP BY id HAVING uniqExactIf(data, kind = 1) = 1 AND countIf(kind IN (3,6)) = 0"
+	        " GROUP BY id HAVING uniqExactIf(data, kind = 1) = 1 AND countIf(kind=3) = 0"
+	        " AND maxIf(revision,kind=6)<=last_revision"
 	        ") AS tasks GLOBAL LEFT JOIN ("
 	        " SELECT job, max(received_ns) AS changed FROM {2} WHERE tenant = {1} AND stored_at >= now() - "
 	        "INTERVAL 1 DAY"
@@ -475,12 +483,18 @@ std::vector<causality::Job> Store::pending(std::string_view tenant, size_t limit
 
 void Store::publish(std::string_view tenant, const causality::Job& job, const causality::v1::Diagnosis& diagnosis,
                     std::string_view input_hash) {
-	if (command_state(tenant, job.id, kRequest) != job.request.SerializeAsString() ||
-	    !command_state(tenant, job.id, kCancellation).empty()) {
+	const auto request = command_state(tenant, job.id, kRequest);
+	if (request.empty())
+		throw Error("publication request not visible");
+	if (request != job.request.SerializeAsString())
+		throw causality::RequestConflict();
+	if (!command_state(tenant, job.id, kCancellation).empty()) {
 		return;
 	}
 	const auto latest = this->diagnosis(tenant, job.id, {});
-	if (!latest || latest->status() == "CANCELLED")
+	if (!latest)
+		throw Error("publication request not visible");
+	if (latest->status() == "CANCELLED")
 		return;
 	if (latest->graph_revision() >= job.revision) {
 		if (latest->graph_revision() == job.revision &&
@@ -489,12 +503,14 @@ void Store::publish(std::string_view tenant, const causality::Job& job, const ca
 		throw causality::RequestConflict();
 	}
 	if (latest->graph_revision() + 1 != job.revision)
-		throw causality::RequestConflict();
+		throw Error("previous publication not visible");
 	if (job.previous_input_hash == input_hash) {
 		append_diagnosis(tenant, job.id, kCheckpoint, 0, job.input_cutoff, {});
 	} else {
 		if (diagnosis.graph_revision() != job.revision || diagnosis.tenant() != tenant ||
-		    diagnosis.job_id() != job.request.job_id())
+		    diagnosis.job_id() != job.request.job_id() || diagnosis.parent_id() != job.request.parent_id() ||
+		    diagnosis.round() != job.request.round() ||
+		    diagnosis.target().SerializeAsString() != job.request.target().SerializeAsString())
 			throw causality::RequestConflict();
 
 		auto cov_table = qualified("causality_coverage_v1");
@@ -620,14 +636,20 @@ std::vector<causality::Artifact> Store::artifacts(std::string_view tenant, std::
 	q.OnData([&](const ch::Block& b) {
 		for (size_t i = 0; i < b.GetRowCount(); ++i) {
 			auto digest = string_at(b[0], i), data = string_at(b[1], i);
-			if (data.size() > (snapshot ? (33UL << 20) : 65536UL) || sha256_hex(data) != digest)
+			if (data.size() > (snapshot ? (33UL << 20) : 65536UL) || sha256_hex(data) != digest) {
+				if (snapshot)
+					throw causality::InvalidSnapshot();
 				throw Error("corrupt diagnosis artifact");
+			}
 			rows.push_back({std::move(digest), std::move(data)});
 		}
 	});
 	auto c = acquire();
 	c->Select(q);
 	c.done();
+	if (snapshot && rows.empty() && cutoff > 0 &&
+	    cutoff < unix_nano(now() - std::chrono::days(opts_.diagnosis_ttl_days)))
+		throw causality::SnapshotRetentionExceeded();
 	return rows;
 }
 void Store::fail_job(std::string_view tenant, const causality::Job& job, std::string_view reason, int64_t retry_ns) {

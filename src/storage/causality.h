@@ -39,6 +39,14 @@ class RequestConflict : public Error {
 public:
 	RequestConflict() : Error("idempotency key is already bound to another request") {}
 };
+class SnapshotRetentionExceeded : public Error {
+public:
+	SnapshotRetentionExceeded() : Error("missing snapshot beyond configured retention") {}
+};
+class InvalidSnapshot : public Error {
+public:
+	InvalidSnapshot() : Error("invalid committed input snapshot") {}
+};
 
 class Repository : public FactWriter {
 public:

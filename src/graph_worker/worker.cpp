@@ -14,17 +14,25 @@ struct Metrics {
 	prometheus::Counter& failures;
 	prometheus::Counter& lost;
 	prometheus::Counter& commits;
+	prometheus::Counter& replays;
 	prometheus::Counter& reused;
 	prometheus::Gauge& pending;
 	prometheus::Histogram& latency;
+	prometheus::Histogram& load;
+	prometheus::Histogram& solve;
+	prometheus::Histogram& publish;
 	explicit Metrics(telemetry::Registry& reg)
 	    : failures(reg.counter("etrace_worker_failures_total")),
 	      lost(reg.counter("etrace_worker_lost_leases_total")),
-	      commits(reg.counter("etrace_worker_publications_total")),
+	      commits(reg.counter("etrace_worker_publications_total", "Publication attempts with confirmed results")),
+	      replays(reg.counter("etrace_worker_publication_replays_total", "Already visible matching revisions")),
 	      reused(reg.counter("etrace_worker_reused_nodes_total")),
 	      pending(reg.gauge("etrace_worker_pending", "Jobs in the most recent polling batch")),
 	      latency(reg.histogram("etrace_worker_run_seconds",
-	                            {.005, .01, .025, .05, .1, .25, .5, 1, 2, 5, 10, 30, 60})) {}
+	                            {.005, .01, .025, .05, .1, .25, .5, 1, 2, 5, 10, 30, 60})),
+	      load(reg.histogram("etrace_worker_input_seconds", {.001, .005, .025, .1, .5, 1, 5, 10, 30})),
+	      solve(reg.histogram("etrace_worker_solver_seconds", {.001, .005, .025, .1, .5, 1, 5, 10, 30})),
+	      publish(reg.histogram("etrace_worker_persist_seconds", {.001, .005, .025, .1, .5, 1, 5, 10, 30})) {}
 };
 
 std::string partition_key(std::string_view tenant, const Job& job) {
@@ -32,22 +40,52 @@ std::string partition_key(std::string_view tenant, const Job& job) {
 	                   job.id);
 }
 
-v1::WindowInput get_window(Repository& repo, std::string_view tenant, const Job& job, const SolveBudget& budget,
-                           bool committed) {
-	if (committed) {
-		auto rows = repo.artifacts(tenant, job.id, job.revision, job.input_cutoff, ArtifactKind::input, 2);
-		if (!rows.empty()) {
-			v1::WindowInput input;
-			if (rows.size() != 1 || !input.ParseFromString(rows.front().data) || input.tenant() != tenant ||
-			    input.job_id() != job.request.job_id() ||
-			    input.target().SerializeAsString() != job.request.target().SerializeAsString() ||
-			    input.begin_ns() != job.request.begin_ns() || input.end_ns() != job.request.end_ns())
-				throw Error("ambiguous committed snapshot");
-			input.set_revision(job.revision);
-			return input;
+class PublicationError : public Error {
+public:
+	explicit PublicationError(const char* reason, bool retry = false) : Error(reason), retryable(retry) {}
+	const bool retryable;
+};
+
+v1::WindowInput committed_input(Repository& repo, std::string_view tenant, const Job& job, const SolveBudget& budget) {
+	auto rows = repo.artifacts(tenant, job.id, job.revision, job.input_cutoff, ArtifactKind::input, 2);
+	if (rows.empty())
+		throw PublicationError("committed_snapshot_unavailable", true);
+	v1::WindowInput input;
+	if (rows.size() != 1 || rows.front().data.size() > (33u << 20) ||
+	    sha256_hex(rows.front().data) != rows.front().digest || !input.ParseFromString(rows.front().data) ||
+	    input.revision() || input.tenant() != tenant || input.job_id() != job.request.job_id() ||
+	    input.target().SerializeAsString() != job.request.target().SerializeAsString() ||
+	    input.begin_ns() != job.request.begin_ns() || input.end_ns() != job.request.end_ns())
+		throw InvalidSnapshot();
+	size_t count = 0;
+	size_t bytes = 0;
+	for (const auto* events : {&input.events(), &input.lifecycle_context(), &input.sequence_context()})
+		for (const auto& event : *events) {
+			bytes += event.ByteSizeLong();
+			if (++count > budget.max_events || bytes > budget.max_input_bytes)
+				throw PublicationError("committed_snapshot_exceeds_budget");
 		}
+	return input;
+}
+
+enum class Visibility { missing, cancelled, confirmed, deferred };
+Visibility readback(Repository& repo, std::string_view tenant, const Job& job, const v1::Diagnosis& expected) {
+	auto observed = repo.diagnosis(tenant, job.id, job.revision);
+	if (!observed)
+		return Visibility::missing;
+	if (!observed->graph_revision()) {
+		if (observed->status() == "FAILED")
+			return Visibility::deferred;
+		if (observed->status() == "RETRYING")
+			return observed->attempt() > job.attempts || observed->retry_after_ns() > unix_nano(now())
+			               ? Visibility::deferred
+			               : Visibility::missing;
 	}
-	return repo.load(tenant, job, budget.max_events, budget.max_input_bytes);
+	if (observed->status() == "CANCELLED")
+		return Visibility::cancelled;
+	if (observed->SerializeAsString() != expected.SerializeAsString())
+		throw PublicationError("publication_conflict");
+	return Visibility::confirmed;
 }
 
 void process(std::stop_token stop, Repository& repo, LeaseCoordinator& coordinator, std::string_view tenant, Job& job,
@@ -68,10 +106,51 @@ void process(std::stop_token stop, Repository& repo, LeaseCoordinator& coordinat
 	std::stop_callback lost(guard.token(), [&] { cancelled.request_stop(); });
 	budget.stop = cancelled.get_token();
 	budget.deadline = Clock::now() + opts.timeout;
-	try {
-		if (repo.cancelled(tenant, job.id))
+	const auto recovery_limit = opts.timeout * opts.max_attempts;
+	auto recovery_expired = [&](Time at) { return resuming && committed.cutoff <= unix_nano(at - recovery_limit); };
+	auto fail = [&](const std::exception& e, std::string_view reason, bool retryable) {
+		if (stop.stop_requested())
 			return;
-		auto input = get_window(repo, tenant, job, budget, resuming);
+		metrics.failures.Increment();
+		log.warn("diagnosis processing failed", {{"diagnosis", job.id},
+		                                         {"revision", job.revision},
+		                                         {"attempt", job.attempts + 1},
+		                                         {"reason", reason},
+		                                         {"err", e}});
+		if (!guard.finish() || !coordinator.valid(guard.lease())) {
+			metrics.lost.Increment();
+			return;
+		}
+		if (repo.cancelled(tenant, job.id) || stop.stop_requested())
+			return;
+		backoff::Policy policy;
+		policy.initial = 1s;
+		policy.max = 1min;
+		const auto next = now() + policy.delay(std::min<uint32_t>(job.attempts, 10));
+		const auto retry = retryable && job.attempts + 1 < opts.max_attempts && !recovery_expired(next);
+		repo.fail_job(tenant, job, reason, retry ? unix_nano(next) : 0);
+		if (!retry)
+			coordinator.settled(guard.lease());
+	};
+	try {
+		if (repo.cancelled(tenant, job.id)) {
+			coordinator.settled(*acquired);
+			return;
+		}
+		const auto latest = repo.diagnosis(tenant, job.id, job.revision);
+		if (latest && (latest->status() == "FAILED" || latest->status() == "CANCELLED")) {
+			coordinator.settled(*acquired);
+			return;
+		}
+		if (latest && latest->status() == "RETRYING" &&
+		    (latest->attempt() > job.attempts || latest->retry_after_ns() > unix_nano(now())))
+			return;
+		const auto load_start = Clock::now();
+		auto input = resuming ? committed_input(repo, tenant, job, budget)
+		                      : repo.load(tenant, job, budget.max_events, budget.max_input_bytes);
+		if (recovery_expired(now()))
+			throw PublicationError("committed_recovery_timeout");
+		metrics.load.Observe(std::chrono::duration<double>(Clock::now() - load_start).count());
 		input.clear_revision();
 		auto bytes = input.SerializeAsString();
 		auto fingerprint = sha256_hex(bytes);
@@ -80,15 +159,19 @@ void process(std::stop_token stop, Repository& repo, LeaseCoordinator& coordinat
 			throw Error("interrupted input load");
 		bool changed = fingerprint != job.previous_input_hash;
 		if (resuming && !changed)
-			throw Error("committed snapshot changed");
+			throw PublicationError("committed_digest_mismatch");
 		v1::Diagnosis diagnosis;
+		std::string digest;
+		Clock::time_point persist_start;
 		if (changed) {
 			for (const auto& ref : opts.references)
 				if (ref.diagnosis_id == job.id && ref.revision == job.revision) {
 					budget.reference_baseline_ns = ref.baseline_ns;
 					budget.reference_model = ref.model;
 				}
+			const auto solve_start = Clock::now();
 			diagnosis = solver.solve(input, budget);
+			metrics.solve.Observe(std::chrono::duration<double>(Clock::now() - solve_start).count());
 			if (budget.interrupted())
 				throw Error("solve interrupted");
 			diagnosis.set_parent_id(job.request.parent_id());
@@ -99,6 +182,20 @@ void process(std::stop_token stop, Repository& repo, LeaseCoordinator& coordinat
 				diagnosis.clear_probe_plans();
 			}
 			metrics.reused.Increment(static_cast<double>(solver.reused_nodes()));
+			digest = sha256_hex(fingerprint + diagnosis.SerializeAsString());
+			if (resuming && digest != committed.digest)
+				throw PublicationError("committed_digest_mismatch");
+			const auto state = readback(repo, tenant, job, diagnosis);
+			if (state != Visibility::missing) {
+				if (state == Visibility::confirmed)
+					metrics.replays.Increment();
+				if (state != Visibility::deferred)
+					coordinator.settled(*acquired);
+				return;
+			}
+			if (budget.interrupted())
+				throw Error("snapshot save interrupted");
+			persist_start = Clock::now();
 			if (!resuming)
 				repo.save_artifact(tenant, job.id, job.revision, job.input_cutoff, ArtifactKind::input,
 				                   {fingerprint, std::move(bytes)});
@@ -113,7 +210,6 @@ void process(std::stop_token stop, Repository& repo, LeaseCoordinator& coordinat
 		if (budget.interrupted())
 			throw Error("publication timed out");
 		if (changed) {
-			const auto digest = sha256_hex(fingerprint + diagnosis.SerializeAsString());
 			if (!coordinator.commit(lease, {job.revision, job.input_cutoff, digest})) {
 				metrics.lost.Increment();
 				log.warn("diagnosis publication rejected",
@@ -121,32 +217,43 @@ void process(std::stop_token stop, Repository& repo, LeaseCoordinator& coordinat
 				return;
 			}
 		}
-		if (!stop.stop_requested() && coordinator.valid(lease)) {
-			repo.publish(tenant, job, diagnosis, fingerprint);
-			if (changed)
-				metrics.commits.Increment();
-		} else
-			metrics.lost.Increment();
-	} catch (const std::exception& e) {
-		if (stop.stop_requested())
-			return;
-		metrics.failures.Increment();
-		log.warn("diagnosis processing failed",
-		         {{"diagnosis", job.id}, {"attempt", job.attempts + 1}, {"err", e}});
-		if (!guard.finish()) {
+		if (stop.stop_requested() || !coordinator.valid(lease)) {
 			metrics.lost.Increment();
 			return;
 		}
-		if (!coordinator.valid(guard.lease()) || repo.cancelled(tenant, job.id))
+		if (budget.interrupted() || recovery_expired(now()))
+			throw Error("publication timed out");
+		try {
+			repo.publish(tenant, job, diagnosis, fingerprint);
+		} catch (const RequestConflict&) {
+			throw;
+		} catch (const std::exception& e) {
+			if (!changed)
+				throw;
+			log.warn("publication acknowledgement unavailable",
+			         {{"diagnosis", job.id}, {"revision", job.revision}, {"err", e}});
+		}
+		if (!changed)
 			return;
-		backoff::Policy policy;
-		policy.initial = 1s;
-		policy.max = 1min;
-		const auto retry = job.attempts + 1 >= opts.max_attempts
-		                           ? 0
-		                           : unix_nano(now() + policy.delay(std::min<uint32_t>(job.attempts, 10)));
-		repo.fail_job(tenant, job, Clock::now() >= budget.deadline ? "diagnosis_timeout" : "processing_failed",
-		              retry);
+		const auto state = readback(repo, tenant, job, diagnosis);
+		if (state == Visibility::missing)
+			throw PublicationError("publication_unconfirmed", true);
+		if (state == Visibility::confirmed) {
+			metrics.commits.Increment();
+			metrics.publish.Observe(std::chrono::duration<double>(Clock::now() - persist_start).count());
+		}
+		if (state != Visibility::deferred)
+			coordinator.settled(lease);
+	} catch (const InvalidSnapshot& e) {
+		fail(e, "committed_snapshot_invalid", false);
+	} catch (const SnapshotRetentionExceeded& e) {
+		fail(e, "committed_snapshot_beyond_retention", false);
+	} catch (const RequestConflict& e) {
+		fail(e, "publication_conflict", false);
+	} catch (const PublicationError& e) {
+		fail(e, e.what(), e.retryable);
+	} catch (const std::exception& e) {
+		fail(e, Clock::now() >= budget.deadline ? "diagnosis_timeout" : "processing_failed", true);
 	}
 }
 }  // namespace

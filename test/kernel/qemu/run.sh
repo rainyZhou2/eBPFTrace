@@ -177,16 +177,23 @@ cat >"$work/root/init" <<'INIT'
 # its own argv[0]), so applets are invoked through $BB explicitly.
 BB=/bin/busybox
 export LD_LIBRARY_PATH=/scen
-$BB mount -t proc proc /proc
-$BB mount -t sysfs sysfs /sys
-$BB mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
-$BB mount -t tmpfs tmpfs /tmp
+setup_fail() {
+	echo "ETRACE_KERNEL_TEST_SETUP_FAIL: $*"
+	$BB reboot -f
+	exit 1
+}
+$BB mount -t proc proc /proc || setup_fail proc
+$BB mount -t sysfs sysfs /sys || setup_fail sysfs
+$BB mount -t devtmpfs devtmpfs /dev || setup_fail devtmpfs
+$BB mount -t tmpfs tmpfs /tmp || setup_fail tmpfs
 
 echo "=== etrace kernel tests on $($BB uname -r) ==="
-if [ ! -e /sys/kernel/btf/vmlinux ]; then
-	echo "ETRACE_KERNEL_TEST_SETUP_FAIL: /sys/kernel/btf/vmlinux is missing"
-	$BB reboot -f
+[ -r /sys/kernel/btf/vmlinux ] || setup_fail "missing kernel BTF"
+$BB ip link set dev lo up || setup_fail "loopback link"
+if ! $BB ip -4 addr show dev lo | $BB grep -q 'inet 127\.0\.0\.1/8 '; then
+	$BB ip addr add 127.0.0.1/8 dev lo || setup_fail "loopback address"
 fi
+$BB ip route get 127.0.0.1 | $BB grep -q 'dev lo' || setup_fail "loopback route"
 
 export ETRACE_SCENARIO_LOCKCHAIN=/scen/lockchain-amd64
 export ETRACE_SCENARIO_NOFP=/scen/nofp-amd64
@@ -224,7 +231,7 @@ fi
 echo "==> booting qemu (${accel[*]}, smp ${smp}, timeout ${timeout_s}s)"
 set +e
 timeout "$timeout_s" qemu-system-x86_64 \
-	-machine q35 -m 2048 -smp "$smp" -nographic -no-reboot \
+	-machine q35 -m 2048 -smp "$smp" -nographic -no-reboot -nic none \
 	-kernel "$vmlinuz" -initrd "$work/initramfs.cpio.gz" \
 	-append "console=ttyS0 rdinit=/init panic=1 loglevel=4" \
 	"${accel[@]}" 2>&1 | tee "$work/console.log"

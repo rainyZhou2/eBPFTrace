@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -47,6 +48,49 @@ struct Socket {
 	Socket& operator=(const Socket&) = delete;
 };
 
+int loopback_error(const char* op, int error, int status) {
+	std::fprintf(stderr, "tcp_loopback: %s errno=%d\n", op, error);
+	return status;
+}
+
+int exercise_loopback() {
+	Socket server;
+	if (server.fd < 0)
+		return loopback_error("socket(server)", errno, 12);
+	Socket client;
+	if (client.fd < 0)
+		return loopback_error("socket(client)", errno, 12);
+	sockaddr_in address{.sin_family = AF_INET, .sin_addr = {htonl(INADDR_LOOPBACK)}};
+	auto* addr = reinterpret_cast<sockaddr*>(&address);
+	socklen_t size = sizeof(address);
+	if (bind(server.fd, addr, size))
+		return loopback_error("bind", errno, 12);
+	if (getsockname(server.fd, addr, &size))
+		return loopback_error("getsockname", errno, 12);
+	if (listen(server.fd, 1))
+		return loopback_error("listen", errno, 12);
+	if (connect(client.fd, addr, size))
+		return loopback_error("connect", errno, 12);
+	timeval timeout{0, 15000};
+	uint64_t cookie = 0;
+	size = sizeof(cookie);
+	if (getsockopt(client.fd, SOL_SOCKET, SO_COOKIE, &cookie, &size))
+		return loopback_error("getsockopt(SO_COOKIE)", errno, 13);
+	if (!cookie || size != sizeof(cookie))
+		return loopback_error("invalid SO_COOKIE", 0, 13);
+	if (setsockopt(client.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)))
+		return loopback_error("setsockopt(SO_RCVTIMEO)", errno, 13);
+	char byte;
+	const auto received = recv(client.fd, &byte, 1, 0);
+	if (received != -1 || errno != EAGAIN)
+		return loopback_error("recv(expected EAGAIN)", received < 0 ? errno : 0, 14);
+	return 0;
+}
+
+TEST(LinuxKernel, LoopbackSupportsSocketCookieAndReceiveTimeout) {
+	ASSERT_EQ(exercise_loopback(), 0);
+}
+
 int exercise_services() {
 	pthread_rwlock_t rw;
 	pthread_spinlock_t spin;
@@ -69,21 +113,7 @@ int exercise_services() {
 	*static_cast<volatile char*>(page) = 1;
 	if (munmap(page, 65536))
 		return 11;
-	Socket server, client;
-	sockaddr_in address{.sin_family = AF_INET, .sin_addr = {htonl(INADDR_LOOPBACK)}};
-	auto* addr = reinterpret_cast<sockaddr*>(&address);
-	socklen_t size = sizeof(address);
-	if (bind(server.fd, addr, size) || getsockname(server.fd, addr, &size) || listen(server.fd, 1) ||
-	    connect(client.fd, addr, size))
-		return 12;
-	timeval timeout{0, 15000};
-	uint64_t cookie = 0;
-	size = sizeof(cookie);
-	if (getsockopt(client.fd, SOL_SOCKET, SO_COOKIE, &cookie, &size) || !cookie ||
-	    setsockopt(client.fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)))
-		return 13;
-	char byte;
-	return recv(client.fd, &byte, 1, 0) == -1 && errno == EAGAIN ? 0 : 14;
+	return exercise_loopback();
 }
 
 int exercise_mutex() {

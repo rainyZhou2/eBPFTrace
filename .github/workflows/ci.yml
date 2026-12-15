@@ -51,10 +51,24 @@ jobs:
       - name: Unit tests
         run: make test BUILDER="${BUILDER_IMAGE}"
 
+      - name: Verify CPU diagnosis quality and graph budgets
+        run: |
+          make test-cpu-diagnosis BUILDER="${BUILDER_IMAGE}"
+          python3 -B -m unittest discover -s benchmark/linux
+
       - name: Check the SDK and UI
         run: |
           PYTHONPATH=sdk/framework python3 -m unittest discover -s test/sdk
           node --check src/query/ui/app.js
+
+      - name: Verify the diagnosis UI in Chrome
+        if: matrix.arch == 'amd64'
+        run: |
+          npm install --prefix "$RUNNER_TEMP/etrace-ui" --ignore-scripts --no-audit --no-fund --no-save playwright@1.62.1
+          export NODE_PATH="$RUNNER_TEMP/etrace-ui/node_modules"
+          ETRACE_CHROMIUM="$(command -v google-chrome)"
+          export ETRACE_CHROMIUM
+          node --test test/ui/causality.test.cjs
 
       - name: Build the e2e inputs
         if: matrix.arch == 'amd64'

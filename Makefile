@@ -20,9 +20,10 @@ CONFIGURE = cmake -S /src -B /build -G Ninja \
 
 all: build
 
-.PHONY: test-causality-e2e test-known-delay test-causality-cpu
+.PHONY: test-causality-e2e test-known-delay test-causality-cpu test-cpu-diagnosis test-cpu-scale
 test-causality-cpu: build
 	$(MAKE) test
+	$(MAKE) test-cpu-diagnosis
 	$(MAKE) test-known-delay
 	PYTHONPATH=sdk/framework python3 -m unittest discover -s test/sdk
 	ETRACE_FAILURES=1 test/e2e/causality/run.sh
@@ -30,6 +31,14 @@ test-causality-cpu: build
 
 test-known-delay:
 	$(IN_BUILDER) sh -c '$(CONFIGURE) >/dev/null && ninja -C /build etrace_known_delay && /build/etrace_known_delay'
+
+test-cpu-diagnosis:
+	$(IN_BUILDER) sh -ec '$(CONFIGURE) >/dev/null && ninja -C /build etrace_truth_benchmark etrace_solver_benchmark && \
+		/build/etrace_truth_benchmark && /build/etrace_solver_benchmark --matrix && \
+		/build/etrace_solver_benchmark 10000 5 && /build/etrace_solver_benchmark 100000 5'
+
+test-cpu-scale: build
+	HOST_ARCH=$(HOST_ARCH) ETRACE_SCALE=1 test/e2e/causality/run.sh
 
 test-causality-e2e: build
 	HOST_ARCH=$(HOST_ARCH) test/e2e/causality/run.sh

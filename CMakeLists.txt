@@ -162,7 +162,7 @@ etrace_library(etrace_query
           src/query/auth.cpp src/query/calibration.cpp src/query/diagnosis.cpp src/query/ui.cpp ${UI_INDEX} ${UI_JS} ${UI_CSS}
   DEPS etrace_storage etrace_tracing etrace_causality)
 etrace_library(etrace_collector
-  SOURCES src/collector/service.cpp src/collector/grpc.cpp src/collector/auth.cpp src/collector/causality/legacy.cpp
+  SOURCES src/collector/service.cpp src/collector/grpc.cpp src/collector/auth.cpp src/collector/causality/legacy.cpp src/collector/causality/capture.cpp
   DEPS etrace_storage etrace_wire etrace_causality)
 etrace_library(etrace_symbol
   SOURCES src/symbol/elf.cpp src/symbol/table.cpp src/symbol/resolver.cpp src/symbol/debuginfod.cpp

@@ -1,5 +1,6 @@
 #include "app/collector.h"
 
+#include <algorithm>
 #include <utility>
 
 #include "collector/grpc.h"
@@ -13,7 +14,8 @@ namespace etrace::app::collector {
 void decode_fields(config::Fields& f, Config& c) {
 	decode_common(f, c.common);
 	f("grpc", c.grpc)("tokens", c.tokens)("allow_unauthenticated", c.allow_unauthenticated)("dedup", c.dedup)(
-	        "limits", c.limits)("storage", c.storage)("causality_tenant", c.causality_tenant);
+	        "limits", c.limits)("storage", c.storage)("causality_tenant", c.causality_tenant)("fact_policy",
+	                                                                                          c.fact_policy);
 }
 
 etrace::collector::AuthConfig Config::auth_config() const {
@@ -27,6 +29,12 @@ void Config::validate() const {
 	}
 	grpc.validate();
 	auth_config().validate();
+	fact_policy.validate();
+	if ((fact_policy.auto_diagnose || !fact_policy.coverage_tokens.empty()) && causality_tenant.empty())
+		throw Error("fact policy requires authenticated causality tenant");
+	for (const auto& token : fact_policy.coverage_tokens)
+		if (token.empty() || std::ranges::find(tokens, token) == tokens.end())
+			throw Error("coverage requires an explicit ingest token");
 	if (!causality_tenant.empty() && (causality_tenant.size() > 128 || !storage::supports_causality(storage) ||
 	                                  allow_unauthenticated || !grpc.tls.enabled)) {
 		throw Error(
@@ -52,7 +60,7 @@ void run(std::stop_token st, const Config& cfg) {
 	etrace::collector::GrpcHandler handler(
 	        svc, std::move(auth), wire_limits, log,
 	        cfg.causality_tenant.empty() ? nullptr : dynamic_cast<causality::FactWriter*>(store.get()),
-	        cfg.causality_tenant);
+	        cfg.causality_tenant, cfg.fact_policy, &reg);
 
 	grpcx::Server srv(cfg.grpc, log);
 	srv.register_service(&handler);

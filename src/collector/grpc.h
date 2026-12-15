@@ -1,6 +1,8 @@
 #pragma once
 
+#include <semaphore>
 #include <string>
+#include "platform/ratelimit.h"
 
 #include "collector/auth.h"
 #include "collector/service.h"
@@ -11,12 +13,23 @@
 
 namespace etrace::collector {
 
+struct FactPolicy {
+	bool auto_diagnose = false;
+	uint32_t max_inflight = 32;
+	ratelimit::Policy job_rate{true, 100, 200};
+	ratelimit::Policy tenant_rate{true, 500, 1000};
+	std::vector<std::string> coverage_tokens;
+	void validate() const;
+};
+void decode_fields(config::Fields& f, FactPolicy& policy);
+
 // GrpcHandler adapts IngestService.Push to an Ingester. The authenticator
 // runs before the payload is decoded.
 class GrpcHandler final : public etrace::v1::IngestService::Service {
 public:
 	GrpcHandler(Ingester& ing, Auth auth, wire::Limits limits, log::Logger log,
-	            causality::FactWriter* facts = nullptr, std::string tenant = {});
+	            causality::FactWriter* facts = nullptr, std::string tenant = {}, FactPolicy policy = {},
+	            telemetry::Registry* reg = nullptr);
 
 	grpc::Status Push(grpc::ServerContext* ctx, const etrace::v1::PushRequest* req,
 	                  etrace::v1::PushResponse* resp) override;
@@ -35,6 +48,11 @@ private:
 	log::Logger log_;
 	causality::FactWriter* facts_;
 	std::string tenant_;
+	bool auto_diagnose_;
+	std::counting_semaphore<1024> inflight_;
+	ratelimit::Limiter jobs_, tenant_rate_, triggers_;
+	auth::TokenSet coverage_;
+	prometheus::Counter* throttled_;
 };
 
 }  // namespace etrace::collector

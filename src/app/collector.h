@@ -6,6 +6,7 @@
 
 #include "app/common.h"
 #include "collector/auth.h"
+#include "collector/grpc.h"
 #include "collector/service.h"
 #include "platform/config.h"
 #include "platform/grpc.h"
@@ -21,6 +22,7 @@ struct Config {
 	etrace::collector::Limits limits;
 	config::Plugin storage;
 	std::string causality_tenant;
+	etrace::collector::FactPolicy fact_policy;
 
 	Config() { common.admin.listen = ":9432"; }
 	void validate() const;

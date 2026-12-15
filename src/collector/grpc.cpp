@@ -3,6 +3,8 @@
 #include <string_view>
 #include <utility>
 
+#include <cmath>
+#include "collector/causality/capture.h"
 #include "collector/causality/legacy.h"
 #include "core/causality/facts.h"
 #include "storage/causality.h"
@@ -10,14 +12,33 @@
 
 namespace etrace::collector {
 
+void decode_fields(config::Fields& f, FactPolicy& p) {
+	f("max_inflight", p.max_inflight)("auto_diagnose", p.auto_diagnose)("job_rate", p.job_rate)(
+	        "tenant_rate", p.tenant_rate)("coverage_tokens", p.coverage_tokens);
+}
+void FactPolicy::validate() const {
+	job_rate.validate();
+	tenant_rate.validate();
+	if (!max_inflight || max_inflight > 1024 || !std::isfinite(job_rate.rate) || !std::isfinite(tenant_rate.rate) ||
+	    !std::isfinite(job_rate.burst) || !std::isfinite(tenant_rate.burst))
+		throw Error("invalid fact throughput bounds");
+}
+
 GrpcHandler::GrpcHandler(Ingester& ing, Auth auth, wire::Limits limits, log::Logger log, causality::FactWriter* facts,
-                         std::string tenant)
+                         std::string tenant, FactPolicy policy, telemetry::Registry* reg)
     : ingester_(ing),
       auth_(std::move(auth)),
       limits_(limits),
       log_(std::move(log)),
       facts_(facts),
-      tenant_(std::move(tenant)) {}
+      tenant_(std::move(tenant)),
+      auto_diagnose_(policy.auto_diagnose),
+      inflight_((policy.validate(), policy.max_inflight)),
+      jobs_(policy.job_rate),
+      tenant_rate_(policy.tenant_rate),
+      triggers_({true, 1, 8}),
+      coverage_(std::move(policy.coverage_tokens)),
+      throttled_(reg ? &reg->counter("etrace_collector_fact_throttled_total") : nullptr) {}
 
 bool GrpcHandler::authorized(const grpc::ServerContext& ctx) const {
 	if (auth_.anonymous()) {
@@ -91,8 +112,29 @@ grpc::Status GrpcHandler::PushFacts(grpc::ServerContext* ctx, const causality::v
 	    req->ByteSizeLong() > causality::kFactBatchBytes) {
 		return {grpc::StatusCode::INVALID_ARGUMENT, "invalid fact batch limits"};
 	}
+	const auto& first = req->events(0);
+	if (!causality::valid(first))
+		return {grpc::StatusCode::INVALID_ARGUMENT, "invalid fact scope"};
+	if (!tenant_rate_.allow(tenant_) || !jobs_.allow(first.job_id()) || !inflight_.try_acquire()) {
+		if (throttled_)
+			throttled_->Increment();
+		return {grpc::StatusCode::RESOURCE_EXHAUSTED, "fact ingress budget"};
+	}
+	struct Slot {
+		std::counting_semaphore<1024>& slots;
+		~Slot() { slots.release(); }
+	} slot{inflight_};
+	bool trusted = false;
+	if (!coverage_.empty() && ctx->client_metadata().count("authorization") == 1) {
+		const auto& value = ctx->client_metadata().find("authorization")->second;
+		auto token = auth::bearer_token({value.data(), value.size()});
+		trusted = token && coverage_.contains(*token);
+	}
 	for (const auto& event : req->events()) {
-		if (!causality::valid(event)) {
+		if (event.has_device_stall() && (!trusted || !causality::valid_device_evidence(event)))
+			return {grpc::StatusCode::INVALID_ARGUMENT, "untrusted device coverage"};
+		if (first.job_id() != event.job_id() || first.host_id() != event.host_id() ||
+		    !causality::valid(event)) {
 			return {grpc::StatusCode::INVALID_ARGUMENT, "invalid event"};
 		}
 	}
@@ -101,6 +143,14 @@ grpc::Status GrpcHandler::PushFacts(grpc::ServerContext* ctx, const causality::v
 	}
 	try {
 		facts_->write_facts(tenant_, *req);
+		if (auto_diagnose_ && req->has_trigger() && !ctx->IsCancelled()) {
+			auto* repo = dynamic_cast<causality::Repository*>(facts_);
+			if (repo && triggers_.allow(first.job_id()) &&
+			    submit_capture(*repo, tenant_, *req, unix_nano(now())))
+				log_.info("capture submitted", {{"job", first.job_id()}, {"batch", req->batch_id()}});
+			else
+				log_.warn("capture declined", {{"job", first.job_id()}, {"batch", req->batch_id()}});
+		}
 		return grpc::Status::OK;
 	} catch (const std::exception& e) {
 		log_.warn("write causality facts failed", {{"err", e}});

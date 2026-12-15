@@ -3,6 +3,9 @@
 #include "agent/fact_runtime.h"
 #include "agent/source/fact_pipeline.h"
 #include "agent/source/time_sync.h"
+#include "collector/causality/capture.h"
+#include "collector/grpc.h"
+#include "platform/grpc.h"
 #include "testutil.h"
 
 namespace etrace {
@@ -27,6 +30,60 @@ v1::Event wait_event(int64_t t = base, uint64_t sequence = 1) {
 	e.mutable_wait()->mutable_end()->set_raw_ns(t + 1000);
 	e.mutable_wait()->mutable_end()->set_normalized_ns(t + 1000);
 	return e;
+}
+TEST(Capture, TrustedCoverageAndBackpressureOverGrpc) {
+	struct Sink : collector::Ingester, causality::FactWriter {
+		bool ingest(const model::Batch&) override { return true; }
+		std::atomic<unsigned> batches{0};
+		void write_facts(std::string_view, const v1::FactBatch&) override { ++batches; }
+	} sink;
+	collector::FactPolicy p;
+	p.job_rate = {true, .01, 2};
+	p.coverage_tokens = {"provider"};
+	collector::GrpcHandler handler(sink, collector::Auth({"provider", "sdk"}, false, false), {},
+	                               log::Logger::discard(), &sink, "tenant", p);
+	grpcx::ServerConfig sc;
+	sc.listen = "127.0.0.1:0";
+	sc.graceful_timeout = 1s;
+	grpcx::Server server(sc, log::Logger::discard());
+	server.register_service(&handler);
+	std::jthread listening([&](std::stop_token stop) { server.run(stop); });
+	ASSERT_TRUE(testing::wait_for([&] { return server.bound_port() != 0; }));
+	auto e = wait_event();
+	auto end = e.wait().end();
+	e.set_provider("etrace-device-coverage");
+	auto* s = e.mutable_device_stall();
+	*s->mutable_end() = end;
+	s->set_activity_coverage_complete(true);
+	auto* d = s->mutable_device();
+	d->set_scope("node");
+	d->set_kind("gpu");
+	d->set_generation(1);
+	d->set_opaque_id("gpu0");
+	*s->mutable_physical_device() = *d;
+	*s->mutable_upstream_phase() = wait_event(base, 2).id();
+	*s->mutable_blocked_phase() = wait_event(base, 3).id();
+	ASSERT_TRUE(causality::valid_device_evidence(e));
+	v1::FactBatch b;
+	b.set_batch_id("delivery");
+	*b.add_events() = e;
+	agent::grpcexp::Options opts;
+	opts.target = "127.0.0.1:" + std::to_string(server.bound_port());
+	opts.token = "sdk";
+	opts.tls.allow_insecure = true;
+	EXPECT_THROW(agent::grpcexp::Exporter(opts).export_facts({}, b), agent::PermanentError);
+	opts.token = "provider";
+	agent::grpcexp::Exporter producer(opts);
+	EXPECT_NO_THROW(producer.export_facts({}, b));
+	try {
+		producer.export_facts({}, b);
+		FAIL() << "expected quota rejection";
+	} catch (const agent::PermanentError&) {
+		FAIL() << "throttling must be retryable";
+	} catch (const Error& error) {
+		EXPECT_NE(std::string(error.what()).find("code = 8"), std::string::npos);
+	}
+	EXPECT_EQ(sink.batches.load(), 1u);
 }
 TEST(HostClock, ExternalOffsetsExpireAndNeverGrantFalseCertainty) {
 	auto raw = R"({"source":"ptp","observed_ns":1700000000000000000,"offset_ns":-1500,"uncertainty_ns":1000})";

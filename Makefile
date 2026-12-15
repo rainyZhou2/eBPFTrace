@@ -30,7 +30,7 @@ build:
 		cp /build/etrace /out/etrace-linux-$(HOST_ARCH)
 
 test: scenarios
-	$(IN_BUILDER) sh -c '$(CONFIGURE) >/dev/null && ninja -C /build etrace_tests etrace_causality_tests && /build/etrace_tests && /build/etrace_causality_tests'
+	$(IN_BUILDER) sh -c '$(CONFIGURE) >/dev/null && ninja -C /build etrace_tests etrace_causality_tests etrace_replay_tests && /build/etrace_tests && /build/etrace_causality_tests && /build/etrace_replay_tests'
 
 # Copies the BPF test binary out of the build volume for test/kernel/qemu.
 kernel-bin:
@@ -57,7 +57,8 @@ test-clickhouse:
 
 scenarios:
 	$(IN_BUILDER) sh -c '\
-		make -C sdk/c CC=clang && cp sdk/c/libetrace_ctx.so test/scenario/ && make -C sdk/c clean && \
+		mkdir -p /tmp/ctx && cp sdk/c/Makefile sdk/c/etrace_ctx.* /tmp/ctx/ && \
+		make -C /tmp/ctx CC=clang && cp /tmp/ctx/libetrace_ctx.so test/scenario/ && \
 		clang -O2 -static -pthread -o test/scenario/lockchain-$(HOST_ARCH) test/scenario/lockchain.c && \
 		if [ "$(HOST_ARCH)" = amd64 ]; then \
 			aarch64-linux-gnu-gcc -O2 -static -pthread -o test/scenario/lockchain-arm64 test/scenario/lockchain.c; \

@@ -34,12 +34,29 @@ enum Relation {
   OBSERVED_ASSOCIATION = 7;
   INFERRED_ASSOCIATION = 8;
   RDMA_COMPLETION = 9;
+  THREAD_ORDER = 10;
+  CUDA_SUBMISSION = 11;
+  CUDA_COLLECTIVE = 12;
+  RDMA_POST = 13;
+  EXECUTION_ORDER = 14;
 }
 
 message Dependency {
   EventId prerequisite = 1;
   Relation relation = 2;
   Identity resource = 3;
+  EventId via_gate = 4;
+}
+
+message ReplayResource {
+  enum Discipline {
+    DISCIPLINE_UNSPECIFIED = 0;
+    FIFO_PRIORITY = 1;
+  }
+  Identity pool = 1;
+  uint32 capacity = 2;
+  Discipline discipline = 3;
+  uint32 priority = 4;
 }
 
 message Event {
@@ -57,6 +74,7 @@ message Event {
   repeated Dependency dependencies = 12;
   string provider = 13;
   bool point_predecessors_complete = 14;
+  ReplayResource replay_resource = 15;
   oneof payload {
     StateTransition transition = 20;
     WaitCondition wait = 21;
@@ -198,6 +216,7 @@ message Synchronization {
   Action action = 1;
   Outcome outcome = 2;
   string matched_operation = 3;
+  optional uint64 stream_prefix = 4;
 }
 
 message RdmaActivity {

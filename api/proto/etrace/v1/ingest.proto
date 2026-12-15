@@ -5,6 +5,7 @@ package etrace.v1;
 import "causality/v1/service.proto";
 
 service IngestService {
+  rpc PollPlan(etrace.causality.v1.PlanRequest) returns (etrace.causality.v1.PlanAssignment);
   rpc Push(PushRequest) returns (PushResponse);
   rpc PushFacts(etrace.causality.v1.FactBatch) returns (PushResponse);
 }

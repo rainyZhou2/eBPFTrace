@@ -2,6 +2,7 @@
 
 #include <atomic>
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <stop_token>
 #include <string>
@@ -20,6 +21,9 @@ struct FactPipelineConfig {
 	uint64_t reorder_window_ns = 50000000;
 	size_t max_buffered_events = 16384;
 	size_t max_batch_events = 2048;
+	size_t max_buffered_bytes = 32 << 20;
+	size_t max_batch_bytes = 8 << 20;
+	uint64_t clock_error_ns = 0;
 };
 
 // Thread-safe bounded event sink that assigns monotonic per-source sequences,
@@ -43,9 +47,9 @@ private:
 	causality::ReorderWindow reorder_;
 	std::unordered_map<std::string, uint64_t> seq_by_source_;
 	std::atomic<uint64_t> dropped_{0};
-	uint64_t pending_gap_first_ = 0;
-	uint64_t pending_gap_last_ = 0;
-	uint64_t batch_counter_ = 0;
+	std::map<std::string, causality::v1::Event> gaps_;
+	size_t bytes_ = 0;
+	bool flush_requested_ = false;
 };
 
 }  // namespace etrace::agent

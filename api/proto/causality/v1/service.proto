@@ -17,6 +17,18 @@ message DiagnosisRequest {
   EventId target = 4;
 }
 
+message PlanRequest {
+  string job_id = 1;
+  string host_id = 2;
+}
+
+message PlanAssignment {
+  string diagnosis_id = 1;
+  uint64 revision = 2;
+  ProbePlan plan = 3;
+  sint64 expires_ns = 4;
+}
+
 message SimulationRequest {
   uint64 graph_revision = 1;
   repeated Intervention interventions = 2;

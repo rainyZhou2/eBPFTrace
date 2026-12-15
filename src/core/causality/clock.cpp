@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace etrace::causality {
 
@@ -11,7 +12,9 @@ ClockCalibration ClockCalibrator::fit_samples(const std::deque<ClockSample>& sam
                                               uint64_t max_residual_ns) {
 	ClockCalibration cal;
 	cal.epoch = epoch;
-	if (samples.empty()) {
+	if (samples.empty() || std::ranges::any_of(samples, [](const ClockSample& s) {
+		    return s.provider_ns > INT64_MAX || s.host_ns > INT64_MAX;
+	    })) {
 		return cal;
 	}
 	if (samples.size() == 1) {
@@ -44,15 +47,18 @@ ClockCalibration ClockCalibrator::fit_samples(const std::deque<ClockSample>& sam
 	if (cal.slope <= 0.5 || cal.slope >= 2.0) {
 		cal.slope = 1.0;
 	}
-	cal.offset_ns = static_cast<int64_t>(std::llround(mean_y - cal.slope * mean_x));
+	const auto offset = mean_y - cal.slope * mean_x;
+	if (!(offset >= -0x1p63 && offset < 0x1p63))
+		return cal;
+	cal.offset_ns = std::llround(offset);
 
 	uint64_t max_err = 0;
 	for (const auto& s : samples) {
-		const int64_t pred =
-		        static_cast<int64_t>(std::llround(cal.slope * static_cast<double>(s.provider_ns))) +
-		        cal.offset_ns;
-		const uint64_t err = static_cast<uint64_t>(
-		        std::abs(pred - static_cast<int64_t>(s.host_ns)));
+		const auto predicted = cal.slope * static_cast<long double>(s.provider_ns) + cal.offset_ns;
+		if (!(predicted >= 0 && predicted < 0x1p63L))
+			return cal;
+		const uint64_t err =
+		        static_cast<uint64_t>(std::abs(std::llround(predicted) - static_cast<int64_t>(s.host_ns)));
 		max_err = std::max(max_err, err);
 	}
 	cal.uncertainty_ns = max_err;
@@ -93,7 +99,7 @@ void ClockCalibrator::apply(const std::string& domain, uint64_t raw_ns, v1::Cloc
 	out.set_raw_ns(raw_ns);
 	auto it = domains_.find(domain);
 	if (it == domains_.end()) {
-		if (domain == "monotonic") {
+		if (domain == "monotonic" && raw_ns <= INT64_MAX) {
 			out.set_normalized_ns(static_cast<int64_t>(raw_ns));
 			out.set_uncertainty_ns(0);
 			out.set_calibration_epoch(1);
@@ -106,10 +112,9 @@ void ClockCalibrator::apply(const std::string& domain, uint64_t raw_ns, v1::Cloc
 	}
 	const auto& fit = it->second.fit;
 	out.set_calibration_epoch(fit.epoch);
-	if (fit.calibrated) {
-		const int64_t norm =
-		        static_cast<int64_t>(std::llround(fit.slope * static_cast<double>(raw_ns))) + fit.offset_ns;
-		out.set_normalized_ns(norm);
+	const auto norm = fit.slope * static_cast<long double>(raw_ns) + fit.offset_ns;
+	if (fit.calibrated && norm >= -0x1p63L && norm < 0x1p63L) {
+		out.set_normalized_ns(std::llround(norm));
 		out.set_uncertainty_ns(fit.uncertainty_ns);
 	} else {
 		out.clear_normalized_ns();

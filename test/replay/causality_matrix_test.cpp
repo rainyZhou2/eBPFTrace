@@ -174,15 +174,24 @@ TEST(SpecMatrixF01, ClockJumpBumpsEpochAndReorderOverflowEmitsGap) {
 	        .reorder_window_ns = 10,
 	        .max_buffered_events = 1,
 	});
-	EXPECT_TRUE(pipeline.emit(make_base("s1", 1, 100)).ok());
-	EXPECT_FALSE(pipeline.emit(make_base("s1", 2, 105)).ok());
+	auto first = make_base("s1", 1, 100);
+	auto second = make_base("s1", 2, 105);
+	EXPECT_FALSE(pipeline.emit(first).ok());
+	first.mutable_transition()->set_next(causality::v1::RUNNING);
+	second.mutable_transition()->set_next(causality::v1::BLOCKED);
+	EXPECT_TRUE(pipeline.emit(first).ok());
+	EXPECT_FALSE(pipeline.emit(second).ok());
 	EXPECT_EQ(pipeline.dropped_count(), 1u);
 
 	auto batches = pipeline.drain_batches(1000);
 	ASSERT_EQ(batches.size(), 1u);
 	bool has_gap = false;
+	ASSERT_EQ(batches[0].events_size(), 2);
 	for (const auto& ev : batches[0].events()) {
+		EXPECT_TRUE(causality::valid(ev));
 		if (ev.has_gap()) {
+			EXPECT_EQ(ev.gap().first_missing(), 2u);
+			EXPECT_EQ(ev.gap().last_missing(), 2u);
 			has_gap = true;
 		}
 	}

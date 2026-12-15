@@ -302,7 +302,9 @@ void K8sLeaseCoordinator::release(const Lease& lease) {
 	if (current["spec"].value("holderIdentity", "") == lease.holder_id &&
 	    current["spec"].value("leaseTransitions", uint64_t{0}) == lease.fencing_token) {
 		current["spec"]["holderIdentity"] = "";
-		(void)http_.put(lease_path(name), current.dump());
+		auto released = http_.put(lease_path(name), current.dump());
+		if (released.status != 200 && released.status != 409)
+			throw Error("Kubernetes lease release failed");
 	}
 }
 

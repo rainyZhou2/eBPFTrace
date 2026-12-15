@@ -9,6 +9,14 @@
 #include "platform/url.h"
 #include "storage/drivers.h"
 
+#include <set>
+#include "platform/hex.h"
+
+namespace etrace::causality {
+void decode_fields(config::Fields& f, Reference& r) {
+	f("diagnosis_id", r.diagnosis_id)("revision", r.revision)("baseline_ns", r.baseline_ns)("model", r.model);
+}
+}  // namespace etrace::causality
 namespace etrace::app::graph_worker {
 
 void decode_fields(config::Fields& f, LeaseConfig& c) {
@@ -33,7 +41,9 @@ void decode_fields(config::Fields& f, Config& c) {
 	decode_common(f, c.common);
 	f("storage", c.storage)("tenant", c.tenant)("poll_interval", c.poll_interval)(
 	        "max_events", c.budget.max_events)("max_edges", c.budget.max_edges)(
-	        "max_input_bytes", c.budget.max_input_bytes)("lease", c.lease);
+	        "max_input_bytes", c.budget.max_input_bytes)("lease", c.lease)("task_timeout", c.task_timeout)(
+	        "max_attempts", c.max_attempts)("batch_limit", c.batch_limit)("references", c.references)(
+	        "max_result_bytes", c.budget.max_result_bytes);
 }
 
 void Config::validate() const {
@@ -45,6 +55,15 @@ void Config::validate() const {
 	    budget.max_input_bytes > 32 * 1024 * 1024) {
 		throw Error("invalid graph worker budget");
 	}
+	if (task_timeout < 1s || task_timeout > 10min || !max_attempts || max_attempts > 20 || !batch_limit ||
+	    batch_limit > 256 || references.size() > 256 || budget.max_result_bytes < 4096 ||
+	    budget.max_result_bytes > 8 * 1024 * 1024)
+		throw Error("invalid worker limits");
+	std::set<std::pair<std::string, uint64_t>> ids;
+	for (auto& ref : references)
+		if (!is_lower_hex(ref.diagnosis_id, 64) || !ref.revision || !ref.baseline_ns || ref.model.empty() ||
+		    ref.model.size() > 128 || !ids.emplace(ref.diagnosis_id, ref.revision).second)
+			throw Error("invalid or duplicate worker reference");
 	lease.validate();
 }
 
@@ -61,7 +80,10 @@ void run(std::stop_token stop, const Config& c) {
 	causality::WorkerOptions worker_opts{
 	        .worker_id = worker_id,
 	        .lease_ttl = c.lease.ttl,
-	        .batch_limit = 8,
+	        .batch_limit = c.batch_limit,
+	        .max_attempts = c.max_attempts,
+	        .timeout = c.task_timeout,
+	        .references = c.references,
 	};
 
 	std::unique_ptr<causality::InClusterLeaseHttpClient> k8s_http;
@@ -81,6 +103,7 @@ void run(std::stop_token stop, const Config& c) {
 	}
 
 	telemetry::Registry registry;
+	worker_opts.registry = &registry;
 	telemetry::Admin admin(c.common.admin, registry, log);
 	admin.add_readiness_check("storage", [&](Duration timeout) { storage->ping(timeout); });
 	lifecycle::FuncComponent worker("graph-worker", [&](std::stop_token st) {

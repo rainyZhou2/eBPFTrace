@@ -6,15 +6,26 @@
 #include "causality/engine.h"
 #include "graph_worker/lease.h"
 #include "platform/log.h"
+#include "platform/telemetry.h"
 #include "platform/time.h"
 #include "storage/causality.h"
 
 namespace etrace::causality {
 
+struct Reference {
+	std::string diagnosis_id;
+	uint64_t revision = 0;
+	uint64_t baseline_ns = 0;
+	std::string model;
+};
 struct WorkerOptions {
 	std::string worker_id = "worker-0";
 	Duration lease_ttl = 30s;
 	size_t batch_limit = 8;
+	uint32_t max_attempts = 5;
+	Duration timeout = 60s;
+	telemetry::Registry* registry = nullptr;
+	std::vector<Reference> references;
 };
 
 void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& coordinator, std::string_view tenant,

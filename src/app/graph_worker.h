@@ -5,6 +5,7 @@
 
 #include "app/common.h"
 #include "causality/engine.h"
+#include "graph_worker/worker.h"
 #include "platform/config.h"
 
 namespace etrace::app::graph_worker {
@@ -31,6 +32,10 @@ struct Config {
 	Duration poll_interval = 2s;
 	causality::SolveBudget budget;
 	LeaseConfig lease;
+	uint32_t max_attempts = 5;
+	Duration task_timeout = 60s;
+	size_t batch_limit = 8;
+	std::vector<causality::Reference> references;
 
 	Config() { common.admin.listen = ":9434"; }
 	void validate() const;

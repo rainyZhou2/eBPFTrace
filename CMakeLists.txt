@@ -190,7 +190,7 @@ etrace_library(etrace_doctor
   SOURCES src/doctor/checks.cpp src/doctor/session.cpp src/doctor/report.cpp src/doctor/render.cpp
   DEPS etrace_agent etrace_query)
 etrace_library(etrace_graph_worker
-  SOURCES src/graph_worker/worker.cpp src/graph_worker/k8s_lease.cpp
+  SOURCES src/graph_worker/worker.cpp src/graph_worker/heartbeat.cpp src/graph_worker/k8s_lease.cpp
   DEPS etrace_causality etrace_platform)
 etrace_library(etrace_app
   SOURCES src/app/common.cpp src/app/agent.cpp src/app/collector.cpp src/app/query.cpp src/app/doctor.cpp src/app/graph_worker.cpp src/app/causality.cpp

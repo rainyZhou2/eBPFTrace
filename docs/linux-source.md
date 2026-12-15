@@ -41,4 +41,24 @@ The ring is 4 MiB. The syscall, request, bio and socket BPF tables each hold 16,
 
 The QEMU jobs read 4096 bytes with direct I/O from a disposable, read-only virtio disk. The Linux collector must observe a completed `block_request`. Decoder tests separately inject partial completion, requeue and delayed or duplicate completions. A failed load is retried by group. When the kernel supplies a verifier log, the capability reason identifies the rejected program and errno without copying the raw log into the event.
 
+### QEMU acceptance
+
+Run `make scenarios kernel-bin` on an x86-64 Linux host, then run both profiles.
+
+```sh
+test/kernel/qemu/run.sh --kernel-image ubuntu:22.04 --expect 5.15
+test/kernel/qemu/run.sh --kernel-image ubuntu:24.04 --expect 6.8
+```
+
+The [acceptance matrix](../test/kernel/qemu/matrix.py) selects the tests and checks the guest's post-activation `ETRACE_PROBE` records. Both profiles require all 17 groups to be reported exactly once. Missing test results, unknown groups, unapproved degradation and skipped tests fail CI. Omitting `--expect` permits a custom diagnostic filter and bypasses matrix validation.
+
+| Scope | Acceptance criteria |
+| --- | --- |
+| Both kernels | 14 groups must activate. Only `vm_numa`, `cgroup_quota` and `bio_wait` may report an unavailable kernel hook or ABI, with the specific reason listed in the matrix. |
+| Partial modes | A shared spin init/unlock address allows acquisition evidence only. A quota sampler without CFS hooks reports counters only. Neither mode establishes a causal handoff. |
+| 5.15 | The kernel lacks `bpf_loop`. Only `Kernel.UserStackWithoutFramePointers` and `Kernel.GpuWaits` are excluded. |
+| 6.8 | All tests must pass, including both DWARF cases. |
+
+An active probe proves attachment. Event assertions cover the workload paths below. The GPU scenarios use fixture libraries and do not validate physical GPUs.
+
 The `LinuxKernel.*` tests use a child workload and loopback TCP under the host PID namespace. They check dispatch, futex timeout, available pthread operations, minor faults, socket waits, identity, probe expiry and concurrent shutdown. The [isolated pressure benchmark](../benchmark/linux/README.md) records independent cgroup counters, overhead and evidence coverage. Only exercise privileged probes on a controlled host. Validate kernel-specific fallback, reclaim, actual bio completion and network loss on the target deployment before relying on those paths.

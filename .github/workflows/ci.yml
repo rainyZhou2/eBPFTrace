@@ -211,14 +211,13 @@ jobs:
         include:
           - kernel: "5.15"
             image: ubuntu:22.04
-            # bpf_loop arrives in 5.17; the two tests that force the DWARF
-            # walker cannot run, every other test still does.
-            filter: "-Kernel.UserStackWithoutFramePointers:Kernel.GpuWaits"
           - kernel: "6.8"
             image: ubuntu:24.04
-            filter: ""
     steps:
       - uses: actions/checkout@v4
+
+      - name: Check kernel acceptance rules
+        run: python3 -m unittest discover -s test/kernel/qemu
 
       - name: Install QEMU
         run: |
@@ -236,5 +235,4 @@ jobs:
           test/kernel/qemu/run.sh \
             --kernel-image "${{ matrix.image }}" \
             --expect "${{ matrix.kernel }}" \
-            --filter "${{ matrix.filter }}" \
             --timeout 3600

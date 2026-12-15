@@ -352,6 +352,7 @@ private:
 						std::erase_if(probes,
 						              [](const auto& p) { return p.kind != LS_SPIN_LOCK; });
 						caps.sources[i].set_version("core/2;spin-acquire-only");
+						caps.sources[i].clear_resolves();
 					}
 				}
 				std::set<uint64_t> offsets;

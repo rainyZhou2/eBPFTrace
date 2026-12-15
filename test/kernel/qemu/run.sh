@@ -15,10 +15,10 @@
 # usage:
 #   test/kernel/qemu/run.sh --kernel-image ubuntu:22.04 --expect 5.15 \
 #       [--test-bin bin/etrace_kernel_tests] [--scenarios test/scenario] \
-#       [--filter '-Kernel.UserStackWithoutFramePointers:Kernel.GpuWaits'] \
 #       [--smp 2] [--timeout 3600]
+#   Omit --expect for a local diagnostic run with a custom --filter.
 #
-# Requires: docker, qemu-system-x86_64, cpio, gzip, timeout (coreutils), dpkg.
+# Requires: docker, qemu-system-x86_64, cpio, gzip, coreutils, dpkg, python3.
 # Only x86_64 guests are supported; arm64 is covered by the unit test job.
 
 set -euo pipefail
@@ -81,9 +81,15 @@ done
 [ -d "$scenarios" ] || die "scenario directory not found: $scenarios (run make scenarios)"
 # GitHub artifacts do not preserve the executable bit.
 chmod +x "$test_bin"
-for cmd in docker qemu-system-x86_64 cpio gzip timeout dpkg-deb truncate; do
+for cmd in docker qemu-system-x86_64 cpio gzip timeout dpkg-deb truncate python3; do
 	command -v "$cmd" >/dev/null || die "missing required command: $cmd"
 done
+matrix="$(dirname "$0")/matrix.py"
+if [ -n "$expect" ]; then
+	required_filter=$(python3 "$matrix" "$expect")
+	[ -z "$filter" ] || [ "$filter" = "$required_filter" ] || die "filter disagrees with the $expect test matrix"
+	filter=$required_filter
+fi
 
 cleanup() {
 	if [ -d "${work:-}" ]; then
@@ -125,7 +131,7 @@ done
 [ -n "$vmlinuz" ] || die "no vmlinuz in $deb"
 if [ -n "$expect" ]; then
 	case "$(basename "$vmlinuz")" in
-	*"$expect"*) ;;
+	vmlinuz-"$expect".*) ;;
 	*) die "kernel $(basename "$vmlinuz") does not match --expect $expect" ;;
 	esac
 fi
@@ -281,11 +287,14 @@ esac
 if grep -q '\[  SKIPPED \]' "$work/console.log"; then
 	die "the suite skipped tests; a missing prerequisite must fail the job"
 fi
-if [ "$rc" -ne 0 ]; then
+if [ "$rc" -ne 0 ] || [ "$qemu_status" -ne 0 ]; then
 	echo "--- console tail ---" >&2
 	tail -n 160 "$work/console.log" >&2
-	die "kernel tests failed (guest exit $rc)"
+	die "kernel tests failed (guest exit $rc, qemu status $qemu_status)"
 fi
 
+if [ -n "$expect" ]; then
+	python3 "$matrix" "$expect" --log "$work/console.log"
+fi
 grep -E '^\[(  PASSED|==========)' "$work/console.log" | tail -n 3 || true
 echo "==> kernel tests passed on $(basename "$vmlinuz")"

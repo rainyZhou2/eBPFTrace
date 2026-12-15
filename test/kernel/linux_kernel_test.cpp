@@ -16,6 +16,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <iostream>
 #include <sstream>
 #include <thread>
 
@@ -230,6 +231,16 @@ TEST(LinuxKernel, CollectsRealDispatchFutexAndMutexWithScopedProbes) {
 	          causality::StatusCode::invalid_argument);
 	status = source.reconfigure({.policy_epoch = 1, .enabled_sources = selected, .max_events_per_second = 20000});
 	ASSERT_TRUE(status.ok()) << status.message;
+	for (const auto& cap : source.capabilities().sources) {
+		const bool enabled =
+		        cap.name() == "sched_base" || std::ranges::find(selected, cap.name()) != selected.end();
+		EXPECT_EQ(cap.active(), enabled) << cap.name();
+		EXPECT_EQ(cap.configurable(), enabled && cap.name() != "sched_base") << cap.name();
+		EXPECT_EQ(cap.unavailable_reason().empty(), enabled) << cap.name();
+		const auto* state = cap.active() ? "active" : cap.configurable() ? "inactive" : "unavailable";
+		std::cout << "ETRACE_PROBE " << cap.name() << ' ' << state << ' ' << cap.version() << ' '
+		          << (cap.unavailable_reason().empty() ? "-" : cap.unavailable_reason()) << '\n';
+	}
 	ASSERT_EQ(workload.run(), 0);
 	auto usage = source.usage();
 	EXPECT_EQ(usage.map_bytes, started.map_bytes);
@@ -261,28 +272,36 @@ TEST(LinuxKernel, CollectsRealDispatchFutexAndMutexWithScopedProbes) {
 	EXPECT_TRUE(std::ranges::any_of(sink.events, [](auto& e) { return e.execution().kind() == v1::CPU_RUNNABLE; }));
 	EXPECT_TRUE(std::ranges::any_of(sink.events,
 	                                [](auto& e) { return e.wait().completion_relation() == v1::SCHED_WAKE; }));
-	EXPECT_TRUE(std::ranges::any_of(sink.events, [](auto& e) { return e.wait().outcome() == v1::TIMED_OUT; }));
+	EXPECT_TRUE(std::ranges::any_of(sink.events, [](auto& e) {
+		return e.id().source_instance() == "futex_sync" && e.wait().outcome() == v1::TIMED_OUT;
+	}));
 	if (std::ranges::find(selected, "pthread_lock") != selected.end()) {
-		EXPECT_TRUE(std::ranges::any_of(
-		        sink.events, [](auto& e) { return e.wait().completion_relation() == v1::LOCK_RELEASE; }));
+		EXPECT_TRUE(std::ranges::any_of(sink.events, [](auto& e) {
+			return e.id().source_instance() == "pthread_lock" &&
+			       e.wait().completion_relation() == v1::LOCK_RELEASE;
+		}));
 	}
-	auto observed = [&](std::string_view kind, std::string_view label = {}) {
+	auto observed = [&](std::string_view group, std::string_view kind, std::string_view label = {}) {
 		return std::ranges::any_of(sink.events, [&](const auto& e) {
+			if (e.id().source_instance() != group)
+				return false;
 			return std::ranges::any_of(e.resources(), [&](const auto& r) {
 				return r.kind() == kind && (label.empty() || r.opaque_id() == label);
 			});
 		});
 	};
-	EXPECT_TRUE(observed("sched_priority"));
+	EXPECT_TRUE(observed("sched_base", "sched_priority"));
 	if (std::getenv("ETRACE_QEMU_KERNEL")) {
-		EXPECT_TRUE(observed("block_request"));
+		EXPECT_TRUE(observed("block_io", "block_request"));
 	}
 	if (std::ranges::find(selected, "pthread_spin") != selected.end()) {
-		EXPECT_TRUE(observed("lock_mode", "spin"));
+		EXPECT_TRUE(observed("pthread_spin", "lock_mode", "spin"));
 		for (const auto& cap : capabilities.sources) {
 			if (cap.name() == "pthread_spin" && cap.version() == "core/2;spin-acquire-only") {
+				EXPECT_TRUE(cap.resolves().empty());
 				for (const auto& e : sink.events) {
 					if (e.id().source_instance() == "pthread_spin") {
+						ASSERT_GT(e.resources_size(), 0);
 						EXPECT_TRUE(e.resources(0).partial());
 						EXPECT_EQ(e.synchronization().action(), v1::Synchronization::ACQUIRE);
 					}
@@ -291,19 +310,19 @@ TEST(LinuxKernel, CollectsRealDispatchFutexAndMutexWithScopedProbes) {
 		}
 	}
 	if (std::ranges::find(selected, "pthread_rwlock") != selected.end()) {
-		EXPECT_TRUE(observed("lock_mode", "write"));
-		EXPECT_TRUE(observed("lock_mode", "read"));
+		EXPECT_TRUE(observed("pthread_rwlock", "lock_mode", "write"));
+		EXPECT_TRUE(observed("pthread_rwlock", "lock_mode", "read"));
 	}
 	if (std::ranges::find(selected, "pthread_cond") != selected.end()) {
-		EXPECT_TRUE(observed("condvar_wait"));
-		EXPECT_TRUE(observed("condvar_broadcast"));
+		EXPECT_TRUE(observed("pthread_cond", "condvar_wait"));
+		EXPECT_TRUE(observed("pthread_cond", "condvar_broadcast"));
 	}
 	if (std::ranges::find(selected, "vm_fault") != selected.end()) {
-		EXPECT_TRUE(observed("fault_result", "minor"));
+		EXPECT_TRUE(observed("vm_fault", "fault_result", "minor"));
 	}
 	if (std::ranges::find(selected, "tcp_socket") != selected.end()) {
-		EXPECT_TRUE(observed("tcp_wait_data"));
-		EXPECT_TRUE(observed("socket_cookie"));
+		EXPECT_TRUE(observed("tcp_socket", "tcp_wait_data"));
+		EXPECT_TRUE(observed("tcp_socket", "socket_cookie"));
 	}
 }
 

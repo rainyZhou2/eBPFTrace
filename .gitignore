@@ -40,6 +40,8 @@ profiles/
 !/docs/causality.md
 !/docs/linux*.md
 !/docs/gpu*.md
+!/docs/ui*.md
+!/docs/reliability.md
 !/docs/assets/
 /docs/assets/*
 !/docs/assets/causality-flow.en.gif

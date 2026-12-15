@@ -112,7 +112,7 @@ Web UI: `http://127.0.0.1:18080` (Basic auth `e2e`/`e2e`) · Jaeger UI: `http://
 
 ### Causality REST API & Web UI
 
-See the [deployment and validation guide](docs/causality.md), [Linux sources](docs/linux-source.md) and [GPU adapters](docs/gpu-adapters.md). Run `make test-causality-e2e` to check the two-agent flow.
+See the [deployment and validation guide](docs/causality.md), [Linux sources](docs/linux-source.md) and [GPU adapters](docs/gpu-adapters.md). The [reliability guide](docs/reliability.md) covers adaptive capture, recovery and hardware-independent tests. See the [diagnosis UI and access controls](docs/ui.md) for job-scoped investigations. Run `make test-causality-e2e` to check the two-agent flow.
 
 | Endpoint | Purpose |
 |---|---|

@@ -4,7 +4,7 @@
 
 `agent` 在指定 PID 上加载 [Linux CO-RE 探针](linux-source.md)，通过私有 Unix 数据报套接字接收 [GPU 和通信 SDK](gpu-adapters.md) 的事件。Agent 补齐主机和作业身份，归一化时钟，把有界重排后的事件写入本地队列，再经 TLS gRPC 发送给 Collector。Collector 按服务端租户写入 ClickHouse。Query 提交任务，Graph Worker 固定输入截止时间，按已验证的依赖求解，最后发布诊断版本。迟到事件可能产生新版本。
 
-每个作业尝试使用唯一的 `ETRACE_JOB_ID`。共用同一个作业 ID 的参与者必须属于同一个信任域。每个租户使用独立的 Collector、Query 凭证及 Worker 配置。一个租户内的令牌能访问该租户内的作业，不能用于隔离不互信的团队。SDK 进程与 Agent 使用同一有效 UID，套接字目录由 Agent 所有且禁止组和其他用户写入。每次重启或切换作业使用独立的来源实例。旧业务路径可以继续只使用 off-CPU 批次。
+每个作业尝试使用唯一的 `ETRACE_JOB_ID`。共用同一个作业 ID 的参与者必须属于同一个信任域。每个租户使用独立的 Collector、Query 凭证及 Worker 配置。采集端仍按租户划分信任域。Query 的普通令牌可访问整个租户，可使用[作业级令牌](ui.md)单独限制查询范围。SDK 进程与 Agent 使用同一有效 UID，套接字目录由 Agent 所有且禁止组和其他用户写入。每次重启或切换作业使用独立的来源实例。旧业务路径可以继续只使用 off-CPU 批次。
 
 ### 部署顺序
 
@@ -24,7 +24,7 @@
 
 ## 自适应探针与多副本
 
-显式诊断触发探针建议。Linux Agent 每两秒拉取与主机、作业匹配的计划，按本地能力、白名单、依赖及事件预算重新计算。历史环仅保存最近 256 条已采集的 Linux 证据。未来启用的探针无法补录历史。计划失效、取消、控制通道失败、过载或 `kill_file` 出现时回到基线。深度探针最长 300 秒。静态 `startup_probes` 与自适应模式互斥。关注 `etrace_agent_fact_*`、`etrace_agent_sdk_rejected_total` 和 `etrace_agent_probe_state`。出现持续丢失、重试、应用 p99 回退或存储压力时停止扩量。
+显式诊断或[可选的等待与应用时延触发](reliability.md)都可以产生探针建议。Linux Agent 每两秒拉取与主机、作业匹配的计划，按本地能力、白名单、依赖及事件预算重新计算。历史环仅保存最近 256 条已采集的 Linux 证据。未来启用的探针无法补录历史。计划失效、取消、控制通道失败、过载或 `kill_file` 出现时回到基线。深度探针最长 300 秒。静态 `startup_probes` 与自适应模式互斥。关注 `etrace_agent_fact_*`、`etrace_agent_sdk_rejected_total` 和 `etrace_agent_probe_state`。出现持续丢失、重试、应用 p99 回退或存储压力时停止扩量。
 
 在已应用标准 [Worker 清单](../deploy/k8s/graph-worker.yaml) 的专用命名空间内，先开启现有单副本的 Lease 模式，确认滚动更新结束后再扩容。工作账号仅获该命名空间内 Lease 的 get、create、update 权限。Kubernetes 保存输入截止时间及结果摘要，接管者必须复用已提交的快照。定期检查已结束作业的 Lease 数量，归档清理必须在相关任务和补算窗口都结束以后进行。
 
@@ -39,7 +39,7 @@ kubectl -n etrace scale statefulset/etrace-graph-worker --replicas=2
 
 ## 模拟与验收
 
-Query 通过 `simulation_calibrations` 接收管理员提供的独立实验记录。每项包含 `diagnosis_id`、`revision`、`source_instance`、`sequence`、`reduction_ns`、`observed_baseline_ns`、`observed_scenario_ns`。模型基线与已知干预的收益均须在实测值 10% 以内。对同一版本调用 `POST /api/v1/diagnoses/{id}/simulate`，提交 `graph_revision` 和 `interventions` 数组，每项包含 `event`、`reduction_ns`。客户端参数不能开启校准。存在未闭合依赖、未知资源调度或缺少独立测量时不发布收益。显式资源池支持 FIFO 和同就绪时间的优先级。局部控制实验不能迁移为 GPU 或用户作业的校准记录。
+Query 通过 `simulation_calibrations` 接收管理员提供的独立实验记录。每项包含 `diagnosis_id`、`revision`、`source_instance`、`sequence`、`reduction_ns`、`observed_baseline_ns`、`observed_scenario_ns`。模型基线与已知干预的收益均须在实测值 10% 以内。对同一版本调用 `POST /api/v1/diagnoses/{id}/simulate`，提交 `graph_revision` 和 `interventions` 数组，每项包含 `event`、`reduction_ns`。多项联合干预、容量调整及可选的校准存储见[模型校准](reliability.md#模拟与可信度)。客户端参数不能开启校准。存在未闭合依赖、未知资源调度或缺少独立测量时不发布收益。显式资源池支持 FIFO 和同就绪时间的优先级。局部控制实验不能迁移为 GPU 或用户作业的校准记录。
 
 ```sh
 make test build

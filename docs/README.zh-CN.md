@@ -112,7 +112,7 @@ Web UI 地址：`http://127.0.0.1:18080`（Basic 认证 `e2e`/`e2e`）· Jaeger 
 
 ### 因果诊断 API 与 Web UI
 
-[部署、验收和回滚](causality.md) · [Linux 采集](linux-source.md) · [GPU 与通信 SDK](gpu-adapters.md)。运行 `make test-causality-e2e` 验证双 Agent 诊断流程。
+[部署、验收和回滚](causality.md) · [Linux 采集](linux-source.md) · [GPU 与通信 SDK](gpu-adapters.md) · [追采、诊断与恢复](reliability.md) · [诊断界面与作业授权](ui.md)。运行 `make test-causality-e2e` 验证双 Agent 诊断流程。
 
 | 接口 | 用途 |
 |---|---|

@@ -28,3 +28,7 @@ Use these names consistently in results and code:
 | metric | precision, recall, F1 over collective attribution |
 
 The current host report is intentionally a blocker, not a synthetic accuracy claim.
+
+## Controlled multi-rank workload
+
+[acceptance.py](acceptance.py) exercises two NCCL communicators, controlled arrival delay, point-to-point transfers, CUDA event re-recording and graph replay. See [the adapter guide](../../docs/gpu-adapters.md) for the build matrix, agent configuration, control runs and hardware acceptance boundaries.

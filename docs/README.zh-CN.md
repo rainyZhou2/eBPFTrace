@@ -92,7 +92,7 @@ Web UI 地址：`http://127.0.0.1:18080`（Basic 认证 `e2e`/`e2e`）· Jaeger 
 |---|---|
 | **`etrace agent`** | 节点侧采集器。加载 eBPF/uprobe 探针，执行 `container`（K8s Pod 元数据）与 `symbolize` 处理；通过 `ClockCalibrator` 多时钟域标定与 `ReorderWindow` 水位线重排，经有界磁盘 Spool 与带抖动指数退避投递至 Collector。 |
 | **`etrace collector`** | 无状态 gRPC `IngestService`（`Push` / `PushFacts`）。负责 Token/TLS 鉴权、Batch 限额校验、本地 LRU 去重与 ClickHouse `insert_deduplication_token` 跨副本幂等写入。 |
-| **`etrace graph-worker`** | 按 `(tenant, job_id, window)` 分片处理诊断窗口。多副本部署通过 `K8sLeaseCoordinator`（ServiceAccount HTTPS CAS + 单调 `fencing_token`）防脑裂，单机模式使用 `LocalLeaseCoordinator`。 |
+| **`etrace graph-worker`** | 按 `(tenant, job_id, window, diagnosis_id)` 分片处理诊断窗口。多副本部署通过 `K8sLeaseCoordinator`（ServiceAccount HTTPS CAS + 单调 `fencing_token`）防脑裂，单机模式使用 `LocalLeaseCoordinator`。 |
 | **`etrace query`** | 无状态 HTTP API 与嵌入式 Web UI。联合 ClickHouse 与 Jaeger 提供火焰图、`pprof`、Trace 归属，以及 `/api/v1/diagnoses*` 因果查询与仿真接口。 |
 
 ---
@@ -112,9 +112,12 @@ Web UI 地址：`http://127.0.0.1:18080`（Basic 认证 `e2e`/`e2e`）· Jaeger 
 
 ### 因果诊断 API 与 Web UI
 
+[部署、验收和回滚](causality.md) · [Linux 采集](linux-source.md) · [GPU 与通信 SDK](gpu-adapters.md)。运行 `make test-causality-e2e` 验证双 Agent 诊断流程。
+
 | 接口 | 用途 |
 |---|---|
 | `GET /api/v1/capabilities?node=<host>` | 获取节点探针能力矩阵与覆盖缺口 |
+| `GET /api/v1/targets?job_id=<attempt>` | 按窗口及可选 trace ID 查找诊断目标 |
 | `POST /api/v1/diagnoses` | 提交有界窗口诊断任务（需 `Idempotency-Key`） |
 | `GET /api/v1/diagnoses/{id}` | 查询状态、图版本、根因候选与影响摘要 |
 | `GET /api/v1/diagnoses/{id}/graph` | 分页获取因果图节点或边（`type=nodes\|edges`） |
@@ -181,7 +184,7 @@ make fmt-check        # clang-format 格式检查
 
 ### 当前状态与已知限制
 - **Pre-1.0 阶段**：单元测试、确定性矩阵回放测试（`etrace_replay_tests`）、ClickHouse 集成测试、端到端 e2e 链路及 QEMU Linux 5.15/6.8 内核测试已接入 CI。
-- **真实 GPU/RDMA 标定**：多 GPU NCCL 归因准确率与反事实预测校准需在真实双 GPU / RDMA 环境下完成实验标定后方可开启生产 `calibrated=true` 预测。
+- **真实 GPU/RDMA 标定**：多 GPU NCCL 归因准确率与反事实预测校准需在真实双 GPU / RDMA 环境下完成实验标定后，由 Query 校验具体诊断版本绑定的服务端实测记录。
 - **唤醒链 vs 因果证明**：内核 `sched_waking` 唤醒链基于时间重叠推断；需要严格身份、代际与谓词证明时请使用因果分析引擎（`SEMANTIC` 等级）。
 
 ---

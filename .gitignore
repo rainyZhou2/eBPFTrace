@@ -37,6 +37,9 @@ profiles/
 # Keep only maintained project documentation under docs/
 /docs/*
 !/docs/README.zh-CN.md
+!/docs/causality.md
+!/docs/linux*.md
+!/docs/gpu*.md
 !/docs/assets/
 /docs/assets/*
 !/docs/assets/causality-flow.en.gif

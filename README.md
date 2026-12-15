@@ -92,7 +92,7 @@ Web UI: `http://127.0.0.1:18080` (Basic auth `e2e`/`e2e`) · Jaeger UI: `http://
 |---|---|
 | **`etrace agent`** | Runs per node. Loads eBPF/uprobe sources, runs `container` (K8s Pod/namespace) and `symbolize` processors, calibrates multi-domain clocks (`ClockCalibrator`), reorders events (`ReorderWindow`), and buffers batches in a bounded disk spool with jittered exponential backoff. |
 | **`etrace collector`** | Stateless gRPC `IngestService` (`Push` / `PushFacts`). Enforces bearer token/TLS auth, batch limits, local LRU fast dedup, and ClickHouse `insert_deduplication_token` idempotency. |
-| **`etrace graph-worker`** | Partitioned by `(tenant, job_id, window)`. Coordinates multi-replica ownership via `K8sLeaseCoordinator` (ServiceAccount HTTPS CAS + monotonic fencing tokens) or `LocalLeaseCoordinator` in single-writer mode. |
+| **`etrace graph-worker`** | Partitioned by `(tenant, job_id, window, diagnosis_id)`. Coordinates multi-replica ownership via `K8sLeaseCoordinator` (ServiceAccount HTTPS CAS + monotonic fencing tokens) or `LocalLeaseCoordinator` in single-writer mode. |
 | **`etrace query`** | Stateless HTTP API + embedded Web UI. Joins ClickHouse data with Jaeger traces, serves flamegraphs/`pprof`, and exposes `/api/v1/diagnoses*` causality & simulation endpoints. |
 
 ---
@@ -112,9 +112,12 @@ Web UI: `http://127.0.0.1:18080` (Basic auth `e2e`/`e2e`) · Jaeger UI: `http://
 
 ### Causality REST API & Web UI
 
+See the [deployment and validation guide](docs/causality.md), [Linux sources](docs/linux-source.md) and [GPU adapters](docs/gpu-adapters.md). Run `make test-causality-e2e` to check the two-agent flow.
+
 | Endpoint | Purpose |
 |---|---|
 | `GET /api/v1/capabilities?node=<host>` | Node probe capability matrix and coverage gaps |
+| `GET /api/v1/targets?job_id=<attempt>` | Find target event IDs by time window and optional trace ID |
 | `POST /api/v1/diagnoses` | Submit bounded window diagnosis (`Idempotency-Key` required) |
 | `GET /api/v1/diagnoses/{id}` | Status, graph revision, root candidates, and impact summary |
 | `GET /api/v1/diagnoses/{id}/graph` | Paginated graph nodes or edges (`type=nodes\|edges`) |
@@ -181,7 +184,7 @@ make fmt-check        # clang-format verification
 
 ### Status & Known Limitations
 - **Pre-1.0**: Unit tests, deterministic replay matrix (`etrace_replay_tests`), ClickHouse storage tests, e2e stack, and QEMU Linux 5.15/6.8 kernel tests run in CI.
-- **Real GPU/RDMA Calibration**: Multi-GPU NCCL attribution accuracy and counterfactual model calibration require validation on physical multi-GPU / RDMA hardware before enabling `calibrated=true` predictions in production.
+- **Real GPU/RDMA Calibration**: Multi-GPU NCCL attribution accuracy and counterfactual model calibration require validation on physical multi-GPU / RDMA hardware before using predictions in production. Query requires server-side calibration records bound to a published diagnosis and revision.
 - **Wakeup Chains vs. Causal Proof**: Kernel wakeup chains (`sched_waking`) infer links by time overlap; use the Causality Engine (`SEMANTIC` grade) when strict identity and lifecycle proof is required.
 
 ---

@@ -21,8 +21,9 @@ struct DeadlockCandidate {
 // without corrupting critical-path computation (SPEC §8).
 class ResourceGraph {
 public:
-	void build(const Window& window);
+	void build(const Window& window, size_t edge_limit = SolveBudget{}.max_edges);
 	std::vector<DeadlockCandidate> detect_cycles() const;
+	bool truncated() const noexcept { return truncated_; }
 	size_t edge_count() const noexcept { return edge_count_; }
 
 private:
@@ -33,6 +34,7 @@ private:
 
 	std::map<ResourceKey, std::vector<Target>> adj_;
 	bool has_gaps_ = false;
+	bool truncated_ = false;
 	size_t edge_count_ = 0;
 };
 

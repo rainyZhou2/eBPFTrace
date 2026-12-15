@@ -4,6 +4,8 @@
 #include <cmath>
 #include <queue>
 
+#include "core/causality/facts.h"
+
 namespace etrace::causality {
 
 SimResult simulate_discrete_events(const std::vector<SimTask>& tasks, const std::vector<ResourcePoolSpec>& pools,
@@ -14,13 +16,25 @@ SimResult simulate_discrete_events(const std::vector<SimTask>& tasks, const std:
 		return out;
 	}
 
-	std::map<std::string, std::vector<uint64_t>> pool_slots;
+	using Slots = std::priority_queue<uint64_t, std::vector<uint64_t>, std::greater<>>;
+	std::map<std::string, Slots> pool_slots;
+	std::map<std::string, size_t> usage;
+	for (const auto& task : tasks) {
+		++usage[task.resource_pool];
+	}
+	for (const auto& [index, amount] : reductions) {
+		if (index >= tasks.size() || amount > tasks[index].duration_ns) {
+			out.status = "invalid_intervention";
+			return out;
+		}
+	}
 	for (const auto& p : pools) {
-		if (p.capacity == 0) {
+		if (p.name.empty() || p.capacity == 0 || pool_slots.contains(p.name)) {
 			out.status = "invalid_resource_capacity";
 			return out;
 		}
-		pool_slots[p.name].assign(p.capacity, 0);
+		pool_slots.emplace(p.name,
+		                   Slots(std::greater<>{}, std::vector<uint64_t>(std::min(p.capacity, usage[p.name]))));
 	}
 
 	std::vector<std::vector<size_t>> dependents(tasks.size());
@@ -76,21 +90,24 @@ SimResult simulate_discrete_events(const std::vector<SimTask>& tasks, const std:
 				return out;
 			}
 			auto& slots = pit->second;
-			auto earliest_slot = std::min_element(slots.begin(), slots.end());
-			start = std::max(start, *earliest_slot);
+			start = std::max(start, slots.top());
+			slots.pop();
 		}
 
 		auto red = reductions.find(u);
-		const uint64_t dur =
-		        tasks[u].duration_ns - (red == reductions.end() ? 0 : std::min(red->second, tasks[u].duration_ns));
-		const uint64_t finish = start + dur;
+		const uint64_t dur = tasks[u].duration_ns -
+		                     (red == reductions.end() ? 0 : std::min(red->second, tasks[u].duration_ns));
+		uint64_t finish;
+		if (!add_duration(start, dur, finish)) {
+			out.status = "duration_overflow";
+			return out;
+		}
 		out.start_ns[u] = start;
 		out.finish_ns[u] = finish;
 
 		if (!tasks[u].resource_pool.empty()) {
 			auto& slots = pool_slots[tasks[u].resource_pool];
-			auto earliest_slot = std::min_element(slots.begin(), slots.end());
-			*earliest_slot = finish;
+			slots.push(finish);
 		}
 
 		++completed;
@@ -113,18 +130,17 @@ SimResult simulate_discrete_events(const std::vector<SimTask>& tasks, const std:
 }
 
 bool validate_baseline_calibration(uint64_t predicted_baseline_ns, const CalibrationCheck& check) {
-	if (!check.calibrated) {
+	if (!check.calibrated || !check.observed_baseline_ns || !std::isfinite(check.max_relative_error) ||
+	    check.max_relative_error < 0 || check.max_relative_error > 1) {
 		return false;
-	}
-	if (!check.observed_baseline_ns) {
-		return true;
 	}
 	const uint64_t obs = *check.observed_baseline_ns;
 	if (obs == 0) {
 		return predicted_baseline_ns == 0;
 	}
-	const double err = std::abs(static_cast<double>(predicted_baseline_ns) - static_cast<double>(obs)) /
-	                   static_cast<double>(obs);
+	const double err =
+	        static_cast<double>(std::max(predicted_baseline_ns, obs) - std::min(predicted_baseline_ns, obs)) /
+	        static_cast<double>(obs);
 	return err <= check.max_relative_error;
 }
 

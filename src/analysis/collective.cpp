@@ -3,15 +3,38 @@
 #include <algorithm>
 #include <optional>
 #include <ranges>
+#include <string>
 
 #include "core/causality/facts.h"
 
 namespace etrace::causality {
 namespace {
 
-bool equivalent(const v1::Operation& a, const v1::Operation& b) {
-	return a.name() == b.name() && a.count() == b.count() && a.dtype() == b.dtype() &&
-	       a.has_root() == b.has_root() && a.root() == b.root() && a.direction() == b.direction();
+bool point_to_point(const v1::CollectiveActivity& c) {
+	return c.sequence_namespace().starts_with("nccl_v5:p2p:");
+}
+
+bool valid_direction(const v1::CollectiveActivity& c, const std::set<uint32_t>& members) {
+	if (!point_to_point(c)) {
+		return true;
+	}
+	const auto& op = c.operation();
+	const bool send = op.name() == "Send" && op.direction() == "send";
+	const bool receive = op.name() == "Recv" && op.direction() == "recv";
+	if (members.size() != 2 || op.has_root() || (!send && !receive)) {
+		return false;
+	}
+	const auto peer = *members.begin() == c.rank() ? *members.rbegin() : *members.begin();
+	return c.sequence_namespace() ==
+	       "nccl_v5:p2p:" + std::to_string(send ? c.rank() : peer) + ":" + std::to_string(send ? peer : c.rank());
+}
+
+bool equivalent(const v1::CollectiveActivity& left, const v1::CollectiveActivity& right) {
+	const auto& a = left.operation();
+	const auto& b = right.operation();
+	return (point_to_point(left) || (a.name() == b.name() && a.direction() == b.direction())) &&
+	       a.count() == b.count() && a.dtype() == b.dtype() && a.has_root() == b.has_root() &&
+	       a.root() == b.root() && left.bytes() == right.bytes();
 }
 
 template <class Phases>
@@ -64,7 +87,7 @@ void Collectives::add(const v1::Event& event) {
 	    c.operation().name().empty() || c.operation().dtype().empty() || !members.contains(c.rank()) ||
 	    members.size() != static_cast<size_t>(c.members_size()) ||
 	    (c.operation().has_root() && !members.contains(c.operation().root())) || !v1::Phase_IsValid(c.phase()) ||
-	    c.phase() == v1::PHASE_UNSPECIFIED) {
+	    c.phase() == v1::PHASE_UNSPECIFIED || !valid_direction(c, members) || !v1::Outcome_IsValid(c.outcome())) {
 		group.conflict = true;
 		group.invalid.push_back(&event);
 		return;
@@ -72,17 +95,55 @@ void Collectives::add(const v1::Event& event) {
 	if (!group.descriptor) {
 		group.descriptor = &c;
 		group.members = members;
-	} else if (group.members != members || !equivalent(group.descriptor->operation(), c.operation()) ||
-	           group.descriptor->bytes() != c.bytes()) {
+	} else if (group.members != members || !equivalent(*group.descriptor, c)) {
 		group.conflict = true;
 	}
 	if (!group.phases.emplace(std::make_pair(c.rank(), c.phase()), &event).second) {
 		group.conflict = true;
 		group.invalid.push_back(&event);
 	}
+	if (c.phase() == v1::DEVICE_READY) {
+		group.arrivals[c.rank()] = &event;
+	} else if (c.phase() == v1::HOST_ARRIVAL) {
+		group.arrivals.try_emplace(c.rank(), &event);
+	}
 	if (c.outcome() == v1::TIMED_OUT || c.outcome() == v1::CANCELLED || c.outcome() == v1::ERROR) {
 		group.incomplete = true;
 	}
+}
+
+std::vector<const v1::Event*> Collectives::predecessors(const v1::Event& event, bool include_peers,
+                                                        bool& truncated) const {
+	const auto& c = event.collective();
+	auto group = groups_.find(key(c));
+	if (group == groups_.end() || group->second.conflict || group->second.incomplete) {
+		return {};
+	}
+	std::vector<const v1::Event*> result;
+	const auto& phases = group->second.phases;
+	for (const auto phase : {v1::TRANSFER, v1::DEVICE_READY, v1::HOST_ARRIVAL}) {
+		if (phase >= c.phase()) {
+			continue;
+		}
+		auto found = phases.find({c.rank(), phase});
+		if (found != phases.end()) {
+			result.push_back(found->second);
+			break;
+		}
+	}
+	if (include_peers && c.phase() >= v1::TRANSFER) {
+		for (const auto& [rank, arrival] : group->second.arrivals) {
+			if (rank == c.rank()) {
+				continue;
+			}
+			if (result.size() >= 16) {
+				truncated = true;
+				break;
+			}
+			result.push_back(arrival);
+		}
+	}
+	return result;
 }
 
 bool Collectives::binds(const v1::Event& before, const v1::Event& after, const v1::Identity& resource) const {
@@ -93,12 +154,21 @@ bool Collectives::binds(const v1::Event& before, const v1::Event& after, const v
 	const auto& b = after.collective();
 	auto group = groups_.find(key(a));
 	if (group == groups_.end() || group->second.conflict || group->second.incomplete || key(a) != key(b) ||
-	    resource.kind() != "collective_group" || resource.scope() != before.job_id() ||
-	    resource.opaque_id() != a.group_uuid() || resource.generation() != a.membership_epoch() ||
-	    a.phase() >= b.phase() || b.phase() < v1::TRANSFER) {
+	    resource.scope() != before.job_id() || a.phase() >= b.phase()) {
 		return false;
 	}
-	return a.phase() >= v1::DEVICE_READY;
+	if (resource.kind() == "collective_transfer") {
+		return resource.generation() == a.membership_epoch() && a.rank() != b.rank() &&
+		       a.phase() == v1::DEVICE_READY && b.phase() >= v1::TRANSFER;
+	}
+	if (resource.kind() != "collective_group" || resource.opaque_id() != a.group_uuid() ||
+	    resource.generation() != a.membership_epoch()) {
+		return false;
+	}
+	if (a.rank() == b.rank()) {
+		return before.host_id() == after.host_id() && a.phase() != v1::ENQUEUED;
+	}
+	return a.phase() >= v1::DEVICE_READY && b.phase() >= v1::TRANSFER;
 }
 
 void Collectives::report(v1::Diagnosis& diagnosis, const std::set<const v1::Event*>& reached,
@@ -139,6 +209,12 @@ void Collectives::report(v1::Diagnosis& diagnosis, const std::set<const v1::Even
 			}
 			if (auto value = skew(group.phases, group.members.size(), v1::DEVICE_READY)) {
 				*report->mutable_device_ready_skew() = *value;
+			}
+			if (auto value = skew(group.phases, group.members.size(), v1::TRANSFER)) {
+				*report->mutable_transfer_skew() = *value;
+			}
+			if (auto value = skew(group.phases, group.members.size(), v1::DEVICE_COMPLETE)) {
+				*report->mutable_device_complete_skew() = *value;
 			}
 		}
 	}

@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <vector>
 
+#include "analysis/counterfactual.h"
 #include "causality/v1/diagnosis.pb.h"
 
 namespace etrace::causality {
@@ -14,6 +15,8 @@ struct SolveBudget {
 };
 
 v1::Diagnosis solve(const v1::WindowInput& input, const SolveBudget& budget = {});
+v1::Simulation simulate(const v1::WindowInput& input, const std::vector<v1::Intervention>& changes,
+                        const CalibrationCheck& calibration, const SolveBudget& budget = {});
 v1::Simulation simulate(const v1::WindowInput& input, const std::vector<v1::Intervention>& changes, bool calibrated,
                         const SolveBudget& budget = {});
 

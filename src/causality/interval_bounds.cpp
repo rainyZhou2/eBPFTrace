@@ -7,7 +7,8 @@
 namespace etrace::causality {
 
 BoundedDuration event_duration_bounds(const v1::Event& event) {
-	if (event.has_observation() || event.has_capabilities() || event.has_wait()) {
+	if (event.has_observation() || event.has_capabilities() || event.has_wait() ||
+	    event.activity().activity_kind() == "cuda_api") {
 		return {0, 0};
 	}
 	const auto* finish = end(event);
@@ -19,7 +20,7 @@ BoundedDuration event_duration_bounds(const v1::Event& event) {
 	}
 	auto a = time_range(start(event));
 	auto b = time_range(*finish);
-	if (!a || !b) {
+	if (!elapsed(start(event), *finish) || !a || !b) {
 		return {0, std::nullopt};
 	}
 	if (a->earliest > b->latest) {
@@ -43,6 +44,9 @@ BoundedDuration propagate_dag_bounds(const std::vector<IntervalDagNode>& graph, 
 			ready.push_back(i);
 		}
 		for (auto p : graph[i].prerequisites) {
+			if (p >= graph.size()) {
+				return {0, std::nullopt};
+			}
 			dependents[p].push_back(i);
 		}
 	}
@@ -52,8 +56,9 @@ BoundedDuration propagate_dag_bounds(const std::vector<IntervalDagNode>& graph, 
 		const size_t u = ready[i];
 		for (size_t idx = 0; idx < graph[u].prerequisites.size(); ++idx) {
 			const size_t p = graph[u].prerequisites[idx];
-			const BoundedDuration sep =
-			        idx < graph[u].edge_separations.size() ? graph[u].edge_separations[idx] : BoundedDuration{0, 0};
+			const BoundedDuration sep = idx < graph[u].edge_separations.size()
+			                                    ? graph[u].edge_separations[idx]
+			                                    : BoundedDuration{0, 0};
 			uint64_t cand_lo = 0;
 			if (!add_duration(acc[p].lower_ns, sep.lower_ns, cand_lo)) {
 				return {0, std::nullopt};

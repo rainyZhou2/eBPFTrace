@@ -57,14 +57,34 @@ using Link = std::pair<EventKey, EventKey>;
 using DeviceKey = std::pair<std::string_view, ResourceKey>;
 
 void cpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const std::map<EventKey, const v1::Event*>& events) {
-	std::map<std::pair<std::string_view, ResourceKey>, Intervals> threads;
+	using Thread = std::pair<std::string_view, ResourceKey>;
+	std::map<Thread, Intervals> threads;
+	std::map<Thread, std::pair<std::string_view, uint64_t>> clocks;
 	for (const auto& edge : out.edges()) {
 		if (edge.grade() != v1::SEMANTIC || edge.relation() != v1::SCHED_WAKE) {
 			continue;
 		}
 		const auto& event = *events.at(key(edge.dependent()));
-		if (auto interval = measured_interval(event, input)) {
-			threads[{event.host_id(), key(event.actor())}].push_back(*interval);
+		const auto& from = start(event);
+		const auto& to = *end(event);
+		const auto begin = time_range(from);
+		const auto finish = time_range(to);
+		if (!begin || !finish || begin->earliest < input.begin_ns() || finish->latest > input.end_ns() ||
+		    begin->earliest > finish->latest || !elapsed(from, to) ||
+		    to.raw_ns() > static_cast<uint64_t>(INT64_MAX)) {
+			return;
+		}
+		const Thread thread{event.host_id(), key(event.actor())};
+		const std::pair<std::string_view, uint64_t> clock{from.domain(), from.calibration_epoch()};
+		if (clocks.emplace(thread, clock).first->second != clock) {
+			return;
+		}
+		// Host clock offset uncertainty cancels for intervals in one monotonic epoch.
+		if (from.domain() == "monotonic") {
+			threads[thread].emplace_back(static_cast<int64_t>(from.raw_ns()),
+			                             static_cast<int64_t>(to.raw_ns()));
+		} else if (auto interval = measured_interval(event, input)) {
+			threads[thread].push_back(*interval);
 		} else {
 			return;
 		}

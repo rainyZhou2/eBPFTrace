@@ -144,7 +144,7 @@ etrace_library(etrace_platform
 
 etrace_library(etrace_causality
   SOURCES src/core/causality/facts.cpp src/core/causality/clock.cpp
-          src/causality/window.cpp src/causality/rules.cpp src/causality/resource_graph.cpp
+          src/causality/window.cpp src/causality/rules.cpp src/causality/discovery.cpp src/causality/resource_graph.cpp
           src/causality/interval_bounds.cpp src/causality/engine.cpp
           src/analysis/collective.cpp src/analysis/critical_path.cpp src/analysis/stall.cpp
           src/analysis/probe_plan.cpp src/analysis/counterfactual.cpp

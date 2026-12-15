@@ -23,9 +23,15 @@ Path critical_path(const std::vector<DagNode>& graph, size_t target, const std::
 			ready.push_back(node);
 		}
 		for (auto parent : activity.prerequisites) {
+			if (parent >= graph.size()) {
+				return path;
+			}
 			dependents[parent].push_back(node);
 		}
 		auto reduction = reductions.find(node);
+		if (reduction != reductions.end() && reduction->second > activity.duration.value_or(0)) {
+			return path;
+		}
 		weights[node] = activity.duration.value_or(0) - (reduction == reductions.end() ? 0 : reduction->second);
 	}
 	for (size_t i = 0; i < ready.size(); ++i) {
@@ -59,7 +65,8 @@ Path critical_path(const std::vector<DagNode>& graph, size_t target, const std::
 		if (!reaches_target[node]) {
 			continue;
 		}
-		const uint64_t latest_start = latest_finish[node] >= weights[node] ? latest_finish[node] - weights[node] : 0;
+		const uint64_t latest_start =
+		        latest_finish[node] >= weights[node] ? latest_finish[node] - weights[node] : 0;
 		path.slack_ns[node] = latest_finish[node] >= longest[node] ? latest_finish[node] - longest[node] : 0;
 		for (auto parent : graph[node].prerequisites) {
 			if (!reaches_target[parent]) {
@@ -78,6 +85,9 @@ Path critical_path(const std::vector<DagNode>& graph, size_t target, const std::
 			continue;
 		}
 		path.critical.push_back(*i);
+		if (weights[*i] > 0 && weights[*i] == longest[*i]) {
+			path.first_work.insert(*i);
+		}
 		for (auto parent : graph[*i].prerequisites) {
 			if (longest[parent] == longest[*i] - weights[*i]) {
 				critical[parent] = true;

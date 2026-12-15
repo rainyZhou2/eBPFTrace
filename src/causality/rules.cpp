@@ -1,5 +1,6 @@
 #include "causality/rules.h"
 
+#include <algorithm>
 #include <set>
 #include <string>
 
@@ -31,9 +32,21 @@ bool successful(const v1::Event& event, v1::Synchronization::Action action) {
 }
 
 bool check_time(const v1::Event& a, const v1::Event& b, v1::DependencyEdge& edge) {
-	const auto& finish = dependency_time(a, true);
+	if (edge.relation() == v1::CUDA_EVENT_RECORD && b.synchronization().has_stream_prefix() &&
+	    b.synchronization().action() == v1::Synchronization::CUDA_EVENT_GATE) {
+		return true;
+	}
+	// The device can start before the host API returns.
+	const auto& finish = edge.relation() == v1::CUDA_SUBMISSION ? start(a) : dependency_time(a, true);
 	const auto& begin = dependency_time(b, false);
-	if ((a.has_activity() || a.has_execution() || a.has_wait()) && (!end(a) || !elapsed(start(a), *end(a)))) {
+	auto valid_interval = [](const v1::Event& e) {
+		if (e.activity().activity_kind().ends_with("_error") || e.activity().activity_kind() == "cuda_sync") {
+			return false;
+		}
+		return !(e.has_activity() || e.has_execution() || e.has_wait()) ||
+		       (end(e) && elapsed(start(e), *end(e)));
+	};
+	if (!valid_interval(a) || !valid_interval(b)) {
 		return false;
 	}
 	if (comparable(a, finish, b, begin)) {
@@ -107,15 +120,33 @@ public:
 			sink.accept(classify_edge(std::move(edge), v1::UNKNOWN_EVIDENCE, "coverage_gap"));
 			return Status::Ok();
 		}
-		if (!has_resource(prerequisite, resource) || !has_resource(dependent, resource) ||
+		const bool wait_resource =
+		        stable(resource) && std::ranges::any_of(dependent.wait().prerequisites(), [&](const auto& r) {
+			        return stable(r) && key(r) == key(resource);
+		        });
+		if (!has_resource(prerequisite, resource) || !(wait_resource || has_resource(dependent, resource)) ||
 		    !view.lifecycle_allows(prerequisite, resource) || !view.lifecycle_allows(dependent, resource)) {
-			sink.accept(classify_edge(std::move(edge), v1::UNKNOWN_EVIDENCE, "unverified_resource_lifetime"));
+			sink.accept(
+			        classify_edge(std::move(edge), v1::UNKNOWN_EVIDENCE, "unverified_resource_lifetime"));
 			return Status::Ok();
 		}
 		if ((!cross_host_ && prerequisite.host_id() != dependent.host_id()) ||
 		    !fn_(view, prerequisite, dependent, resource)) {
 			sink.accept(classify_edge(std::move(edge), v1::CONFLICT, "unsupported_dependency_binding"));
 			return Status::Ok();
+		}
+		if (relation_ == v1::CUDA_EVENT_RECORD && dependent.synchronization().has_stream_prefix()) {
+			sink.accept(classify_edge(std::move(edge), v1::OBSERVED, "async_gate_enqueue"));
+			return Status::Ok();
+		}
+		if (relation_ == v1::THREAD_ORDER &&
+		    !comparable(prerequisite, dependency_time(prerequisite, true), dependent, start(dependent))) {
+			auto a = time_range(dependency_time(prerequisite, true));
+			auto b = time_range(start(dependent));
+			if (!a || !b || a->latest > b->earliest) {
+				sink.accept(classify_edge(std::move(edge), v1::OBSERVED, "uncertain_thread_order"));
+				return Status::Ok();
+			}
 		}
 		sink.accept(classify_edge(std::move(edge), v1::SEMANTIC, ""));
 		return Status::Ok();
@@ -153,15 +184,23 @@ bool lock_release(const ResourceView&, const v1::Event& a, const v1::Event& b, c
 }
 
 bool stream_order(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
-	return r.kind() == "cuda_stream" && a.has_activity() && a.activity().has_end() && b.has_activity() &&
-	       a.activity().has_stream_sequence() && b.activity().has_stream_sequence() &&
+	if (r.kind() != "cuda_stream" || !a.activity().has_end() || !a.activity().has_stream_sequence() ||
+	    a.activity().activity_kind() == "cuda_api") {
+		return false;
+	}
+	if (successful(b, v1::Synchronization::CUDA_EVENT_COMPLETE)) {
+		return b.synchronization().has_stream_prefix() &&
+		       b.synchronization().stream_prefix() == a.activity().stream_sequence();
+	}
+	return b.activity().has_stream_sequence() && b.activity().activity_kind() != "cuda_api" &&
 	       b.activity().stream_sequence() > a.activity().stream_sequence() &&
 	       b.activity().stream_sequence() - a.activity().stream_sequence() == 1;
 }
 
 bool event_record(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
 	return r.kind() == "cuda_event_record" && successful(a, v1::Synchronization::CUDA_EVENT_COMPLETE) &&
-	       (successful(b, v1::Synchronization::CUDA_EVENT_GATE) || matches_wait(b, v1::CUDA_EVENT_RECORD));
+	       (successful(b, v1::Synchronization::CUDA_EVENT_GATE) ||
+	        (matches_wait(b, v1::CUDA_EVENT_RECORD) && within_wait(a, b)));
 }
 
 bool collective(const ResourceView& view, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
@@ -171,9 +210,49 @@ bool collective(const ResourceView& view, const v1::Event& a, const v1::Event& b
 bool rdma(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
 	return r.kind() == "rdma_wr" && a.has_rdma() && a.rdma().action() == v1::RdmaActivity::COMPLETION &&
 	       a.rdma().outcome() == v1::SATISFIED &&
-	       (matches_wait(b, v1::RDMA_COMPLETION) ||
+	       ((matches_wait(b, v1::RDMA_COMPLETION) && within_wait(a, b)) ||
 	        (b.has_rdma() && b.rdma().action() == v1::RdmaActivity::WAITER_RESUME &&
 	         b.rdma().outcome() == v1::SATISFIED));
+}
+
+bool rdma_post(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
+	return r.kind() == "rdma_wr" && a.rdma().action() == v1::RdmaActivity::POST &&
+	       b.rdma().action() == v1::RdmaActivity::COMPLETION && a.rdma().outcome() == v1::SATISFIED &&
+	       b.rdma().outcome() == v1::SATISFIED;
+}
+
+bool cpu_slice(const v1::Event& e) {
+	return e.execution().kind() == v1::CPU_EXECUTION || e.execution().kind() == v1::CPU_RUNNABLE;
+}
+
+bool thread_order(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
+	if (r.kind() != "thread" || !stable(a.actor()) || !stable(b.actor()) || key(a.actor()) != key(r) ||
+	    key(b.actor()) != key(r)) {
+		return false;
+	}
+	const bool dispatched = a.transition().previous() == v1::RUNNABLE && a.transition().next() == v1::RUNNING;
+	const bool resumed = a.has_wait() && a.wait().outcome() == v1::SATISFIED && a.wait().mode() != v1::OPAQUE;
+	return (dispatched || resumed || cpu_slice(a) || successful(a, v1::Synchronization::ACQUIRE)) &&
+	       (cpu_slice(b) || b.activity().activity_kind() == "cuda_api" ||
+	        b.collective().phase() == v1::HOST_ARRIVAL);
+}
+
+bool cuda_submission(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
+	return r.kind() == "cuda_command" && a.activity().activity_kind() == "cuda_api" && b.has_activity() &&
+	       b.activity().activity_kind() != "cuda_api" &&
+	       (!a.activity().correlation_id() || !b.activity().correlation_id() ||
+	        a.activity().correlation_id() == b.activity().correlation_id());
+}
+
+bool cuda_collective(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
+	return r.kind() == "cuda_external" && a.has_activity() && a.activity().activity_kind() != "cuda_api" &&
+	       b.collective().phase() == v1::DEVICE_READY && b.collective().outcome() != v1::ERROR &&
+	       b.collective().outcome() != v1::CANCELLED && b.collective().outcome() != v1::TIMED_OUT;
+}
+
+bool execution_order(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
+	return r.kind() == "execution_fence" && (a.has_execution() || a.has_activity()) &&
+	       (b.has_execution() || b.has_activity());
 }
 
 struct VectorEdgeSink final : public IEdgeSink {
@@ -238,8 +317,8 @@ void RuleRegistry::generate_candidates(const Window& window, const v1::Event& de
 				continue;
 			}
 			const bool same_host = candidate->host_id() == dependent.host_id();
-			const bool lifecycle_ok = window.lifecycle_allows(*candidate, res) &&
-			                          window.lifecycle_allows(dependent, res);
+			const bool lifecycle_ok =
+			        window.lifecycle_allows(*candidate, res) && window.lifecycle_allows(dependent, res);
 			if (!same_host || !lifecycle_ok) {
 				continue;
 			}
@@ -256,21 +335,26 @@ void RuleRegistry::generate_candidates(const Window& window, const v1::Event& de
 }
 
 const RuleRegistry& default_rule_registry() {
-	static const RuleRegistry* registry = [] {
-		auto* r = new RuleRegistry();
-		r->register_rule(std::make_unique<PredicateRule>(v1::SCHED_WAKE, "R-SCHED-01/1", sched_wake, false));
-		r->register_rule(
+	static const RuleRegistry registry = [] {
+		RuleRegistry r;
+		r.register_rule(std::make_unique<PredicateRule>(v1::SCHED_WAKE, "R-SCHED-01/1", sched_wake, false));
+		r.register_rule(
 		        std::make_unique<PredicateRule>(v1::SCHED_DISPATCH, "R-SCHED-02/1", sched_dispatch, false));
-		r->register_rule(std::make_unique<PredicateRule>(v1::LOCK_RELEASE, "R-LOCK-01/1", lock_release, false));
-		r->register_rule(
+		r.register_rule(std::make_unique<PredicateRule>(v1::LOCK_RELEASE, "R-LOCK-01/1", lock_release, false));
+		r.register_rule(
 		        std::make_unique<PredicateRule>(v1::CUDA_STREAM_ORDER, "R-CUDA-01/1", stream_order, false));
-		r->register_rule(
+		r.register_rule(
 		        std::make_unique<PredicateRule>(v1::CUDA_EVENT_RECORD, "R-CUDA-02/1", event_record, false));
-		r->register_rule(std::make_unique<PredicateRule>(v1::COLLECTIVE_PHASE, "R-NCCL-01/1", collective, true));
-		r->register_rule(std::make_unique<PredicateRule>(v1::RDMA_COMPLETION, "R-RDMA-01/1", rdma, true));
+		r.register_rule(std::make_unique<PredicateRule>(v1::COLLECTIVE_PHASE, "R-NCCL-01/1", collective, true));
+		r.register_rule(std::make_unique<PredicateRule>(v1::RDMA_COMPLETION, "R-RDMA-01/2", rdma));
+		r.register_rule(std::make_unique<PredicateRule>(v1::RDMA_POST, "R-RDMA-02/1", rdma_post));
+		r.register_rule(std::make_unique<PredicateRule>(v1::THREAD_ORDER, "R-SCHED-03/1", thread_order));
+		r.register_rule(std::make_unique<PredicateRule>(v1::CUDA_SUBMISSION, "R-CUDA-03/1", cuda_submission));
+		r.register_rule(std::make_unique<PredicateRule>(v1::CUDA_COLLECTIVE, "R-CUDA-04/1", cuda_collective));
+		r.register_rule(std::make_unique<PredicateRule>(v1::EXECUTION_ORDER, "R-EXEC-01/1", execution_order));
 		return r;
 	}();
-	return *registry;
+	return registry;
 }
 
 v1::DependencyEdge evaluate(const Window& window, const v1::Event& dependent, const v1::Dependency& binding) {
@@ -286,8 +370,42 @@ v1::DependencyEdge evaluate(const Window& window, const v1::Event& dependent, co
 	}
 	const auto& prerequisite = *before;
 	*edge.add_evidence_refs() = prerequisite.id();
+	if (binding.relation() == v1::INFERRED_ASSOCIATION && binding.resource().kind() == "cgroup_cpu" &&
+	    prerequisite.host_id() == dependent.host_id() && prerequisite.execution().kind() == v1::RESOURCE_SERVICE &&
+	    dependent.execution().kind() == v1::CPU_RUNNABLE) {
+		edge.set_rule("R-QUOTA-01/1");
+		return classify_edge(std::move(edge), v1::INFERRED, "quota_activity_only");
+	}
 	if (key(prerequisite.id()) == key(dependent.id()) || !check_time(prerequisite, dependent, edge)) {
 		return classify_edge(std::move(edge), v1::CONFLICT, "causal_order_conflict");
+	}
+	if (binding.has_via_gate()) {
+		edge.set_rule("R-CUDA-05/1");
+		const auto* gate = window.find_event(key(binding.via_gate()));
+		if (!gate) {
+			return classify_edge(std::move(edge), v1::UNKNOWN_EVIDENCE, "missing_cuda_gate");
+		}
+		*edge.add_evidence_refs() = gate->id();
+		const auto& stream = gate->actor();
+		const auto& record = binding.resource();
+		v1::DependencyEdge gate_time;
+		if (binding.relation() != v1::CUDA_EVENT_RECORD || stream.kind() != "cuda_stream" ||
+		    !gate->synchronization().has_stream_prefix() || !dependent.activity().has_stream_sequence() ||
+		    dependent.activity().stream_sequence() == 0 ||
+		    gate->synchronization().stream_prefix() != dependent.activity().stream_sequence() - 1 ||
+		    gate->host_id() != dependent.host_id() || prerequisite.host_id() != dependent.host_id() ||
+		    !event_record(window, prerequisite, *gate, record) || !check_time(*gate, dependent, gate_time)) {
+			return classify_edge(std::move(edge), v1::CONFLICT, "unsupported_cuda_gate");
+		}
+		if (!has_resource(prerequisite, record) || !has_resource(*gate, record) ||
+		    !has_resource(dependent, stream) || !window.lifecycle_allows(prerequisite, record) ||
+		    !window.lifecycle_allows(*gate, record) || !window.lifecycle_allows(*gate, stream) ||
+		    !window.lifecycle_allows(dependent, stream) || window.gaps.contains(gate->id().source_instance()) ||
+		    window.gaps.contains(prerequisite.id().source_instance()) ||
+		    window.gaps.contains(dependent.id().source_instance())) {
+			return classify_edge(std::move(edge), v1::UNKNOWN_EVIDENCE, "unverified_cuda_gate");
+		}
+		return classify_edge(std::move(edge), v1::SEMANTIC, "");
 	}
 	if (binding.relation() == v1::OBSERVED_ASSOCIATION) {
 		edge.set_rule("R-ASSOCIATION-01/1");

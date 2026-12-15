@@ -5,13 +5,13 @@
 namespace etrace::causality {
 namespace {
 
-bool definitely_after(const v1::Event& a, const v1::ClockStamp& at, const v1::Event& b) {
+bool ordered_before(const v1::Event& a, const v1::ClockStamp& at, const v1::Event& b) {
 	if (comparable(a, at, b, start(b))) {
-		return at.raw_ns() > start(b).raw_ns();
+		return at.raw_ns() <= start(b).raw_ns();
 	}
 	auto earliest = time_range(at);
 	auto latest = time_range(start(b));
-	return earliest && latest && earliest->earliest > latest->latest;
+	return earliest && latest && earliest->latest <= latest->earliest;
 }
 
 }  // namespace
@@ -124,11 +124,15 @@ bool Window::lifecycle_allows(const v1::Event& event, const v1::Identity& resour
 		return true;
 	}
 	const auto& lifetime = position->second;
-	return !lifetime.conflict &&
-	       (!lifetime.create || !definitely_after(*lifetime.create, start(*lifetime.create), event)) &&
-	       (!lifetime.destroy || !definitely_after(event, dependency_time(event, true), *lifetime.destroy)) &&
+	auto known = [&](const v1::Event* anchor) {
+		return !anchor ||
+		       (!gaps.contains(anchor->id().source_instance()) && anchor->host_id() == event.host_id());
+	};
+	return !lifetime.conflict && known(lifetime.create) && known(lifetime.destroy) &&
+	       (!lifetime.create || ordered_before(*lifetime.create, start(*lifetime.create), event)) &&
+	       (!lifetime.destroy || ordered_before(event, dependency_time(event, true), *lifetime.destroy)) &&
 	       (!lifetime.create || !lifetime.destroy ||
-	        !definitely_after(*lifetime.create, start(*lifetime.create), *lifetime.destroy));
+	        ordered_before(*lifetime.create, start(*lifetime.create), *lifetime.destroy));
 }
 
 }  // namespace etrace::causality

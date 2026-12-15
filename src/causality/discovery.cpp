@@ -1,0 +1,401 @@
+#include "causality/discovery.h"
+
+#include <algorithm>
+#include <iterator>
+
+#include "causality/rules.h"
+
+namespace etrace::causality {
+namespace {
+
+template <typename Callback>
+void identities(const v1::Event& e, Callback apply) {
+	if (e.has_actor()) {
+		apply(e.actor());
+	}
+	for (const auto& r : e.resources()) {
+		if (!e.has_actor() || key(e.actor()) != key(r)) {
+			apply(r);
+		}
+	}
+}
+
+bool dispatch(const v1::Event& e) {
+	return e.has_transition() && e.transition().previous() == v1::RUNNABLE && e.transition().next() == v1::RUNNING;
+}
+
+bool cpu_work(const v1::Event& e) {
+	return e.has_execution() &&
+	       (e.execution().kind() == v1::CPU_RUNNABLE || e.execution().kind() == v1::CPU_EXECUTION);
+}
+
+bool invalidates_thread(const v1::Event& e) {
+	return e.has_transition() && (e.transition().next() == v1::EXITED || e.transition().next() == v1::UNKNOWN);
+}
+
+bool same_lock_handoff(const v1::Event& wait, const v1::Event& acquire) {
+	return wait.wait().completion_relation() == v1::LOCK_RELEASE && !wait.wait().wait_id().empty() &&
+	       wait.wait().wait_id() == acquire.synchronization().matched_operation() &&
+	       wait.wait().prerequisites_size() == 1 && has_resource(acquire, wait.wait().prerequisites(0));
+}
+
+bool launch(const v1::Event& e) {
+	return e.has_activity() && e.activity().activity_kind() == "cuda_api";
+}
+
+bool device_work(const v1::Event& e) {
+	return e.has_activity() && !launch(e) && e.activity().activity_kind() != "cuda_sync" &&
+	       !e.activity().activity_kind().ends_with("_error");
+}
+
+}  // namespace
+
+void DependencyIndex::Match::add(const v1::Event& event) {
+	if (!first) {
+		first = &event;
+	} else if (first != &event && !second) {
+		second = &event;
+	}
+}
+
+DependencyIndex::DependencyIndex(const Window& window) : window_(window) {
+	for (const auto& [_, event] : window.events) {
+		const auto& e = *event;
+		identities(e, [&](const v1::Identity& r) {
+			auto add = [&](v1::Relation relation, std::string_view op = {}, uint64_t sequence = 0) {
+				producers_[{relation, e.host_id(), key(r), op, sequence}].add(e);
+			};
+			if (r.kind() == "thread" && key(e.actor()) == key(r)) {
+				if (e.transition().next() == v1::RUNNABLE) {
+					if (!e.transition().runnable_id().empty()) {
+						add(v1::SCHED_DISPATCH, e.transition().runnable_id());
+					}
+					if (e.transition().previous() == v1::BLOCKED &&
+					    !e.transition().wait_id().empty()) {
+						add(v1::SCHED_WAKE, e.transition().wait_id());
+					}
+				}
+				const auto& finish = dependency_time(e, true);
+				if (time_range(finish) &&
+				    (cpu_work(e) || dispatch(e) || invalidates_thread(e) ||
+				     (e.has_wait() && e.wait().outcome() == v1::SATISFIED &&
+				      e.wait().mode() != v1::OPAQUE) ||
+				     (e.synchronization().action() == v1::Synchronization::ACQUIRE &&
+				      e.synchronization().outcome() == v1::SATISFIED))) {
+					auto& slot = thread_order_[{e.host_id(), key(r)}][finish.normalized_ns()];
+					if (slot.first && same_lock_handoff(*slot.first, e)) {
+						return;
+					}
+					if (slot.first && ((dispatch(*slot.first) && cpu_work(e)) ||
+					                   same_lock_handoff(e, *slot.first))) {
+						slot = {};
+					}
+					if (!slot.first || !dispatch(e) || !cpu_work(*slot.first)) {
+						slot.add(e);
+					}
+				}
+			} else if (r.kind() == "cgroup_cpu" && e.execution().kind() == v1::RESOURCE_SERVICE &&
+			           e.execution().has_end() && time_range(e.execution().end()) &&
+			           std::ranges::any_of(e.resources(), [](const auto& identity) {
+				           return identity.kind() == "cpu_stat_delta" ||
+				                  identity.kind() == "cfs_rq_candidate";
+			           })) {
+				quota_samples_[{e.host_id(), key(r)}][e.execution().end().normalized_ns()].add(e);
+			} else if (r.kind() == "lock" && e.synchronization().action() == v1::Synchronization::RELEASE) {
+				add(v1::OBSERVED_ASSOCIATION);
+				if (!e.synchronization().matched_operation().empty()) {
+					add(v1::LOCK_RELEASE, e.synchronization().matched_operation());
+				}
+			} else if (r.kind() == "cuda_stream" && device_work(e)) {
+				if (e.activity().has_stream_sequence()) {
+					add(v1::CUDA_STREAM_ORDER, {}, e.activity().stream_sequence());
+				}
+				if (e.activity().has_end() && time_range(e.activity().end())) {
+					stream_order_[{e.host_id(), key(r)}][e.activity().end().normalized_ns()].add(e);
+				}
+			} else if (r.kind() == "cuda_stream" &&
+			           e.synchronization().action() == v1::Synchronization::CUDA_EVENT_GATE &&
+			           e.synchronization().has_stream_prefix()) {
+				auto& gates = gates_[{v1::CUDA_EVENT_RECORD,
+				                      e.host_id(),
+				                      key(r),
+				                      {},
+				                      e.synchronization().stream_prefix()}];
+				for (const auto& record : e.resources()) {
+					if (record.kind() == "cuda_event_record") {
+						gates.push_back({&e, &record});
+					}
+				}
+			} else if (r.kind() == "cuda_event_record" &&
+			           e.synchronization().action() == v1::Synchronization::CUDA_EVENT_COMPLETE) {
+				add(v1::CUDA_EVENT_RECORD);
+			} else if (r.kind() == "rdma_wr" && e.rdma().action() == v1::RdmaActivity::POST) {
+				add(v1::RDMA_POST);
+			} else if (r.kind() == "rdma_wr" && e.rdma().action() == v1::RdmaActivity::COMPLETION) {
+				add(v1::RDMA_COMPLETION);
+			} else if (r.kind() == "cuda_command" && launch(e)) {
+				add(v1::CUDA_SUBMISSION);
+			} else if (r.kind() == "cuda_external" && device_work(e)) {
+				add(v1::CUDA_COLLECTIVE);
+			} else if (r.kind() == "collective_transfer" && e.collective().phase() == v1::DEVICE_READY) {
+				transfers_[{Collectives::key(e.collective()), key(r)}].add(e);
+			}
+		});
+	}
+}
+
+const DependencyIndex::Match* DependencyIndex::preceding(const Timelines& timelines, const v1::Event& e,
+                                                         const v1::Identity& r) {
+	auto it = timelines.find({e.host_id(), key(r)});
+	if (it == timelines.end() || !time_range(start(e))) {
+		return nullptr;
+	}
+	auto before = it->second.upper_bound(start(e).normalized_ns());
+	return before == it->second.begin() ? nullptr : &std::prev(before)->second;
+}
+
+DependencyIndex::Match DependencyIndex::quota_overlap(const v1::Event& e, const v1::Identity& r) const {
+	auto it = quota_samples_.find({e.host_id(), key(r)});
+	if (it == quota_samples_.end() || !time_range(start(e)) || !time_range(e.execution().end())) {
+		return {};
+	}
+	auto sample = it->second.upper_bound(start(e).normalized_ns());
+	if (sample == it->second.end()) {
+		return {};
+	}
+	Match result;
+	for (const auto* service : {sample->second.first, sample->second.second}) {
+		if (service && time_range(start(*service)) &&
+		    start(*service).normalized_ns() < e.execution().end().normalized_ns()) {
+			result.add(*service);
+		}
+	}
+	return result;
+}
+
+std::span<const DependencyIndex::Gate> DependencyIndex::stream_gates(const v1::Event& e, const v1::Identity& r,
+                                                                     std::set<std::string>& reasons) const {
+	const auto sequence = e.activity().stream_sequence();
+	if (!sequence) {
+		return {};
+	}
+	auto it = gates_.find({v1::CUDA_EVENT_RECORD, e.host_id(), key(r), {}, sequence - 1});
+	if (it == gates_.end()) {
+		return {};
+	}
+	if (it->second.size() > 32) {
+		reasons.insert("cuda_gate_budget_exhausted");
+		return {};
+	}
+	return it->second;
+}
+
+std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::set<std::string>& reasons) const {
+	std::vector<v1::Dependency> result;
+	std::set<EventKey> included;
+	std::set<std::pair<v1::Relation, ResourceKey>> explicit_keys;
+	bool peer_binding = false;
+	for (const auto& dep : e.dependencies()) {
+		included.insert(key(dep.prerequisite()));
+		explicit_keys.emplace(dep.relation(), key(dep.resource()));
+		if (dep.relation() == v1::COLLECTIVE_PHASE) {
+			const auto* parent = window_.find_event(key(dep.prerequisite()));
+			peer_binding |= parent && parent->collective().rank() != e.collective().rank();
+		}
+	}
+	auto append = [&](const v1::Event* parent, const v1::Identity& r, v1::Relation relation) {
+		if (!parent || parent == &e || !included.insert(key(parent->id())).second) {
+			return;
+		}
+		if (result.size() >= 128) {
+			reasons.insert("discovery_budget_exhausted");
+			return;
+		}
+		auto& binding = result.emplace_back();
+		binding.set_relation(relation);
+		*binding.mutable_resource() = r;
+		*binding.mutable_prerequisite() = parent->id();
+	};
+	auto use = [&](const Match& match, const v1::Identity& r, v1::Relation relation) {
+		if (match.second) {
+			reasons.insert("ambiguous_prerequisite");
+			append(match.first, r, v1::OBSERVED_ASSOCIATION);
+			append(match.second, r, v1::OBSERVED_ASSOCIATION);
+		} else {
+			append(match.first, r, relation);
+		}
+	};
+	auto find = [&](const v1::Identity& r, v1::Relation relation, std::string_view op = {}, uint64_t seq = 0) {
+		if (explicit_keys.contains({relation, key(r)})) {
+			return true;
+		}
+		const auto it = producers_.find({relation, e.host_id(), key(r), op, seq});
+		if (it == producers_.end()) {
+			return false;
+		}
+		use(it->second, r, relation);
+		return true;
+	};
+
+	if (e.has_wait()) {
+		if (e.wait().outcome() != v1::SATISFIED || e.wait().mode() == v1::OPAQUE) {
+			return result;
+		}
+		for (const auto& r : e.wait().prerequisites()) {
+			auto rel = e.wait().completion_relation();
+			if (rel == v1::SCHED_WAKE || rel == v1::LOCK_RELEASE) {
+				find(r, rel, e.wait().wait_id());
+			} else if (rel == v1::CUDA_EVENT_RECORD || rel == v1::RDMA_COMPLETION) {
+				find(r, rel);
+			}
+		}
+		return result;
+	}
+
+	const auto phase = e.collective().phase();
+	if ((launch(e) || phase == v1::HOST_ARRIVAL || cpu_work(e)) && e.actor().kind() == "thread" &&
+	    time_range(start(e)) && !explicit_keys.contains({v1::THREAD_ORDER, key(e.actor())})) {
+		if (const auto* match = preceding(thread_order_, e, e.actor())) {
+			if (invalidates_thread(*match->first)) {
+				reasons.insert("thread_lifetime_boundary");
+			} else if (!cpu_work(e) ||
+			           dependency_time(*match->first, true).normalized_ns() == start(e).normalized_ns()) {
+				use(*match, e.actor(), v1::THREAD_ORDER);
+			}
+		}
+	}
+
+	const v1::Identity* group = nullptr;
+	identities(e, [&](const v1::Identity& r) {
+		if (r.kind() == "cgroup_cpu" && e.execution().kind() == v1::CPU_RUNNABLE) {
+			const auto samples = quota_overlap(e, r);
+			append(samples.first, r, v1::INFERRED_ASSOCIATION);
+			append(samples.second, r, v1::INFERRED_ASSOCIATION);
+		} else if (r.kind() == "thread" && dispatch(e) && !e.transition().runnable_id().empty()) {
+			find(r, v1::SCHED_DISPATCH, e.transition().runnable_id());
+		} else if (r.kind() == "lock" && e.synchronization().action() == v1::Synchronization::ACQUIRE) {
+			if (e.synchronization().matched_operation().empty()) {
+				find(r, v1::OBSERVED_ASSOCIATION);
+			} else if (!find(r, v1::LOCK_RELEASE, e.synchronization().matched_operation())) {
+				reasons.insert("missing_lock_release");
+			}
+		} else if (r.kind() == "cuda_stream" &&
+		           e.synchronization().action() == v1::Synchronization::CUDA_EVENT_COMPLETE &&
+		           e.synchronization().stream_prefix() > 0) {
+			if (!find(r, v1::CUDA_STREAM_ORDER, {}, e.synchronization().stream_prefix())) {
+				reasons.insert("missing_cuda_stream_order");
+			}
+		} else if (r.kind() == "cuda_stream" && device_work(e)) {
+			const auto seq = e.activity().stream_sequence();
+			for (const auto& gate : stream_gates(e, r, reasons)) {
+				const auto first = result.size();
+				if (!find(*gate.record, v1::CUDA_EVENT_RECORD)) {
+					reasons.insert("missing_cuda_event_record");
+				}
+				if (result.size() == first + 1 && result.back().relation() == v1::CUDA_EVENT_RECORD) {
+					*result.back().mutable_via_gate() = gate.event->id();
+				}
+			}
+			if (!e.activity().has_stream_sequence() ||
+			    (seq > 1 && !find(r, v1::CUDA_STREAM_ORDER, {}, seq - 1))) {
+				if (const auto* match = preceding(stream_order_, e, r)) {
+					use(*match, r, v1::OBSERVED_ASSOCIATION);
+				}
+				reasons.insert("missing_cuda_stream_order");
+			}
+		} else if (r.kind() == "cuda_event_record" &&
+		           e.synchronization().action() == v1::Synchronization::CUDA_EVENT_GATE) {
+			if (!find(r, v1::CUDA_EVENT_RECORD)) {
+				reasons.insert("missing_cuda_event_record");
+			}
+		} else if (r.kind() == "rdma_wr" && e.rdma().action() == v1::RdmaActivity::WAITER_RESUME) {
+			find(r, v1::RDMA_COMPLETION);
+		} else if (r.kind() == "rdma_wr" && e.rdma().action() == v1::RdmaActivity::COMPLETION) {
+			find(r, v1::RDMA_POST);
+		} else if (r.kind() == "cuda_command" && device_work(e)) {
+			if (!find(r, v1::CUDA_SUBMISSION)) {
+				reasons.insert("missing_cuda_submission");
+			}
+		} else if (r.kind() == "cuda_external" && phase == v1::DEVICE_READY) {
+			if (!find(r, v1::CUDA_COLLECTIVE)) {
+				reasons.insert("missing_cuda_command");
+			}
+		} else if (r.kind() == "collective_transfer" && phase >= v1::TRANSFER) {
+			auto it = transfers_.find({Collectives::key(e.collective()), key(r)});
+			if (it != transfers_.end()) {
+				use(it->second, r, v1::COLLECTIVE_PHASE);
+				peer_binding = true;
+			} else {
+				reasons.insert("missing_peer_phase_binding");
+			}
+		} else if (r.kind() == "collective_group" && e.has_collective()) {
+			group = &r;
+		}
+	});
+	if (group) {
+		bool truncated = false;
+		for (const auto* parent : window_.collectives.predecessors(e, !peer_binding, truncated)) {
+			if (parent->collective().rank() == e.collective().rank()) {
+				append(parent, *group, v1::COLLECTIVE_PHASE);
+			} else {
+				append(parent, *group, v1::OBSERVED_ASSOCIATION);
+				reasons.insert("missing_peer_phase_binding");
+			}
+		}
+		if (truncated) {
+			reasons.insert("discovery_budget_exhausted");
+		}
+	}
+	return result;
+}
+
+void DependencyIndex::append_peer_context(v1::Diagnosis& report, std::set<EventKey>& evidence, size_t max_edges) const {
+	std::set<EventKey> seen;
+	std::vector<const v1::Event*> peers;
+	for (const auto& link : report.edges()) {
+		if (link.grade() != v1::OBSERVED || link.relation() != v1::OBSERVED_ASSOCIATION) {
+			continue;
+		}
+		const auto* a = window_.find_event(key(link.prerequisite()));
+		const auto* b = window_.find_event(key(link.dependent()));
+		if (a && b && a->has_collective() && b->has_collective() &&
+		    a->collective().rank() != b->collective().rank() && seen.insert(key(a->id())).second) {
+			peers.push_back(a);
+		}
+	}
+	std::set<std::string> gaps;
+	for (size_t i = 0; i < peers.size(); ++i) {
+		const auto& event = *peers[i];
+		auto bindings = discover(event, gaps);
+		for (const auto& binding : event.dependencies()) {
+			bindings.push_back(binding);
+		}
+		for (const auto& binding : bindings) {
+			if (static_cast<size_t>(report.edges_size()) >= max_edges) {
+				report.set_truncated(true);
+				return;
+			}
+			const auto* before = window_.find_event(key(binding.prerequisite()));
+			if (!before || before->host_id() != event.host_id() ||
+			    (before->has_collective() && event.has_collective() &&
+			     before->collective().rank() != event.collective().rank())) {
+				continue;
+			}
+			auto edge = evaluate(window_, event, binding);
+			if (edge.grade() != v1::SEMANTIC && edge.grade() != v1::OBSERVED) {
+				continue;
+			}
+			edge.set_grade(v1::OBSERVED);
+			edge.set_reason("peer_candidate_context");
+			for (const auto& id : edge.evidence_refs()) {
+				evidence.insert(key(id));
+			}
+			*report.add_edges() = std::move(edge);
+			if (seen.insert(key(before->id())).second) {
+				peers.push_back(before);
+			}
+		}
+	}
+}
+
+}  // namespace etrace::causality

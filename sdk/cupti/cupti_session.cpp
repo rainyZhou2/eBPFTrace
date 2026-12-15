@@ -14,6 +14,7 @@
 namespace {
 using namespace etrace::sdk;
 using Queue = AsyncPublisher<ActivityRecord, CuptiCodec>;
+constexpr size_t kActivityQueueCapacity = 16384;
 constexpr std::array kinds = {CUPTI_ACTIVITY_KIND_DEVICE, CUPTI_ACTIVITY_KIND_DRIVER, CUPTI_ACTIVITY_KIND_RUNTIME,
                               CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL, CUPTI_ACTIVITY_KIND_MEMCPY,
                               CUPTI_ACTIVITY_KIND_SYNCHRONIZATION,
@@ -137,7 +138,7 @@ extern "C" int etrace_activity_start() {
 	if (state.registered || state.queue.load())
 		return -1;
 	try {
-		auto queue = std::make_shared<Queue>("etrace-cupti");
+		auto queue = std::make_shared<Queue>("etrace-cupti", kActivityQueueCapacity);
 		uint32_t version = 0;
 		if (cuptiGetVersion(&version) != CUPTI_SUCCESS || version != CUPTI_API_VERSION) {
 			report(false, "cupti_abi_mismatch");

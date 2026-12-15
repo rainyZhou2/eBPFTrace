@@ -21,8 +21,20 @@ struct Job {
 	uint64_t revision = 0;
 	int64_t input_cutoff = 0;
 	std::string previous_input_hash;
+	uint32_t attempts = 0;
+	std::string trace_filter;
 };
 
+struct Followup {
+	std::string id;
+	uint32_t round = 0;
+	bool automatic = false;
+};
+struct Artifact {
+	std::string digest;
+	std::string data;
+};
+enum class ArtifactKind : uint8_t { input = 1, calibration = 2 };
 class RequestConflict : public Error {
 public:
 	RequestConflict() : Error("idempotency key is already bound to another request") {}
@@ -31,8 +43,17 @@ public:
 class Repository : public FactWriter {
 public:
 	virtual v1::PlanAssignment probe_plan(std::string_view tenant, const v1::PlanRequest& request) = 0;
+	virtual void save_artifact(std::string_view tenant, std::string_view id, uint64_t revision, int64_t cutoff,
+	                           ArtifactKind kind, const Artifact& artifact) = 0;
+	virtual std::vector<Artifact> artifacts(std::string_view tenant, std::string_view id, uint64_t revision,
+	                                        int64_t cutoff, ArtifactKind kind, size_t limit) = 0;
+	virtual void fail_job(std::string_view tenant, const Job& job, std::string_view reason, int64_t retry_ns) = 0;
+	virtual std::vector<Followup> followups(std::string_view tenant, std::string_view parent,
+	                                        std::string_view job = {}) = 0;
 	virtual void submit(std::string_view tenant, std::string_view id, const v1::DiagnosisRequest& request) = 0;
-	virtual std::vector<v1::Event> capabilities(std::string_view tenant, std::string_view node) = 0;
+	virtual std::vector<v1::Event> capabilities(std::string_view tenant, std::string_view node,
+	                                            std::string_view job = {}) = 0;
+	virtual bool cancelled(std::string_view tenant, std::string_view id) = 0;
 	virtual bool cancel(std::string_view tenant, std::string_view id) = 0;
 	virtual std::optional<v1::Diagnosis> diagnosis(std::string_view tenant, std::string_view id,
 	                                               std::optional<uint64_t> revision = {}) = 0;

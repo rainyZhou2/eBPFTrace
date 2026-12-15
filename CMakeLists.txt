@@ -153,7 +153,7 @@ etrace_library(etrace_model SOURCES src/model/model.cpp DEPS etrace_platform)
 etrace_library(etrace_wire SOURCES src/wire/wire.cpp DEPS etrace_model etrace_proto)
 etrace_library(etrace_storage SOURCES src/storage/storage.cpp src/storage/memory/memory.cpp DEPS etrace_model)
 etrace_library(etrace_storage_clickhouse
-  SOURCES src/storage/clickhouse/clickhouse.cpp src/storage/clickhouse/schema.cpp src/storage/clickhouse/causality.cpp
+  SOURCES src/storage/clickhouse/clickhouse.cpp src/storage/clickhouse/schema.cpp src/storage/clickhouse/causality.cpp src/storage/clickhouse/window.cpp
   DEPS etrace_storage etrace_clickhouse_cpp etrace_causality_proto)
 etrace_library(etrace_storage_drivers SOURCES src/storage/drivers.cpp DEPS etrace_storage etrace_storage_clickhouse)
 etrace_library(etrace_tracing SOURCES src/tracing/tracing.cpp src/tracing/jaeger.cpp DEPS etrace_platform)

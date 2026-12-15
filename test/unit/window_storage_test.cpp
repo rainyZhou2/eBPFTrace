@@ -1,0 +1,203 @@
+#include <gtest/gtest.h>
+#include <cstdlib>
+#include <thread>
+
+#include "causality/engine.h"
+#include "platform/digest.h"
+#include "storage/clickhouse/clickhouse.h"
+
+namespace etrace {
+namespace {
+namespace v1 = causality::v1;
+class WindowStorage : public ::testing::Test {
+protected:
+	std::string db;
+	std::unique_ptr<storage::clickhouse::Store> store;
+	const int64_t epoch = unix_nano(now()) - 100000000;
+	causality::Job job;
+	v1::FactBatch batch;
+	v1::Event make(std::string source, uint64_t seq, int64_t delta = 10) {
+		v1::Event e;
+		e.mutable_id()->set_source_instance(source);
+		e.mutable_id()->set_sequence(seq);
+		e.set_schema_version(1);
+		e.set_job_id("bounded");
+		e.set_host_id("node");
+		e.set_provider("timer");
+		auto& t = *e.mutable_stamp();
+		t.set_domain("monotonic");
+		t.set_calibration_epoch(1);
+		t.set_raw_ns(1000 + delta);
+		t.set_normalized_ns(epoch + delta);
+		t.set_uncertainty_ns(0);
+		e.mutable_execution()->set_kind(v1::RESOURCE_SERVICE);
+		e.mutable_execution()->set_predecessors_complete(true);
+		*e.mutable_execution()->mutable_end() = t;
+		e.mutable_execution()->mutable_end()->set_raw_ns(1005 + delta);
+		e.mutable_execution()->mutable_end()->set_normalized_ns(epoch + delta + 5);
+		return e;
+	}
+	void SetUp() override {
+		const auto* address = std::getenv("ETRACE_CLICKHOUSE_ADDR");
+		if (!address)
+			GTEST_SKIP() << "no isolated database";
+		storage::clickhouse::Options o;
+		o.addrs = {address};
+		if (auto s = std::getenv("ETRACE_CLICKHOUSE_USER"))
+			o.username = s;
+		if (auto s = std::getenv("ETRACE_CLICKHOUSE_PASSWORD"))
+			o.password = s;
+		db = "etrace_win_" + std::to_string(unix_nano(now()));
+		o.database = db;
+		o.max_open_conns = 1;
+		o.causality_enabled = true;
+		store = std::make_unique<storage::clickhouse::Store>(o);
+		job.id = std::string(64, 'a');
+		job.revision = 1;
+		job.input_cutoff = epoch + 3600000000000LL;
+		job.request.set_job_id("bounded");
+		job.request.set_begin_ns(epoch);
+		job.request.set_end_ns(epoch + 10000000);
+		*job.request.mutable_target() = make("zz", 1).id();
+		batch.set_batch_id("b");
+	}
+	void TearDown() override {
+		if (store)
+			store->execute("DROP DATABASE IF EXISTS " + storage::clickhouse::quote_ident(db));
+	}
+};
+TEST_F(WindowStorage, DistinguishesWindowBoundariesFromMissingSequences) {
+	*batch.add_events() = make("zz", 1, 1);
+	*batch.add_events() = make("zz", 2, 20000000);
+	*batch.add_events() = make("zz", 3, 3);
+	store->write_facts("tenant", batch);
+	auto input = store->load("tenant", job, 10, 8192);
+	EXPECT_EQ(input.events_size(), 2);
+	EXPECT_EQ(causality::solve(input).coverage().sources_with_gaps(), 0);
+	batch.clear_events();
+	*batch.add_events() = make("zz", 5, 5);
+	store->write_facts("tenant", batch);
+	input = store->load("tenant", job, 10, 8192);
+	EXPECT_EQ(causality::solve(input).coverage().sources_with_gaps(), 1);
+}
+TEST_F(WindowStorage, LateDeliveryGapCoversItsOriginalWindow) {
+	*batch.add_events() = make("zz", 1, 1);
+	auto gap = make("delivery", 2, 20000000);
+	gap.mutable_gap()->set_affected_source("zz");
+	gap.mutable_gap()->set_first_time_ns(epoch + 1);
+	gap.mutable_gap()->set_last_time_ns(epoch + 5);
+	gap.mutable_gap()->set_first_missing(2);
+	gap.mutable_gap()->set_last_missing(2);
+	gap.mutable_gap()->set_reason("fact_spool_eviction");
+	*batch.add_events() = gap;
+	store->write_facts("tenant", batch);
+	auto input = store->load("tenant", job, 10, 8192);
+	EXPECT_GT(causality::solve(input).coverage().sources_with_gaps(), 0);
+}
+TEST_F(WindowStorage, CancellationStopsDescendantPlansAndScopedReads) {
+	store->submit("tenant", job.id, job.request);
+	auto cmd = job.request;
+	cmd.set_parent_id(job.id);
+	cmd.set_round(1);
+	auto child = std::string(64, 'c');
+	store->submit("tenant", child, cmd);
+	ASSERT_TRUE(store->cancel("tenant", job.id));
+	EXPECT_TRUE(store->cancelled("tenant", child));
+	EXPECT_FALSE(store->cancelled("other", child));
+	EXPECT_TRUE(store->pending("tenant", 8).empty());
+}
+TEST_F(WindowStorage, PrioritizesTargetAndPredecessorOnOverflow) {
+	for (int i = 1; i <= 32; i++)
+		*batch.add_events() = make("noise", i);
+	auto e = make("zz", 1, 100);
+	auto& d = *e.add_dependencies();
+	d.set_relation(v1::EXECUTION_ORDER);
+	*d.mutable_prerequisite() = make("yy", 1).id();
+	*batch.add_events() = e;
+	*batch.add_events() = make("yy", 1);
+	store->write_facts("tenant", batch);
+	auto input = store->load("tenant", job, 2, 8192);
+	EXPECT_TRUE(input.truncated());
+	EXPECT_TRUE(input.targeted_slice());
+	ASSERT_EQ(input.events_size(), 2);
+	EXPECT_NE(input.events(0).id().source_instance(), "noise");
+	EXPECT_NE(input.events(1).id().source_instance(), "noise");
+}
+TEST_F(WindowStorage, ResolvesLifecycleOutsideWindowForMatchingIdentityOnly) {
+	auto e = make("zz", 1);
+	auto* r = e.add_resources();
+	r->set_kind("lock");
+	r->set_scope("node");
+	r->set_generation(3);
+	r->set_opaque_id("l");
+	auto anchor = make("lifetime", 1, -50);
+	*anchor.mutable_lifecycle()->mutable_resource() = *r;
+	anchor.mutable_lifecycle()->set_action(v1::ResourceLifecycle::CREATE);
+	*batch.add_events() = anchor;
+	*batch.add_events() = e;
+	store->write_facts("tenant", batch);
+	auto input = store->load("tenant", job, 10, 8192);
+	ASSERT_EQ(input.events_size(), 1);
+	ASSERT_EQ(input.lifecycle_context_size(), 1);
+	EXPECT_EQ(input.lifecycle_context(0).id().source_instance(), "lifetime");
+}
+TEST_F(WindowStorage, SnapshotSurvivesRawRetentionAndRetryBecomesVisible) {
+	store->submit("tenant", job.id, job.request);
+	store->fail_job("tenant", job, "storage", unix_nano(now()) + 10000000000LL);
+	auto report = store->diagnosis("tenant", job.id, {});
+	ASSERT_TRUE(report);
+	EXPECT_EQ(report->status(), "RETRYING");
+	EXPECT_EQ(report->attempt(), 1);
+	EXPECT_TRUE(store->pending("tenant", 8).empty());
+	*batch.add_events() = make("zz", 1);
+	store->write_facts("tenant", batch);
+	auto input = store->load("tenant", job, 10, 8192);
+	auto out = causality::solve(input);
+	input.clear_revision();
+	auto data = input.SerializeAsString();
+	auto hash = sha256_hex(data);
+	store->save_artifact("tenant", job.id, job.revision, job.input_cutoff, causality::ArtifactKind::input,
+	                     {hash, data});
+	store->publish("tenant", job, out, hash);
+	store->execute("TRUNCATE TABLE " + storage::clickhouse::quote_ident(db) + ".causality_events_v1");
+	auto pinned = store->snapshot("tenant", job.id, 1, 10, 8192);
+	ASSERT_TRUE(pinned);
+	EXPECT_EQ(pinned->events_size(), 1);
+	EXPECT_FALSE(store->snapshot("other", job.id, 1, 10, 8192));
+	EXPECT_FALSE(store->snapshot("tenant", job.id, 1, 10, 1));
+}
+TEST_F(WindowStorage, FollowupsAndRetryExhaustionAreScoped) {
+	auto cmd = job.request;
+	cmd.set_parent_id(std::string(64, 'f'));
+	cmd.set_round(1);
+	store->submit("tenant", job.id, cmd);
+	auto follow = store->followups("tenant", cmd.parent_id());
+	ASSERT_EQ(follow.size(), 1);
+	EXPECT_TRUE(store->followups("else", cmd.parent_id()).empty());
+	EXPECT_EQ(follow.front().id, job.id);
+	job.request = cmd;
+	store->fail_job("tenant", job, "timeout", 0);
+	EXPECT_TRUE(store->pending("tenant", 8).empty());
+	EXPECT_EQ(store->diagnosis("tenant", job.id, {})->status(), "FAILED");
+}
+TEST_F(WindowStorage, ConcurrentIdempotencyKeyHasOneWinner) {
+	auto second = job.request;
+	second.set_begin_ns(epoch - 5);
+	std::atomic<int> ok = 0, conflict = 0;
+	auto run = [&](v1::DiagnosisRequest req) {
+		try {
+			store->submit("tenant", job.id, req);
+			++ok;
+		} catch (const causality::RequestConflict&) {
+			++conflict;
+		}
+	};
+	{
+		std::jthread a(run, job.request), b(run, second);
+	}
+	EXPECT_EQ(ok.load(), 1);
+	EXPECT_EQ(conflict.load(), 1);
+	EXPECT_TRUE(store->diagnosis("tenant", job.id, {}).has_value());
+}
+}  // namespace
+}  // namespace etrace

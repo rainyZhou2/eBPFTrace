@@ -25,6 +25,9 @@ struct Options {
 	std::string username;
 	std::string password;
 	int ttl_days = 7;
+	int fact_ttl_days = 1;
+	int diagnosis_ttl_days = 7;
+	bool update_causal_ttl = false;
 	Duration dial_timeout = 5s;
 	// query_timeout bounds each send and receive on a connection so a
 	// stalled server cannot block a writer or reader forever.
@@ -73,9 +76,19 @@ public:
 	void write_facts(std::string_view tenant, const causality::v1::FactBatch& batch) override;
 	causality::v1::PlanAssignment probe_plan(std::string_view tenant,
 	                                         const causality::v1::PlanRequest& request) override;
+	void save_artifact(std::string_view tenant, std::string_view id, uint64_t revision, int64_t cutoff,
+	                   causality::ArtifactKind kind, const causality::Artifact& artifact) override;
+	std::vector<causality::Artifact> artifacts(std::string_view tenant, std::string_view id, uint64_t revision,
+	                                           int64_t cutoff, causality::ArtifactKind kind, size_t limit) override;
+	void fail_job(std::string_view tenant, const causality::Job& job, std::string_view reason,
+	              int64_t retry_ns) override;
+	std::vector<causality::Followup> followups(std::string_view tenant, std::string_view parent,
+	                                           std::string_view job = {}) override;
 	void submit(std::string_view tenant, std::string_view id,
 	            const causality::v1::DiagnosisRequest& request) override;
-	std::vector<causality::v1::Event> capabilities(std::string_view tenant, std::string_view node) override;
+	std::vector<causality::v1::Event> capabilities(std::string_view tenant, std::string_view node,
+	                                               std::string_view job = {}) override;
+	bool cancelled(std::string_view tenant, std::string_view id) override;
 	bool cancel(std::string_view tenant, std::string_view id) override;
 	std::optional<causality::v1::Diagnosis> diagnosis(std::string_view tenant, std::string_view id,
 	                                                  std::optional<uint64_t> revision) override;

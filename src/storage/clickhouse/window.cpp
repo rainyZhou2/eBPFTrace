@@ -1,0 +1,250 @@
+#include <algorithm>
+#include <set>
+#include <tuple>
+#include "platform/digest.h"
+#include "storage/clickhouse/detail.h"
+#include "storage/clickhouse/link_index.h"
+
+namespace etrace::storage::clickhouse {
+using namespace detail;
+namespace {
+namespace v1 = causality::v1;
+using Keys = std::set<std::string>;
+using Id = std::pair<std::string, uint64_t>;
+// Keys restrict candidate I/O only. The solver rechecks the complete protobuf identities.
+void index_into(Keys& keys, const v1::Event& event) {
+	auto add = [&](std::string_view raw) {
+		if (keys.size() < 256)
+			keys.insert(sha256_hex(raw).substr(0, 24));
+	};
+	if (event.has_actor())
+		add(event.actor().SerializeAsString());
+	if (event.has_lifecycle())
+		add(event.lifecycle().resource().SerializeAsString());
+	for (auto& r : event.resources())
+		add(r.SerializeAsString());
+	for (auto& r : event.wait().prerequisites())
+		add(r.SerializeAsString());
+	for (auto& d : event.dependencies())
+		if (d.has_resource())
+			add(d.resource().SerializeAsString());
+	if (event.has_collective()) {
+		auto& c = event.collective();
+		add(std::format("group/{}/{}/{}/{}", c.group_uuid(), c.membership_epoch(), c.sequence_namespace(),
+		                c.sequence()));
+	}
+}
+std::string csv(const Keys& keys) {
+	std::string out;
+	for (auto& k : keys) {
+		if (!out.empty())
+			out += ',';
+		out += k;
+	}
+	return out;
+}
+}  // namespace
+std::string index_keys(const v1::Event& e) {
+	Keys keys;
+	index_into(keys, e);
+	return csv(keys);
+}
+
+v1::WindowInput Store::load(std::string_view tenant, const causality::Job& job, size_t max_events, size_t max_bytes) {
+	v1::WindowInput input;
+	input.set_tenant(std::string(tenant));
+	input.set_job_id(job.request.job_id());
+	input.set_begin_ns(job.request.begin_ns());
+	input.set_end_ns(job.request.end_ns());
+	input.set_revision(job.revision);
+	*input.mutable_target() = job.request.target();
+	if (!max_events || !max_bytes || max_events > 50000 || max_bytes > (32ULL << 20))
+		throw Error("invalid window storage bounds");
+	auto table = qualified("causality_events_v1");
+	Where base;
+	const auto scope =
+	        std::format("tenant={} AND job={} AND received_ns<={}", base.param("String", std::string(tenant)),
+	                    base.param("String", job.request.job_id()), job.input_cutoff);
+	const auto period = std::format(
+	        " AND ((normalized=1 AND event_time>={} AND event_time<{}) OR (normalized=0 AND received_ns>={} AND "
+	        "received_ns-{}<=60000000000) OR (context_kind=2 AND gap_start>0 AND gap_start<{} AND gap_end>={}))",
+	        input.begin_ns(), input.end_ns(), input.begin_ns(), input.end_ns(), input.end_ns(), input.begin_ns());
+	const bool target = !input.target().source_instance().empty();
+	const auto trace =
+	        job.trace_filter.empty() ? std::string{} : " AND trace_key=" + base.param("String", job.trace_filter);
+	size_t bytes = 0;
+	Keys seen, resources;
+	std::set<Id> frontier;
+	enum class Context { graph, lifetime, sequence };
+	auto fetch = [&](Where& w, const std::string& predicate, const std::string& priority, size_t n,
+	                 Context context = Context::graph) {
+		const auto order = priority.empty() ? "source,sequence,data" : priority + ",source,sequence,data";
+		auto sql = std::format("SELECT data FROM {} WHERE {}{} ORDER BY {} LIMIT {}{},max_block_size=1024",
+		                       table, scope, predicate, order, n + 1, query_settings());
+		ch::Query q(sql);
+		q.SetParams(w.params);
+		bool overflow = false;
+		size_t count = 0, scanned = 0;
+		q.OnData([&](const ch::Block& block) {
+			for (size_t i = 0; !overflow && i < block.GetRowCount(); ++i) {
+				++scanned;
+				auto row = string_at(block[0], i);
+				if (!seen.emplace(sha256_hex(row)).second)
+					continue;
+				if (count >= n ||
+				    static_cast<size_t>(input.events_size() + input.lifecycle_context_size() +
+				                        input.sequence_context_size()) >= max_events ||
+				    row.size() > max_bytes - bytes) {
+					overflow = true;
+					break;
+				}
+				v1::Event e;
+				if (!e.ParseFromString(row))
+					throw Error("invalid persisted causality event");
+				if (context == Context::lifetime && !e.has_lifecycle())
+					throw Error("unexpected lifecycle row");
+				bytes += row.size();
+				++count;
+				if (context == Context::sequence) {
+					*input.add_sequence_context() = std::move(e);
+					continue;
+				}
+				if (context == Context::lifetime) {
+					*input.add_lifecycle_context() = std::move(e);
+					continue;
+				}
+				if (target) {
+					index_into(resources, e);
+					for (auto& d : e.dependencies()) {
+						if (frontier.size() >= 256)
+							break;
+						frontier.emplace(d.prerequisite().source_instance(),
+						                 d.prerequisite().sequence());
+						if (d.has_via_gate())
+							frontier.emplace(d.via_gate().source_instance(),
+							                 d.via_gate().sequence());
+					}
+				}
+				*input.add_events() = std::move(e);
+			}
+		});
+		auto conn = acquire();
+		conn->Select(q);
+		conn.done();
+		return overflow || scanned > n;
+	};
+	bool oversized = false;
+	if (target) {
+		ch::Query size(std::format(
+		        "SELECT count(),sum(bytes) FROM (SELECT length(data) AS bytes FROM {} WHERE {}{} LIMIT {}){}",
+		        table, scope, period + trace, max_events + 1, query_settings()));
+		size.SetParams(base.params);
+		size.OnData([&](const ch::Block& block) {
+			if (block.GetRowCount())
+				oversized = number_at<uint64_t>(block[0], 0) > max_events ||
+				            number_at<uint64_t>(block[1], 0) > max_bytes;
+		});
+		auto conn = acquire();
+		conn->Select(size);
+		conn.done();
+	}
+	if (!oversized)
+		oversized = fetch(base, period + trace, target ? "" : "event_time DESC", max_events);
+	if (oversized)
+		input.set_truncated(true);
+	if (target && oversized) {
+		input.clear_events();
+		input.set_targeted_slice(true);
+		bytes = 0;
+		seen.clear();
+		frontier.clear();
+		resources.clear();
+		frontier.emplace(input.target().source_instance(), input.target().sequence());
+		std::set<Id> visited;
+		int64_t at = input.end_ns();
+		for (size_t depth = 0;
+		     depth < 8 && !frontier.empty() && static_cast<size_t>(input.events_size()) < max_events; ++depth) {
+			Where w = base;
+			std::string terms;
+			for (auto& id : frontier) {
+				if (!visited.emplace(id).second)
+					continue;
+				if (!terms.empty())
+					terms += ',';
+				terms += std::format("({},{})", w.param("String", id.first), id.second);
+			}
+			frontier.clear();
+			if (terms.empty())
+				break;
+			fetch(w, period + " AND (source,sequence) IN (" + terms + ")", "", max_events);
+			if (!depth && input.events_size() && input.events(0).stamp().has_normalized_ns())
+				at = input.events(0).stamp().normalized_ns();
+		}
+		auto left = [&] { return max_events - static_cast<size_t>(input.events_size()); };
+		if (left()) {
+			Where w = base;
+			fetch(w, period + " AND context_kind=2", "event_time DESC", std::min<size_t>(128, left() / 8));
+		}
+		const auto nearest = std::format("abs(toInt128(event_time)-toInt128({}))", at);
+		Keys expanded;
+		for (size_t round = 0; round < 4 && left() && !resources.empty() && expanded != resources; ++round) {
+			Where w = base;
+			Keys new_keys;
+			for (auto& k : resources)
+				if (!expanded.contains(k))
+					new_keys.insert(k);
+			expanded = resources;
+			auto keys = w.param("String", csv(new_keys));
+			fetch(w, period + " AND hasAny(splitByChar(',',links),splitByChar(','," + keys + "))", nearest,
+			      left());
+		}
+		if (left())
+			fetch(base, period, nearest, left());
+	}
+	if (target && !resources.empty()) {
+		auto keys = base.param("String", csv(resources));
+		const auto lookback = std::max<int64_t>(0, input.begin_ns() - 86400000000000LL);
+		auto outside = std::format(
+		        " AND normalized=1 AND context_kind=1 AND event_time>={} AND event_time<{} AND "
+		        "hasAny(splitByChar(',',links),splitByChar(',',{}))",
+		        lookback, input.begin_ns(), keys);
+		if (fetch(base, outside, "event_time DESC", std::min<size_t>(1024, max_events), Context::lifetime))
+			input.set_truncated(true);
+	}
+	if (target && !input.truncated()) {
+		// A closed interval is emitted after its completion transition, but indexed by start time.
+		std::vector<Id> ordered;
+		for (const auto& event : input.events())
+			ordered.emplace_back(event.id().source_instance(), event.id().sequence());
+		std::ranges::sort(ordered);
+		Where w = base;
+		std::string terms;
+		size_t count = 0;
+		for (size_t i = 1; i < ordered.size(); ++i) {
+			auto& [source, last] = ordered[i];
+			auto& [prior, first] = ordered[i - 1];
+			if (source != prior || last <= first || last - first <= 1)
+				continue;
+			if (last - first > 513 - count)
+				break;
+			auto parameter = w.param("String", source);
+			for (auto seq = first + 1; seq < last; ++seq) {
+				if (!terms.empty())
+					terms += ',';
+				terms += std::format("({},{})", parameter, seq);
+				++count;
+			}
+		}
+		if (count) {
+			auto predicate = std::format(
+			        " AND (source,sequence) IN ({}) AND normalized=1 AND (event_time<{} OR event_time>={})",
+			        terms, input.begin_ns(), input.end_ns());
+			if (fetch(w, predicate, "", 512, Context::sequence)) {
+				input.clear_sequence_context();
+				input.set_truncated(true);
+			}
+		}
+	}
+	return input;
+}
+}  // namespace etrace::storage::clickhouse

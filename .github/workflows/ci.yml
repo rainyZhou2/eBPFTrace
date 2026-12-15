@@ -162,7 +162,7 @@ jobs:
             -e ETRACE_CLICKHOUSE_ADDR=127.0.0.1:9000 \
             -e ETRACE_CLICKHOUSE_USER=etrace \
             -e ETRACE_CLICKHOUSE_PASSWORD=etrace \
-            debian:trixie /tests/etrace_tests --gtest_filter='ClickHouse.*'
+            debian:trixie /tests/etrace_tests --gtest_filter='ClickHouse.*:WindowStorage.*'
 
   # The full stack runs on a privileged runner. It uses the binaries built by
   # the amd64 unit job and only needs Docker here.

@@ -118,6 +118,8 @@ void Options::validate() const {
 	if (!cluster.empty() && !ident(cluster)) {
 		throw Error(std::format("invalid cluster \"{}\"", cluster));
 	}
+	if (fact_ttl_days < 1 || fact_ttl_days > 365 || diagnosis_ttl_days < 1 || diagnosis_ttl_days > 365)
+		throw Error("causality retention must be between 1 and 365 days");
 	if (ttl_days <= 0) {
 		throw Error("ttl_days must be positive");
 	}
@@ -141,7 +143,9 @@ void decode_fields(config::Fields& f, Options& o) {
 	        "dial_timeout", o.dial_timeout)("query_timeout", o.query_timeout)(
 	        "max_execution_time", o.max_execution_time)("max_memory_usage", o.max_memory_usage)(
 	        "max_rows_to_group_by", o.max_rows_to_group_by)("max_open_conns", o.max_open_conns)(
-	        "auto_migrate", o.auto_migrate)("causality_enabled", o.causality_enabled);
+	        "auto_migrate", o.auto_migrate)("causality_enabled", o.causality_enabled)(
+	        "fact_ttl_days", o.fact_ttl_days)("diagnosis_ttl_days", o.diagnosis_ttl_days)("update_causal_ttl",
+	                                                                                      o.update_causal_ttl);
 }
 
 std::vector<std::string> schema_statements(const Options& o) {
@@ -176,6 +180,11 @@ std::vector<std::string> schema_statements(const Options& o) {
 	}
 	if (o.causality_enabled) {
 		const std::vector<TableDef> causal{
+		        {"causality_artifacts_v1",
+		         "tenant String, id String, revision UInt64, cutoff Int64, kind UInt8, digest String, data "
+		         "String, stored_at DateTime DEFAULT now()",
+		         "PARTITION BY toDate(stored_at) ORDER BY (tenant,id,revision,kind,cutoff,digest)",
+		         "TTL stored_at + INTERVAL 7 DAY"},
 		        {"causality_events_v1",
 		         "tenant String, job String, host String, source String, sequence UInt64, event_time Int64, "
 		         "normalized UInt8, capability UInt8, received_ns Int64 DEFAULT "
@@ -193,7 +202,8 @@ std::vector<std::string> schema_statements(const Options& o) {
 		         "tenant String, job String, host String, resource_kind LowCardinality(String), "
 		         "resource_id String, generation UInt64, action LowCardinality(String), event_time Int64, "
 		         "stored_at DateTime DEFAULT now()",
-		         "PARTITION BY toDate(stored_at) ORDER BY (tenant, job, resource_kind, resource_id, generation)",
+		         "PARTITION BY toDate(stored_at) ORDER BY (tenant, job, resource_kind, resource_id, "
+		         "generation)",
 		         "TTL stored_at + INTERVAL 7 DAY"},
 		        {"causality_edges_v1",
 		         "tenant String, diagnosis_id String, revision UInt64, prerequisite_source String, "
@@ -210,10 +220,24 @@ std::vector<std::string> schema_statements(const Options& o) {
 		         "PARTITION BY toDate(stored_at) ORDER BY (tenant, diagnosis_id, revision)",
 		         "TTL stored_at + INTERVAL 7 DAY"},
 		};
-		for (const auto& t : causal) {
+		for (auto t : causal) {
+			const bool facts = t.name == "causality_events_v1";
+			t.extra = std::format("TTL stored_at + INTERVAL {} DAY",
+			                      facts ? o.fact_ttl_days : o.diagnosis_ttl_days);
 			auto local = db + "." + quote_ident(o.local_name(t.name));
 			stmts.push_back(std::format("CREATE TABLE IF NOT EXISTS {}{} ({}) ENGINE = {} {} {} {}", local,
 			                            on_cluster, t.columns, engine, t.order, t.extra, settings));
+			const auto extension =
+			        facts ? " ADD COLUMN IF NOT EXISTS links String, ADD COLUMN IF NOT EXISTS trace_key "
+			                "String, ADD COLUMN IF NOT EXISTS context_kind UInt8, ADD COLUMN IF NOT EXISTS "
+			                "gap_start Int64, ADD COLUMN IF NOT EXISTS gap_end Int64"
+			              : (t.name == "causality_diagnoses_v1" ? " ADD COLUMN IF NOT EXISTS parent String"
+			                                                    : "");
+			if (*extension)
+				stmts.push_back("ALTER TABLE " + local + on_cluster + extension);
+			if (o.update_causal_ttl)
+				stmts.push_back("ALTER TABLE " + local + on_cluster + " MODIFY " + t.extra +
+				                " SETTINGS materialize_ttl_after_modify=0");
 			if (!o.cluster.empty()) {
 				auto shard = (t.name == "causality_events_v1" || t.name == "causality_lifecycle_v1")
 				                     ? "job"
@@ -226,6 +250,9 @@ std::vector<std::string> schema_statements(const Options& o) {
 				                    "{}, {}, cityHash64(tenant, {}))",
 				                    db, quote_ident(t.name), on_cluster, local, quote_ident(o.cluster),
 				                    db, quote_ident(o.local_name(t.name)), shard));
+				if (*extension)
+					stmts.push_back("ALTER TABLE " + db + "." + quote_ident(t.name) + on_cluster +
+					                extension);
 			}
 		}
 	}

@@ -10,6 +10,7 @@ struct Solved {
 	std::vector<DagNode> graph;
 	std::vector<const v1::Event*> events;
 	std::map<EventKey, size_t> positions;
+	std::map<std::string, std::set<std::string>> probe_gaps;
 	bool replayable = true;
 };
 

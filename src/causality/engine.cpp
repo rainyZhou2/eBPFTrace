@@ -17,6 +17,30 @@
 namespace etrace::causality {
 namespace {
 
+std::string_view release_gap(const v1::Event& e) {
+	const auto& source = e.id().source_instance();
+	std::string_view family;
+	if (source == "pthread_lock" || source.ends_with("-pthread_lock"))
+		family = "missing_mutex_release";
+	else if (source == "pthread_rwlock" || source.ends_with("-pthread_rwlock"))
+		family = "missing_rwlock_release";
+	else if (source == "pthread_spin" || source.ends_with("-pthread_spin"))
+		family = "missing_spin_release";
+	for (const auto& r : e.resources()) {
+		if (r.kind() != "lock_mode")
+			continue;
+		const auto& mode = r.opaque_id();
+		const std::string_view gap = mode == "spin"                      ? "missing_spin_release"
+		                             : mode == "read" || mode == "write" ? "missing_rwlock_release"
+		                             : mode == "mutex"                   ? "missing_mutex_release"
+		                                                                 : "";
+		if (gap.empty() || (!family.empty() && gap != family))
+			return {};
+		family = gap;
+	}
+	return family;
+}
+
 bool complete_wait(const v1::WaitCondition& wait, const std::set<ResourceKey>& proven) {
 	if (wait.outcome() != v1::SATISFIED || !wait.has_end()) {
 		return false;
@@ -242,6 +266,7 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 			length = {};
 		}
 		result.graph[i].duration = length;
+		auto& gaps = result.probe_gaps[event.host_id()];
 		if (!length || !complete_predecessors(event)) {
 			reasons.insert("incomplete_execution_model");
 		}
@@ -263,6 +288,41 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 			cached = &fresh;
 		}
 		reasons.insert(cached->reasons.begin(), cached->reasons.end());
+		for (const auto& reason : cached->reasons) {
+			if (reason != "incomplete_wait_predicate" && reason != "unsupported_dependency_binding")
+				gaps.insert(reason);
+		}
+		if (event.provider() == "etrace-linux") {
+			auto has = [&](std::string_view kind) {
+				return std::ranges::any_of(event.resources(), [&](const auto& r) {
+					return r.kind() == kind && r.scope() == event.host_id() &&
+					       !r.opaque_id().empty();
+				});
+			};
+			auto record = [&](std::string_view gap) {
+				gaps.emplace(gap);
+				reasons.emplace(gap);
+			};
+			if (event.execution().kind() == v1::CPU_RUNNABLE) {
+				if (!has("cpu"))
+					record("missing_runqueue_placement");
+				if (has("cgroup_cpu") && !has("cfs_rq_throttle"))
+					gaps.insert("missing_runqueue_quota");
+			}
+			if (event.wait().completion_relation() == v1::SCHED_WAKE)
+				gaps.insert("missing_wait_syscall");
+			const bool unbound = event.wait().completion_relation() == v1::LOCK_RELEASE &&
+			                     cached->reasons.contains("incomplete_wait_predicate");
+			if (unbound || cached->reasons.contains("missing_lock_release") ||
+			    (event.synchronization().action() == v1::Synchronization::ACQUIRE &&
+			     std::ranges::any_of(event.resources(),
+			                         [](const auto& r) { return r.kind() == "lock" && r.partial(); }))) {
+				if (unbound)
+					record("missing_lock_release");
+				if (auto gap = release_gap(event); !gap.empty())
+					record(gap);
+			}
+		}
 		std::set<size_t> unique_parents;
 		for (const auto& resolved : cached->edges) {
 			auto& edge = *out.add_edges();

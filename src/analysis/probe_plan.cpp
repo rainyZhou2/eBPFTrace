@@ -40,6 +40,19 @@ bool closure(const Catalog& catalog, const v1::SourceCapability& source, Choices
 	return true;
 }
 
+bool resolves(const v1::SourceCapability& source, std::string_view gap) {
+	const auto& name = source.name();
+	if (gap == "missing_mutex_release")
+		return name == "pthread_lock";
+	if (gap == "missing_rwlock_release")
+		return name == "pthread_rwlock";
+	if (gap == "missing_spin_release")
+		return name == "pthread_spin" && source.version().find("acquire-only") == std::string::npos;
+	// Older catalogs advertised the same generic gaps for incompatible synchronization families.
+	return !name.starts_with("pthread_") ||
+	       (gap != "missing_lock_release" && gap != "unverified_resource_lifetime");
+}
+
 bool compatible(const Choices& selected) {
 	std::set<std::string_view> groups;
 	for (const auto& [_, source] : selected) {
@@ -93,7 +106,7 @@ v1::ProbePlan plan_probes(const v1::Event& observation, const std::set<std::stri
 			for (const auto* added : choice.enable) {
 				cost += added->estimated_events_per_second();
 				for (const auto& gap : added->resolves()) {
-					if (remaining.contains(gap)) {
+					if (remaining.contains(gap) && resolves(*added, gap)) {
 						choice.covered.insert(gap);
 					}
 				}
@@ -132,6 +145,23 @@ v1::ProbePlan plan_probes(const v1::Event& observation, const std::set<std::stri
 		}
 	}
 	return plan;
+}
+
+std::optional<v1::ProbePlan> authorized_plan(const v1::ProbePlan& assigned, const v1::Event& local,
+                                             uint32_t event_budget, uint32_t source_budget,
+                                             uint32_t remaining_seconds) {
+	if (assigned.host().empty() || assigned.host() != local.host_id() || assigned.provider() != local.provider() ||
+	    assigned.ttl_seconds() > 300 || assigned.sources().empty() || assigned.covered_gaps_size() > 64)
+		return {};
+	std::set<std::string> gaps(assigned.covered_gaps().begin(), assigned.covered_gaps().end());
+	auto checked = plan_probes(local, gaps, event_budget, source_budget,
+	                           std::min(assigned.ttl_seconds(), remaining_seconds));
+	if (!std::ranges::equal(checked.sources(), assigned.sources()) ||
+	    !std::ranges::equal(checked.covered_gaps(), assigned.covered_gaps()) ||
+	    checked.estimated_events_per_second() != assigned.estimated_events_per_second())
+		return {};
+	*checked.mutable_capability_evidence() = assigned.capability_evidence();
+	return checked;
 }
 
 }  // namespace etrace::causality

@@ -62,3 +62,9 @@ The [acceptance matrix](../test/kernel/qemu/matrix.py) selects the tests and che
 An active probe proves attachment. Event assertions cover the workload paths below. The GPU scenarios use fixture libraries and do not validate physical GPUs.
 
 The `LinuxKernel.*` tests use a child workload and loopback TCP under the host PID namespace. They check dispatch, futex timeout, available pthread operations, minor faults, socket waits, identity, probe expiry and concurrent shutdown. The [isolated pressure benchmark](../benchmark/linux/README.md) records independent cgroup counters, overhead and evidence coverage. Only exercise privileged probes on a controlled host. Validate kernel-specific fallback, reclaim, actual bio completion and network loss on the target deployment before relying on those paths.
+
+### Automatic probe selection
+
+The solver scopes Linux gaps to the host that supplied the evidence. A runnable interval without CPU placement can request `sched_detail`. A missing lock release needs a known mutex, reader/writer or spin family. Ambiguous legacy lock gaps remain visible. Condition variables and acquisition-only spin probes cannot supply release evidence. Condition, fault, NUMA, compaction, memcg and interrupt probes remain available for explicit configuration. The legacy `pthread_sync` configuration still expands to the three optional pthread groups.
+
+The agent recomputes dependencies and cost with its current allowlist and remaining TTL. If the proposed sources, gaps or cost change, it declines the assignment. Disable adaptive capture to roll back while continuing baseline collection.

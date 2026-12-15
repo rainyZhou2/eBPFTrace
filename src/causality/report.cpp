@@ -121,8 +121,9 @@ void rank_causes(Solved& result, const Window& window, const Path& path, bool co
 	}
 }
 
-void attach_plans(v1::Diagnosis& out, const Window& window, const std::set<std::string>& reasons,
+void attach_plans(Solved& result, const Window& window, const std::set<std::string>& reasons,
                   std::set<EventKey>& evidence) {
+	auto& out = result.diagnosis;
 	if (reasons.empty())
 		return;
 	std::set<std::string_view> hosts;
@@ -144,7 +145,11 @@ void attach_plans(v1::Diagnosis& out, const Window& window, const std::set<std::
 	for (const auto& [scope, event] : latest) {
 		if (window.interrupted())
 			return;
-		auto plan = plan_probes(*event, reasons, 1000, 8, 30);
+		const auto gaps = result.probe_gaps.find(event->host_id());
+		const bool local = event->provider() == "etrace-linux";
+		if (local && gaps == result.probe_gaps.end())
+			continue;
+		auto plan = plan_probes(*event, local ? gaps->second : reasons, 1000, 8, 30);
 		if (plan.sources().empty())
 			continue;
 		auto& current = selected[scope.first];
@@ -184,6 +189,8 @@ void describe(v1::GraphNode& node, const v1::Event& event) {
 	}
 	if (event.has_execution()) {
 		node.set_operation(v1::WorkKind_Name(event.execution().kind()));
+	} else if (event.has_wait()) {
+		node.set_operation(v1::Outcome_Name(event.wait().outcome()));
 	} else if (event.has_activity() && event.activity().activity_kind().size() <= 128) {
 		node.set_operation(event.activity().activity_kind());
 	} else if (event.has_collective()) {
@@ -278,7 +285,7 @@ void interrupt_report(v1::Diagnosis& out, const SolveBudget& budget) {
 void finish_report(Solved& result, const Window& window, const Path& path, std::set<EventKey>& evidence,
                    const std::set<std::string>& reasons, const SolveBudget& budget) {
 	auto& out = result.diagnosis;
-	attach_plans(out, window, reasons, evidence);
+	attach_plans(result, window, reasons, evidence);
 	const bool complete = reasons.empty() && !out.truncated();
 	if (!out.truncated()) {
 		append_branches(result, path, budget);

@@ -1,0 +1,237 @@
+#include <gtest/gtest.h>
+
+#include <algorithm>
+
+#include "agent/policy/capture.h"
+#include "agent/source/linux/source.h"
+#include "analysis/probe_plan.h"
+#include "causality/engine.h"
+#include "collector/causality/capture.h"
+
+namespace etrace::causality {
+namespace {
+v1::Event snapshot(std::string host = "node") {
+	agent::linux_source::Source source(0);
+	const auto caps = source.capabilities();
+	v1::Event e;
+	e.set_host_id(host);
+	e.set_provider(caps.provider);
+	for (auto c : caps.sources) {
+		c.clear_unavailable_reason();
+		c.set_active(c.name() == "sched_base");
+		c.set_configurable(!c.active());
+		*e.mutable_capabilities()->add_sources() = std::move(c);
+	}
+	return e;
+}
+
+TEST(LinuxProbeContract, ResolvesOnlyAnIdentifiedFamily) {
+	auto event = snapshot();
+	for (auto [gap, family] : {std::pair{"missing_mutex_release", "pthread_lock"},
+	                           {"missing_rwlock_release", "pthread_rwlock"},
+	                           {"missing_spin_release", "pthread_spin"}}) {
+		auto plan = plan_probes(event, {gap}, 1000, 8, 30);
+		ASSERT_EQ(plan.sources_size(), 1) << gap;
+		EXPECT_EQ(plan.sources(0), family);
+	}
+	EXPECT_TRUE(plan_probes(event, {"missing_lock_release"}, 1000, 8, 30).sources().empty());
+	for (auto& c : *event.mutable_capabilities()->mutable_sources()) {
+		if (c.name().starts_with("pthread_")) {
+			c.clear_resolves();
+			c.add_resolves("missing_lock_release");
+			c.add_resolves("unverified_resource_lifetime");
+		}
+	}
+	EXPECT_TRUE(plan_probes(event, {"missing_lock_release"}, 1000, 8, 30).sources().empty());
+	for (auto& c : *event.mutable_capabilities()->mutable_sources())
+		c.set_configurable(c.name() == "pthread_cond");
+	EXPECT_TRUE(plan_probes(event, {"missing_lock_release", "unverified_resource_lifetime"}, 1000, 8, 30)
+	                    .sources()
+	                    .empty());
+}
+
+TEST(LinuxProbeContract, ManualSourcesDoNotClaimUnobservableGaps) {
+	auto e = snapshot();
+	for (const auto& c : e.capabilities().sources()) {
+		if (c.name() == "vm_numa" || c.name() == "vm_compaction" || c.name() == "irq_activity" ||
+		    c.name() == "vm_memcg" || c.name() == "vm_fault" || c.name() == "pthread_cond") {
+			EXPECT_TRUE(c.configurable());
+			EXPECT_TRUE(c.resolves().empty()) << c.name();
+		}
+	}
+}
+
+TEST(LinuxProbeContract, NeverSubstitutesAChangedLocalPlan) {
+	auto e = snapshot();
+	auto plan = plan_probes(e, {"missing_mutex_release"}, 1000, 8, 30);
+	ASSERT_EQ(plan.sources_size(), 1);
+	EXPECT_TRUE(authorized_plan(plan, e, 1000, 8, 10));
+	EXPECT_FALSE(authorized_plan(plan, e, 500, 8, 10));
+	EXPECT_FALSE(authorized_plan(plan, e, 1000, 8, 0));
+	auto original = plan;
+	for (auto& c : *e.mutable_capabilities()->mutable_sources())
+		if (c.name() == "pthread_spin")
+			c.set_version("core/2;spin-acquire-only");
+	EXPECT_TRUE(plan_probes(e, {"missing_spin_release"}, 1000, 8, 10).sources().empty());
+	plan.set_sources(0, "pthread_rwlock");
+	EXPECT_FALSE(authorized_plan(plan, e, 1000, 8, 10));
+	for (auto& c : *e.mutable_capabilities()->mutable_sources())
+		if (c.name() == "pthread_lock")
+			c.set_configurable(false);
+	EXPECT_FALSE(authorized_plan(original, e, 1000, 8, 10));
+}
+
+void stamp(v1::ClockStamp* s, int t) {
+	s->set_domain("monotonic");
+	s->set_raw_ns(t);
+	s->set_normalized_ns(t);
+	s->set_calibration_epoch(1);
+	s->set_uncertainty_ns(0);
+}
+
+TEST(LinuxProbeContract, LockDiagnosisControlsOnlyTheAssignedFamilyAndFollowup) {
+	v1::WindowInput input;
+	input.set_tenant("t");
+	input.set_job_id("j");
+	input.set_begin_ns(1);
+	input.set_end_ns(100);
+	input.set_revision(1);
+	auto& cap = *input.add_events();
+	cap = snapshot();
+	cap.set_job_id("j");
+	cap.set_schema_version(1);
+	cap.mutable_id()->set_source_instance("cap");
+	cap.mutable_id()->set_sequence(1);
+	stamp(cap.mutable_stamp(), 10);
+	auto& e = *input.add_events();
+	e.set_host_id("node");
+	e.set_provider("etrace-linux");
+	e.set_schema_version(1);
+	e.set_job_id("j");
+	e.mutable_id()->set_sequence(1);
+	e.mutable_id()->set_source_instance("agent-pthread_lock");
+	stamp(e.mutable_stamp(), 20);
+
+	auto* lock = e.add_resources();
+	lock->set_kind("lock");
+	lock->set_opaque_id("abc");
+	lock->set_scope("node");
+	lock->set_generation(1);
+	e.mutable_synchronization()->set_action(v1::Synchronization::ACQUIRE);
+	e.mutable_synchronization()->set_matched_operation("missing");
+	e.mutable_synchronization()->set_outcome(v1::SATISFIED);
+	*input.mutable_target() = e.id();
+	auto out = solve(input);
+	ASSERT_TRUE(out.has_suggested_probe_plan()) << out.DebugString();
+	v1::PlanAssignment job;
+	job.set_diagnosis_id(std::string(64, 'a'));
+	job.set_revision(1);
+	job.set_expires_ns(300);
+	*job.mutable_plan() = out.suggested_probe_plan();
+	const auto plan = authorized_plan(job.plan(), cap, 1000, 8, 1);
+	ASSERT_TRUE(plan);
+	EXPECT_EQ(plan->ttl_seconds(), 1u);
+	struct Applied : IEventSource {
+		ProbePolicy applied;
+		CapabilitySet capabilities() const override { return {}; }
+		Status start(const SourceConfig&, IEventSink&) override { return Status::Ok(); }
+		Status reconfigure(const ProbePolicy& p) override {
+			applied = p;
+			return Status::Ok();
+		}
+		void stop() noexcept override {}
+	} source;
+	agent::policy::ControlLoop loop;
+	loop.register_source("linux", &source);
+	auto action = loop.apply_plan(std::chrono::steady_clock::now(), *plan, {});
+	EXPECT_EQ(action.active_sources, std::vector<std::string>{"pthread_lock"});
+	EXPECT_EQ(source.applied.enabled_sources, action.active_sources);
+	EXPECT_EQ(source.applied.ttl_seconds, 1u);
+	agent::policy::Capture capture(0, 0, true);
+	capture.arm(job, 100, loop.history());
+	v1::FactBatch batch;
+	auto& next = *batch.add_events();
+	next = e;
+	next.mutable_id()->set_sequence(2);
+	stamp(next.mutable_stamp(), 110);
+	stamp(next.mutable_wait()->mutable_end(), 120);
+	ASSERT_TRUE(capture.detect(batch, loop.history(), 130));
+	auto child = collector::capture_request(batch, &job, 130);
+	ASSERT_TRUE(child);
+	EXPECT_EQ(child->parent_revision(), job.revision());
+	EXPECT_EQ(child->parent_id(), job.diagnosis_id());
+	EXPECT_EQ(child->target().source_instance(), e.id().source_instance());
+	EXPECT_EQ(child->target().sequence(), 2u);
+	auto* mode = e.add_resources();
+	mode->set_kind("lock_mode");
+	mode->set_opaque_id("spin");
+	mode->set_scope("node");
+	EXPECT_FALSE(solve(input).has_suggested_probe_plan());
+	e.mutable_resources()->RemoveLast();
+	auto* wait = e.mutable_wait();
+	wait->set_wait_id("missing");
+	wait->set_outcome(v1::SATISFIED);
+	wait->set_mode(v1::ALL);
+	wait->set_completion_relation(v1::LOCK_RELEASE);
+	stamp(wait->mutable_end(), 30);
+	*wait->add_prerequisites() = *lock;
+	auto retry = solve(input);
+	EXPECT_EQ(retry.suggested_probe_plan().sources_size(), 1);
+	EXPECT_TRUE(std::ranges::equal(retry.suggested_probe_plan().sources(), action.active_sources));
+	wait->clear_prerequisites();
+	wait->clear_completion_relation();
+	wait->set_mode(v1::OPAQUE);
+	e.clear_resources();
+	EXPECT_FALSE(solve(input).has_suggested_probe_plan());
+}
+
+TEST(LinuxProbeContract, RunnablePlacementGapStaysOnItsHost) {
+	v1::WindowInput input;
+	input.set_tenant("t");
+	input.set_job_id("j");
+	input.set_begin_ns(1);
+	input.set_end_ns(100);
+	input.set_revision(1);
+	auto add = [&](v1::Event e, std::string name, int at) -> v1::Event& {
+		e.mutable_id()->set_source_instance(name);
+		e.mutable_id()->set_sequence(1);
+		e.set_job_id("j");
+		e.set_schema_version(1);
+		stamp(e.mutable_stamp(), at);
+		auto* row = input.add_events();
+		*row = std::move(e);
+		return *row;
+	};
+	add(snapshot("a"), "cap-a", 10);
+	add(snapshot("b"), "cap-b", 10);
+	auto& other = add({}, "other", 15);
+	other.set_host_id("b");
+	other.set_provider("etrace-linux");
+	stamp(other.mutable_execution()->mutable_end(), 20);
+	other.mutable_execution()->set_kind(v1::RESOURCE_SERVICE);
+	auto& e = add({}, "runnable", 30);
+	e.set_host_id("a");
+	e.set_provider("etrace-linux");
+	stamp(e.mutable_execution()->mutable_end(), 40);
+	e.mutable_execution()->set_kind(v1::CPU_RUNNABLE);
+	auto* edge = e.add_dependencies();
+	edge->set_relation(v1::OBSERVED_ASSOCIATION);
+	*edge->mutable_prerequisite() = other.id();
+	*input.mutable_target() = e.id();
+	auto out = solve(input);
+	ASSERT_EQ(out.probe_plans_size(), 1);
+	ASSERT_EQ(out.probe_plans(0).sources_size(), 1);
+	bool found = false;
+	for (const auto& p : out.probe_plans()) {
+		for (const auto& name : p.sources()) {
+			if (name == "sched_detail") {
+				EXPECT_EQ(p.host(), "a");
+				EXPECT_EQ(p.capability_evidence().source_instance(), "cap-a");
+				found = true;
+			}
+		}
+	}
+	EXPECT_TRUE(found) << out.DebugString();
+}
+}  // namespace
+}  // namespace etrace::causality

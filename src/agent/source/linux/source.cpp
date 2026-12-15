@@ -75,21 +75,21 @@ struct ProbeGroup {
 
 constexpr std::array<ProbeGroup, names.size()> groups{{
         {{"ls_switch", "ls_waking", "ls_wake", "ls_new", "ls_fork", "ls_exec", "ls_exit"}, 500, "missing_prerequisite"},
-        {{"ls_futex", "ls_futex_end"}, 400, "unsupported_dependency_binding"},
-        {{"ls_mutex"}, 600, "missing_lock_release", mutex_symbols},
-        {{"ls_reclaim", "ls_reclaim_end"}, 300, "incomplete_execution_model"},
-        {{"ls_issue", "ls_complete", "ls_requeue"}, 300, "incomplete_execution_model"},
-        {{"ls_throttle", "ls_throttled", "ls_unthrottle"}, 100, "incomplete_wait_predicate"},
+        {{"ls_futex", "ls_futex_end"}, 400, "missing_wait_syscall"},
+        {{"ls_mutex"}, 600, "missing_mutex_release", mutex_symbols},
+        {{"ls_reclaim", "ls_reclaim_end"}, 300, nullptr},
+        {{"ls_issue", "ls_complete", "ls_requeue"}, 300, "missing_block_service"},
+        {{"ls_throttle", "ls_throttled", "ls_unthrottle"}, 100, "missing_runqueue_quota"},
         {{"ls_migrate", "ls_cgroup_move", "ls_pi_priority"}, 200, "missing_runqueue_placement"},
-        {{"ls_pthread_rw"}, 200, "missing_lock_release", rwlock_symbols},
-        {{"ls_pthread_spin"}, 200, "missing_lock_release", spin_symbols},
-        {{"ls_pthread_cond"}, 200, "missing_lock_release", cond_symbols},
-        {{"ls_fault", "ls_fault_end"}, 1000, "missing_page_fault"},
-        {{"ls_compact", "ls_compact_end"}, 100, "missing_compaction"},
-        {{"ls_numa", "ls_numa_end"}, 300, "missing_numa_fault"},
-        {{"ls_memcg", "ls_memcg_end"}, 200, "missing_memcg_reclaim"},
+        {{"ls_pthread_rw"}, 200, "missing_rwlock_release", rwlock_symbols},
+        {{"ls_pthread_spin"}, 200, "missing_spin_release", spin_symbols},
+        {{"ls_pthread_cond"}, 200, nullptr, cond_symbols},
+        {{"ls_fault", "ls_fault_end"}, 1000, nullptr},
+        {{"ls_compact", "ls_compact_end"}, 100, nullptr},
+        {{"ls_numa", "ls_numa_end"}, 300, nullptr},
+        {{"ls_memcg", "ls_memcg_end"}, 200, nullptr},
         {{"ls_bio_wait", "ls_bio_end", "ls_bio_done", "ls_frontmerge", "ls_backmerge"}, 300, "missing_io_wait"},
-        {{"ls_irq", "ls_irq_end", "ls_softirq", "ls_softirq_end"}, 800, "missing_interrupt_context"},
+        {{"ls_irq", "ls_irq_end", "ls_softirq", "ls_softirq_end"}, 800, nullptr},
         {{"ls_tcp_wait", "ls_tcp_end", "ls_retransmit", "ls_tcp_destroy"}, 300, "missing_socket_wait"},
 }};
 
@@ -102,11 +102,12 @@ CapabilitySet capabilities_for(std::string_view error) {
 		cap.set_unavailable_reason(std::string(error));
 		cap.set_version("core/2");
 		cap.set_estimated_events_per_second(groups[i].cost);
-		cap.add_resolves(groups[i].resolves);
+		if (groups[i].resolves)
+			cap.add_resolves(groups[i].resolves);
+		if (i == bio)
+			cap.add_prerequisites(std::string(names[block]));
 		if (i != sched)
 			cap.add_prerequisites(std::string(names[sched]));
-		if (!groups[i].symbols.empty())
-			cap.add_resolves("unverified_resource_lifetime");
 	}
 	return set;
 }

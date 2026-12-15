@@ -524,14 +524,13 @@ void FactRuntime::control(std::stop_token stop) {
 		auto remaining = (assigned.expires_ns() - unix_nano(now())) / 1000000000;
 		if (remaining <= 0 || remaining > 300)
 			continue;
-		// Recompute closure and cost from the local catalog, never apply a remote probe list verbatim.
-		std::set<std::string> gaps(plan.covered_gaps().begin(), plan.covered_gaps().end());
-		auto allowed = causality::plan_probes(capabilities, gaps, options_.events_per_second, 8,
-		                                      static_cast<uint32_t>(remaining));
-		if (allowed.sources().empty())
+		capabilities.set_host_id(host_);
+		auto allowed = causality::authorized_plan(plan, capabilities, options_.events_per_second, 8,
+		                                          static_cast<uint32_t>(remaining));
+		if (!allowed)
 			continue;
 		try {
-			action = controller_.apply_plan(Clock::now(), allowed, health);
+			action = controller_.apply_plan(Clock::now(), *allowed, health);
 		} catch (const Error& e) {
 			log_.warn("targeted probes unavailable", {{"err", e}, {"diagnosis", assigned.diagnosis_id()}});
 			controller_.kill(Clock::now());
@@ -545,7 +544,7 @@ void FactRuntime::control(std::stop_token stop) {
 			log_.info("targeted probes enabled", {{"diagnosis", last.first},
 			                                      {"history_events", controller_.history().size()},
 			                                      {"ttl_seconds", remaining},
-			                                      {"sources", allowed.sources_size()}});
+			                                      {"sources", allowed->sources_size()}});
 		}
 	} while (sleep_for(stop, 200ms));
 	controller_.kill(Clock::now());

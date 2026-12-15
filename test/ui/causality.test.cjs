@@ -1,0 +1,378 @@
+"use strict";
+const { after, before, test } = require("node:test");
+const assert = require("node:assert/strict");
+const fs = require("node:fs/promises");
+const path = require("node:path");
+const { chromium } = require("playwright");
+
+const ui = path.resolve(__dirname, "../../src/query/ui");
+const revision = "9007199254740993";
+const start = 1723000000000000009n;
+const event = { source_instance: "node-A", sequence: "9007199254740992" };
+const target = { source_instance: "node-A", sequence: "9007199254740993" };
+const remote = { source_instance: "node-B", sequence: "9007199254740992" };
+const stamp = ns => ({ normalized_ns: String(start + BigInt(ns)), raw_ns: String(ns + 500),
+  domain: "monotonic", calibration_epoch: "8", uncertainty_ns: "2" });
+const nodes = [
+  { event, host: "a", provider: "scheduler", operation: "CPU_RUNNABLE", kind: "execution",
+    cpu: 0, slack_ns: "0", begin: stamp(0), end: stamp(60),
+    resources: [{ kind: "queue", generation: "4", scope: "a", opaque_id: "QUJD" }] },
+  { event: target, host: "a", provider: "scheduler", operation: "CPU_EXECUTION",
+    kind: "execution", cpu: 0, begin: stamp(60), end: stamp(100) },
+  { event: remote, host: "b", provider: "framework", operation: "HOST_ARRIVAL",
+    kind: "collective", rank: 0, begin: stamp(50) }
+];
+const edges = [
+  { prerequisite: event, dependent: target, relation: "THREAD_ORDER", grade: "SEMANTIC",
+    reason: "ordered", rule: "R-CPU", evidence_refs: [event, target], separation: { lower_ns: "0" } },
+  { prerequisite: remote, dependent: target, relation: "OBSERVED_ASSOCIATION",
+    grade: "OBSERVED", reason: "association_only", evidence_refs: [remote] }
+];
+const collectives = [{ group_uuid: "G", sequence: "0", membership_epoch: "1", sequence_namespace: "global",
+  phases: [{ rank: 0, phase: "HOST_ARRIVAL", evidence: remote }], incomplete: true,
+  missing_ranks: [1], device_ready_skew: { lower_ns: "0", upper_ns: "0" }, propagation: [edges[1]] }];
+const report = { graph_revision: revision, status: "PARTIAL", job_id: "job-a", target,
+  coverage: { accepted_events: 3, sources_with_gaps: 1 }, unknown_reasons: ["missing_phase", "<img src=x onerror=alert(1)>"],
+  clock_quality: "BOUNDED", critical_path_delay_ns: null, peer_gpu_impact_ns: null, thread_blocked_ns: "0",
+  critical_path: { duration: { lower_ns: "100" }, critical_nodes: [event, target], branches: [{ nodes: [event, target] }] },
+  ranked_causes: [{ event, grade: "SEMANTIC", path: [event, target], reason: "ready", attributable_ns: "60" }],
+  boundaries: [{ event: remote, reason: "no_transfer" }], root_candidates: [event],
+  probe_plans: [{ host: "a", provider: "scheduler", sources: ["wakeup"], covered_gaps: ["missing_phase"],
+    ttl_seconds: 30, estimated_events_per_second: 75 }] };
+
+let browser;
+before(async () => {
+  browser = await chromium.launch({ executablePath: process.env.ETRACE_CHROMIUM, chromiumSandbox: true });
+});
+after(async () => browser?.close());
+
+async function inspect(t, options = {}) {
+  const page = await browser.newPage();
+  page.setDefaultTimeout(2000);
+  const errors = [], requests = [];
+  page.on("pageerror", e => errors.push(e.message));
+  page.on("console", msg => { if (/content security policy/i.test(msg.text())) errors.push(msg.text()); });
+  t.after(async () => { await page.close(); assert.deepEqual(errors, []); });
+  await page.route("**/*", async route => {
+    const req = route.request(), url = new URL(req.url());
+    if (url.origin !== "https://etrace.test") {
+      errors.push(url.origin);
+      return route.abort();
+    }
+    if (url.pathname === "/" || /^\/ui\/[a-z]+\.(js|css)$/.test(url.pathname)) {
+      const file = url.pathname === "/" ? "index.html" : path.basename(url.pathname);
+      return route.fulfill({ path: path.join(ui, file), headers: {
+        "Content-Security-Policy": "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+      } });
+    }
+    const q = url.searchParams, endpoint = url.pathname.split("/").pop();
+    const recorded = { endpoint, params: Object.fromEntries(q), method: req.method(),
+      key: req.headers()["idempotency-key"], body: req.postDataJSON() };
+    requests.push(recorded);
+    const custom = await options.respond?.(recorded);
+    if (custom) return route.fulfill(custom);
+    switch (endpoint) {
+    case "graph": {
+      const list = q.get("type"), offset = +q.get("offset");
+      const rows = list === "edges" ? edges : nodes;
+      const limit = options.split && list === "nodes" ? 2 : +q.get("limit");
+      return route.fulfill({ json: { graph_revision: revision, [list]: rows.slice(offset, offset + limit),
+        next_offset: offset + limit < rows.length ? offset + limit : null } });
+    }
+    case "collectives": return route.fulfill({ json: { graph_revision: revision, collectives } });
+    case "followups": return route.fulfill({ json: { round: 0, children: [{ id: "child", round: 1 }] } });
+    case "capabilities": return route.fulfill({ json: { status: "OBSERVED", node: "a",
+      observations: [{ event, provider: "scheduler", capabilities: { telemetry: {
+        policy_state: "TARGETED", cpu_ratio: 0.02, queue_saturation: 0.1, clock_synced: false },
+        sources: [{ name: "wakeup", active: false, unavailable_reason: "unavailable" }] } }] } });
+    case "simulate": return route.fulfill({ json: { status: "model_unvalidated", benefit_ns: null, graph_revision: revision } });
+    case "a": return route.fulfill({ json: { ...report, ...options.report } });
+    default: errors.push(url.pathname); return route.abort();
+    }
+  });
+  await page.goto("https://etrace.test/#tab=causality&diagnosis=a");
+  await page.getByText(/PARTIAL/, { exact: false }).first().waitFor();
+  return { page, requests, click: name => page.getByRole("button", { name, exact: true }).first().click(),
+    content: id => page.locator("#diag-" + id).innerText() };
+}
+
+test("normalized timeline aligns sub-microsecond intervals and distinguishes adjacent uint64 identities", async t => {
+  const { page, click, content } = await inspect(t);
+  await click("Timeline");
+  const bars = page.locator("#diag-timeline button");
+  assert.equal(await bars.count(), 3);
+  const first = await bars.filter({ hasText: "CPU_RUNNABLE" }).boundingBox();
+  const second = await bars.filter({ hasText: "CPU_EXECUTION" }).boundingBox();
+  assert.ok(Math.abs(first.width / second.width - 1.5) < 0.05);
+  assert.ok(Math.abs(first.x + first.width - second.x) < 2);
+  await bars.filter({ hasText: "CPU_RUNNABLE" }).click();
+  assert.match(await content("inspector"), /node-A#9007199254740992/);
+  assert.match(await content("inspector"), /1723000000000000009/);
+  assert.match(await content("inspector"), /±2 ns/);
+  for (const [group, expected] of [["cpu", /CPU 0/], ["resource", /queue/], ["rank", /Rank 0/]]) {
+    await page.getByLabel("Group by").selectOption(group);
+    assert.match(await content("timeline"), expected);
+  }
+  await click("Zoom in");
+  const zoomed = await bars.filter({ hasText: "CPU_RUNNABLE" }).boundingBox();
+  assert.ok(Math.abs(zoomed.width / (first.width + second.width) - 0.7) < 0.02);
+  await page.setViewportSize({ width: 390, height: 820 });
+  assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth));
+});
+
+test("evidence keeps unknown impact distinct from zero and allows graph and rank drill-down", async t => {
+  const { page, click, content } = await inspect(t);
+  assert.match(await content("impact"), /0 ns/);
+  assert.match(await content("impact"), /unknown/i);
+  assert.match(await content("roots"), /60 ns/);
+  assert.match(await content("unknowns"), /no_transfer/);
+  assert.equal(await page.locator("#causality img").count(), 0);
+  await click("Causal graph");
+  assert.match(await content("paths"), /node-A#9007199254740993/);
+  assert.match(await content("graph"), /Confirmed/);
+  assert.match(await content("graph"), /Candidate/);
+  await page.getByLabel("Evidence grade").selectOption("SEMANTIC");
+  assert.doesNotMatch(await content("graph"), /OBSERVED_ASSOCIATION/);
+  await page.locator("#diag-graph button").filter({ hasText: "THREAD_ORDER" }).first().click();
+  assert.match(await content("inspector"), /R-CPU/);
+  assert.match(await content("inspector"), /ordered/);
+  await click("Rank matrix");
+  assert.match(await content("collectives"), /Missing/);
+  assert.match(await content("collectives"), /0 ns/);
+  await page.locator("#diag-collectives button").filter({ hasText: /node-B/ }).first().click();
+  assert.match(await content("inspector"), /node-B#9007199254740992/);
+});
+
+test("server cursors advance independently on a pinned revision and preserve back navigation", async t => {
+  const { page, click, requests, content } = await inspect(t, { split: true });
+  await click("Timeline");
+  await click("Next page");
+  await page.getByText(/Graph page 2/).waitFor();
+  assert.match(await content("timeline"), /HOST_ARRIVAL/);
+  assert.deepEqual(requests.filter(r => r.endpoint === "graph").map(r => r.params.offset).sort(), ["0", "0", "2"]);
+  assert.ok(requests.filter(r => ["graph", "collectives"].includes(r.endpoint)).every(r => r.params.revision === revision));
+  await click("Previous page");
+  await page.getByText(/Graph page 1/).waitFor();
+  assert.match(await content("timeline"), /CPU_RUNNABLE/);
+});
+
+test("simulation sends exact joint interventions, rejects invalid units and withholds unvalidated predictions", async t => {
+  const { page, click, requests, content } = await inspect(t);
+  await click("What-if");
+  await page.getByLabel("Reduction (ns)").fill("1e2");
+  await click("Add intervention");
+  assert.match(await content("scenario"), /integer/i);
+  await page.getByLabel("Reduction (ns)").fill("20");
+  await page.getByLabel("Minimum (ns)").fill("0");
+  await page.getByLabel("Maximum (ns)").fill("30");
+  await click("Add intervention");
+  await page.getByLabel("Intervention event").selectOption({ label: "node-A#9007199254740992" });
+  await page.getByLabel("Change").selectOption("capacity");
+  await page.getByRole("textbox", { name: "Capacity" }).fill("4");
+  await click("Add intervention");
+  await click("Run simulation");
+  await page.getByText(/model_unvalidated/).first().waitFor();
+  assert.deepEqual(requests.find(r => r.endpoint === "simulate").body, { graph_revision: revision, interventions: [
+    { event: target, reduction_ns: "20", minimum_reduction_ns: "0", maximum_reduction_ns: "30" },
+    { event, capacity: 4 }
+  ] });
+  assert.doesNotMatch(await content("prediction"), /0 ns/);
+  assert.match(await content("prediction"), /unknown/i);
+});
+
+test("comparison retains exact revision, missing values and signed differences; telemetry stays read-only", async t => {
+  const { page, click, requests, content } = await inspect(t, { respond: r => {
+    if (r.endpoint === "a" && r.params.revision === "9007199254740992")
+      return { json: { ...report, graph_revision: "9007199254740992", thread_blocked_ns: "17" } };
+  } });
+  await click("Compare");
+  await page.getByLabel("Baseline revision").fill("9007199254740992");
+  await click("Compare reports");
+  await page.getByText(/-17 ns/).first().waitFor();
+  assert.match(await content("comparison"), /unknown/i);
+  await click("Collection");
+  assert.match(await content("plans"), /wakeup/);
+  await click("Check node");
+  await page.getByText("TARGETED").first().waitFor();
+  assert.match(await content("telemetry"), /unavailable/);
+  assert.match(await content("telemetry"), /10%/);
+  assert.equal(requests.find(r => r.endpoint === "capabilities").params.job_id, "job-a");
+  assert.ok(requests.every(r => r.method === "GET"));
+  assert.match(await content("followups"), /child/);
+});
+
+test("JSON and offline HTML downloads retain evidence without executable trace markup", async t => {
+  const { page, click } = await inspect(t);
+  for (const type of ["JSON", "HTML"]) {
+    const pending = page.waitForEvent("download");
+    await click("Export " + type);
+    const file = await pending, text = await fs.readFile(await file.path(), "utf8");
+    if (type === "JSON") {
+      const data = JSON.parse(text);
+      assert.equal(data.report.graph_revision, revision);
+      assert.deepEqual(data.nodes, nodes);
+      assert.deepEqual(data.edges, edges);
+      assert.deepEqual(data.collectives, collectives);
+    } else {
+      assert.match(text, /&lt;img/);
+      assert.doesNotMatch(text, /<script|<img|<iframe/i);
+      assert.match(text, /node-A/);
+      assert.match(text, /R-CPU/);
+    }
+  }
+});
+
+test("mismatched revisions fail closed and a read-only diagnosis never enables mutation", async t => {
+  const { page, click, requests } = await inspect(t, { report: { read_only: true }, respond: r => {
+    if (r.endpoint === "graph") return { json: { graph_revision: "1", nodes } };
+  } });
+  await page.getByText(/revision mismatch/i).first().waitFor();
+  assert.ok(await page.locator("#diag-cancel").isDisabled());
+  assert.ok(!(await page.locator("#diag-run").isEnabled()));
+  assert.equal(await page.locator("#diag-timeline button").count(), 0);
+  assert.ok(requests.every(r => r.method === "GET"));
+});
+
+test("calibrated replay exposes bounds, assumptions and effects and invalidates the result on edits", async t => {
+  const { page, click, content } = await inspect(t, { respond: r => {
+    if (r.endpoint === "simulate") return { json: { graph_revision: revision, status: "fixed_dag_prediction",
+      benefit_ns: "9", benefit_bounds: { lower_ns: "2", upper_ns: "11" },
+      assumptions: ["fixed order"], calibration_scope: "window-A",
+      effects: [{ event: target, standalone_benefit_ns: "10", marginal_benefit_ns: "9" }] } };
+  } });
+  await click("What-if");
+  await page.getByLabel("Reduction (ns)").fill("10");
+  await click("Add intervention");
+  await click("Run simulation");
+  await page.getByText(/fixed order/).first().waitFor();
+  for (const field of [/11 ns/, /2 ns/, /10 ns/, /9 ns/, /window-A/]) assert.match(await content("prediction"), field);
+  await click("Remove");
+  assert.doesNotMatch(await content("prediction"), /9 ns/);
+});
+
+test("a stale comparison and pending graph page never overwrite a newly loaded diagnosis", async t => {
+  let release;
+  const wait = new Promise(resolve => { release = resolve; });
+  const { page, click, requests, content } = await inspect(t, { split: true, respond: async r => {
+    if (r.endpoint === "b") return { json: { ...report, status: "COMPLETE", job_id: "job-b" } };
+    if (r.endpoint === "old" || r.params.offset === "2") {
+      await wait;
+      return { status: 409, json: { error: "old_failure" } };
+    }
+  } });
+  await click("Compare");
+  await page.getByLabel("Baseline diagnosis").fill("old");
+  await click("Compare reports");
+  await click("Timeline");
+  await click("Next page");
+  await page.locator("#diag-id").fill("b");
+  await click("Load");
+  await page.getByText(/COMPLETE/).first().waitFor();
+  release();
+  await page.waitForLoadState("networkidle");
+  assert.ok(requests.some(r => r.endpoint === "old"));
+  assert.ok(requests.some(r => r.params.offset === "2"));
+  assert.doesNotMatch(await page.locator("body").innerText(), /old_failure/);
+  assert.match(await content("summary"), /COMPLETE/);
+});
+
+test("recent automatic diagnoses can be opened by job in read-only mode", async t => {
+  const { page, click } = await inspect(t, { respond: r => {
+    if (r.endpoint === "diagnoses") return { json: {read_only: true, items: [{id: "captured", automatic: true}]} };
+    if (r.endpoint === "captured") return { json: {...report, read_only: true} };
+  } });
+  await page.getByLabel("Job attempt").fill("job-a");
+  await click("Recent diagnoses");
+  await click("Automatic · captured");
+  await page.waitForFunction(() => document.getElementById("diag-id").value === "captured");
+  assert.ok(await page.locator("#diag-create").isDisabled());
+});
+
+test("creation preserves uint64 target and server window, then exposes cancellation only for that diagnosis", async t => {
+  const { page, click, requests } = await inspect(t, { respond: r => {
+    if (r.endpoint === "targets") return { json: { begin_ns: String(start), end_ns: String(start + 100n),
+      targets: [{ event: target, host: "a", provider: "scheduler", kind: "execution", time_ns: String(start + 60n) }] } };
+    if (r.endpoint === "diagnoses") return { json: { id: "queued" } };
+    if (r.endpoint === "queued") return { json: { status: "QUEUED", graph_revision: "0" } };
+    if (r.endpoint === "cancel") return { json: { status: "CANCELLED" } };
+  } });
+  await page.getByLabel("Job attempt").fill("job-a");
+  await click("Find recent events");
+  await click("Diagnose");
+  await page.getByText(/QUEUED/).first().waitFor();
+  const request = requests.find(r => r.endpoint === "diagnoses");
+  assert.match(request.key, /^web-[a-f0-9-]+$/);
+  assert.deepEqual(request.body, { job_id: "job-a", begin_ns: String(start), end_ns: String(start + 100n), target });
+  await click("Cancel diagnosis");
+  await page.getByText(/CANCELLED/).first().waitFor();
+  assert.ok(await page.locator("#diag-cancel").isDisabled());
+});
+
+test("all-page export follows the server cursor without mutating the current view", async t => {
+  const { page, click, requests, content } = await inspect(t, { split: true });
+  await click("Timeline");
+  await page.getByLabel("Export scope").selectOption("all");
+  const [file] = await Promise.all([page.waitForEvent("download"), click("Export JSON")]);
+  const data = JSON.parse(await fs.readFile(await file.path(), "utf8"));
+  assert.deepEqual(data.nodes, nodes);
+  assert.deepEqual(data.edges, edges);
+  assert.match(await content("page"), /Graph page 1/);
+  assert.ok(requests.some(r => r.params.offset === "2" && r.params.revision === revision));
+});
+
+test("excludes incomparable clocks from the axis and flags missing calibration without losing the raw evidence", async t => {
+  const { page, click, content } = await inspect(t, { respond: r => {
+    if (r.params.type === "nodes") return { json: { graph_revision: revision, nodes: [
+      { ...nodes[0], begin: { raw_ns: "5", domain: "monotonic", calibration_epoch: "2" } },
+      { ...nodes[1], end: { ...stamp(100), calibration_epoch: "9" } },
+      { ...nodes[2], begin: { ...stamp(50), uncertainty_ns: undefined } }
+    ] } };
+  } });
+  await click("Timeline");
+  assert.equal(await page.locator("#diag-timeline button").count(), 1);
+  assert.match(await content("unaligned"), /node-A#9007199254740992/);
+  assert.match(await content("unaligned"), /node-A#9007199254740993/);
+  assert.match(await content("unaligned"), /uncertainty/i);
+  await page.locator("#diag-unaligned button").first().click();
+  assert.match(await content("inspector"), /Unknown/);
+});
+
+test("restricted reports disable writes while telemetry and legacy tab navigation remain available", async t => {
+  const { page, click, requests } = await inspect(t, { report: { read_only: true }, respond: r => {
+    if (r.endpoint === "flamegraph") return { json: { name: "root", value: 0 } };
+  } });
+  const views = ["Evidence", "Timeline", "Causal graph", "Rank matrix", "What-if", "Compare", "Collection"];
+  for (const view of views) {
+    await click(view);
+    if (process.env.ETRACE_UI_CAPTURE) {
+      await page.screenshot({ path: path.join(process.env.ETRACE_UI_CAPTURE, view + ".png"), fullPage: true });
+    }
+    await page.setViewportSize({ width: 390, height: 820 });
+    assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), view);
+    await page.setViewportSize({ width: 1280, height: 820 });
+  }
+  await click("What-if");
+  assert.ok(await page.locator("#diag-add").isDisabled());
+  assert.ok(await page.locator("#diag-cancel").isDisabled());
+  await click("Collection");
+  await click("Check node");
+  await page.getByText("TARGETED").first().waitFor();
+  await click("Flame graph");
+  await page.getByText(/No off-CPU data/).waitFor();
+  assert.ok(requests.every(r => r.method === "GET"));
+});
+
+test("focused graph pivots from a fan-in to the selected prerequisite and back to target", async t => {
+  const { page, click, content } = await inspect(t);
+  await click("Trace links");
+  const parents = page.getByRole("group", { name: "Prerequisites" });
+  const children = page.getByRole("group", { name: "Dependents" });
+  assert.equal(await parents.getByRole("button", { name: /^node-/ }).count(), 2);
+  await parents.getByRole("button", { name: "node-A#9007199254740992" }).click();
+  assert.equal(await children.getByRole("button", { name: /^node-/ }).count(), 1);
+  assert.match(await content("inspector"), /CPU_RUNNABLE/);
+  await click("Return to target");
+  assert.match(await content("inspector"), /CPU_EXECUTION/);
+  await page.getByLabel("Evidence grade").selectOption("SEMANTIC");
+  assert.equal(await parents.getByRole("button", { name: /^node-/ }).count(), 1);
+});

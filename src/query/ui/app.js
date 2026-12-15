@@ -1,4 +1,5 @@
-"use strict";
+import { diag, installCausality } from "./causality.js";
+
 // All data from the API is untrusted (symbol and process names come from
 // traced hosts): it is only ever inserted with textContent.
 (function () {
@@ -50,6 +51,7 @@
     var tid = document.getElementById("trace-id").value.trim();
     if (tid) q.set("trace_id", tid);
     if (tab === "causality" && diag("id").value) q.set("diagnosis", diag("id").value);
+    if (tab === "causality" && diag("revision").value) q.set("revision", diag("revision").value);
     history.replaceState(null, "", "#" + q.toString());
   }
 
@@ -58,6 +60,7 @@
     q.forEach(function (v, k) {
       if (k === "tab") tab = v;
       else if (k === "diagnosis") diag("id").value = v;
+      else if (k === "revision") diag("revision").value = v;
       else if (k === "trace_id") document.getElementById("trace-id").value = v;
       else if (form.elements[k]) form.elements[k].value = v;
     });
@@ -199,203 +202,20 @@
     });
   }
 
-  function fillTable(tableId, rows, cols) {
-    var tb = document.querySelector("#" + tableId + " tbody");
-    tb.textContent = "";
-    rows.forEach(function (r) {
-      var tr = document.createElement("tr");
-      cols(r).forEach(function (c) {
-        var td = el("td", c.text, c.num ? "num" : "");
-        if (c.code) td.classList.add("mono");
-        tr.appendChild(td);
-      });
-      tb.appendChild(tr);
-    });
-  }
+  const diagnosis = installCausality({ refresh, saveState });
 
-  function evLabel(id) { return id ? (id.source_instance + "#" + id.sequence) : ""; }
-
-  function diag(name) { return document.getElementById("diag-" + name); }
-  var targetWindow, requestNumber = 0, pageNumber = 0, snapshot, pollTimer;
-  var pageSize = 200;
-
-  async function findTargets() {
-    var job = diag("job").value.trim(), trace = diag("trace").value.trim();
-    diag("create").disabled = true;
-    diag("target").replaceChildren();
-    diag("window").textContent = "";
-    targetWindow = undefined;
-    if (!job) throw new Error("Enter a job attempt");
-    var result = await getJSON("/api/v1/targets", new URLSearchParams({ job_id: job, trace_id: trace }));
-    if (job !== diag("job").value.trim() || trace !== diag("trace").value.trim()) return;
-    targetWindow = { job_id: job, begin_ns: result.begin_ns, end_ns: result.end_ns };
-    result.targets.forEach(function (t) {
-      var detail = t.phase ? t.operation + " " + t.phase + " rank " + t.rank : t.work || t.relation || t.kind;
-      var when = new Date(Number(t.time_ns) / 1e6).toISOString();
-      var opt = el("option", [when, t.host, t.provider, detail, evLabel(t.event)].join(" · "));
-      opt.value = JSON.stringify(t.event);
-      diag("target").appendChild(opt);
-    });
-    diag("create").disabled = !result.targets.length;
-    diag("window").textContent = result.targets.length + " events in the last minute" + (result.truncated ? " (partial)" : "");
-  }
-
-  function postDiagnosis(path, body, key) {
-    var headers = { "Content-Type": "application/json" };
-    if (key) headers["Idempotency-Key"] = key;
-    return getJSON(path, new URLSearchParams(), { method: "POST", headers: headers, body: JSON.stringify(body) });
-  }
-
-  function onAction(name, action) {
-    var button = diag(name);
-    button.addEventListener("click", async function () {
-      button.disabled = true;
-      showError("");
-      try { await action(); } catch (e) { showError(e.message); }
-      finally { button.disabled = false; }
-    });
-  }
-
-  function clearReport() {
-    diag("impact").textContent = "";
-    diag("page").textContent = "";
-    ["prev", "next", "cancel"].forEach(function (name) { diag(name).disabled = true; });
-    ["diag-timeline", "diag-graph", "diag-collectives"].forEach(function (name) {
-      fillTable(name, [], function () { return []; });
-    });
-  }
-
-  async function loadCausality(retries) {
-    clearTimeout(pollTimer);
-    clearReport();
-    var id = diag("id").value.trim(), serial = ++requestNumber;
-    var sum = diag("summary");
-    if (!id) {
-      sum.textContent = "Choose a recent event or load an existing diagnosis.";
-      return;
-    }
-    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new Error("Invalid diagnosis ID");
-    var base = "/api/v1/diagnoses/" + encodeURIComponent(id);
-    sum.textContent = "Loading…";
-    var report = await getJSON(base, new URLSearchParams());
-    if (serial !== requestNumber || diag("id").value.trim() !== id) return;
-    sum.textContent = report.status;
-    diag("cancel").disabled = report.status === "CANCELLED";
-    if (report.status === "QUEUED" && (retries || 0) < 20) {
-      pollTimer = setTimeout(function () {
-        if (tab === "causality" && serial === requestNumber) {
-          loadCausality((retries || 0) + 1).catch(function (e) { showError(e.message); });
-        }
-      }, 1000);
-    }
-    if (!Number(report.graph_revision)) return;
-    snapshot = { report: report, base: base, id: id, serial: serial };
-    await showPage(0);
-  }
-
-  async function showPage(page) {
-    var current = snapshot;
-    var report = current.report, rev = report.graph_revision;
-    var offset = page * pageSize;
-    async function part(type) {
-      if (current[type] !== undefined && offset >= current[type]) return {};
-      var q = new URLSearchParams({ type: type, limit: pageSize, revision: rev, offset: offset });
-      var result = await getJSON(current.base + "/graph", q);
-      if (result.graph_revision !== rev) throw new Error("Diagnosis changed. Reload the report.");
-      if (result.next_offset == null) current[type] = offset + result[type].length;
-      return result;
-    }
-    var all = await Promise.all([part("nodes"), part("edges"), current.matrix ||
-      getJSON(current.base + "/collectives", new URLSearchParams({ revision: rev }))]);
-    if (requestNumber !== current.serial || current.id !== diag("id").value.trim()) return;
-    if (all[2].graph_revision !== rev) throw new Error("Diagnosis changed. Reload the report.");
-    current.matrix = all[2];
-    pageNumber = page;
-    diag("page").textContent = "Graph page " + (page + 1);
-    diag("prev").disabled = page === 0;
-    diag("next").disabled = all[0].next_offset == null && all[1].next_offset == null;
-    diag("summary").textContent = report.status + " · revision " + rev + " · clock " + report.clock_quality +
-      (report.truncated ? " · truncated" : "");
-    renderReport(report, all[0].nodes || [], all[1].edges || [], all[2].collectives || []);
-  }
-
-  function renderReport(diag, nodes, edges, colls) {
-      var imp = document.getElementById("diag-impact");
-      imp.textContent = JSON.stringify({
-        target: diag.target,
-        critical_path: diag.critical_path,
-        suggested_probe_plan: diag.suggested_probe_plan,
-        root_candidates: diag.root_candidates || [],
-        unknown_reasons: diag.unknown_reasons || [],
-        coverage: diag.coverage || {},
-        critical_path_delay_ns: diag.critical_path_delay_ns,
-        thread_blocked_ns: diag.thread_blocked_ns,
-        peer_gpu_impact_ns: diag.peer_gpu_impact_ns,
-      }, null, 2);
-      fillTable("diag-timeline", nodes, function (n) {
-        return [
-          { text: evLabel(n.event), code: true }, { text: n.operation || n.kind || "" },
-          { text: n.host || "" }, { text: n.provider || "" },
-          { text: (n.begin && n.begin.raw_ns) || "", num: true },
-          { text: (n.end && n.end.raw_ns) || "open", num: true },
-        ];
-      });
-      fillTable("diag-graph", edges, function (e) {
-        return [
-          { text: evLabel(e.prerequisite), code: true },
-          { text: evLabel(e.dependent), code: true },
-          { text: e.relation || "" }, { text: e.grade || "" },
-          { text: e.rule || "" }, { text: e.reason || "" },
-        ];
-      });
-      fillTable("diag-collectives", colls, function (c) {
-        return [
-          { text: c.group_uuid || "", code: true }, { text: c.sequence || "", num: true },
-          { text: (c.missing_ranks || []).join(",") },
-          { text: c.host_arrival_skew ? (c.host_arrival_skew.lower_ns + ".." + (c.host_arrival_skew.upper_ns || "?")) : "" },
-          { text: c.device_ready_skew ? (c.device_ready_skew.lower_ns + ".." + (c.device_ready_skew.upper_ns || "?")) : "" },
-          { text: c.incomplete ? "yes" : "no" },
-        ];
-      });
-  }
-
-  onAction("find", findTargets);
-  ["job", "trace"].forEach(function (name) {
-    diag(name).addEventListener("input", function () { diag("create").disabled = true; targetWindow = undefined; });
-  });
-  onAction("create", async function () {
-    if (!targetWindow || !diag("target").value) throw new Error("Find recent events first");
-    var request = Object.assign({}, targetWindow, { target: JSON.parse(diag("target").value) });
-    var result = await postDiagnosis("/api/v1/diagnoses", request, "web-" + crypto.randomUUID());
-    diag("id").value = result.id;
-    refresh();
-  });
-  onAction("cancel", async function () {
-    var id = diag("id").value.trim();
-    await postDiagnosis("/api/v1/diagnoses/" + encodeURIComponent(id) + "/cancel", {});
-    refresh();
-  });
-  diag("id").addEventListener("input", function () {
-    ++requestNumber;
-    clearReport();
-    diag("summary").textContent = "";
-  });
-  ["prev", "next"].forEach(function (name) {
-    diag(name).addEventListener("click", function () {
-      showPage(pageNumber + (name === "prev" ? -1 : 1)).catch(function (e) { showError(e.message); });
-    });
-  });
-
-  var loaders = { flame: loadFlame, causes: loadCauses, events: loadEvents, trace: loadTrace, causality: loadCausality };
+  var loaders = { flame: loadFlame, causes: loadCauses, events: loadEvents, trace: loadTrace, causality: diagnosis.load };
 
   function refresh() {
     showError("");
     saveState();
-    loaders[tab]().catch(function (e) { showError(e.message); });
+    const active = tab;
+    loaders[tab]().catch(function (e) { if (active === tab) showError(e.message); });
   }
 
   function selectTab(name) {
-    tab = loaders[name] ? name : "flame";
+    if (tab === "causality" && name !== tab) diagnosis.leave();
+    tab = Object.hasOwn(loaders, name) ? name : "flame";
     document.querySelectorAll("#tabs button").forEach(function (b) { b.classList.toggle("active", b.dataset.tab === tab); });
     document.querySelectorAll(".tab").forEach(function (s) { s.classList.toggle("active", s.id === tab); });
     document.body.className = (form.elements.range.value === "custom" ? "custom-range " : "") + "tab-" + tab;

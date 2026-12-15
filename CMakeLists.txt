@@ -131,6 +131,7 @@ add_custom_command(OUTPUT ${LINUX_BPF}
 etrace_embed(LINUX_BPF_SRC etrace::agent::linux_source::objects linux_core ${LINUX_BPF})
 
 etrace_embed(UI_INDEX etrace::query::ui::assets index_html ${CMAKE_SOURCE_DIR}/src/query/ui/index.html)
+etrace_embed(CAUSE_JS etrace::query::ui::assets causality_js ${CMAKE_SOURCE_DIR}/src/query/ui/causality.js)
 etrace_embed(UI_JS etrace::query::ui::assets app_js ${CMAKE_SOURCE_DIR}/src/query/ui/app.js)
 etrace_embed(UI_CSS etrace::query::ui::assets app_css ${CMAKE_SOURCE_DIR}/src/query/ui/app.css)
 
@@ -159,7 +160,7 @@ etrace_library(etrace_storage_drivers SOURCES src/storage/drivers.cpp DEPS etrac
 etrace_library(etrace_tracing SOURCES src/tracing/tracing.cpp src/tracing/jaeger.cpp DEPS etrace_platform)
 etrace_library(etrace_query
   SOURCES src/query/flame.cpp src/query/pprof.cpp src/query/json.cpp src/query/service.cpp src/query/http.cpp
-          src/query/auth.cpp src/query/calibration.cpp src/query/diagnosis.cpp src/query/ui.cpp ${UI_INDEX} ${UI_JS} ${UI_CSS}
+          src/query/auth.cpp src/query/calibration.cpp src/query/diagnosis.cpp src/query/ui.cpp ${UI_INDEX} ${UI_JS} ${CAUSE_JS} ${UI_CSS}
   DEPS etrace_storage etrace_tracing etrace_causality)
 etrace_library(etrace_collector
   SOURCES src/collector/service.cpp src/collector/grpc.cpp src/collector/auth.cpp src/collector/causality/legacy.cpp src/collector/causality/capture.cpp

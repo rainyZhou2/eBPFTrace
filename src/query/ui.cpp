@@ -5,6 +5,7 @@
 namespace etrace::query::ui::assets {
 extern const std::string_view index_html;
 extern const std::string_view app_js;
+extern const std::string_view causality_js;
 extern const std::string_view app_css;
 }  // namespace etrace::query::ui::assets
 
@@ -31,6 +32,9 @@ void routes(httplib::Server& srv) {
 	});
 	srv.Get("/ui/index.html", [](const httplib::Request&, httplib::Response& res) {
 		serve(res, assets::index_html, "text/html; charset=utf-8");
+	});
+	srv.Get("/ui/causality.js", [](const httplib::Request&, httplib::Response& res) {
+		serve(res, assets::causality_js, "text/javascript; charset=utf-8");
 	});
 	srv.Get("/ui/app.js", [](const httplib::Request&, httplib::Response& res) {
 		serve(res, assets::app_js, "text/javascript; charset=utf-8");

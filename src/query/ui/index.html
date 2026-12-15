@@ -70,40 +70,148 @@
   </section>
 
   <section id="causality" class="tab">
-    <div class="toolbar">
-      <input id="diag-job" placeholder="Job attempt" aria-label="Job attempt" maxlength="128">
-      <input id="diag-trace" placeholder="Trace ID (optional)" aria-label="Trace ID" size="32" maxlength="32">
-      <button id="diag-find" type="button">Find recent events</button>
-      <span id="diag-window" class="meta" role="status"></span>
+    <div class="case-search">
+      <div class="toolbar">
+        <label>Job attempt<input id="diag-job" placeholder="Job ID" maxlength="128"></label>
+        <label>Trace ID (optional)<input id="diag-trace" placeholder="32 hex characters" maxlength="32"></label>
+        <button id="diag-find">Find recent events</button>
+        <button id="diag-recent">Recent diagnoses</button>
+        <label class="wide">Target event<select id="diag-target"><option value="">Search the last minute</option></select></label>
+        <button id="diag-create" disabled>Diagnose</button>
+      </div>
+      <div id="diag-history" role="status"></div>
+      <div id="diag-window" class="meta" role="status"></div>
+      <div class="toolbar">
+        <label class="wide">Diagnosis ID<input id="diag-id" placeholder="Open a saved diagnosis" maxlength="128"></label>
+        <label>Revision<input id="diag-revision" placeholder="Latest" inputmode="numeric" size="14" maxlength="20"></label>
+        <button id="diag-go" class="primary">Load</button>
+        <button id="diag-cancel" disabled>Cancel diagnosis</button>
+      </div>
     </div>
-    <div class="toolbar">
-      <select id="diag-target" aria-label="Target event"></select>
-      <button id="diag-create" type="button" disabled>Diagnose</button>
+    <div class="toolbar report-strip">
+      <strong id="diag-summary" role="status"></strong>
+      <span id="diag-access" class="meta"></span>
+      <span class="spacer"></span>
+      <div id="diag-exports" hidden>
+        <select id="diag-scope" aria-label="Export scope">
+          <option value="page">Current graph page</option><option value="all">All graph pages</option>
+        </select>
+        <button id="diag-json">Export JSON</button>
+        <button id="diag-html">Export HTML</button>
+      </div>
     </div>
-    <div class="toolbar">
-      <input id="diag-id" placeholder="diagnosis id" size="40">
-      <button id="diag-go" type="button">Load</button>
-      <button id="diag-cancel" type="button" disabled>Cancel diagnosis</button>
-      <span id="diag-summary" role="status" class="meta"></span>
+    <div id="diag-error" role="alert"></div>
+    <div id="diag-report" hidden>
+      <div id="diag-impact"></div>
+      <div id="diag-views" role="group" aria-label="Diagnosis views">
+        <button data-view="overview">Evidence</button>
+        <button data-view="timeline">Timeline</button>
+        <button data-view="graph">Causal graph</button>
+        <button data-view="matrix">Rank matrix</button>
+        <button data-view="scenario">What-if</button>
+        <button data-view="compare">Compare</button>
+        <button data-view="collection">Collection</button>
+      </div>
+      <div class="toolbar" id="diag-pager">
+        <button id="diag-prev" disabled>Previous page</button>
+        <span id="diag-page" class="meta" role="status"></span>
+        <button id="diag-next" disabled>Next page</button>
+      </div>
+      <div class="work-area">
+        <div class="panel">
+          <section data-panel="overview">
+            <h2>Ranked causes</h2>
+            <div id="diag-roots"></div>
+            <h3>Unknowns &amp; traversal boundaries</h3><div id="diag-unknowns"></div>
+            <h3>Coverage</h3><div id="diag-coverage"></div>
+          </section>
+          <section data-panel="timeline" hidden>
+            <div class="toolbar">
+              <h2>Execution timeline</h2><span class="spacer"></span>
+              <label>Group by<select id="diag-group">
+                <option value="host">Host</option><option value="cpu">CPU</option>
+                <option value="resource">Resource</option><option value="rank">Rank</option>
+              </select></label>
+            </div>
+            <div class="toolbar">
+              <button id="diag-earlier" aria-label="Earlier">←</button>
+              <button id="diag-out">Zoom out</button><button id="diag-in">Zoom in</button>
+              <button id="diag-later" aria-label="Later">→</button><button id="diag-fit">Fit page</button>
+              <span id="diag-origin" class="meta"></span>
+            </div>
+            <div class="scroll"><div id="diag-timeline"></div></div>
+            <p class="legend"><span>Interval</span><span>Critical</span><span>Point / open</span></p>
+            <div id="diag-unaligned"></div>
+          </section>
+          <section data-panel="graph" hidden>
+            <h2>Critical path</h2>
+            <div id="diag-paths"></div>
+            <div class="toolbar">
+              <h3>Dependencies</h3><span class="spacer"></span>
+              <label>Evidence grade<select id="diag-grade">
+                <option value="">All grades</option><option>SEMANTIC</option><option>OBSERVED</option>
+                <option>INFERRED</option><option>UNKNOWN_EVIDENCE</option><option>CONFLICT</option>
+              </select></label>
+              <label class="check"><input id="diag-near" type="checkbox">Touching selection</label>
+            </div>
+            <div id="diag-graph"></div>
+            <h3>Wait cycles</h3><div id="diag-cycles"></div>
+          </section>
+          <section data-panel="matrix" hidden>
+            <h2>Cross-rank phases</h2>
+            <label>Collective<select id="diag-group-id"></select></label>
+            <div id="diag-collectives"></div>
+          </section>
+          <section data-panel="scenario" hidden>
+            <h2>What-if simulation</h2>
+            <p class="meta">Model a shorter execution or a different replay pool capacity. Only a calibrated model can report a benefit.</p>
+            <div class="toolbar">
+              <label class="wide">Intervention event<select id="diag-event"></select></label>
+              <label>Change<select id="diag-change"><option value="duration">Duration</option><option value="capacity">Pool capacity</option></select></label>
+            </div>
+            <div class="toolbar">
+              <label>Reduction (ns)<input id="diag-reduction" inputmode="numeric" maxlength="20" size="14"></label>
+              <label>Minimum (ns)<input id="diag-min" placeholder="Optional" inputmode="numeric" maxlength="20" size="13"></label>
+              <label>Maximum (ns)<input id="diag-max" placeholder="Optional" inputmode="numeric" maxlength="20" size="13"></label>
+              <label hidden>Capacity<input id="diag-capacity" inputmode="numeric" maxlength="10" size="14"></label>
+              <button id="diag-add">Add intervention</button>
+            </div>
+            <div id="diag-scenario" role="alert"></div>
+            <div id="diag-interventions"></div>
+            <button class="primary" id="diag-run" disabled>Run simulation</button>
+            <div id="diag-prediction" role="status"></div>
+          </section>
+          <section data-panel="compare" hidden>
+            <h2>Compare diagnoses</h2>
+            <div class="toolbar">
+              <label class="wide">Baseline diagnosis<input id="diag-baseline" placeholder="Current diagnosis" maxlength="128"></label>
+              <label>Baseline revision<input id="diag-baseline-rev" placeholder="Latest" inputmode="numeric" size="16" maxlength="20"></label>
+              <button class="primary" id="diag-compare">Compare reports</button>
+            </div>
+            <div id="diag-comparison" class="scroll" role="status"></div>
+          </section>
+          <section data-panel="collection" hidden>
+            <h2>Suggested probe plans</h2>
+            <p class="meta">Recommendations for future observations. Check the node for reported probe state.</p>
+            <div id="diag-plans"></div>
+            <h3>Follow-up diagnoses</h3><div id="diag-followups"></div>
+            <h3>Latest collection telemetry</h3>
+            <div class="toolbar">
+              <label class="wide">Node<input id="diag-node" maxlength="256" list="diag-hosts"></label>
+              <datalist id="diag-hosts"></datalist>
+              <button id="diag-check">Check node</button>
+            </div>
+            <div id="diag-telemetry" role="status"></div>
+          </section>
+        </div>
+        <aside id="diag-inspector" class="panel" aria-label="Evidence detail" tabindex="-1"></aside>
+      </div>
     </div>
-    <h3>1. Evidence, Unknowns &amp; Impact Report</h3>
-    <pre id="diag-impact" class="meta"></pre>
-    <div class="toolbar">
-      <button id="diag-prev" type="button" disabled>Previous</button>
-      <span id="diag-page" class="meta"></span>
-      <button id="diag-next" type="button" disabled>Next</button>
-    </div>
-    <h3>2. Target Execution Timeline</h3>
-    <table id="diag-timeline"><thead><tr><th>event</th><th>kind</th><th>host</th><th>provider</th><th class="num">begin_ns</th><th class="num">end_ns</th></tr></thead><tbody></tbody></table>
-    <h3>3. Causal Resource Graph</h3>
-    <table id="diag-graph"><thead><tr><th>prerequisite</th><th>dependent</th><th>relation</th><th>grade</th><th>rule</th><th>reason</th></tr></thead><tbody></tbody></table>
-    <h3>4. Cross-Rank Phase Matrix</h3>
-    <table id="diag-collectives"><thead><tr><th>group</th><th class="num">seq</th><th>missing ranks</th><th>arrival skew</th><th>device skew</th><th>incomplete</th></tr></thead><tbody></tbody></table>
   </section>
 
   <div id="error" hidden></div>
   <dialog id="detail"><button class="close" type="button">close</button><pre></pre></dialog>
 </main>
-<script src="/ui/app.js"></script>
+<script type="module" src="/ui/app.js"></script>
 </body>
 </html>

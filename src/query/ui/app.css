@@ -7,10 +7,6 @@ nav button.active { background: #444c56; color: #fff; }
 form#filters { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: end; padding: 10px 16px; border-bottom: 1px solid #d0d7de; background: #f6f8fa; }
 form#filters label { display: flex; flex-direction: column; font-size: 11px; color: #59636e; gap: 2px; }
 input, select, button { font: inherit; padding: 3px 6px; border: 1px solid #d0d7de; border-radius: 6px; background: #fff; }
-#causality .toolbar { flex-wrap: wrap; }
-#diag-target { max-width: 100%; }
-#diag-impact { white-space: pre-wrap; max-height: 24rem; overflow: auto; }
-#causality button:enabled { cursor: pointer; }
 button[type=submit], #trace-go, #diag-create:enabled { background: #1f883d; color: #fff; border-color: #1a7f37; cursor: pointer; }
 .custom, .events-only { display: none !important; }
 body.custom-range .custom, body.tab-events .events-only { display: flex !important; }
@@ -38,3 +34,131 @@ tbody tr.clickable:hover { background: #f6f8fa; }
 dialog { max-width: 90vw; max-height: 85vh; border: 1px solid #d0d7de; border-radius: 8px; }
 dialog pre { white-space: pre-wrap; margin: 0; }
 dialog .close { float: right; }
+
+body.tab-causality { background: #f4f7fa; color: #16283c; }
+body.tab-causality #filters, #causality [hidden] { display: none; }
+#causality { max-width: 1660px; margin: auto; font-variant-numeric: tabular-nums; overflow-wrap: anywhere;
+  --line: #dbe2ea; --accent: #03645c; --muted: #526579; }
+#causality h2 { margin: 0; font-size: 16px; letter-spacing: -.25px; }
+#causality h3 { margin: 22px 0 8px; font-size: 14px; }
+#causality .toolbar { flex-wrap: wrap; gap: 8px; margin: 10px 0; }
+#causality .toolbar:has(label) { align-items: end; }
+#causality label:not([hidden]) { display: grid; font-size: 12px; gap: 3px; color: var(--muted); min-width: 0; max-width: 100%; }
+#causality label.check { display: flex; align-items: center; }
+#causality .wide { flex: 1 1 240px; }
+#causality :where(input:not([type=checkbox]), select, button) { padding: 6px 10px; font-size: 13px; color: inherit;
+  max-width: 100%; min-width: 0; min-height: 32px; }
+#causality input:not([type=checkbox]), #causality select { color: #152b42; }
+#causality button:enabled, #causality summary { cursor: pointer; }
+#causality button:enabled:hover { background: #edf6f5; border-color: #5f9998; color: #004d46; }
+#causality button:disabled { opacity: .55; }
+#causality button.primary:enabled, #causality #diag-create:enabled { background: var(--accent); color: #fff; border-color: var(--accent); }
+#causality button.primary:enabled:hover, #causality #diag-create:enabled:hover { background: #004b46; }
+#causality :focus-visible { outline: 2px solid #3562d6; outline-offset: 2px; }
+#causality .case-search, #causality .panel, #diag-impact { background: #fff; border: 1px solid var(--line); border-radius: 9px; }
+#causality .case-search { padding: 3px 15px; }
+#causality .report-strip { min-height: 36px; gap: 12px; }
+#diag-error:not(:empty), #diag-scenario:not(:empty), #causality .warning { background: #fff1d9; color: #744400;
+  border-left: 3px solid #e09629; padding: 8px 12px; margin: 10px 0; }
+#diag-summary { font-weight: 600; }
+#diag-exports:not([hidden]) { display: flex; flex-wrap: wrap; gap: 6px; }
+#causality dl { margin: 0; }
+#causality dt { color: var(--muted); font-size: 12px; }
+#causality dd { margin: 0; }
+#causality .metrics { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); }
+#causality .metrics div { padding: 12px 16px; border-right: 1px solid var(--line); }
+#causality .metrics div:last-child { border-right: 0; }
+#causality .metrics dd { margin-top: 4px; font-size: 16px; font-weight: 600; }
+#diag-views { display: flex; flex-wrap: wrap; margin: 12px 0; gap: 2px; border-bottom: 1px solid var(--line); }
+#causality #diag-views button { background: transparent; color: var(--muted); border: 0; border-radius: 0;
+  padding: 10px 14px; border-bottom: 2px solid transparent; font-weight: 600; }
+#causality #diag-views button[aria-pressed=true] { color: var(--accent); border-bottom-color: var(--accent); }
+#causality .work-area { display: grid; gap: 12px; align-items: start; grid-template-columns: minmax(0, 1fr) clamp(288px, 26%, 400px); }
+#causality .panel { padding: 18px; min-width: 0; }
+#causality .panel h2 { margin-bottom: 12px; }
+#causality .scroll { overflow: auto; max-height: 65vh; margin: 10px 0; }
+#causality table { margin: 10px 0; }
+#causality th { font-size: 11px; color: var(--muted); letter-spacing: .02em; }
+#causality td, #causality th { padding: 8px; vertical-align: middle; }
+#causality .facts { display: grid; margin: 12px 0; grid-template-columns: repeat(auto-fit, minmax(min(160px, 100%), 1fr)); gap: 10px; }
+#causality .facts div { border-bottom: 1px solid #edf1f5; padding: 5px 0; }
+#causality .facts dd { font-weight: 500; }
+#diag-inspector { position: sticky; top: 10px; max-height: calc(100vh - 22px); overflow: auto; }
+#diag-inspector .facts { grid-template-columns: 1fr; gap: 0; }
+#diag-inspector .facts div { display: grid; grid-template-columns: 76px minmax(0, 1fr); gap: 5px; }
+#diag-inspector pre { white-space: pre-wrap; }
+#causality .mono, #causality .event-link, #causality .amount { font: 12px/1.5 ui-monospace, Menlo, monospace; }
+#causality button.event-link { background: #f3f7fc; color: #145b94; border: 1px solid #dce8f2; min-height: 25px;
+  padding: 3px 6px; font-size: 12px; text-align: left; }
+#causality .badge { display: inline-block; padding: 3px 7px; background: #ebf0f7; color: #3a536e;
+  border-radius: 4px; font-size: 11px; font-weight: 600; margin: 3px 4px 3px 0; }
+#causality .confirmed { color: #006353; background: #dff4ee; }
+#causality .candidate { color: #845306; background: #fff1d6; }
+#causality .conflict { color: #a32443; background: #ffe7eb; }
+#causality .root-cause, #causality .boundary { display: flex; flex-wrap: wrap; align-items: center; gap: 7px;
+  padding: 8px 0; border-bottom: 1px solid #edf1f5; }
+#causality .path { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; margin: 6px 0; color: var(--muted); }
+#causality .root-cause .path { flex-basis: 100%; }
+#causality .amount { margin-left: auto; font-weight: 700; }
+#causality .dependency { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: center;
+  gap: 15px; padding: 8px 0; border-top: 1px solid var(--line); }
+#causality .dependency button { position: relative; text-align: center; }
+#causality .relation { font-weight: 600; color: #163655; }
+#causality .relation span { display: block; width: fit-content; margin: 4px auto; }
+#causality .dependency .relation::before, #causality .dependency .relation::after { content: "→"; position: absolute; top: calc(50% - 10px); color: #5d728a; }
+#causality .dependency .relation::before { left: -16px; }
+#causality .dependency .relation::after { right: -16px; }
+#causality .neighborhood { display: grid; gap: 22px; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: center; }
+#causality .neighbors { text-align: center; }
+#causality .neighbor, #causality .focus-node { display: grid; gap: 6px; padding: 8px; border-radius: 7px; position: relative; }
+#causality .neighbor { background: #f4f7fa; margin: 8px 0; }
+#causality .neighbor .relation { font-size: 11px; }
+#causality .neighbors:first-child .neighbor::after, #causality .neighbors:last-child .neighbor::before {
+  content: "→"; position: absolute; top: calc(50% - 12px); font-size: 18px; color: #526579; }
+#causality .neighbors:first-child .neighbor::after { right: -20px; }
+#causality .neighbors:last-child .neighbor::before { left: -20px; }
+#causality .focus-node { background: #dff4ee; color: #004d46; text-align: center; }
+#diag-collectives table { min-width: 760px; table-layout: fixed; }
+#diag-collectives td:has(button) { background: #edf8f4; }
+#diag-collectives tr > :first-child { width: 66px; }
+#diag-timeline { min-width: 660px; }
+#causality .lane { display: grid; grid-template-columns: 150px minmax(0, 1fr); border-bottom: 1px solid #e4ebf2; }
+#causality .lane > strong { color: var(--muted); font-size: 12px; line-height: 32px; overflow: hidden;
+  text-overflow: ellipsis; white-space: nowrap; padding-right: 8px; }
+#causality .axis { background: #fff; position: sticky; top: 0; z-index: 1; }
+#causality .ticks { display: flex; align-items: center; justify-content: space-between; font: 11px ui-monospace, Menlo, monospace; }
+#causality .track { position: relative; background: linear-gradient(to right, #e1e9f1 1px, transparent 1px) 0 0 / 25% 100%; }
+#causality .interval { position: absolute; height: 27px; min-height: 0; overflow: hidden; font-size: 11px;
+  padding: 0 2px; white-space: nowrap; text-overflow: ellipsis; background: #dcecfb; border: 1px solid #8cb7de; color: #123963; border-radius: 4px; }
+#causality .interval.critical { background: #c6eee7; color: #004f48; border-color: #419a90; }
+#causality .interval.point { background: #e5dafa; border: 1px dashed #6948a0; }
+#causality .interval.selected { box-shadow: inset 0 0 0 2px #173756; }
+#causality .legend { display: flex; gap: 16px; font-size: 12px; color: var(--muted); }
+#causality .legend span::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 5px; background: #8cb7de; }
+#causality .legend span:nth-child(2)::before { background: #419a90; }
+#causality .legend span:nth-child(3)::before { background: #9877cc; }
+@media (max-width: 1040px) {
+  #causality .metrics { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+}
+@media (max-width: 860px) {
+  #causality .work-area { grid-template-columns: minmax(0, 1fr); }
+  #diag-inspector { position: static; max-height: none; }
+  #causality .panel { padding: 12px; }
+}
+@media (max-width: 600px) {
+  body.tab-causality main { padding: 8px; }
+  body.tab-causality header { gap: 10px; flex-wrap: wrap; }
+  #causality .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  #causality .metrics div { padding: 8px; }
+  #causality #diag-views button { padding: 7px 8px; }
+  #causality .dependency, #causality .neighborhood { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  #causality .dependency .relation::before, #causality .dependency .relation::after { content: "↓"; left: 50%; right: auto; }
+  #causality .dependency .relation::before { top: -16px; }
+  #causality .dependency .relation::after { top: auto; bottom: -16px; }
+  #causality .neighbors:first-child .neighbor::after, #causality .neighbors:last-child .neighbor::before { display: none; }
+}
+
+#causality .interval.point { color: transparent; }
+#causality .interval.point::before { content: ""; display: block; background: #754ba5; width: 2px; height: 15px; margin: 4px auto; }
+#diag-inspector > .mono { display: block; margin-bottom: 6px; }
+#causality button:enabled:active { transform: translateY(1px); }

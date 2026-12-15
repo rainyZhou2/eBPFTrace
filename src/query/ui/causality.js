@@ -1,0 +1,863 @@
+export const diag = name => document.getElementById("diag-" + name);
+const value = name => diag(name).value.trim();
+const unknown = "Unknown";
+const eventName = id => id ? id.source_instance + "#" + id.sequence : unknown;
+const operation = node => node.operation || node.kind || unknown;
+const ns = number => number == null ? unknown : number + " ns";
+const percentage = number => number == null ? unknown : Number((100 * number).toFixed(2)) + "%";
+const bounds = interval => {
+  if (interval?.lower_ns == null) return unknown;
+  if (interval.upper_ns == null) return "≥ " + ns(interval.lower_ns) + " · upper unknown";
+  if (interval.upper_ns === interval.lower_ns) return ns(interval.lower_ns);
+  return ns(interval.lower_ns) + " – " + ns(interval.upper_ns);
+};
+const measures = [
+  ["Thread blocked", "thread_blocked_ns"], ["Critical delay", "critical_path_delay_ns"],
+  ["Peer GPU impact", "peer_gpu_impact_ns"], ["Reference baseline", "reference_baseline_ns"]
+];
+
+function element(tag, text, cls) {
+  const item = document.createElement(tag);
+  if (text != null) item.textContent = text;
+  if (cls) item.className = cls;
+  return item;
+}
+
+function button(text, action, cls) {
+  const item = element("button", text, cls);
+  item.type = "button";
+  item.addEventListener("click", action);
+  return item;
+}
+
+function facts(entries, cls = "facts") {
+  const list = element("dl", null, cls);
+  for (const [name, value] of entries) {
+    const pair = element("div");
+    pair.append(element("dt", name), element("dd", value ?? unknown));
+    list.append(pair);
+  }
+  return list;
+}
+
+function table(headings, rows) {
+  const result = element("table"), head = result.createTHead().insertRow(), body = result.createTBody();
+  for (const heading of headings) head.append(element("th", heading));
+  for (const cells of rows) {
+    const tr = body.insertRow();
+    for (const cell of cells) tr.insertCell().append(cell ?? unknown);
+  }
+  return result;
+}
+
+function limited(items, render, empty = "None reported", pageSize = 50) {
+  if (!items?.length) return element("p", empty, "meta");
+  const box = element("div", null, "batch");
+  function show(offset) {
+    box.replaceChildren(...items.slice(offset, offset + pageSize).map((item, i) => render(item, offset + i)));
+    if (items.length <= pageSize) return;
+    const controls = element("div", null, "toolbar");
+    const back = button("Previous", () => show(offset - pageSize));
+    const next = button("Next", () => show(offset + pageSize));
+    back.disabled = !offset;
+    next.disabled = offset + pageSize >= items.length;
+    controls.append(back, (offset + 1) + "–" + Math.min(offset + pageSize, items.length) + " / " + items.length, next);
+    box.append(controls);
+  }
+  show(0);
+  return box;
+}
+
+function gradeBadge(grade) {
+  const kind = { SEMANTIC: "Confirmed", OBSERVED: "Candidate", INFERRED: "Candidate", CONFLICT: "Conflict" }[grade] || unknown;
+  return element("span", kind + (grade ? " · " + grade : ""), "badge " + kind.toLowerCase());
+}
+
+function exactInteger(text, label, min = 1n, max = 18446744073709551615n) {
+  if (!/^(0|[1-9]\d{0,19})$/.test(text) || BigInt(text) < min || BigInt(text) > max)
+    throw new Error(label + " must be an integer from " + min + " to " + max + ".");
+  return text;
+}
+
+const diagnoses = "/api/v1/diagnoses";
+function reportURL(id) {
+  if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new Error("Invalid diagnosis ID.");
+  return diagnoses + "/" + id;
+}
+
+async function request(signal, path, params = {}, body, key) {
+  const options = { signal, cache: "no-store" };
+  if (body) {
+    options.method = "POST";
+    options.headers = { "Content-Type": "application/json" };
+    if (key) options.headers["Idempotency-Key"] = key;
+    options.body = JSON.stringify(body);
+  }
+  const query = new URLSearchParams(params).toString();
+  const response = await fetch(path + (query ? "?" + query : ""), options);
+  let data;
+  try { data = await response.json(); }
+  catch { throw new Error("Invalid diagnosis response (HTTP " + response.status + ")."); }
+  signal.throwIfAborted();
+  if (!response.ok) throw new Error(data?.error || "HTTP " + response.status);
+  if (!data || typeof data !== "object") throw new Error("Empty diagnosis response.");
+  return data;
+}
+
+function pinned(data, rev) {
+  if (data.graph_revision !== rev) throw new Error("Revision mismatch. Reload the diagnosis.");
+  return data;
+}
+
+async function summary(signal, id, revision) {
+  const params = revision ? { revision: exactInteger(revision, "Revision") } : {};
+  const report = await request(signal, reportURL(id), params);
+  if (revision) pinned(report, revision);
+  if (typeof report.graph_revision !== "string") throw new Error("Missing or imprecise graph revision.");
+  exactInteger(report.graph_revision, "Revision", 0n);
+  return report;
+}
+
+async function readPart(signal, state, type, offset, limit = 200) {
+  if (offset == null) return { data: [], next: null };
+  const revision = state.report.graph_revision;
+  const data = pinned(await request(signal, state.base + "/graph", { revision, type, offset, limit }), revision);
+  const rows = data[type], next = data.next_offset;
+  if (!Array.isArray(rows) || rows.length > limit ||
+      (next != null && (!Number.isSafeInteger(next) || !rows.length || next !== offset + rows.length || next > 100000))) {
+    throw new Error("Invalid graph pagination.");
+  }
+  return { data: rows, next };
+}
+
+const identity = resource => resource
+  ? [resource.kind, resource.scope, resource.opaque_id, "g" + resource.generation,
+     resource.partial ? "partial" : ""].filter(Boolean).join(" · ") : unknown;
+
+function laneNames(node, group, ranks) {
+  const host = node.host || unknown;
+  if (group === "cpu") return [host + " · CPU " + (node.cpu ?? "?")];
+  if (group === "rank") return [host + " · Rank " + (node.rank ?? ranks.get(eventName(node.event)) ?? "?")];
+  if (group === "resource") return node.resources?.length
+    ? [...new Set(node.resources.slice(0, 16).map(identity))] : ["No resource recorded"];
+  return [host];
+}
+
+function timeline(state, select) {
+  const lanes = new Map(), unaligned = [], view = state.time;
+  for (const node of state.nodes) {
+    const start = node.begin?.normalized_ns, end = node.end?.normalized_ns;
+    if (start == null || (node.end && (end == null || BigInt(end) < BigInt(start) ||
+        node.begin.calibration_epoch !== node.end.calibration_epoch || node.begin.domain !== node.end.domain))) {
+      unaligned.push(node);
+      continue;
+    }
+    const item = { node, start: BigInt(start), end: BigInt(end ?? start), point: end == null || end === start };
+    for (const group of laneNames(node, value("group"), state.ranks)) {
+      if (!lanes.has(group)) lanes.set(group, []);
+      lanes.get(group).push(item);
+    }
+  }
+  const all = [...lanes.values()].flat();
+  const box = diag("timeline");
+  box.replaceChildren();
+  diag("unaligned").replaceChildren();
+  if (state.nodes.some(node => node.begin?.uncertainty_ns == null || (node.end && node.end.uncertainty_ns == null))) {
+    diag("unaligned").append(element("p", "Some stamps lack uncertainty bounds. Alignment alone cannot establish order.", "warning"));
+  }
+  if (unaligned.length) {
+    diag("unaligned").append(element("p", "No comparable normalized interval", "warning"),
+      limited(unaligned, n => button(eventName(n.event), () => select(n.event))));
+  }
+  if (state.nodes.some(node => node.resources?.length > 16) && value("group") === "resource")
+    diag("unaligned").append(element("p", "Showing the first 16 resources per event.", "warning"));
+  if (!all.length) {
+    box.textContent = "No aligned events on this page.";
+    diag("origin").textContent = "";
+    for (const name of ["earlier", "out", "in", "later", "fit"]) diag(name).disabled = true;
+    return;
+  }
+  const origin = all.reduce((min, e) => e.start < min ? e.start : min, all[0].start);
+  const last = all.reduce((max, e) => e.end > max ? e.end : max, origin);
+  const span = last - origin || 1n;
+  const width = view.width && view.width <= span ? view.width : span;
+  const left = view.start < origin ? origin : view.start + width > origin + span ? origin + span - width : view.start;
+  const right = left + width;
+  state.time = { start: left, width };
+  diag("origin").textContent = "Origin " + ns(origin) + " · normalized";
+  diag("earlier").disabled = left === origin;
+  diag("later").disabled = right >= origin + span;
+  diag("out").disabled = diag("fit").disabled = width === span;
+  diag("in").disabled = width === 1n;
+  const scale = n => Number((n - left) * 1000000n / width) / 10000;
+  const ticks = element("div", null, "ticks");
+  for (let i = 0n; i <= 4n; ++i) ticks.append(element("span", ns(left - origin + width * i / 4n)));
+  const axis = element("div", null, "lane axis");
+  axis.append(element("strong", "Offset"), ticks);
+  box.append(axis);
+  for (const [name, items] of lanes) {
+    const row = element("div", null, "lane"), track = element("div", null, "track");
+    const title = element("strong", name);
+    title.title = name;
+    const occupied = [];
+    items.sort((a, b) => a.start < b.start ? -1 : a.start > b.start ? 1 : 0);
+    for (const { node, start, end, point } of items) {
+      if (start > right || end < left) continue;
+      const x = Math.min(98.5, Math.max(0, scale(start))), finish = Math.min(100, Math.max(x + 1.5, scale(end)));
+      let line = occupied.findIndex(stop => stop <= x);
+      if (line < 0) line = occupied.length;
+      occupied[line] = finish;
+      const id = eventName(node.event);
+      const bar = button(operation(node), () => select(node.event), "interval");
+      bar.classList.toggle("point", point);
+      bar.classList.toggle("critical", state.critical.has(id));
+      bar.classList.toggle("selected", eventName(state.selected) === id);
+      bar.style.left = x + "%";
+      bar.style.width = (finish - x) + "%";
+      bar.style.top = (line * 30 + 4) + "px";
+      bar.title = [id, operation(node), ns(start), point ? "Point / open" : ns(end), node.host].join(" · ");
+      bar.setAttribute("aria-label", bar.title);
+      track.append(bar);
+    }
+    track.style.height = Math.max(1, occupied.length) * 30 + 8 + "px";
+    row.append(title, track);
+    box.append(row);
+  }
+}
+
+function intervention(event) {
+  if (!event) throw new Error("Select an event first.");
+  if (value("change") === "capacity")
+    return { event, capacity: Number(exactInteger(value("capacity"), "Capacity", 1n, 4294967295n)) };
+  const reduction_ns = exactInteger(value("reduction"), "Reduction");
+  const result = { event, reduction_ns };
+  if (value("min")) result.minimum_reduction_ns = exactInteger(value("min"), "Minimum", 0n, BigInt(reduction_ns));
+  if (value("max")) result.maximum_reduction_ns = exactInteger(value("max"), "Maximum", BigInt(reduction_ns));
+  return result;
+}
+
+function prediction(result) {
+  const box = diag("prediction");
+  box.replaceChildren(element("h3", result.status));
+  box.append(facts([["Predicted benefit", ns(result.benefit_ns)], ["Benefit bounds", bounds(result.benefit_bounds)],
+    ["Predicted baseline", ns(result.predicted_baseline_ns)], ["Observed baseline", ns(result.observed_baseline_ns)],
+    ["Scenario", ns(result.scenario_ns)], ["Calibration scope", result.calibration_scope || unknown]]));
+  if (result.benefit_ns == null) box.append(element("p", "No quantified benefit was published.", "warning"));
+  for (const text of result.assumptions || []) box.append(element("p", text, "meta"));
+  if (result.effects?.length) box.append(table(["Event", "Standalone", "Marginal"],
+    result.effects.map(e => [eventName(e.event), ns(e.standalone_benefit_ns), ns(e.marginal_benefit_ns)])));
+}
+
+function compare(report, base) {
+  const box = diag("comparison");
+  box.replaceChildren();
+  if (report.job_id !== base.job_id || eventName(report.target) !== eventName(base.target))
+    box.append(element("p", "Job or target differs. Deltas describe these two observations only.", "warning"));
+  function field(name, fn) { return [name, fn(base), fn(report), "—"]; }
+  const rows = [field("Revision", r => r.graph_revision), field("Job", r => r.job_id), field("Target", r => eventName(r.target)),
+    field("Status", r => r.status), field("Clock", r => r.clock_quality), field("Critical path", r => bounds(r.critical_path?.duration))];
+  for (const [label, key] of measures) {
+    const a = base[key], b = report[key];
+    const delta = a == null || b == null ? null : BigInt(b) - BigInt(a);
+    rows.push([label, ns(a), ns(b), delta > 0n ? "+" + ns(delta) : ns(delta)]);
+  }
+  rows.push(field("First cause", r => eventName(r.ranked_causes?.[0]?.event ?? r.root_candidates?.[0])),
+    field("Reference model", r => r.reference_model || unknown), field("Amplification", r => r.amplification),
+    field("Accepted", r => r.coverage?.accepted_events), field("Gapped sources", r => r.coverage?.sources_with_gaps),
+    field("Unknowns", r => r.unknown_reasons?.join(", ") || "None reported"));
+  box.append(table(["Measure", "Baseline", "Current", "Current − baseline"], rows));
+}
+
+function telemetry(data) {
+  const box = diag("telemetry");
+  box.replaceChildren(element("p", data.node + " · " + data.status));
+  box.append(limited(data.observations, row => {
+    const section = element("div"), t = row.capabilities?.telemetry;
+    section.append(element("h3", row.provider + " · " + eventName(row.event)));
+    if (t) section.append(facts([["Policy", t.policy_state], ["Active probes", t.active_probes?.join(", ") || "None reported"],
+      ["CPU", percentage(t.cpu_ratio)], ["BPF CPU", percentage(t.bpf_cpu_ratio)], ["Queue", percentage(t.queue_saturation)],
+      ["RSS bytes", t.rss_bytes], ["BPF map bytes", t.map_bytes], ["Spool bytes", t.spool_bytes],
+      ["Events / s", t.event_rate], ["History", t.history_events], ["Gaps", t.total_gaps], ["Lost", t.lost_records],
+      ["Clock", t.clock_source || unknown], ["Synced", t.clock_synced], ["Error", ns(t.clock_error_ns)],
+      ["Offset", ns(t.clock_offset_ns)], ["Epoch", t.calibration_epoch]]));
+    else section.append(element("p", "Telemetry unavailable.", "meta"));
+    section.append(table(["Source", "Version", "State", "Reason"], (row.capabilities?.sources || []).map(source =>
+      [source.name, source.version, source.active ? "Active" : "Inactive", source.unavailable_reason || "—"])));
+    return section;
+  }, "No observations for this job and node.", 8));
+}
+
+function offlineReport(data) {
+  const doc = document.implementation.createHTMLDocument("eTrace diagnosis " + data.id);
+  const policy = doc.createElement("meta");
+  policy.httpEquiv = "Content-Security-Policy";
+  policy.content = "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+  const charset = doc.createElement("meta");
+  charset.setAttribute("charset", "utf-8");
+  doc.head.prepend(charset, policy);
+  const style = "<style>body{font:15px/1.5 system-ui;margin:3em auto;max-width:80em;padding:0 2em;color:#16283c}h1,h2{color:#00665e}pre,td{white-space:pre-wrap;overflow-wrap:anywhere}table{border-collapse:collapse;width:100%}th,td{text-align:left;border-bottom:1px solid #ddd;padding:7px}</style>";
+  const report = data.report;
+  doc.body.append(element("h1", "eTrace · " + report.status),
+    element("p", [data.id, "Revision " + report.graph_revision, data.scope, report.truncated ? "Input truncated" : ""].filter(Boolean).join(" · ")),
+    element("p", "Target " + eventName(report.target) + " · " + report.job_id),
+    table(["Measure", "Reported"], measures.map(([label, key]) => [label, ns(report[key])])),
+    element("h2", "Ranked causes"),
+    table(["Event", "Grade", "Attributable", "Reason"], (report.ranked_causes || []).map(c =>
+      [eventName(c.event), c.grade, ns(c.attributable_ns), c.reason])),
+    element("h2", "Unknowns"), element("p", report.unknown_reasons?.join(" · ") || "None reported"),
+    element("h2", "Snapshot evidence"), element("pre", JSON.stringify(data, null, 2)));
+  return "<!doctype html>\n" + doc.documentElement.outerHTML.replace("</head>", style + "</head>");
+}
+
+async function download(signal, state, format) {
+  const all = value("scope") === "all";
+  const data = { id: state.id, report: state.report, collectives: state.collectives,
+    scope: all ? "All graph pages" : "Graph page " + state.pages.length,
+    simulation: state.simulation, comparison: state.comparison };
+  if (all) {
+    for (const type of ["nodes", "edges"]) {
+      const rows = [];
+      let offset = 0;
+      for (let page = 0; offset != null; ++page) {
+        if (page >= 20) throw new Error("Export exceeds 20 pages per graph type. Export individual pages instead.");
+        const part = await readPart(signal, state, type, offset, 500);
+        rows.push(...part.data);
+        offset = part.next;
+      }
+      data[type] = rows;
+    }
+  } else {
+    Object.assign(data, { nodes: state.nodes, edges: state.edges, offsets: state.pages.at(-1), next: state.next });
+  }
+  signal.throwIfAborted();
+  const html = format === "html";
+  const blob = new Blob([html ? offlineReport(data) : JSON.stringify(data)], {
+    type: html ? "text/html;charset=utf-8" : "application/json"
+  });
+  const link = element("a");
+  link.download = "etrace-" + state.id + "-r" + state.report.graph_revision + "." + format;
+  link.href = URL.createObjectURL(blob);
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(link.href), 10000);
+}
+
+export function installCausality({ refresh, saveState }) {
+  const pending = new Map();
+  let state, found, timer, readOnly = false, view = "overview";
+
+  function controls() {
+    const busy = name => pending.has(name);
+    const loaded = !!state?.pages.length;
+    const canPage = loaded && !busy("page");
+    diag("prev").disabled = !canPage || state.pages.length <= 1;
+    diag("next").disabled = !canPage || (state.next.nodes == null && state.next.edges == null);
+    diag("find").disabled = busy("find");
+    diag("create").disabled = readOnly || !found?.targets.length || busy("create");
+    diag("cancel").disabled = readOnly || !state || busy("cancel") || ["CANCELLED", "FAILED"].includes(state.report.status);
+    diag("access").textContent = readOnly ? "Read-only access" : "";
+    diag("add").disabled = readOnly || !loaded || busy("simulation");
+    diag("run").disabled = diag("add").disabled || !state?.changes.size;
+    diag("compare").disabled = busy("compare");
+    diag("check").disabled = busy("telemetry");
+    diag("exports").hidden = !loaded;
+    diag("json").disabled = diag("html").disabled = busy("download") || !canPage;
+  }
+
+  function stop(name) {
+    pending.get(name)?.abort();
+    pending.delete(name);
+  }
+
+  async function task(name, work, destination = "error") {
+    stop(name);
+    const controller = new AbortController();
+    pending.set(name, controller);
+    const timeout = setTimeout(() => controller.abort(new Error("Request timed out. Try again.")), 30000);
+    diag(destination).replaceChildren();
+    controls();
+    try {
+      await work(controller.signal);
+    } catch (error) {
+      if (pending.get(name) === controller) {
+        diag(destination).textContent = controller.signal.aborted ? controller.signal.reason.message : error.message;
+      }
+    } finally {
+      clearTimeout(timeout);
+      if (pending.get(name) === controller) pending.delete(name);
+      controls();
+    }
+  }
+
+  function leave() {
+    clearTimeout(timer);
+    for (const name of pending.keys()) stop(name);
+    state = null;
+    diag("report").hidden = true;
+    for (const name of ["summary", "error", "comparison", "telemetry", "prediction", "scenario", "followups"]) {
+      diag(name).replaceChildren();
+    }
+    controls();
+  }
+
+  function show(name) {
+    view = name;
+    for (const panel of document.querySelectorAll("#causality [data-panel]")) panel.hidden = panel.dataset.panel !== name;
+    for (const tab of diag("views").children) tab.setAttribute("aria-pressed", tab.dataset.view === name);
+    diag("pager").hidden = !["timeline", "graph", "scenario"].includes(name);
+    if (name === "collection" && !diag("followups").hasChildNodes() && !pending.has("followups")) {
+      task("followups", showFollowups, "followups");
+    }
+  }
+
+  function reference(id) {
+    if (!id) return element("span", unknown);
+    const link = button(eventName(id), () => select(id), "event-link");
+    link.title = eventName(id);
+    return link;
+  }
+
+  function path(ids, ordered = true) {
+    const row = element("div", null, "path");
+    for (const [i, id] of (ids || []).slice(0, 64).entries()) {
+      if (ordered && i) row.append(" → ");
+      row.append(reference(id));
+    }
+    if (ids?.length > 64) row.append(" … " + (ids.length - 64) + " more in export");
+    return row;
+  }
+
+  function inspectNode(node) {
+    const box = diag("inspector");
+    box.replaceChildren(element("h2", "Event detail"), element("strong", eventName(state.selected), "mono"));
+    if (!node) {
+      box.append(element("p", "Event details unavailable on this graph page.", "meta"));
+      return;
+    }
+    const stamp = time => time ? [ns(time.normalized_ns), "±" + ns(time.uncertainty_ns)].join(" ") : "Point / open";
+    box.append(element("p", operation(node), "badge"),
+      facts([["Host", node.host], ["Provider", node.provider], ["Kind", node.kind],
+        ["CPU", node.cpu], ["Rank", node.rank ?? state.ranks.get(eventName(node.event))],
+        ["Begin", stamp(node.begin)], ["End", stamp(node.end)], ["Slack", ns(node.slack_ns)],
+        ["Actor", identity(node.actor)], ["Critical", state.critical.has(eventName(node.event)) ? "Yes" : "Not marked"]]));
+    const controls = element("div", null, "toolbar");
+    controls.append(button("Trace links", () => {
+      diag("near").checked = true;
+      diag("grade").value = "";
+      renderGraph();
+      show("graph");
+    }));
+    if (!readOnly) controls.append(button("Model change", () => show("scenario")));
+    const details = element("details");
+    details.append(element("summary", "Clock stamps & resources"), element("pre", JSON.stringify(node, null, 2)));
+    box.append(controls, details);
+  }
+
+  function inspectEdge(edge) {
+    stop("detail");
+    const box = diag("inspector");
+    box.replaceChildren(element("h2", "Edge detail"), gradeBadge(edge.grade),
+      path([edge.prerequisite, edge.dependent]),
+      facts([["Relation", edge.relation], ["Rule", edge.rule || unknown], ["Reason", edge.reason || unknown],
+        ["Separation", bounds(edge.separation)]]),
+      element("h3", "Evidence references"), limited(edge.evidence_refs, reference));
+    box.focus({ preventScroll: box.getBoundingClientRect().top >= 0 && box.getBoundingClientRect().top < innerHeight });
+  }
+
+  function select(id, focus = true) {
+    stop("detail");
+    state.selected = id;
+    const key = eventName(id);
+    const node = state.nodes.find(n => eventName(n.event) === key);
+    inspectNode(node);
+    if (focus && !node) {
+      const index = state.report.evidence_refs?.findIndex(r => eventName(r) === key);
+      if (index >= 0) task("detail", async signal => {
+        const result = await readPart(signal, state, "nodes", index, 1);
+        signal.throwIfAborted();
+        if (eventName(result.data[0]?.event) === key) inspectNode(result.data[0]);
+      });
+    }
+    const events = new Map(state.nodes.map(n => [eventName(n.event), n.event]));
+    if (id) events.set(key, id);
+    state.events = events;
+    diag("event").replaceChildren(...[...events.keys()].map(label => new Option(label, label)));
+    if (id) diag("event").value = key;
+    timeline(state, select);
+    if (diag("near").checked) renderGraph();
+    if (focus && matchMedia("(max-width: 860px)").matches) diag("inspector").focus();
+  }
+
+  function renderOverview() {
+    const report = state.report;
+    const entries = measures.map(([title, key]) => [title, ns(report[key])]);
+    entries.unshift(["Critical path", bounds(report.critical_path?.duration)]);
+    entries.push(["Amplification", report.amplification == null ? unknown : report.amplification + "×"]);
+    diag("impact").replaceChildren(facts(entries, "metrics"));
+    const ranked = report.ranked_causes?.length ? report.ranked_causes :
+      (report.root_candidates || []).map(event => ({ event, reason: "Unranked candidate" }));
+    diag("roots").replaceChildren(limited(ranked, (cause, i) => {
+      const row = element("div", null, "root-cause");
+      row.append(element("strong", "#" + (i + 1)), reference(cause.event), gradeBadge(cause.grade),
+        element("strong", ns(cause.attributable_ns), "amount"), element("span", cause.reason));
+      if (cause.path?.length) row.append(path(cause.path));
+      return row;
+    }, "No root cause reported."));
+    const gaps = diag("unknowns");
+    gaps.replaceChildren(limited(report.unknown_reasons, reason => element("span", reason, "badge candidate")));
+    if (report.boundaries?.length) gaps.append(limited(report.boundaries, item => {
+      const row = element("div", null, "boundary");
+      row.append(reference(item.event), " · " + item.reason);
+      return row;
+    }));
+    const coverage = report.coverage || {};
+    diag("coverage").replaceChildren(facts([["Accepted", coverage.accepted_events], ["Duplicates", coverage.duplicate_events],
+      ["Conflicts", coverage.conflicting_ids], ["Rejected", coverage.rejected_events], ["Sources with gaps", coverage.sources_with_gaps],
+      ["Reference model", report.reference_model || unknown]]));
+    const critical = report.critical_path;
+    const paths = diag("paths");
+    paths.replaceChildren(element("strong", bounds(critical?.duration)));
+    if (critical?.branches?.length) paths.append(limited(critical.branches, branch => path(branch.nodes), "", 8));
+    else if (critical?.critical_nodes?.length) paths.append(element("p", "Critical nodes · order unavailable", "meta"),
+      path(critical.critical_nodes, false));
+    else paths.append(element("p", "No critical path published.", "meta"));
+    if (critical?.branches_truncated) paths.append(element("p", "Branch list truncated.", "warning"));
+    diag("cycles").replaceChildren(limited(report.wait_cycles, cycle => {
+      const row = element("div");
+      row.append(element("strong", cycle.reason), path(cycle.evidence_refs, false));
+      return row;
+    }));
+  }
+
+  function edgeRow(edge) {
+    const row = element("div", null, "dependency");
+    const link = button(edge.relation || unknown, () => inspectEdge(edge), "relation");
+    link.append(gradeBadge(edge.grade));
+    row.append(reference(edge.prerequisite), link, reference(edge.dependent));
+    return row;
+  }
+
+  function renderGraph() {
+    const selected = eventName(state.selected);
+    const edges = state.edges.filter(edge => !value("grade") || edge.grade === value("grade"));
+    if (!diag("near").checked) {
+      diag("graph").replaceChildren(limited(edges, edgeRow, "No matching edges on this graph page."));
+      return;
+    }
+    function neighbors(title, from, to) {
+      const group = element("div", null, "neighbors");
+      group.setAttribute("role", "group");
+      group.setAttribute("aria-label", title);
+      const links = edges.filter(edge => eventName(edge[from]) === selected);
+      group.append(element("strong", title + " · " + links.length), limited(links, edge => {
+        const item = element("div", null, "neighbor");
+        const link = button(edge.relation || unknown, () => inspectEdge(edge), "relation");
+        link.append(gradeBadge(edge.grade));
+        item.append(reference(edge[to]), link);
+        return item;
+      }, "None on this page.", 12));
+      return group;
+    }
+    const focus = element("div", null, "focus-node");
+    focus.append(element("span", "Selected event"), reference(state.selected));
+    if (state.report.target && selected !== eventName(state.report.target)) {
+      focus.append(button("Return to target", () => select(state.report.target)));
+    }
+    const graph = element("div", null, "neighborhood");
+    graph.append(neighbors("Prerequisites", "dependent", "prerequisite"), focus,
+      neighbors("Dependents", "prerequisite", "dependent"));
+    diag("graph").replaceChildren(graph);
+  }
+
+  function matrix() {
+    const box = diag("collectives"), group = state.collectives[diag("group-id").selectedIndex];
+    box.replaceChildren();
+    if (!group) {
+      box.textContent = "No collective phases reported.";
+      return;
+    }
+    const phases = ["HOST_ARRIVAL", "ENQUEUED", "DEVICE_READY", "TRANSFER", "DEVICE_COMPLETE"];
+    const missing = new Set(group.missing_ranks), rows = new Map();
+    for (const rank of missing) rows.set(rank, new Map());
+    for (const item of group.phases || []) {
+      if (!rows.has(item.rank)) rows.set(item.rank, new Map());
+      const cells = rows.get(item.rank);
+      if (!cells.has(item.phase)) cells.set(item.phase, []);
+      cells.get(item.phase).push(item.evidence);
+    }
+    if (group.incomplete) box.append(element("p", "Incomplete membership or phase coverage.", "warning"));
+    if (group.descriptor_conflict) box.append(element("p", "Operation descriptor conflict.", "warning"));
+    box.append(facts([["Host arrival skew", bounds(group.host_arrival_skew)], ["Device ready skew", bounds(group.device_ready_skew)],
+      ["Transfer skew", bounds(group.transfer_skew)], ["Completion skew", bounds(group.device_complete_skew)]]));
+    const ordered = [...rows.keys()].sort((a, b) => a - b);
+    function render(offset) {
+      const grid = element("div", null, "scroll");
+      const data = ordered.slice(offset, offset + 100).map(rank =>
+        [missing.has(rank) ? rank + " · Missing" : rank, ...phases.map(phase => {
+          const refs = rows.get(rank).get(phase);
+          return refs ? path(refs, false) : "—";
+        })]);
+      grid.append(table(["Rank", ...phases.map(p => p.replaceAll("_", " "))], data));
+      if (offset > 0) grid.append(button("Previous ranks", () => grid.replaceWith(render(offset - 100))));
+      if (offset + 100 < ordered.length) grid.append(button("Next ranks", () => grid.replaceWith(render(offset + 100))));
+      return grid;
+    }
+    box.append(render(0), element("h3", "Propagation"), limited(group.propagation, edgeRow, "No propagation evidence."));
+  }
+
+  function renderPlans() {
+    const report = state.report;
+    const plans = report.probe_plans?.length ? report.probe_plans : [report.suggested_probe_plan].filter(Boolean);
+    diag("plans").replaceChildren(limited(plans, plan => {
+      const row = element("div");
+      row.append(facts([["Host", plan.host], ["Provider", plan.provider], ["Sources", plan.sources?.join(", ")],
+        ["Covered gaps", plan.covered_gaps?.join(", ")], ["Events / s", plan.estimated_events_per_second],
+        ["TTL", plan.ttl_seconds + " s"]]));
+      if (plan.capability_evidence) row.append(reference(plan.capability_evidence));
+      return row;
+    }, "No additional probes suggested."));
+    diag("node").value = plans[0]?.host || state.nodes[0]?.host || "";
+  }
+
+  async function showFollowups(signal) {
+    const result = await request(signal, state.base + "/followups");
+    function link(id) {
+      return button(id, () => {
+        diag("id").value = id;
+        diag("revision").value = "";
+        refresh();
+      }, "event-link");
+    }
+    diag("followups").append(element("span", "Round " + result.round + " · ", "meta"));
+    if (result.parent_id) diag("followups").append("Parent ", link(result.parent_id));
+    diag("followups").append(limited(result.children, item => link(item.id), "No child diagnoses."));
+  }
+
+  function resetPrediction() {
+    stop("simulation");
+    delete state.simulation;
+    diag("prediction").replaceChildren();
+    diag("scenario").replaceChildren();
+    const changes = [...state.changes.values()];
+    const box = diag("interventions");
+    box.replaceChildren();
+    if (changes.length) box.append(table(["Event", "Reduction or capacity", "Sensitivity", ""], changes.map(change => {
+      const key = eventName(change.event);
+      const remove = button("Remove", () => {
+        state.changes.delete(key);
+        resetPrediction();
+      });
+      const range = change.minimum_reduction_ns != null || change.maximum_reduction_ns != null
+        ? ns(change.minimum_reduction_ns ?? change.reduction_ns) + " – " + ns(change.maximum_reduction_ns ?? change.reduction_ns) : "—";
+      return [key, change.capacity ? "Capacity " + change.capacity : ns(change.reduction_ns), range, remove];
+    })));
+    controls();
+  }
+
+  async function page(signal, pages) {
+    const offsets = pages.at(-1);
+    const [nodes, edges] = await Promise.all([
+      readPart(signal, state, "nodes", offsets.nodes), readPart(signal, state, "edges", offsets.edges)
+    ]);
+    signal.throwIfAborted();
+    Object.assign(state, { pages, nodes: nodes.data, edges: edges.data, next: { nodes: nodes.next, edges: edges.next },
+      time: { start: -(1n << 63n), width: 0n } });
+    diag("page").textContent = "Graph page " + pages.length + " · " + nodes.data.length + " events · " + edges.data.length + " edges";
+    const hosts = new Set(state.nodes.map(n => n.host).filter(Boolean));
+    diag("hosts").replaceChildren(...[...hosts].map(host => new Option(host, host)));
+    select(state.selected || state.report.target || state.nodes[0]?.event, false);
+    renderGraph();
+  }
+
+  function load(attempt = 0) {
+    leave();
+    const id = value("id"), revision = value("revision");
+    if (!id) {
+      diag("summary").textContent = "Find a recent event or load a diagnosis.";
+      return Promise.resolve();
+    }
+    diag("summary").textContent = "Loading…";
+    return task("report", async signal => {
+      let report;
+      try { report = await summary(signal, id, revision); }
+      catch (error) {
+        if (!signal.aborted) diag("summary").textContent = "Load failed";
+        throw error;
+      }
+      signal.throwIfAborted();
+      readOnly = report.read_only === true;
+      const rev = report.graph_revision;
+      diag("summary").textContent = [report.status, report.job_id, rev === "0" ? "" : "Revision " + rev,
+        report.clock_quality && "Clock " + report.clock_quality, report.truncated && "Truncated"].filter(Boolean).join(" · ");
+      state = { id, base: reportURL(id), report, pages: [], changes: new Map(), ranks: new Map(),
+        critical: new Set((report.critical_path?.critical_nodes || []).map(eventName)) };
+      controls();
+      if (!revision && ["QUEUED", "RUNNING", "RETRYING"].includes(report.status)) {
+        if (attempt < 20) timer = setTimeout(() => load(attempt + 1), 1000);
+        else diag("summary").append(" · Auto-refresh paused. Load to check again.");
+      }
+      if (rev === "0" || report.status === "CANCELLED") return;
+      const data = pinned(await request(signal, state.base + "/collectives", { revision: rev }), rev);
+      state.collectives = data.collectives || [];
+      for (const group of state.collectives) {
+        for (const phase of group.phases || []) state.ranks.set(eventName(phase.evidence), phase.rank);
+      }
+      diag("group-id").replaceChildren(...state.collectives.map((group, i) =>
+        new Option([group.group_uuid, group.sequence_namespace, "Epoch " + group.membership_epoch, "#" + group.sequence].join(" · "), i)));
+      diag("grade").value = "";
+      diag("near").checked = false;
+      for (const name of ["baseline", "baseline-rev", "reduction", "min", "max", "capacity"]) diag(name).value = "";
+      await page(signal, [{ nodes: 0, edges: 0 }]);
+      signal.throwIfAborted();
+      renderOverview();
+      renderPlans();
+      matrix();
+      resetPrediction();
+      show(view);
+      diag("report").hidden = false;
+    });
+  }
+
+  function resetTargets() {
+    stop("find");
+    stop("recent");
+    diag("history").replaceChildren();
+    stop("create");
+    found = null;
+    diag("target").replaceChildren();
+    diag("window").replaceChildren();
+    controls();
+  }
+
+  diag("recent").onclick = () => task("recent", async signal => {
+    const job_id = value("job");
+    if (!job_id) throw new Error("Enter a job attempt.");
+    const data = await request(signal, diagnoses, { job_id });
+    readOnly = data.read_only === true;
+    diag("history").replaceChildren(limited(data.items, item =>
+      button((item.automatic ? "Automatic" : "Manual") + " · " + item.id, () => {
+        diag("id").value = item.id;
+        diag("revision").value = "";
+        refresh();
+      }, "event-link"), "No recent diagnoses.", 5));
+  }, "history");
+
+  diag("find").onclick = () => {
+    resetTargets();
+    task("find", async signal => {
+      const job_id = value("job"), trace_id = value("trace");
+      if (!job_id) throw new Error("Enter a job attempt.");
+      const data = await request(signal, "/api/v1/targets", { job_id, trace_id });
+      readOnly = data.read_only === true;
+      found = { ...data, job_id };
+      diag("target").replaceChildren(...data.targets.map((target, i) => {
+        const detail = target.phase ? target.operation + " " + target.phase + " rank " + target.rank :
+          target.work || target.relation || target.kind;
+        const when = new Date(Number(BigInt(target.time_ns) / 1000000n)).toISOString();
+        return new Option([when, target.host, target.provider, detail, eventName(target.event)].join(" · "), i);
+      }));
+      diag("window").textContent = data.targets.length + " events in the last minute" + (data.truncated ? " · partial" : "");
+    }, "window");
+  };
+
+  for (const name of ["job", "trace"]) diag(name).oninput = resetTargets;
+  diag("target").onchange = () => {
+    stop("create");
+    if (found) delete found.key;
+    controls();
+  };
+  diag("create").onclick = () => task("create", async signal => {
+    if (readOnly || !found) throw new Error("No writable target.");
+    const { job_id, begin_ns, end_ns, targets } = found;
+    const target = targets[diag("target").selectedIndex]?.event;
+    if (!target) throw new Error("Find recent events first.");
+    found.key ??= "web-" + Array.from(crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, "0")).join("");
+    const result = await request(signal, diagnoses, {}, { job_id, begin_ns, end_ns, target }, found.key);
+    diag("id").value = result.id;
+    diag("revision").value = "";
+    refresh();
+  }, "window");
+  diag("cancel").onclick = () => {
+    if (readOnly || !state) return;
+    clearTimeout(timer);
+    task("cancel", async signal => {
+      const result = await request(signal, state.base + "/cancel", {}, {});
+      leave();
+      diag("summary").textContent = result.status;
+    });
+  };
+  for (const name of ["id", "revision"]) {
+    diag(name).oninput = () => { leave(); saveState(); };
+    diag(name).onkeydown = event => { if (event.key === "Enter") refresh(); };
+  }
+  diag("views").onclick = event => { if (event.target.dataset.view) show(event.target.dataset.view); };
+  diag("next").onclick = () => task("page", signal => page(signal, [...state.pages, state.next]));
+  diag("prev").onclick = () => task("page", signal => page(signal, state.pages.slice(0, -1)));
+  diag("grade").onchange = diag("near").onchange = renderGraph;
+  diag("group-id").onchange = matrix;
+  diag("group").onchange = () => timeline(state, select);
+  for (const control of ["earlier", "later", "fit", "out", "in"]) {
+    diag(control).onclick = () => {
+      const { start, width } = state.time;
+      const step = width / 2n || 1n;
+      if (control === "fit") state.time = { start: -(1n << 63n), width: 0n };
+      if (control === "in") state.time = { start: start + width / 4n, width: step };
+      if (control === "out") state.time = { start: start - step, width: width * 2n };
+      if (control === "earlier") state.time.start -= step;
+      if (control === "later") state.time.start += step;
+      timeline(state, select);
+    };
+  }
+  diag("change").onchange = () => {
+    const capacity = value("change") === "capacity";
+    for (const name of ["reduction", "min", "max"]) diag(name).parentElement.hidden = capacity;
+    diag("capacity").parentElement.hidden = !capacity;
+  };
+  diag("add").onclick = () => {
+    try {
+      const key = diag("event").value;
+      const change = intervention(state.events.get(key));
+      if (state.changes.has(key)) throw new Error("Remove the existing intervention for this event first.");
+      if (state.changes.size >= 128) throw new Error("Limit reached (128 interventions).");
+      state.changes.set(key, change);
+      resetPrediction();
+    } catch (error) { diag("scenario").textContent = error.message; }
+  };
+  diag("run").onclick = () => task("simulation", async signal => {
+    if (readOnly) throw new Error("Read-only access.");
+    delete state.simulation;
+    diag("scenario").replaceChildren();
+    const scenario = { graph_revision: state.report.graph_revision, interventions: [...state.changes.values()] };
+    const result = pinned(await request(signal, state.base + "/simulate", {}, scenario), scenario.graph_revision);
+    state.simulation = { scenario, result };
+    prediction(result);
+  }, "prediction");
+  for (const name of ["baseline", "baseline-rev"]) diag(name).oninput = () => {
+    stop("compare");
+    delete state.comparison;
+    diag("comparison").replaceChildren();
+    controls();
+  };
+  diag("compare").onclick = () => task("compare", async signal => {
+    delete state.comparison;
+    const id = value("baseline") || state.id;
+    const base = await summary(signal, id, value("baseline-rev"));
+    signal.throwIfAborted();
+    state.comparison = { id, report: base };
+    compare(state.report, base);
+  }, "comparison");
+  diag("node").oninput = () => {
+    stop("telemetry");
+    diag("telemetry").replaceChildren();
+    controls();
+  };
+  diag("check").onclick = () => task("telemetry", async signal => {
+    const node = value("node"), job_id = state.report.job_id;
+    if (!node || !job_id) throw new Error("A node and job ID are required.");
+    const result = await request(signal, "/api/v1/capabilities", { node, job_id });
+    if (result.node !== node) throw new Error("Unexpected collection node.");
+    readOnly ||= result.read_only === true;
+    telemetry(result);
+  }, "telemetry");
+  for (const type of ["html", "json"]) diag(type).onclick = () => task("download", signal => download(signal, state, type));
+  return { load, leave };
+}

@@ -75,6 +75,9 @@ public:
 	// mapping and stay valid while the file is open.
 	std::vector<ElfSymbol> symbols(uint32_t type);
 
+	// Return a file offset only for an unambiguous, default-version executable export.
+	std::optional<uint64_t> function_offset(std::string_view name) const;
+
 private:
 	ElfFile() = default;
 	std::string_view bytes(uint64_t off, uint64_t size) const;

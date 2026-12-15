@@ -666,12 +666,11 @@ struct Decoder::State {
 				return schedule(r, key, thread);
 			case futex:
 				return futex_event(r, thread);
-			case pthread_sync:
-				if (r.kind >= LS_COND_WAIT)
-					return service(r, thread, source);
-				[[fallthrough]];
+			case rwlock:
+			case spinlock:
 			case mutex:
 				return lock_event(r, key, thread);
+			case condvar:
 			case reclaim:
 			case fault:
 			case compaction:

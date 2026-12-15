@@ -255,10 +255,24 @@ TEST(LinuxKernel, CollectsRealDispatchFutexAndMutexWithScopedProbes) {
 		});
 	};
 	EXPECT_TRUE(observed("sched_priority"));
-	if (std::ranges::find(selected, "pthread_sync") != selected.end()) {
+	if (std::ranges::find(selected, "pthread_spin") != selected.end()) {
 		EXPECT_TRUE(observed("lock_mode", "spin"));
+		for (const auto& cap : capabilities.sources) {
+			if (cap.name() == "pthread_spin" && cap.version() == "core/2;spin-acquire-only") {
+				for (const auto& e : sink.events) {
+					if (e.id().source_instance() == "pthread_spin") {
+						EXPECT_TRUE(e.resources(0).partial());
+						EXPECT_EQ(e.synchronization().action(), v1::Synchronization::ACQUIRE);
+					}
+				}
+			}
+		}
+	}
+	if (std::ranges::find(selected, "pthread_rwlock") != selected.end()) {
 		EXPECT_TRUE(observed("lock_mode", "write"));
 		EXPECT_TRUE(observed("lock_mode", "read"));
+	}
+	if (std::ranges::find(selected, "pthread_cond") != selected.end()) {
 		EXPECT_TRUE(observed("condvar_wait"));
 		EXPECT_TRUE(observed("condvar_broadcast"));
 	}
@@ -295,6 +309,25 @@ TEST(LinuxKernel, ProbeTtlReturnsToBaselineAndRefusesStalePolicy) {
 	EXPECT_FALSE(active());
 	EXPECT_EQ(source.reconfigure({.policy_epoch = 5, .enabled_sources = {"futex_sync"}}).code,
 	          causality::StatusCode::conflict);
+	const auto caps = source.capabilities();
+	const auto ready = [&](std::string_view name) {
+		return std::ranges::any_of(caps.sources,
+		                           [&](const auto& c) { return c.name() == name && c.configurable(); });
+	};
+	if (ready("pthread_rwlock") && ready("pthread_spin") && ready("pthread_cond")) {
+		ASSERT_TRUE(source.reconfigure({.policy_epoch = 6, .enabled_sources = {"pthread_sync"}}).ok());
+		for (const auto& cap : source.capabilities().sources) {
+			if (cap.name() == "pthread_rwlock" || cap.name() == "pthread_spin" ||
+			    cap.name() == "pthread_cond") {
+				EXPECT_TRUE(cap.active()) << cap.name();
+			}
+		}
+		ASSERT_TRUE(source.reconfigure({.policy_epoch = 7, .enabled_sources = {"pthread_spin"}}).ok());
+		for (const auto& cap : source.capabilities().sources) {
+			EXPECT_EQ(cap.active(), cap.name() == "sched_base" || cap.name() == "pthread_spin")
+			        << cap.name();
+		}
+	}
 	std::jthread observer([&] {
 		for (int i = 0; i < 16; ++i) {
 			EXPECT_FALSE(source.capabilities().sources.empty());
@@ -304,7 +337,7 @@ TEST(LinuxKernel, ProbeTtlReturnsToBaselineAndRefusesStalePolicy) {
 	std::jthread concurrent([&] { source.stop(); });
 	source.stop();
 	concurrent.join();
-	EXPECT_FALSE(source.reconfigure({.policy_epoch = 6}).ok());
+	EXPECT_FALSE(source.reconfigure({.policy_epoch = 8}).ok());
 }
 
 }  // namespace

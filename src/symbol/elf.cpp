@@ -71,6 +71,8 @@ std::unique_ptr<ElfFile> ElfFile::open(const std::string& path) {
 		if (shnum == 0) {
 			shnum = first.sh_size;
 		}
+		if (shnum > f->size_ / sizeof(Elf64_Shdr))
+			throw Error("ELF: invalid section count");
 		uint32_t shstrndx = eh.e_shstrndx == SHN_XINDEX ? first.sh_link : eh.e_shstrndx;
 		auto sh = f->bytes(eh.e_shoff, shnum * sizeof(Elf64_Shdr));
 		std::vector<Elf64_Shdr> raw(shnum);
@@ -171,6 +173,72 @@ std::vector<ElfSymbol> ElfFile::symbols(uint32_t type) {
 		}
 	}
 	return out;
+}
+
+std::optional<uint64_t> ElfFile::function_offset(std::string_view name) const {
+	struct Candidate {
+		std::optional<uint64_t> offset;
+		bool ambiguous = false;
+	};
+	Candidate strong, weak;
+	for (size_t index = 0; index < sections_.size(); ++index) {
+		const auto& table = sections_[index];
+		if (table.type != SHT_DYNSYM)
+			continue;
+		if (table.link >= sections_.size() || table.entsize != sizeof(Elf64_Sym) ||
+		    table.size % sizeof(Elf64_Sym))
+			return {};
+		const auto& strings = sections_[table.link];
+		if (strings.type != SHT_STRTAB || ((table.flags | strings.flags) & SHF_COMPRESSED))
+			return {};
+		const auto symbols = bytes(table.offset, table.size);
+		const auto names = bytes(strings.offset, strings.size);
+		const auto count = symbols.size() / sizeof(Elf64_Sym);
+		std::string_view versions;
+		for (const auto& section : sections_) {
+			if (section.type != SHT_GNU_versym || section.link != index)
+				continue;
+			if (!versions.empty() || section.size != count * sizeof(Elf64_Half) ||
+			    section.entsize != sizeof(Elf64_Half) || (section.flags & SHF_COMPRESSED))
+				return {};
+			versions = bytes(section.offset, section.size);
+		}
+		for (size_t i = 1; i < count; ++i) {
+			const auto sym = load<Elf64_Sym>(symbols.data() + i * sizeof(Elf64_Sym));
+			if (sym.st_shndx == SHN_UNDEF || sym.st_shndx >= sections_.size() ||
+			    ELF64_ST_TYPE(sym.st_info) != STT_FUNC || sym.st_name >= names.size())
+				continue;
+			const auto text = names.substr(sym.st_name);
+			if (name.empty() || text.size() <= name.size() || text[name.size()] != '\0' ||
+			    !text.starts_with(name))
+				continue;
+			const auto binding = ELF64_ST_BIND(sym.st_info);
+			const auto visibility = ELF64_ST_VISIBILITY(sym.st_other);
+			if ((binding != STB_GLOBAL && binding != STB_WEAK) ||
+			    (visibility != STV_DEFAULT && visibility != STV_PROTECTED))
+				continue;
+			if (!versions.empty()) {
+				constexpr Elf64_Half hidden = 0x8000;
+				const auto version = load<Elf64_Half>(versions.data() + i * sizeof(Elf64_Half));
+				if (version == VER_NDX_LOCAL || (version & hidden))
+					continue;
+			}
+			for (const auto& p : progs_) {
+				if (p.type != PT_LOAD || !(p.flags & PF_X) || sym.st_value < p.vaddr ||
+				    sym.st_value - p.vaddr >= p.filesz)
+					continue;
+				if (p.offset > size_ || p.filesz > size_ - p.offset)
+					return {};
+				const auto offset = p.offset + (sym.st_value - p.vaddr);
+				auto& best = binding == STB_GLOBAL ? strong : weak;
+				if (best.offset && *best.offset != offset)
+					best.ambiguous = true;
+				best.offset = offset;
+			}
+		}
+	}
+	const auto& best = strong.offset ? strong : weak;
+	return best.ambiguous ? std::nullopt : best.offset;
 }
 
 namespace {

@@ -31,7 +31,10 @@ void wall_time(v1::ClockStamp* stamp, Time t, uint64_t uncertainty) {
 }
 
 bool included(const std::vector<std::string>& list, const std::string& name) {
-	return std::ranges::find(list, name) != list.end();
+	if (std::ranges::find(list, name) != list.end())
+		return true;
+	return std::ranges::find(list, linux_source::sync_alias) != list.end() &&
+	       std::ranges::any_of(linux_source::sync_groups, [&](auto id) { return linux_source::names[id] == name; });
 }
 
 v1::Event catalog(causality::CapabilitySet caps, const FactOptions& options) {
@@ -95,7 +98,8 @@ void FactOptions::validate() const {
 		for (const auto& name : probes) {
 			if (!names.insert(name).second ||
 			    (name == "sched_base" ||
-			     std::ranges::find(linux_source::names, name) == linux_source::names.end()))
+			     (name != linux_source::sync_alias &&
+			      std::ranges::find(linux_source::names, name) == linux_source::names.end())))
 				throw Error("invalid or repeated Linux probe");
 		}
 	}

@@ -22,6 +22,7 @@
 #include "agent/source/linux/catalog.h"
 #include "agent/source/linux/cgroup.h"
 #include "agent/source/linux/decoder.h"
+#include "symbol/elf.h"
 
 namespace etrace::agent::linux_source {
 namespace objects {
@@ -40,21 +41,49 @@ using Link = std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)>;
 using Links = std::vector<Link>;
 using Enabled = std::bitset<names.size()>;
 
+using PthreadSymbol = std::pair<const char*, unsigned>;
+constexpr PthreadSymbol mutex_symbols[]{
+        {"pthread_mutex_init", LS_INIT},
+        {"pthread_mutex_destroy", LS_DESTROY},
+        {"pthread_mutex_lock", LS_LOCK},
+        {"pthread_mutex_unlock", LS_UNLOCK},
+};
+constexpr PthreadSymbol rwlock_symbols[]{
+        {"pthread_rwlock_init", LS_RW_INIT},     {"pthread_rwlock_destroy", LS_RW_DESTROY},
+        {"pthread_rwlock_rdlock", LS_READ_LOCK}, {"pthread_rwlock_wrlock", LS_WRITE_LOCK},
+        {"pthread_rwlock_unlock", LS_RW_UNLOCK},
+};
+constexpr PthreadSymbol spin_symbols[]{
+        {"pthread_spin_init", LS_SPIN_INIT},
+        {"pthread_spin_destroy", LS_SPIN_DESTROY},
+        {"pthread_spin_lock", LS_SPIN_LOCK},
+        {"pthread_spin_unlock", LS_SPIN_UNLOCK},
+};
+constexpr PthreadSymbol cond_symbols[]{
+        {"pthread_cond_wait", LS_COND_WAIT},
+        {"pthread_cond_timedwait", LS_COND_TIMED},
+        {"pthread_cond_signal", LS_COND_SIGNAL},
+        {"pthread_cond_broadcast", LS_COND_BROADCAST},
+};
+
 struct ProbeGroup {
 	std::array<const char*, 7> programs;
 	uint32_t cost;
 	const char* resolves;
+	std::span<const PthreadSymbol> symbols{};
 };
 
 constexpr std::array<ProbeGroup, names.size()> groups{{
         {{"ls_switch", "ls_waking", "ls_wake", "ls_new", "ls_fork", "ls_exec", "ls_exit"}, 500, "missing_prerequisite"},
         {{"ls_futex", "ls_futex_end"}, 400, "unsupported_dependency_binding"},
-        {{"ls_mutex"}, 600, "missing_lock_release"},
+        {{"ls_mutex"}, 600, "missing_lock_release", mutex_symbols},
         {{"ls_reclaim", "ls_reclaim_end"}, 300, "incomplete_execution_model"},
         {{"ls_issue", "ls_complete", "ls_requeue"}, 300, "incomplete_execution_model"},
         {{"ls_throttle", "ls_throttled", "ls_unthrottle"}, 100, "incomplete_wait_predicate"},
         {{"ls_migrate", "ls_cgroup_move", "ls_pi_priority"}, 200, "missing_runqueue_placement"},
-        {{"ls_pthread_sync"}, 600, "missing_lock_release"},
+        {{"ls_pthread_rw"}, 200, "missing_lock_release", rwlock_symbols},
+        {{"ls_pthread_spin"}, 200, "missing_lock_release", spin_symbols},
+        {{"ls_pthread_cond"}, 200, "missing_lock_release", cond_symbols},
         {{"ls_fault", "ls_fault_end"}, 1000, "missing_page_fault"},
         {{"ls_compact", "ls_compact_end"}, 100, "missing_compaction"},
         {{"ls_numa", "ls_numa_end"}, 300, "missing_numa_fault"},
@@ -76,7 +105,7 @@ CapabilitySet capabilities_for(std::string_view error) {
 		cap.add_resolves(groups[i].resolves);
 		if (i != sched)
 			cap.add_prerequisites(std::string(names[sched]));
-		if (i == mutex || i == pthread_sync)
+		if (!groups[i].symbols.empty())
 			cap.add_resolves("unverified_resource_lifetime");
 	}
 	return set;
@@ -148,9 +177,14 @@ public:
 		};
 		if (library_.empty() ||
 		    libbpf_probe_bpf_helper(BPF_PROG_TYPE_KPROBE, BPF_FUNC_get_attach_cookie, nullptr) != 1) {
-			for (auto group : {mutex, pthread_sync})
-				disable(group, pid_ ? "missing_pthread_library_or_cookie" : "requires_target_pid");
+			for (size_t i = 0; i < groups.size(); ++i) {
+				if (!groups[i].symbols.empty())
+					disable(static_cast<SourceId>(i),
+					        pid_ ? "missing_pthread_library_or_cookie" : "requires_target_pid");
+			}
 		}
+		if (allowed.test(mutex))
+			resolve_pthreads(allowed, caps);
 		if (!trace_arity(types.get(), "btf_trace_block_rq_issue", 1) ||
 		    !trace_arity(types.get(), "btf_trace_block_rq_requeue", 1) ||
 		    !trace_arity(types.get(), "btf_trace_block_rq_complete", 3)) {
@@ -286,6 +320,59 @@ public:
 	int losses = -1;
 
 private:
+	struct Uprobe {
+		const char* symbol;
+		unsigned kind;
+		uint64_t offset;
+	};
+
+	void resolve_pthreads(Enabled& allowed, CapabilitySet& caps) {
+		try {
+			const auto library = symbol::ElfFile::open(library_);
+			for (size_t i = 0; i < groups.size(); ++i) {
+				auto& probes = uprobes_[i];
+				for (auto [name, kind] : groups[i].symbols) {
+					const auto offset = library->function_offset(name);
+					if (!offset) {
+						allowed.reset(i);
+						caps.sources[i].set_unavailable_reason(
+						        std::format("unresolved_{}_export", name));
+						break;
+					}
+					probes.push_back({name, kind, *offset});
+				}
+				if (!allowed.test(i) || probes.empty())
+					continue;
+				if (i == spinlock) {
+					const auto init = std::ranges::find(probes, LS_SPIN_INIT, &Uprobe::kind);
+					const auto unlock = std::ranges::find(probes, LS_SPIN_UNLOCK, &Uprobe::kind);
+					// glibc can implement init and unlock with the same store instruction.
+					if (init != probes.end() && unlock != probes.end() &&
+					    init->offset == unlock->offset) {
+						std::erase_if(probes,
+						              [](const auto& p) { return p.kind != LS_SPIN_LOCK; });
+						caps.sources[i].set_version("core/2;spin-acquire-only");
+					}
+				}
+				std::set<uint64_t> offsets;
+				for (const auto& probe : probes) {
+					if (!offsets.insert(probe.offset).second) {
+						allowed.reset(i);
+						caps.sources[i].set_unavailable_reason("ambiguous_pthread_alias");
+						break;
+					}
+				}
+			}
+		} catch (const Error&) {
+			for (size_t i = 0; i < groups.size(); ++i) {
+				if (!groups[i].symbols.empty()) {
+					allowed.reset(i);
+					caps.sources[i].set_unavailable_reason("invalid_pthread_elf");
+				}
+			}
+		}
+	}
+
 	bool try_load(Enabled allowed) {
 		const auto elf = objects::linux_core;
 		Object candidate(bpf_object__open_mem(elf.data(), elf.size(), nullptr), bpf_object__close);
@@ -334,38 +421,17 @@ private:
 			auto* program = bpf_object__find_program_by_name(object_.get(), name);
 			if (!program)
 				throw std::runtime_error("missing_bpf_program");
-			if (index != mutex && index != pthread_sync) {
+			if (groups[index].symbols.empty()) {
 				add(bpf_program__attach(program), name);
 				continue;
 			}
-			constexpr std::array<std::pair<const char*, unsigned>, 4> mutex_symbols{
-			        {{"pthread_mutex_init", LS_INIT},
-			         {"pthread_mutex_destroy", LS_DESTROY},
-			         {"pthread_mutex_lock", LS_LOCK},
-			         {"pthread_mutex_unlock", LS_UNLOCK}}};
-			constexpr std::array<std::pair<const char*, unsigned>, 13> sync_symbols{
-			        {{"pthread_rwlock_init", LS_RW_INIT},
-			         {"pthread_rwlock_destroy", LS_RW_DESTROY},
-			         {"pthread_rwlock_rdlock", LS_READ_LOCK},
-			         {"pthread_rwlock_wrlock", LS_WRITE_LOCK},
-			         {"pthread_rwlock_unlock", LS_RW_UNLOCK},
-			         {"pthread_spin_init", LS_SPIN_INIT},
-			         {"pthread_spin_destroy", LS_SPIN_DESTROY},
-			         {"pthread_spin_lock", LS_SPIN_LOCK},
-			         {"pthread_spin_unlock", LS_SPIN_UNLOCK},
-			         {"pthread_cond_wait", LS_COND_WAIT},
-			         {"pthread_cond_timedwait", LS_COND_TIMED},
-			         {"pthread_cond_signal", LS_COND_SIGNAL},
-			         {"pthread_cond_broadcast", LS_COND_BROADCAST}}};
-			using Symbols = std::span<const std::pair<const char*, unsigned>>;
-			for (auto [symbol, kind] : index == mutex ? Symbols(mutex_symbols) : Symbols(sync_symbols)) {
+			for (auto [symbol, kind, offset] : uprobes_[index]) {
 				for (bool ret : {false, true}) {
 					bpf_uprobe_opts options{};
 					options.sz = sizeof(options);
-					options.func_name = symbol;
 					options.retprobe = ret;
 					options.bpf_cookie = kind + ret;
-					add(bpf_program__attach_uprobe_opts(program, pid_, library_.c_str(), 0,
+					add(bpf_program__attach_uprobe_opts(program, pid_, library_.c_str(), offset,
 					                                    &options),
 					    symbol);
 				}
@@ -392,6 +458,7 @@ private:
 	bool stat_only_ = false;
 	bool extended_ = false;
 	std::string library_;
+	std::array<std::vector<Uprobe>, names.size()> uprobes_;
 	Object object_{nullptr, bpf_object__close};
 	std::array<Links, names.size()> links_;
 };
@@ -440,13 +507,19 @@ struct Source::Runtime {
 		next.epoch = change.policy_epoch;
 		next.limit = std::min(change.max_events_per_second, baseline);
 		for (const auto& name : change.enabled_sources) {
+			if (name == sync_alias) {
+				for (auto id : sync_groups)
+					next.enabled.set(id);
+				continue;
+			}
 			auto it = std::ranges::find(names, name);
 			if (it == names.end())
 				return Status::Invalid("unknown linux probe");
-			size_t id = it - names.begin();
-			if (id != sched && !caps.sources[id].configurable())
+			next.enabled.set(it - names.begin());
+		}
+		for (size_t id = 1; id < names.size(); ++id) {
+			if (next.enabled.test(id) && !caps.sources[id].configurable())
 				return Status::Unavailable(caps.sources[id].unavailable_reason());
-			next.enabled.set(id);
 		}
 		if (next.enabled.count() > 1)
 			next.expires = Clock::now() + std::chrono::seconds(change.ttl_seconds);

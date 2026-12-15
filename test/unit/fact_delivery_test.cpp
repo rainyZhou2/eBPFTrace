@@ -66,6 +66,17 @@ TEST(FactDelivery, RejectsOtherJobAndNeverCombinesGapsFromDifferentSources) {
 	EXPECT_EQ(gaps["io"], 1u);
 }
 
+TEST(FactDelivery, AcceptsLegacyAndIndividualPthreadGroups) {
+	agent::FactOptions options{.job_id = "job", .linux_events = true};
+	options.target_pid = 1;
+	options.startup_probes = {"pthread_sync"};
+	EXPECT_NO_THROW(options.validate());
+	options.startup_probes = {"pthread_rwlock", "pthread_spin", "pthread_cond"};
+	EXPECT_NO_THROW(options.validate());
+	options.startup_probes = {"pthread_cond", "pthread_cond"};
+	EXPECT_THROW(options.validate(), Error);
+}
+
 TEST(FactDelivery, RejectsInvalidScopeAndUnrepresentableClock) {
 	agent::FactOptions options{.job_id = "job", .linux_events = true};
 	EXPECT_THROW(options.validate(), Error);

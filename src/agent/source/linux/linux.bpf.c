@@ -404,7 +404,11 @@ static __always_inline int pthread_call(__u64 *regs)
 SEC("uprobe")
 int ls_mutex(__u64 *regs) { return pthread_call(regs); }
 SEC("uprobe")
-int ls_pthread_sync(__u64 *regs) { return pthread_call(regs); }
+int ls_pthread_rw(__u64 *regs) { return pthread_call(regs); }
+SEC("uprobe")
+int ls_pthread_spin(__u64 *regs) { return pthread_call(regs); }
+SEC("uprobe")
+int ls_pthread_cond(__u64 *regs) { return pthread_call(regs); }
 
 SEC("raw_tp/mm_vmscan_direct_reclaim_begin")
 int ls_reclaim(void *ctx) { return task_event((void *)bpf_get_current_task(), LS_RECLAIM); }

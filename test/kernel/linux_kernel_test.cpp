@@ -21,6 +21,7 @@
 #include <thread>
 
 #include "agent/source/linux/source.h"
+#include "causality/engine.h"
 
 namespace etrace::agent::linux_source {
 namespace {
@@ -201,6 +202,59 @@ private:
 	pid_t pid_ = -1;
 };
 
+void verify_mutex_handoff(const Capture& sink, const std::string& owner, uint64_t generation) {
+	v1::WindowInput window;
+	window.set_tenant("kernel");
+	window.set_job_id("job");
+	window.set_revision(1);
+	auto calibrate = [&](v1::ClockStamp* t) {
+		t->set_normalized_ns(t->raw_ns());
+		t->set_uncertainty_ns(0);
+		t->set_calibration_epoch(1);
+		window.set_end_ns(std::max(window.end_ns(), t->normalized_ns() + 1));
+	};
+	int release = -1;
+	std::string initialized;
+	for (const auto& event : sink.events) {
+		if (event.id().source_instance() != "pthread_lock")
+			continue;
+		auto& copy = *window.add_events();
+		copy = event;
+		copy.mutable_id()->set_sequence(window.events_size());
+		calibrate(copy.mutable_stamp());
+		if (copy.has_wait())
+			calibrate(copy.mutable_wait()->mutable_end());
+		const bool holder = copy.actor().opaque_id() == owner && copy.actor().generation() == generation;
+		if (initialized.empty() && holder && copy.lifecycle().action() == v1::ResourceLifecycle::CREATE)
+			initialized = copy.lifecycle().resource().SerializeAsString();
+		if (initialized.empty() || copy.resources().empty() ||
+		    copy.resources(0).SerializeAsString() != initialized)
+			continue;
+		if (holder && copy.synchronization().action() == v1::Synchronization::RELEASE)
+			release = window.events_size() - 1;
+		if (copy.wait().completion_relation() == v1::LOCK_RELEASE) {
+			ASSERT_NE(copy.actor().opaque_id(), owner);
+			ASSERT_FALSE(window.has_target());
+			*window.mutable_target() = copy.id();
+		}
+	}
+	ASSERT_TRUE(window.has_target());
+	ASSERT_GE(release, 0);
+	const auto expected = window.events(release).id();
+	auto confirms = [&](const v1::DependencyEdge& edge) {
+		return edge.relation() == v1::LOCK_RELEASE && edge.grade() == v1::SEMANTIC &&
+		       edge.prerequisite().SerializeAsString() == expected.SerializeAsString() &&
+		       edge.dependent().SerializeAsString() == window.target().SerializeAsString();
+	};
+	const auto complete = causality::solve(window);
+	EXPECT_TRUE(std::ranges::any_of(complete.edges(), confirms)) << complete.DebugString();
+	window.mutable_events()->DeleteSubrange(release, 1);
+	const auto incomplete = causality::solve(window);
+	EXPECT_FALSE(std::ranges::any_of(incomplete.edges(), [](const auto& edge) {
+		return edge.relation() == v1::LOCK_RELEASE && edge.grade() == v1::SEMANTIC;
+	}));
+}
+
 TEST(LinuxKernel, CollectsRealDispatchFutexAndMutexWithScopedProbes) {
 	if (geteuid() != 0 || !std::filesystem::exists("/sys/kernel/btf/vmlinux")) {
 		GTEST_SKIP() << "requires kernel BTF, root and host PID namespace";
@@ -276,6 +330,7 @@ TEST(LinuxKernel, CollectsRealDispatchFutexAndMutexWithScopedProbes) {
 		return e.id().source_instance() == "futex_sync" && e.wait().outcome() == v1::TIMED_OUT;
 	}));
 	if (std::ranges::find(selected, "pthread_lock") != selected.end()) {
+		verify_mutex_handoff(sink, id, generation);
 		EXPECT_TRUE(std::ranges::any_of(sink.events, [](auto& e) {
 			return e.id().source_instance() == "pthread_lock" &&
 			       e.wait().completion_relation() == v1::LOCK_RELEASE;

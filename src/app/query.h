@@ -23,6 +23,7 @@ struct Config {
 	ratelimit::Policy rate_limit;
 	config::Plugin storage;
 	std::string causality_tenant;
+	bool persist_calibrations = false;
 	std::vector<etrace::query::Calibration> simulation_calibrations;
 	config::Plugin trace_backend;
 

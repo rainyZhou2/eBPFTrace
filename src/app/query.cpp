@@ -1,5 +1,7 @@
 #include "app/query.h"
 
+#include <set>
+#include <tuple>
 #include <utility>
 
 #include "platform/lifecycle.h"
@@ -18,7 +20,7 @@ void decode_fields(config::Fields& f, Config& c) {
 	        "max_chain_depth", c.max_chain_depth)("max_events", c.max_events)(
 	        "trust_forwarded_for", c.trust_forwarded_for)("auth", c.auth)("rate_limit", c.rate_limit)(
 	        "storage", c.storage)("trace_backend", c.trace_backend)("causality_tenant", c.causality_tenant)(
-	        "simulation_calibrations", c.simulation_calibrations);
+	        "simulation_calibrations", c.simulation_calibrations)("persist_calibrations", c.persist_calibrations);
 }
 
 void Config::validate() const {
@@ -27,14 +29,16 @@ void Config::validate() const {
 	}
 	tls::validate_server(http.tls);
 	auto effective = auth;
-	effective.allow_mtls = http.tls.enabled && http.tls.require_client_cert;
+	effective.allow_mtls = http.tls.enabled && http.tls.require_client_cert && auth.scoped_tokens.empty();
 	effective.check();
 	rate_limit.validate();
-	if (simulation_calibrations.size() > 256 || (!simulation_calibrations.empty() && causality_tenant.empty()))
+	if (simulation_calibrations.size() > 256 ||
+	    ((!simulation_calibrations.empty() || persist_calibrations) && causality_tenant.empty()))
 		throw Error("simulation calibrations require a tenant and at most 256 entries");
-	std::set<std::pair<std::string, uint64_t>> bound;
+	std::set<std::tuple<std::string, uint64_t, std::string>> bound;
 	for (const auto& cal : simulation_calibrations) {
-		if (!bound.emplace(cal.diagnosis_id, cal.revision).second)
+		cal.validate();
+		if (!bound.emplace(cal.diagnosis_id, cal.revision, cal.scenario_key()).second)
 			throw Error("duplicate graph calibration");
 	}
 	if (!causality_tenant.empty() && (causality_tenant.size() > 128 || !storage::supports_causality(storage) ||
@@ -51,7 +55,8 @@ void run(std::stop_token st, const Config& cfg) {
 
 	etrace::query::Service svc(*store);
 	auto auth_config = cfg.auth;
-	auth_config.allow_mtls = cfg.http.tls.enabled && cfg.http.tls.require_client_cert;
+	auth_config.allow_mtls =
+	        cfg.http.tls.enabled && cfg.http.tls.require_client_cert && cfg.auth.scoped_tokens.empty();
 	etrace::query::HandlerOptions handler_options{
 	        etrace::query::HandlerConfig{cfg.max_range, 15min, cfg.trace_lookback, cfg.max_chain_depth,
 	                                     cfg.max_events},
@@ -67,7 +72,7 @@ void run(std::stop_token st, const Config& cfg) {
 	std::optional<etrace::query::DiagnosisRoutes> diagnoses;
 	if (!cfg.causality_tenant.empty()) {
 		diagnoses.emplace(dynamic_cast<causality::Repository&>(*store), cfg.causality_tenant, log,
-		                  cfg.simulation_calibrations);
+		                  handler.auth(), cfg.simulation_calibrations, cfg.persist_calibrations);
 		diagnoses->routes(srv.server());
 	}
 	etrace::query::ui::routes(srv.server());

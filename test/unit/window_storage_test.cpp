@@ -2,8 +2,11 @@
 #include <cstdlib>
 #include <thread>
 
+#include <nlohmann/json.hpp>
 #include "causality/engine.h"
 #include "platform/digest.h"
+#include "query/diagnosis.h"
+#include "query/http.h"
 #include "storage/clickhouse/clickhouse.h"
 
 namespace etrace {
@@ -94,6 +97,68 @@ TEST_F(WindowStorage, LateDeliveryGapCoversItsOriginalWindow) {
 	auto input = store->load("tenant", job, 10, 8192);
 	EXPECT_GT(causality::solve(input).coverage().sources_with_gaps(), 0);
 }
+TEST_F(WindowStorage, CalibrationRemainsBoundAfterQueryRestart) {
+	store->submit("tenant", job.id, job.request);
+	*batch.add_events() = make("zz", 1);
+	store->write_facts("tenant", batch);
+	auto input = store->load("tenant", job, 10, 8192);
+	auto out = causality::solve(input);
+	ASSERT_EQ(out.status(), "COMPLETE") << out.DebugString();
+	input.clear_revision();
+	auto data = input.SerializeAsString();
+	auto hash = sha256_hex(data);
+	store->save_artifact("tenant", job.id, job.revision, job.input_cutoff, causality::ArtifactKind::input,
+	                     {hash, data});
+	store->publish("tenant", job, out, hash);
+	auto attempt = [&](std::vector<query::Calibration> records, int amount, bool persistent) {
+		query::Service svc(*store);
+		query::HandlerOptions options;
+		options.auth.tokens = {"operator"};
+		query::Handler handler(svc, nullptr, options, log::Logger::discard());
+		httplib::Server server;
+		handler.routes(server);
+		query::DiagnosisRoutes diagnoses(*store, "tenant", log::Logger::discard(), handler.auth(), records,
+		                                 persistent);
+		diagnoses.routes(server);
+		int port = server.bind_to_any_port("127.0.0.1");
+		ASSERT_GT(port, 0);
+		std::jthread listener([&] { server.listen_after_bind(); });
+		server.wait_until_ready();
+		struct StopServer {
+			httplib::Server& server;
+			~StopServer() { server.stop(); }
+		} guard{server};
+		httplib::Client client("127.0.0.1", port);
+		client.set_connection_timeout(2, 0);
+		client.set_read_timeout(4, 0);
+		auto request = nlohmann::json::parse(
+		        R"({"graph_revision":1,"interventions":[{"event":{"source_instance":"zz","sequence":1},"reduction_ns":1}]})");
+		request["interventions"][0]["reduction_ns"] = amount;
+		auto result = client.Post("/api/v1/diagnoses/" + job.id + "/simulate",
+		                          httplib::Headers{{"Authorization", "Bearer operator"}}, request.dump(),
+		                          "application/json");
+		ASSERT_TRUE(result);
+		ASSERT_EQ(result->status, 200) << result->body;
+		auto body = nlohmann::json::parse(result->body);
+		if (amount == 2 && persistent)
+			EXPECT_EQ(body["benefit_ns"], "2") << result->body;
+		else
+			EXPECT_TRUE(body["benefit_ns"].is_null()) << result->body;
+	};
+	query::Calibration record;
+	record.diagnosis_id = job.id;
+	record.revision = 1;
+	record.observed_baseline_ns = 5;
+	record.observed_scenario_ns = 3;
+	record.source_instance = "zz";
+	record.sequence = 1;
+	record.reduction_ns = 2;
+	attempt({record}, 2, true);
+	attempt({}, 2, true);
+	attempt({}, 3, true);
+	attempt({}, 2, false);
+}
+
 TEST_F(WindowStorage, CancellationStopsDescendantPlansAndScopedReads) {
 	store->submit("tenant", job.id, job.request);
 	auto cmd = job.request;

@@ -28,13 +28,6 @@ struct ClientError {
 	const char* message;
 };
 
-bool token(std::string_view value) {
-	return !value.empty() && value.size() <= 128 && std::ranges::all_of(value, [](unsigned char c) {
-		return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' ||
-		       c == '-' || c == '_';
-	});
-}
-
 template <class Number>
 Number number(const httplib::Request& request, const char* name, Number fallback) {
 	if (!request.has_param(name)) {
@@ -60,11 +53,68 @@ std::string encode(const google::protobuf::Message& message) {
 	return result;
 }
 
+std::vector<Calibration> registry(Repository& repo, std::string_view tenant, const std::string& id, uint64_t revision,
+                                  const std::vector<Calibration>& configured,
+                                  const std::vector<v1::Intervention>& changes) {
+	const auto key = causality::scenario_key(changes);
+	const auto slot = sha256_hex("calibration:" + id + ":" + key);
+	auto rows = repo.artifacts(tenant, slot, revision, 0, ArtifactKind::calibration, 2);
+	if (rows.size() > 1)
+		return {};
+	for (const auto& item : configured) {
+		if (item.diagnosis_id != id || item.revision != revision || item.scenario_key() != key)
+			continue;
+		Json steps = Json::array();
+		for (const auto& step : item.changes())
+			steps.push_back({{"source_instance", step.event().source_instance()},
+			                 {"sequence", step.event().sequence()},
+			                 {"reduction_ns", step.reduction_ns()},
+			                 {"capacity", step.capacity()}});
+		auto data = Json{
+		        {"diagnosis_id", id},
+		        {"revision", revision},
+		        {"model_version", item.model_version},
+		        {"observed_baseline_ns", item.observed_baseline_ns},
+		        {"observed_scenario_ns", item.observed_scenario_ns},
+		        {"interventions",
+		         steps}}.dump();
+		if (data.size() > 65536)
+			throw Error("calibration too large");
+		if (rows.empty()) {
+			repo.save_artifact(tenant, slot, revision, 0, ArtifactKind::calibration,
+			                   {sha256_hex(data), data});
+			rows = repo.artifacts(tenant, slot, revision, 0, ArtifactKind::calibration, 2);
+		}
+		if (rows.size() != 1 || rows.front().data != data)
+			return {};
+		break;
+	}
+	if (rows.empty())
+		return {};
+	Calibration result;
+	config::decode(YAML::Load(rows.front().data), result, "calibration");
+	if (result.diagnosis_id != id || result.revision != revision || result.scenario_key() != key)
+		throw Error("calibration scope mismatch");
+	return {std::move(result)};
+}
+
 }  // namespace
 
-DiagnosisRoutes::DiagnosisRoutes(causality::Repository& repo, std::string tenant, log::Logger log,
-                                 std::vector<Calibration> calibrations)
-    : repo_(repo), tenant_(std::move(tenant)), log_(std::move(log)), calibrations_(std::move(calibrations)) {}
+DiagnosisRoutes::DiagnosisRoutes(causality::Repository& repo, std::string tenant, log::Logger log, const Auth& auth,
+                                 std::vector<Calibration> calibrations, bool persist_calibrations)
+    : repo_(repo),
+      tenant_(std::move(tenant)),
+      log_(std::move(log)),
+      auth_(auth),
+      calibrations_(std::move(calibrations)),
+      persist_calibrations_(persist_calibrations) {}
+
+const AccessScope* DiagnosisRoutes::scope(const httplib::Request& req, std::string_view job, int denial) const {
+	auto* access = auth_.restricted(req.get_header_value("Authorization"));
+	if (access && !access->allows(job))
+		throw ClientError{denial, denial == 404 ? "diagnosis or revision not found" : "job access denied"};
+	return access;
+}
 
 void DiagnosisRoutes::routes(httplib::Server& server) {
 	auto guarded = [this](auto run) {
@@ -91,6 +141,7 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		if (!report) {
 			throw ClientError{404, "diagnosis or revision not found"};
 		}
+		scope(req, report->job_id(), 404);
 		return *report;
 	};
 	server.Get("/api/v1/capabilities", guarded([this](const auto& req, auto& res) {
@@ -98,8 +149,13 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		           if (node.empty() || node.size() > 256) {
 			           throw ClientError{400, "node is required"};
 		           }
-		           auto observations = repo_.capabilities(tenant_, node);
+		           const auto job = req.get_param_value("job_id");
+		           const auto* access = scope(req, job);
+		           if (!job.empty() && !valid_query_token(job))
+			           throw ClientError{400, "invalid job"};
+		           auto observations = repo_.capabilities(tenant_, node, job);
 		           Json body{{"node", node},
+		                     {"read_only", access && access->read_only},
 		                     {"status", observations.empty() ? "UNKNOWN" : "OBSERVED"},
 		                     {"observations", Json::array()}};
 		           for (const auto& event : observations) {
@@ -116,11 +172,13 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		           const auto end = number<int64_t>(req, "end_ns", unix_nano(now()));
 		           const auto begin =
 		                   number<int64_t>(req, "begin_ns", end > 60000000000LL ? end - 60000000000LL : 0);
-		           if (!token(job_id) || begin <= 0 || end <= begin || end - begin > kMaxWindowNs ||
+		           if (!valid_query_token(job_id) || begin <= 0 || end <= begin || end - begin > kMaxWindowNs ||
 		               begin < unix_nano(now() - 24h) || end > unix_nano(now()) ||
 		               (!trace.empty() && !is_lower_hex(trace, 32)))
 			           throw ClientError{400, "invalid job, completed time window or trace"};
+		           const auto* access = scope(req, job_id);
 		           causality::Job job;
+		           job.trace_filter = trace;
 		           job.request.set_job_id(job_id);
 		           job.request.set_begin_ns(begin);
 		           job.request.set_end_ns(end);
@@ -128,7 +186,8 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		           job.input_cutoff = unix_nano(now());
 		           const causality::SolveBudget budget;
 		           const auto input = repo_.load(tenant_, job, budget.max_events, budget.max_input_bytes);
-		           Json result{{"begin_ns", std::to_string(begin)},
+		           Json result{{"read_only", access && access->read_only},
+		                       {"begin_ns", std::to_string(begin)},
 		                       {"end_ns", std::to_string(end)},
 		                       {"truncated", input.truncated()},
 		                       {"targets", Json::array()}};
@@ -175,32 +234,62 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		           }
 		           http::write_json(res, 200, result.dump());
 	           }));
+	server.Get("/api/v1/diagnoses", guarded([this](const auto& req, auto& res) {
+		           const auto job = req.get_param_value("job_id");
+		           if (!valid_query_token(job))
+			           throw ClientError{400, "valid job required"};
+		           const auto* access = scope(req, job);
+		           Json items = Json::array();
+		           for (const auto& item : repo_.followups(tenant_, {}, job))
+			           items.push_back({{"id", item.id}, {"automatic", item.automatic}});
+		           http::write_json(res, 200,
+		                            Json{{"items", items}, {"read_only", access && access->read_only}}.dump());
+	           }));
 	server.Post("/api/v1/diagnoses", guarded([this](const auto& req, auto& res) {
 		            const auto key = req.get_header_value("Idempotency-Key");
-		            if (!token(key) || req.body.size() > 8192) {
+		            if (!valid_query_token(key) || req.body.size() > 8192) {
 			            throw ClientError{400, "invalid idempotency key or request size"};
 		            }
 		            v1::DiagnosisRequest command;
 		            if (!google::protobuf::json::JsonStringToMessage(req.body, &command).ok() ||
-		                !token(command.job_id()) || !valid(command.target()) || command.begin_ns() <= 0 ||
+		                !command.parent_id().empty() || command.round() || command.trigger_deadline_ns() ||
+		                command.parent_revision() || !valid_query_token(command.job_id()) ||
+		                !valid(command.target()) || command.begin_ns() <= 0 ||
 		                command.end_ns() <= command.begin_ns() ||
 		                command.end_ns() - command.begin_ns() > kMaxWindowNs ||
 		                command.begin_ns() < unix_nano(now() - 24h) || command.end_ns() > unix_nano(now())) {
 			            throw ClientError{400, "invalid job, completed window or target"};
 		            }
+		            const auto* access = scope(req, command.job_id());
 		            const auto previous = sha256_hex(key + ":" + command.SerializeAsString());
-		            const auto id = repo_.diagnosis(tenant_, previous, {}) ? previous
-		                                                                   : sha256_hex("diagnosis:v2:" + key);
+		            const auto id = access ? sha256_hex("diagnosis:scoped:" + command.job_id() + ":" + key)
+		                            : repo_.diagnosis(tenant_, previous, {})
+		                                    ? previous
+		                                    : sha256_hex("diagnosis:v2:" + key);
 		            repo_.submit(tenant_, id, command);
 		            res.set_header("Location", "/api/v1/diagnoses/" + id);
 		            http::write_json(res, 202, Json{{"id", id}, {"status", "ACCEPTED"}}.dump());
 	            }));
-	server.Get(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128}))", guarded([read](const auto& req, auto& res) {
+	server.Get(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/followups)",
+	           guarded([this, read](const auto& req, auto& res) {
+		           auto report = read(req);
+		           Json children = Json::array();
+		           for (const auto& child : repo_.followups(tenant_, req.matches[1].str(), report.job_id()))
+			           children.push_back({{"id", child.id}, {"round", child.round}});
+		           http::write_json(res, 200,
+		                            Json{{"parent_id", report.parent_id()},
+		                                 {"round", report.round()},
+		                                 {"children", children}}
+		                                    .dump());
+	           }));
+	server.Get(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128}))", guarded([this, read](const auto& req, auto& res) {
 		           auto report = read(req);
 		           report.clear_edges();
 		           report.clear_nodes();
 		           report.clear_collectives();
 		           auto body = Json::parse(encode(report));
+		           auto* access = scope(req, report.job_id(), 404);
+		           body["read_only"] = access && access->read_only;
 		           if (!report.has_peer_gpu_impact_ns()) {
 			           body["peer_gpu_impact_ns"] = nullptr;
 		           }
@@ -261,47 +350,64 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		           report.clear_critical_path();
 		           http::write_json(res, 200, encode(report));
 	           }));
-	server.Post(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/simulate)",
+	server.Post(
+	        R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/simulate)",
+	        guarded([this, read](const auto& req, auto& res) {
+		        v1::SimulationRequest scenario;
+		        if (req.body.size() > 65536 ||
+		            !google::protobuf::json::JsonStringToMessage(req.body, &scenario).ok() ||
+		            scenario.graph_revision() == 0 || scenario.interventions().empty() ||
+		            scenario.interventions_size() > 128) {
+			        throw ClientError{400, "invalid simulation request"};
+		        }
+		        for (const auto& intervention : scenario.interventions()) {
+			        if (!valid(intervention.event()) ||
+			            (intervention.has_capacity()
+			                     ? (!intervention.capacity() || intervention.reduction_ns() ||
+			                        intervention.has_minimum_reduction_ns() ||
+			                        intervention.has_maximum_reduction_ns())
+			                     : (!intervention.reduction_ns() ||
+			                        intervention.minimum_reduction_ns() > intervention.reduction_ns() ||
+			                        (intervention.has_maximum_reduction_ns() &&
+			                         intervention.maximum_reduction_ns() < intervention.reduction_ns())))) {
+				        throw ClientError{400, "invalid intervention"};
+			        }
+		        }
+		        const auto id = req.matches[1].str();
+		        auto report = read(req, scenario.graph_revision());
+		        if (report.graph_revision() != scenario.graph_revision()) {
+			        throw ClientError{409, "a published graph revision is required"};
+		        }
+		        const causality::SolveBudget budget;
+		        auto input = repo_.snapshot(tenant_, id, scenario.graph_revision(), budget.max_events,
+		                                    budget.max_input_bytes);
+		        if (!input) {
+			        http::write_json(res, 200,
+			                         Json{{"status", "model_unvalidated"},
+			                              {"graph_revision", std::to_string(report.graph_revision())},
+			                              {"benefit_ns", nullptr}}
+			                                 .dump());
+			        return;
+		        }
+
+		        std::vector<v1::Intervention> changes(scenario.interventions().begin(),
+		                                              scenario.interventions().end());
+		        const auto check = calibrated_model(
+		                *input, id,
+		                persist_calibrations_ ? registry(repo_, tenant_, id, scenario.graph_revision(),
+		                                                 calibrations_, changes)
+		                                      : calibrations_,
+		                changes, budget);
+		        auto sim = causality::simulate(*input, changes, check, budget);
+		        auto body = Json::parse(encode(sim));
+		        if (!sim.has_benefit_ns()) {
+			        body["benefit_ns"] = nullptr;
+		        }
+		        http::write_json(res, 200, body.dump());
+	        }));
+	server.Post(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/cancel)",
 	            guarded([this, read](const auto& req, auto& res) {
-		            v1::SimulationRequest scenario;
-		            if (req.body.size() > 65536 ||
-		                !google::protobuf::json::JsonStringToMessage(req.body, &scenario).ok() ||
-		                scenario.graph_revision() == 0 || scenario.interventions().empty() ||
-		                scenario.interventions_size() > 128) {
-			            throw ClientError{400, "invalid simulation request"};
-		            }
-		            for (const auto& intervention : scenario.interventions()) {
-			            if (!valid(intervention.event()) || intervention.reduction_ns() == 0) {
-				            throw ClientError{400, "invalid intervention"};
-			            }
-		            }
-		            const auto id = req.matches[1].str();
-		            auto report = read(req, scenario.graph_revision());
-		            if (report.graph_revision() != scenario.graph_revision()) {
-			            throw ClientError{409, "a published graph revision is required"};
-		            }
-		            const causality::SolveBudget budget;
-		            auto input = repo_.snapshot(tenant_, id, scenario.graph_revision(), budget.max_events,
-		                                        budget.max_input_bytes);
-		            if (!input) {
-			            http::write_json(res, 200,
-			                             Json{{"status", "model_unvalidated"},
-			                                  {"graph_revision", std::to_string(report.graph_revision())},
-			                                  {"benefit_ns", nullptr}}
-			                                     .dump());
-			            return;
-		            }
-		            const auto check = calibrated_model(*input, id, calibrations_);
-		            std::vector<v1::Intervention> changes(scenario.interventions().begin(),
-		                                                  scenario.interventions().end());
-		            auto sim = causality::simulate(*input, changes, check, budget);
-		            auto body = Json::parse(encode(sim));
-		            if (!sim.has_benefit_ns()) {
-			            body["benefit_ns"] = nullptr;
-		            }
-		            http::write_json(res, 200, body.dump());
-	            }));
-	server.Post(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/cancel)", guarded([this](const auto& req, auto& res) {
+		            read(req);
 		            if (!repo_.cancel(tenant_, req.matches[1].str())) {
 			            throw ClientError{404, "diagnosis not found"};
 		            }

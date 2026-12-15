@@ -38,6 +38,7 @@ public:
 	        std::function<Time()> clock = etrace::now);
 
 	void routes(httplib::Server& srv);
+	const Auth& auth() const { return auth_; }
 
 	// The handlers are public so tests can call them without a socket.
 	void flamegraph(const httplib::Request& req, httplib::Response& res);

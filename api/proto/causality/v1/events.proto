@@ -179,6 +179,9 @@ message CoverageGap {
   uint64 first_missing = 1;
   uint64 last_missing = 2;
   string reason = 3;
+  string affected_source = 4;
+  optional sint64 first_time_ns = 5;
+  optional sint64 last_time_ns = 6;
 }
 
 enum WorkKind {
@@ -242,8 +245,29 @@ message SourceCapability {
   string exclusivity_group = 9;
 }
 
+message CaptureTelemetry {
+  double cpu_ratio = 1;
+  double queue_saturation = 2;
+  uint32 history_events = 3;
+  repeated string active_probes = 4;
+  uint64 total_gaps = 5;
+  uint64 spool_bytes = 6;
+  uint64 clock_error_ns = 7;
+  string clock_source = 8;
+  bool clock_synced = 9;
+  string policy_state = 10;
+  uint64 rss_bytes = 11;
+  uint64 event_rate = 12;
+  sint64 clock_offset_ns = 13;
+  uint64 calibration_epoch = 14;
+  uint64 lost_records = 15;
+  uint64 map_bytes = 16;
+  double bpf_cpu_ratio = 17;
+}
+
 message CapabilitySnapshot {
   repeated SourceCapability sources = 1;
+  CaptureTelemetry telemetry = 2;
 }
 
 message ObservedInterval {
@@ -252,6 +276,9 @@ message ObservedInterval {
     OFF_CPU_BLOCKED = 1;
     OFF_CPU_PREEMPTED = 2;
     GPU_HOST_WAIT = 3;
+    STEP = 4;
+    TTFT = 5;
+    TPOT = 6;
   }
   Kind kind = 1;
   ClockStamp end = 2;
@@ -275,4 +302,8 @@ message WindowInput {
   uint64 revision = 6;
   repeated Event events = 7;
   bool truncated = 8;
+  repeated Event lifecycle_context = 9;
+  bool targeted_slice = 10;
+  // Out-of-window records that account for sequence holes without entering the causal graph.
+  repeated Event sequence_context = 11;
 }

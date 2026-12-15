@@ -52,6 +52,33 @@ bool has_resource(const v1::Event& event, const v1::Identity& id) {
 	return false;
 }
 
+std::string_view latency_kind(const v1::Event& e) {
+	if (e.provider() != "etrace-pytorch" || !e.has_observation() || !e.dependencies().empty() ||
+	    !e.resources().empty() || e.has_actor())
+		return {};
+	switch (e.observation().kind()) {
+		case v1::ObservedInterval::STEP:
+			return "STEP";
+		case v1::ObservedInterval::TTFT:
+			return "TTFT";
+		case v1::ObservedInterval::TPOT:
+			return "TPOT";
+		default:
+			return {};
+	}
+}
+bool valid_device_evidence(const v1::Event& event) {
+	const auto& s = event.device_stall();
+	if (event.provider() != "etrace-device-coverage" || !s.activity_coverage_complete() || !stable(s.device()) ||
+	    !stable(s.physical_device()) || s.device().scope() != event.host_id() ||
+	    s.physical_device().scope() != event.host_id() || !valid(s.upstream_phase()) || !valid(s.blocked_phase()) ||
+	    key(s.upstream_phase()) == key(s.blocked_phase()) || s.physical_device().kind() != "gpu" ||
+	    (s.device().kind() != "gpu_partition" && key(s.device()) != key(s.physical_device())) ||
+	    !event.dependencies().empty())
+		return false;
+	return elapsed(event.stamp(), s.end()).value_or(0) > 0;
+}
+
 bool valid(const v1::Event& event) {
 	if (event.schema_version() != 1 || !valid(event.id()) || !bounded(event.job_id()) ||
 	    !bounded(event.host_id()) || !bounded(event.provider(), 128) || !valid_stamp(event.stamp()) ||

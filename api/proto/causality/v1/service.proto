@@ -8,6 +8,15 @@ import "causality/v1/diagnosis.proto";
 message FactBatch {
   string batch_id = 1;
   repeated Event events = 2;
+  CaptureTrigger trigger = 3;
+}
+
+message CaptureTrigger {
+  EventId target = 1;
+  string parent_id = 2;
+  uint64 parent_revision = 3;
+  sint64 history_begin_ns = 4;
+  string reason = 5;
 }
 
 message DiagnosisRequest {
@@ -15,6 +24,10 @@ message DiagnosisRequest {
   sint64 begin_ns = 2;
   sint64 end_ns = 3;
   EventId target = 4;
+  string parent_id = 5;
+  uint32 round = 6;
+  sint64 trigger_deadline_ns = 7;
+  uint64 parent_revision = 8;
 }
 
 message PlanRequest {
@@ -27,6 +40,7 @@ message PlanAssignment {
   uint64 revision = 2;
   ProbePlan plan = 3;
   sint64 expires_ns = 4;
+  uint32 round = 5;
 }
 
 message SimulationRequest {

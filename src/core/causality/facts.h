@@ -19,6 +19,8 @@ bool valid(const v1::Identity& id);
 bool stable(const v1::Identity& id);
 bool has_resource(const v1::Event& event, const v1::Identity& id);
 bool valid(const v1::Event& event);
+std::string_view latency_kind(const v1::Event& event);
+bool valid_device_evidence(const v1::Event& event);
 
 struct TimeRange {
 	int64_t earliest;

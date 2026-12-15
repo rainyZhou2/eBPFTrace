@@ -29,9 +29,33 @@ message DependencyEdge {
   DurationBounds separation = 8;
 }
 
+message CriticalBranch {
+  repeated EventId nodes = 1;
+}
+
+message TraversalBoundary {
+  EventId event = 1;
+  string reason = 2;
+}
+
+message RankedCause {
+  EventId event = 1;
+  EvidenceGrade grade = 2;
+  repeated EventId path = 3;
+  optional uint64 attributable_ns = 4;
+  string reason = 5;
+}
+
+message WaitCycle {
+  repeated EventId evidence_refs = 1;
+  string reason = 2;
+}
+
 message CriticalPath {
   DurationBounds duration = 1;
   repeated EventId critical_nodes = 2;
+  repeated CriticalBranch branches = 3;
+  bool branches_truncated = 4;
 }
 
 message RankPhase {
@@ -73,6 +97,10 @@ message GraphNode {
   string kind = 6;
   optional uint64 slack_ns = 7;
   string operation = 8;
+  optional uint32 cpu = 9;
+  optional uint32 rank = 10;
+  Identity actor = 11;
+  repeated Identity resources = 12;
 }
 
 message ProbePlan {
@@ -105,11 +133,31 @@ message Diagnosis {
   string job_id = 17;
   repeated GraphNode nodes = 18;
   ProbePlan suggested_probe_plan = 19;
+  repeated TraversalBoundary boundaries = 20;
+  repeated RankedCause ranked_causes = 21;
+  repeated WaitCycle wait_cycles = 22;
+  optional uint64 reference_baseline_ns = 23;
+  optional double amplification = 24;
+  string reference_model = 25;
+  repeated ProbePlan probe_plans = 26;
+  string parent_id = 27;
+  uint32 round = 28;
+  uint32 attempt = 29;
+  sint64 retry_after_ns = 30;
 }
 
 message Intervention {
   EventId event = 1;
   uint64 reduction_ns = 2;
+  optional uint64 minimum_reduction_ns = 3;
+  optional uint64 maximum_reduction_ns = 4;
+  optional uint32 capacity = 5;
+}
+
+message InterventionEffect {
+  EventId event = 1;
+  optional uint64 standalone_benefit_ns = 2;
+  optional uint64 marginal_benefit_ns = 3;
 }
 
 message Simulation {
@@ -119,4 +167,8 @@ message Simulation {
   optional uint64 predicted_baseline_ns = 4;
   optional uint64 observed_baseline_ns = 5;
   optional uint64 scenario_ns = 6;
+  repeated string assumptions = 7;
+  repeated InterventionEffect effects = 8;
+  DurationBounds benefit_bounds = 9;
+  string calibration_scope = 10;
 }

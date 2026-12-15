@@ -1,6 +1,7 @@
 #include "agent/source/gpu/cuda_semantics.h"
 
 #include <format>
+#include <random>
 
 namespace etrace::agent::gpu {
 
@@ -27,7 +28,16 @@ causality::Status CudaSemanticsSource::start(const causality::SourceConfig& cfg,
 	if (!available_) {
 		return causality::Status::Unavailable("CUDA semantics hooks unavailable");
 	}
+	std::lock_guard lock(mu_);
+	if (sink_)
+		return causality::Status::Conflict("CUDA source already started");
+	std::random_device rng;
+	instance_ = std::format("cuda-{:08x}{:08x}{:08x}{:08x}", rng(), rng(), rng(), rng());
 	cfg_ = cfg;
+	token_ = 0;
+	streams_.clear();
+	records_.clear();
+	policy_epoch_.store(0);
 	sink_ = &sink;
 	running_.store(true, std::memory_order_release);
 	return causality::Status::Ok();
@@ -39,198 +49,257 @@ causality::Status CudaSemanticsSource::reconfigure(const causality::ProbePolicy&
 }
 
 void CudaSemanticsSource::stop() noexcept {
+	std::unique_lock lock(mu_);
 	running_.store(false, std::memory_order_release);
+	idle_.wait(lock, [this] { return inflight_ == 0; });
 	sink_ = nullptr;
 }
 
-causality::v1::Identity CudaSemanticsSource::stream_identity(const StreamKey& s) const {
-	causality::v1::Identity id;
-	id.set_kind("cuda_stream");
-	if (s.kind == StreamKind::ptds) {
-		id.set_opaque_id(std::format("ctx{}:ptds:tid{}", s.context_id, s.thread_tid));
-	} else {
-		id.set_opaque_id(std::format("ctx{}:s{}", s.context_id, s.stream_handle));
+using causality::Status;
+namespace v1 = causality::v1;
+namespace {
+constexpr size_t max_resources = 16384;
+constexpr size_t max_history = 32;
+
+void stamp(v1::ClockStamp* stamp, uint64_t ns) {
+	stamp->set_domain("monotonic");
+	stamp->set_raw_ns(ns);
+}
+}  // namespace
+
+Status CudaSemanticsSource::track_stream(const StreamKey& stream, StreamState*& state) {
+	auto owner = stream.kind == StreamKind::ptds ? stream.thread_tid : 0;
+	if (!stream.context_id || !stream.generation || (stream.kind == StreamKind::ptds && !owner))
+		return Status::Invalid("incomplete stream identity");
+	StreamSlot slot{stream.context_id, stream.stream_handle, owner};
+	auto it = streams_.find(slot);
+	if (it == streams_.end()) {
+		if (streams_.size() >= max_resources)
+			return Status::BudgetExhausted("stream capacity");
+		it = streams_.emplace(slot, StreamState{stream, ++token_, 0}).first;
 	}
-	id.set_generation(s.generation);
+	auto& previous = it->second;
+	if (stream.generation < previous.key.generation ||
+	    (stream.generation == previous.key.generation && (!previous.active || stream.kind != previous.key.kind)))
+		return Status::Conflict("ambiguous stream generation");
+	if (stream.generation > previous.key.generation)
+		previous = {stream, ++token_, 0};
+	state = &previous;
+	return {};
+}
+
+v1::Identity CudaSemanticsSource::stream_identity(const StreamState& stream) const {
+	v1::Identity id;
+	id.set_kind("cuda_stream");
+	id.set_opaque_id(std::format("{}:s{}", instance_, stream.token));
+	id.set_generation(stream.key.generation);
 	id.set_scope(cfg_.host_id);
-	id.set_partial(s.context_id == 0);
 	return id;
 }
 
-causality::Status CudaSemanticsSource::record_launch(const StreamKey& stream, uint64_t correlation_id,
-                                                     uint64_t begin_ns, uint64_t end_ns,
-                                                     uint64_t graph_launch_instance) {
-	if (!running_.load(std::memory_order_acquire) || !sink_) {
-		return causality::Status::Unavailable("cuda semantics source not running");
-	}
-	uint64_t seq = 0;
-	uint64_t instance = graph_launch_instance;
-	{
-		std::lock_guard lock(mu_);
-		seq = ++stream_seq_[stream.stream_handle];
-		known_streams_[stream.stream_handle] = stream;
-		if (instance == 0) {
-			instance = ++next_graph_instance_;
-		}
-	}
+v1::Identity CudaSemanticsSource::event_identity(const EventRecordBinding& binding) const {
+	v1::Identity id;
+	id.set_kind("cuda_event_record");
+	id.set_opaque_id(std::format("{}:e{}", instance_, binding.token));
+	id.set_generation(binding.record_generation);
+	id.set_scope(cfg_.host_id);
+	id.set_partial(!binding.token);
+	return id;
+}
 
-	causality::v1::Event ev;
-	ev.mutable_id()->set_source_instance(std::format("{}-cuda", cfg_.host_id));
+v1::Event CudaSemanticsSource::base_event(uint64_t ts) const {
+	v1::Event ev;
+	ev.mutable_id()->set_source_instance(instance_);
 	ev.set_schema_version(1);
 	ev.set_host_id(cfg_.host_id);
 	ev.set_job_id(cfg_.job_id);
 	ev.set_provider("etrace-cuda");
 	ev.set_policy_epoch(policy_epoch_.load(std::memory_order_relaxed));
-	ev.mutable_stamp()->set_domain("cuda");
-	ev.mutable_stamp()->set_raw_ns(begin_ns);
-
-	auto sid = stream_identity(stream);
-	*ev.mutable_actor() = sid;
-	*ev.add_resources() = std::move(sid);
-
-	auto* act = ev.mutable_activity();
-	act->set_activity_kind(graph_launch_instance ? "cuda_graph_launch" : "cuda_kernel");
-	act->set_correlation_id(correlation_id);
-	act->mutable_end()->set_domain("cuda");
-	act->mutable_end()->set_raw_ns(end_ns);
-	act->set_stream_sequence(seq);
-	act->set_launch_instance(instance);
-	act->set_predecessors_complete(true);
-	return sink_->emit(std::move(ev));
+	stamp(ev.mutable_stamp(), ts);
+	return ev;
 }
 
-EventRecordBinding CudaSemanticsSource::record_event(const StreamKey& stream, uint64_t event_handle,
-                                                     uint64_t ts_ns) {
-	EventRecordBinding binding;
-	{
-		std::lock_guard lock(mu_);
-		auto& existing = event_records_[event_handle];
-		existing.event_handle = event_handle;
-		existing.record_generation += 1;
-		existing.stream_handle = stream.stream_handle;
-		existing.stream_sequence = stream_seq_[stream.stream_handle];
-		binding = existing;
+Status CudaSemanticsSource::publish(std::unique_lock<std::mutex>& lock, v1::Event ev) {
+	++inflight_;
+	auto* sink = sink_;
+	lock.unlock();
+	Status status;
+	try {
+		status = sink->emit(std::move(ev));
+	} catch (...) {
+		status.code = causality::StatusCode::internal_error;
 	}
-	if (running_.load(std::memory_order_acquire) && sink_) {
-		causality::v1::Event ev;
-		ev.mutable_id()->set_source_instance(std::format("{}-cuda", cfg_.host_id));
-		ev.set_schema_version(1);
-		ev.set_host_id(cfg_.host_id);
-		ev.set_job_id(cfg_.job_id);
-		ev.set_provider("etrace-cuda");
-		ev.mutable_stamp()->set_domain("cuda");
-		ev.mutable_stamp()->set_raw_ns(ts_ns);
+	lock.lock();
+	if (--inflight_ == 0)
+		idle_.notify_all();
+	return status;
+}
 
-		causality::v1::Identity eid;
-		eid.set_kind("cuda_event_record");
-		eid.set_opaque_id(std::to_string(event_handle));
-		eid.set_generation(binding.record_generation);
-		eid.set_scope(cfg_.host_id);
-		*ev.mutable_actor() = eid;
-		*ev.add_resources() = eid;
+Status CudaSemanticsSource::destroy_stream(const StreamKey& stream, uint64_t ts_ns) {
+	std::unique_lock lock(mu_);
+	if (!running_)
+		return Status::Unavailable("cuda source stopped");
+	if (!ts_ns || stream.kind == StreamKind::legacy_default || stream.kind == StreamKind::ptds)
+		return Status::Invalid("invalid stream destruction");
+	auto it = streams_.find({stream.context_id, stream.stream_handle, 0});
+	if (it == streams_.end() || !it->second.active || it->second.key.generation != stream.generation ||
+	    it->second.key.kind != stream.kind)
+		return Status::Conflict("unmatched stream destruction");
+	auto ev = base_event(ts_ns);
+	auto* lifecycle = ev.mutable_lifecycle();
+	*lifecycle->mutable_resource() = stream_identity(it->second);
+	lifecycle->set_action(v1::ResourceLifecycle::DESTROY);
+	it->second.active = false;
+	return publish(lock, std::move(ev));
+}
 
+Status CudaSemanticsSource::record_launch(const StreamKey& stream, uint64_t correlation_id, uint64_t begin_ns,
+                                          uint64_t end_ns, uint64_t graph_launch_instance) {
+	std::unique_lock lock(mu_);
+	if (!running_)
+		return Status::Unavailable("cuda source stopped");
+	if (!begin_ns || end_ns < begin_ns || !correlation_id)
+		return Status::Invalid("invalid CUDA interval");
+	StreamState* state;
+	if (auto status = track_stream(stream, state); !status.ok())
+		return status;
+	auto ev = base_event(begin_ns);
+	*ev.mutable_actor() = stream_identity(*state);
+	*ev.add_resources() = ev.actor();
+	auto* activity = ev.mutable_activity();
+	activity->set_activity_kind(graph_launch_instance ? "cuda_graph" : "cuda_kernel");
+	activity->set_correlation_id(correlation_id);
+	stamp(activity->mutable_end(), end_ns);
+	activity->set_stream_sequence(++state->sequence);
+	if (graph_launch_instance)
+		activity->set_launch_instance(graph_launch_instance);
+	return publish(lock, std::move(ev));
+}
+
+EventRecordBinding CudaSemanticsSource::record_event(const StreamKey& stream, uint64_t event_handle, uint64_t ts_ns,
+                                                     uint64_t completion_ns) {
+	std::unique_lock lock(mu_);
+	EventRecordBinding result;
+	if (!running_)
+		result.status = Status::Unavailable("cuda source stopped");
+	else if (!event_handle || !ts_ns || (completion_ns && completion_ns < ts_ns))
+		result.status = Status::Invalid("invalid CUDA record");
+	if (!result.status.ok())
+		return result;
+	StreamState* state;
+	result.status = track_stream(stream, state);
+	if (!result.status.ok())
+		return result;
+	auto slot = std::pair{event_handle, stream.context_id};
+	if (records_.size() >= max_resources && !records_.contains(slot)) {
+		result.status = Status::BudgetExhausted("CUDA event capacity");
+		return result;
+	}
+	auto& history = records_[slot];
+	if (!history.empty() && history.back().recorded_ns >= ts_ns) {
+		result.status = Status::Conflict("unordered CUDA event record");
+		return result;
+	}
+	result = {event_handle,
+	          history.empty() ? 1 : history.back().record_generation + 1,
+	          stream.stream_handle,
+	          state->sequence,
+	          stream.context_id,
+	          ts_ns,
+	          history.empty() ? ++token_ : history.back().token,
+	          {}};
+	history.push_back(result);
+	if (history.size() > max_history)
+		history.pop_front();
+	auto ev = base_event(completion_ns ? completion_ns : ts_ns);
+	*ev.mutable_actor() = stream_identity(*state);
+	*ev.add_resources() = event_identity(result);
+	if (completion_ns) {
 		auto* sync = ev.mutable_synchronization();
-		sync->set_action(causality::v1::Synchronization::CUDA_EVENT_COMPLETE);
-		sync->set_outcome(causality::v1::SATISFIED);
-		sync->set_matched_operation(std::format("ev{}:g{}", event_handle, binding.record_generation));
-		(void)sink_->emit(std::move(ev));
+		sync->set_action(v1::Synchronization::CUDA_EVENT_COMPLETE);
+		sync->set_stream_prefix(state->sequence);
+		sync->set_outcome(v1::SATISFIED);
+	} else {
+		auto* activity = ev.mutable_activity();
+		activity->set_activity_kind("cuda_event_record");
+		stamp(activity->mutable_end(), ts_ns);
 	}
-	return binding;
+	result.status = publish(lock, std::move(ev));
+	return result;
 }
 
-causality::Status CudaSemanticsSource::record_stream_wait_event(const StreamKey& waiter_stream, uint64_t event_handle,
-                                                                uint64_t ts_ns) {
-	if (!running_.load(std::memory_order_acquire) || !sink_) {
-		return causality::Status::Unavailable("cuda semantics source not running");
-	}
-	EventRecordBinding visible;
-	{
-		std::lock_guard lock(mu_);
-		auto it = event_records_.find(event_handle);
-		if (it != event_records_.end()) {
-			visible = it->second;
+EventRecordBinding CudaSemanticsSource::visible_record(uint64_t context, uint64_t handle, uint64_t at) const {
+	EventRecordBinding found;
+	for (auto it = records_.lower_bound({handle, context}); it != records_.end() && it->first.first == handle;
+	     ++it) {
+		if (context && it->first.second != context)
+			break;
+		for (auto r = it->second.rbegin(); r != it->second.rend(); ++r) {
+			if (r->recorded_ns <= at) {
+				if (found.token)
+					return {};
+				found = *r;
+				break;
+			}
 		}
 	}
+	return found;
+}
 
-	causality::v1::Event ev;
-	ev.mutable_id()->set_source_instance(std::format("{}-cuda", cfg_.host_id));
-	ev.set_schema_version(1);
-	ev.set_host_id(cfg_.host_id);
-	ev.set_job_id(cfg_.job_id);
-	ev.set_provider("etrace-cuda");
-	ev.mutable_stamp()->set_domain("cuda");
-	ev.mutable_stamp()->set_raw_ns(ts_ns);
-
-	*ev.mutable_actor() = stream_identity(waiter_stream);
-	causality::v1::Identity eid;
-	eid.set_kind("cuda_event_record");
-	eid.set_opaque_id(std::to_string(event_handle));
-	eid.set_generation(visible.record_generation);
-	eid.set_scope(cfg_.host_id);
-	eid.set_partial(visible.record_generation == 0);
-	*ev.add_resources() = eid;
-
+Status CudaSemanticsSource::record_stream_wait_event(const StreamKey& stream, uint64_t handle, uint64_t ts) {
+	std::unique_lock lock(mu_);
+	if (!running_)
+		return Status::Unavailable("cuda source stopped");
+	if (!ts || !handle)
+		return Status::Invalid("invalid CUDA gate");
+	StreamState* state;
+	if (auto status = track_stream(stream, state); !status.ok())
+		return status;
+	auto ev = base_event(ts);
+	*ev.mutable_actor() = stream_identity(*state);
+	*ev.add_resources() = event_identity(visible_record(stream.context_id, handle, ts));
 	auto* sync = ev.mutable_synchronization();
-	sync->set_action(causality::v1::Synchronization::CUDA_EVENT_GATE);
-	sync->set_outcome(causality::v1::SATISFIED);
-	sync->set_matched_operation(std::format("ev{}:g{}", event_handle, visible.record_generation));
-	return sink_->emit(std::move(ev));
+	sync->set_action(v1::Synchronization::CUDA_EVENT_GATE);
+	sync->set_stream_prefix(state->sequence);
+	sync->set_outcome(v1::SATISFIED);
+	return publish(lock, std::move(ev));
 }
 
-causality::Status CudaSemanticsSource::record_event_synchronize(uint32_t tgid, uint32_t tid, uint64_t event_handle,
-                                                                uint64_t begin_ns, uint64_t end_ns) {
-	if (!running_.load(std::memory_order_acquire) || !sink_) {
-		return causality::Status::Unavailable("cuda semantics source not running");
-	}
-	EventRecordBinding visible;
-	{
-		std::lock_guard lock(mu_);
-		auto it = event_records_.find(event_handle);
-		if (it != event_records_.end()) {
-			visible = it->second;
-		}
-	}
-
-	causality::v1::Event ev;
-	ev.mutable_id()->set_source_instance(std::format("{}-cuda", cfg_.host_id));
-	ev.set_schema_version(1);
-	ev.set_host_id(cfg_.host_id);
-	ev.set_job_id(cfg_.job_id);
-	ev.set_provider("etrace-cuda");
-	ev.mutable_stamp()->set_domain("monotonic");
-	ev.mutable_stamp()->set_raw_ns(begin_ns);
-
+Status CudaSemanticsSource::record_event_synchronize(uint32_t tgid, uint32_t tid, uint64_t handle, uint64_t begin,
+                                                     uint64_t end, uint64_t context, uint64_t thread_start) {
+	std::unique_lock lock(mu_);
+	if (!running_)
+		return Status::Unavailable("cuda source stopped");
+	if (!begin || !handle || !tgid || !tid || begin > end)
+		return Status::Invalid("invalid CUDA wait");
+	auto ev = base_event(begin);
 	auto* actor = ev.mutable_actor();
 	actor->set_kind("thread");
 	actor->set_opaque_id(std::format("{}:{}", tgid, tid));
-	actor->set_generation(1);
+	actor->set_generation(thread_start);
+	actor->set_partial(thread_start == 0);
 	actor->set_scope(cfg_.host_id);
-
-	causality::v1::Identity eid;
-	eid.set_kind("cuda_event_record");
-	eid.set_opaque_id(std::to_string(event_handle));
-	eid.set_generation(visible.record_generation);
-	eid.set_scope(cfg_.host_id);
-	eid.set_partial(visible.record_generation == 0);
+	auto eid = event_identity(visible_record(context, handle, begin));
 	*ev.add_resources() = eid;
-
 	auto* wait = ev.mutable_wait();
-	wait->set_wait_id(std::format("ev{}:g{}", event_handle, visible.record_generation));
-	wait->set_mode(causality::v1::ALL);
-	*wait->add_prerequisites() = eid;
-	wait->set_outcome(causality::v1::SATISFIED);
-	wait->mutable_end()->set_domain("monotonic");
-	wait->mutable_end()->set_raw_ns(end_ns);
-	wait->set_completion_relation(causality::v1::CUDA_EVENT_RECORD);
-	return sink_->emit(std::move(ev));
+	wait->set_wait_id(std::format("{}:wait{}", instance_, ++token_));
+	wait->set_mode(eid.partial() ? v1::OPAQUE : v1::ALL);
+	if (!eid.partial())
+		*wait->add_prerequisites() = eid;
+	wait->set_outcome(v1::SATISFIED);
+	stamp(wait->mutable_end(), end);
+	wait->set_completion_relation(v1::CUDA_EVENT_RECORD);
+	return publish(lock, std::move(ev));
 }
 
 std::vector<uint64_t> CudaSemanticsSource::legacy_barrier_targets(uint64_t context_id) const {
 	std::lock_guard lock(mu_);
 	std::vector<uint64_t> out;
-	for (const auto& [handle, sk] : known_streams_) {
-		if (sk.context_id == context_id && sk.kind == StreamKind::blocking) {
-			out.push_back(handle);
+	if (running_) {
+		for (const auto& [slot, state] : streams_) {
+			if (state.active && state.key.context_id == context_id &&
+			    state.key.kind == StreamKind::blocking)
+				out.push_back(state.key.stream_handle);
 		}
 	}
 	return out;

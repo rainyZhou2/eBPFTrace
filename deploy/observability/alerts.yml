@@ -1,0 +1,87 @@
+groups:
+  - name: etrace
+    interval: 30s
+    rules:
+      - alert: ETraceTargetDown
+        expr: up{job=~"etrace-(agent|collector|query|graph-worker)"} == 0
+        for: 2m
+        labels: {severity: critical}
+        annotations:
+          summary: "Scraping failed on {{ $labels.instance }}"
+          description: "Check process health, target discovery and access to the private metrics port."
+
+      - alert: ETracePodUnready
+        expr: kube_pod_status_ready{namespace="etrace",pod=~"etrace-(agent|collector|query|graph-worker)-.+",condition="true"} == 0
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "Pod {{ $labels.pod }} is not ready"
+          description: "Inspect pod events, readiness checks and ClickHouse connectivity."
+
+      - alert: ETraceSustainedLoss
+        expr: |
+          rate(etrace_agent_fact_gaps_total[2m]) > 0
+          or rate(etrace_agent_fact_evicted_total[2m]) > 0
+          or rate(etrace_agent_fact_overflow_total[2m]) > 0
+          or rate(etrace_agent_fact_rejected_total[2m]) > 0
+          or rate(etrace_agent_sdk_rejected_total[2m]) > 0
+          or rate(etrace_agent_queue_evicted_total[2m]) > 0
+          or rate(etrace_offcpu_events_dropped_total[2m]) > 0
+          or sum without (result) (rate(etrace_agent_batches_exported_total{result="dropped"}[2m])) > 0
+        for: 3m
+        labels: {severity: critical}
+        annotations:
+          summary: "Sustained evidence loss on {{ $labels.instance }}"
+          description: "Inspect SDK rejects, queue evictions and fact gaps. Reduce probe load and check spool capacity."
+
+      - alert: ETraceSpoolCorruption
+        expr: increase(etrace_agent_fact_corrupt_total[10m]) > 0 or increase(etrace_agent_queue_corrupt_total[10m]) > 0
+        labels: {severity: critical}
+        annotations:
+          summary: "Corrupt spool data on {{ $labels.instance }}"
+          description: "Inspect disk health and spool permissions. Preserve affected data and identify the coverage gap."
+
+      - alert: ETraceClockUnsynced
+        expr: etrace_agent_clock_synced == 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Unreliable clock on {{ $labels.instance }}"
+          description: "Inspect host synchronization and calibration epochs before comparing cross-host intervals."
+
+      - alert: ETraceDeliveryRetrying
+        expr: |
+          rate(etrace_agent_fact_retries_total[2m]) > 0
+          or sum without (result) (rate(etrace_agent_batches_exported_total{result="retry"}[2m])) > 0
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Persistent retries on {{ $labels.instance }}"
+          description: "Check collector reachability, certificates, throttling and the agent spool."
+
+      - alert: ETraceWorkerSlow
+        expr: histogram_quantile(0.95, rate(etrace_worker_run_seconds_bucket[5m])) > 5
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Worker p95 above 5 seconds on {{ $labels.instance }}"
+          description: "Inspect pending jobs, publication failures and lease churn. Check storage latency before scaling workers."
+
+      - alert: ETraceWorkerFailing
+        expr: rate(etrace_worker_failures_total[2m]) > 0 or rate(etrace_worker_lost_leases_total[2m]) > 0
+        for: 3m
+        labels: {severity: critical}
+        annotations:
+          summary: "Recurring failures or lease loss on {{ $labels.instance }}"
+          description: "Check worker logs, lease renewal and access to the coordination and storage backends."
+
+      - alert: ETraceCollectorOverloaded
+        expr: |
+          rate(etrace_collector_fact_throttled_total[2m]) > 0
+          or sum without (result) (rate(etrace_collector_batches_total{result="error"}[2m])) > 0
+          or histogram_quantile(0.95, rate(etrace_collector_write_seconds_bucket[5m])) > 1
+        for: 5m
+        labels: {severity: warning}
+        annotations:
+          summary: "Sustained collector pressure on {{ $labels.instance }}"
+          description: "Compare write latency with throttling and failed batches. Check storage saturation before increasing ingestion."

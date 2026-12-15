@@ -1,0 +1,48 @@
+rule_files:
+  - ../../deploy/observability/alerts.yml
+evaluation_interval: 30s
+tests:
+  - interval: 30s
+    input_series:
+      - series: 'etrace_agent_fact_gaps_total{job="etrace-agent",instance="node-a"}'
+        values: '0+1x24'
+      - series: 'etrace_agent_fact_gaps_total{job="etrace-agent",instance="node-b"}'
+        values: '0 1+0x23'
+      - series: 'etrace_agent_clock_synced{job="etrace-agent",instance="node-a"}'
+        values: '0+0x24'
+      - series: 'etrace_agent_clock_synced{job="etrace-agent",instance="node-b"}'
+        values: '0 1+0x23'
+    alert_rule_test:
+      - eval_time: 90s
+        alertname: ETraceSustainedLoss
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: ETraceSustainedLoss
+        exp_alerts:
+          - exp_labels: {severity: critical, job: etrace-agent, instance: node-a}
+            exp_annotations:
+              summary: "Sustained evidence loss on node-a"
+              description: "Inspect SDK rejects, queue evictions and fact gaps. Reduce probe load and check spool capacity."
+      - eval_time: 10m
+        alertname: ETraceClockUnsynced
+        exp_alerts:
+          - exp_labels: {severity: warning, job: etrace-agent, instance: node-a}
+            exp_annotations:
+              summary: "Unreliable clock on node-a"
+              description: "Inspect host synchronization and calibration epochs before comparing cross-host intervals."
+  - interval: 30s
+    input_series:
+      - series: 'etrace_worker_run_seconds_bucket{job="etrace-graph-worker",instance="w1",le="5"}'
+        values: '0+1x32'
+      - series: 'etrace_worker_run_seconds_bucket{job="etrace-graph-worker",instance="w1",le="10"}'
+        values: '0+10x32'
+      - series: 'etrace_worker_run_seconds_bucket{job="etrace-graph-worker",instance="w1",le="+Inf"}'
+        values: '0+10x32'
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: ETraceWorkerSlow
+        exp_alerts:
+          - exp_labels: {severity: warning, job: etrace-graph-worker, instance: w1}
+            exp_annotations:
+              summary: "Worker p95 above 5 seconds on w1"
+              description: "Inspect pending jobs, publication failures and lease churn. Check storage latency before scaling workers."

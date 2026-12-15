@@ -1,10 +1,43 @@
 #include "causality/rules.h"
 
 #include <algorithm>
+#include <charconv>
 #include <set>
 #include <string>
 
 namespace etrace::causality {
+
+const v1::Identity* local_resource(const v1::Event& event, std::string_view kind) {
+	const v1::Identity* match = nullptr;
+	for (const auto& id : event.resources()) {
+		if (id.kind() != kind)
+			continue;
+		if (match || id.scope() != event.host_id())
+			return nullptr;
+		match = &id;
+	}
+	return match;
+}
+
+LinuxObservation linux_observation(const v1::Event& event) {
+	if (event.has_transition() && event.transition().reason() == "sched_migrate_task")
+		return LinuxObservation::migration;
+	if (event.execution().kind() != v1::RESOURCE_SERVICE)
+		return LinuxObservation::none;
+	for (const auto& id : event.resources()) {
+		const auto& kind = id.kind();
+		if (kind == "block_request")
+			return LinuxObservation::block;
+		if (kind == "tcp_retransmit")
+			return LinuxObservation::retransmit;
+		if (kind == "direct_reclaim" || kind == "memcg_reclaim" || kind == "compaction" || kind == "numa_fault")
+			return LinuxObservation::memory;
+		if (kind == "irq" || kind == "softirq")
+			return LinuxObservation::interrupt;
+	}
+	return LinuxObservation::none;
+}
+
 namespace {
 
 bool matches_wait(const v1::Event& event, v1::Relation relation) {
@@ -105,6 +138,102 @@ bool verified_throttle(const Window& window, const v1::Event& quota, const v1::E
 	const auto cpu = name.substr(delimiter + 1);
 	return member(quota, "cpu", cpu) && member(queue, "cpu", cpu) && member(quota, "cgroup_cpu", group) &&
 	       (member(queue, "cgroup_cpu", group) || member(queue, "cgroup_ancestor", group));
+}
+
+bool positive_bytes(const v1::Event& request) {
+	const auto* bytes = local_resource(request, "block_bytes");
+	if (!bytes)
+		return false;
+	const auto& value = bytes->opaque_id();
+	uint32_t count = 0;
+	const auto [ptr, status] = std::from_chars(value.data(), value.data() + value.size(), count);
+	return status == std::errc{} && ptr == value.data() + value.size() && count > 0;
+}
+
+bool verified_bio(const Window& window, const v1::Event& request, const v1::Event& wait, const v1::Identity& bio) {
+	const auto* block = local_resource(request, "block_request");
+	const auto* completed = local_resource(wait, "bio_completed");
+	if (!block || !stable(*block) || !window.lifecycle_allows(request, *block) || !completed ||
+	    !stable(*completed) || completed->opaque_id() != bio.opaque_id() ||
+	    !window.lifecycle_allows(wait, *completed) || start(request).raw_ns() < start(wait).raw_ns() ||
+	    start(request).raw_ns() >= end(request)->raw_ns() || end(request)->raw_ns() > completed->generation() ||
+	    completed->generation() > end(wait)->raw_ns())
+		return false;
+	if (!wait.has_wait())
+		return wait.execution().kind() == v1::RESOURCE_SERVICE && !local_resource(wait, "block_request");
+	return wait.wait().outcome() == v1::SATISFIED && wait.wait().mode() == v1::OPAQUE &&
+	       wait.wait().wait_id() == bio.opaque_id() && bio.generation() == start(wait).raw_ns() &&
+	       block->generation() == start(request).raw_ns() && positive_bytes(request) &&
+	       wait.actor().kind() == "thread" && stable(wait.actor()) && wait.actor().scope() == wait.host_id() &&
+	       window.lifecycle_allows(wait, wait.actor());
+}
+
+v1::DependencyEdge linux_overlap(const Window& window, const v1::Event& fact, const v1::Event& context,
+                                 const v1::Identity& resource, LinuxObservation type, v1::DependencyEdge edge) {
+	auto unknown = [&](std::string_view reason) {
+		return classify_edge(std::move(edge), v1::UNKNOWN_EVIDENCE, reason);
+	};
+	auto observed = [&](const char* rule, std::string_view reason) {
+		edge.set_rule(rule);
+		return classify_edge(std::move(edge), v1::OBSERVED, reason);
+	};
+	if (window.gaps.contains(fact.id().source_instance()) || window.gaps.contains(context.id().source_instance()))
+		return unknown("coverage_gap");
+	if (!window.contains_interval(fact) || !window.contains_interval(context))
+		return unknown("unverified_window_membership");
+	if (!end(context) || !elapsed(start(context), *end(context)).value_or(0) ||
+	    !comparable(fact, start(fact), context, start(context)) || start(fact).domain() != "monotonic" ||
+	    (type != LinuxObservation::migration && (!end(fact) || !elapsed(start(fact), *end(fact)))))
+		return unknown("unverified_overlap_clock");
+	const auto& kind = resource.kind();
+	const bool actor = kind == "thread";
+	const auto* a = actor ? &fact.actor() : local_resource(fact, kind);
+	const auto* b = actor ? &context.actor() : local_resource(context, kind);
+	if (key(fact.id()) == key(context.id()) || !a || !b || key(*a) != key(resource) || key(*b) != key(resource) ||
+	    (kind != "cpu" && (!stable(*a) || !stable(*b) || !stable(resource))) ||
+	    resource.scope() != fact.host_id() || !window.lifecycle_allows(fact, resource) ||
+	    !window.lifecycle_allows(context, resource))
+		return unknown("unverified_resource_lifetime");
+	const auto begin = start(fact).raw_ns();
+	const auto finish = dependency_time(fact, true).raw_ns();
+	const auto left = start(context).raw_ns();
+	const auto right = end(context)->raw_ns();
+	if (type == LinuxObservation::block && kind == "bio") {
+		if (window.externally_sliced)
+			return unknown("incomplete_bio_index");
+		if (!window.unique_bio_pair(key(resource)))
+			return unknown("ambiguous_bio_binding");
+		if (!verified_bio(window, fact, context, resource))
+			return unknown("missing_io_wait");
+		return observed("R-BIO-01/1", "verified_bio_overlap");
+	}
+	if (type == LinuxObservation::retransmit && kind == "socket_cookie" && context.has_wait() &&
+	    local_resource(context, "tcp_wait_data") && begin == finish && left <= begin && begin < right) {
+		const auto* marker = local_resource(fact, "tcp_retransmit");
+		if (marker && stable(*marker) && marker->opaque_id() == resource.opaque_id())
+			return observed("R-TCP-01/1", "socket_retransmit_overlap");
+	}
+	if (type == LinuxObservation::memory && actor && context.execution().kind() == v1::RESOURCE_SERVICE &&
+	    local_resource(context, "page_fault") && left <= begin && begin < finish && finish <= right)
+		return observed("R-VM-01/1", "nested_memory_service");
+	if (context.execution().kind() == v1::CPU_RUNNABLE && stable(context.actor()) &&
+	    context.actor().kind() == "thread" && context.actor().scope() == context.host_id() &&
+	    window.lifecycle_allows(context, context.actor())) {
+		if (type == LinuxObservation::migration && actor && fact.transition().has_cpu() &&
+		    fact.transition().previous() == v1::RUNNABLE && fact.transition().next() == v1::RUNNABLE &&
+		    left <= begin && begin < right)
+			return observed("R-SCHED-04/1", "runnable_migration");
+		if (type == LinuxObservation::interrupt && kind == "cpu" &&
+		    std::max(left, begin) < std::min(right, finish)) {
+			const auto* interrupt = local_resource(fact, "irq");
+			if (!interrupt)
+				interrupt = local_resource(fact, "softirq");
+			if (interrupt && stable(*interrupt) &&
+			    interrupt->opaque_id().starts_with(resource.opaque_id() + ":"))
+				return observed("R-IRQ-01/1", "runnable_irq_overlap");
+		}
+	}
+	return unknown("unverified_resource_overlap");
 }
 
 using PredicateFn = bool (*)(const ResourceView&, const v1::Event&, const v1::Event&, const v1::Identity&);
@@ -396,6 +525,13 @@ v1::DependencyEdge evaluate(const Window& window, const v1::Event& dependent, co
 	}
 	const auto& prerequisite = *before;
 	*edge.add_evidence_refs() = prerequisite.id();
+	if (binding.relation() == v1::OBSERVED_ASSOCIATION) {
+		const auto type = linux_observation(prerequisite);
+		if (type != LinuxObservation::none || binding.resource().kind() == "bio" ||
+		    binding.resource().kind() == "socket_cookie")
+			return linux_overlap(window, prerequisite, dependent, binding.resource(), type,
+			                     std::move(edge));
+	}
 	if (binding.relation() == v1::OBSERVED_ASSOCIATION && binding.resource().kind() == "cfs_rq_throttle") {
 		edge.set_rule("R-QUOTA-02/1");
 		if (verified_throttle(window, prerequisite, dependent, binding.resource()))

@@ -4,6 +4,15 @@ const unknown = "Unknown";
 const eventName = id => id ? id.source_instance + "#" + id.sequence : unknown;
 const operation = node => node.operation || node.kind || unknown;
 const ns = number => number == null ? unknown : number + " ns";
+const stamp = time => time ? [ns(time.normalized_ns), "±" + ns(time.uncertainty_ns)].join(" ") : "Point / open";
+const overlapEvidence = new Map([
+  ["verified_bio_overlap", "The local block request and synchronous wait share a BIO identity and completion token. The request explains only the observed service interval."],
+  ["socket_retransmit_overlap", "The same local socket retransmitted during this wait. Remote congestion and request identity remain unknown."],
+  ["nested_memory_service", "The same thread performed this memory service inside the parent interval. The parent duration already includes it."],
+  ["runnable_irq_overlap", "An interrupt ran on the recorded CPU during queueing. Its duration cannot be charged to this thread."],
+  ["runnable_migration", "The runnable thread migrated during this interval. The migration alone cannot establish the cause of queueing."],
+  ["verified_cfs_rq_overlap", "The recorded CPU and cgroup match a throttled runqueue during this interval."]
+]);
 const percentage = number => number == null ? unknown : Number((100 * number).toFixed(2)) + "%";
 const bounds = interval => {
   if (interval?.lower_ns == null) return unknown;
@@ -275,7 +284,7 @@ function telemetry(data) {
     const section = element("div"), t = row.capabilities?.telemetry;
     section.append(element("h3", row.provider + " · " + eventName(row.event)));
     if (t) section.append(facts([["Policy", t.policy_state], ["Active probes", t.active_probes?.join(", ") || "None reported"],
-      ["CPU", percentage(t.cpu_ratio)], ["BPF CPU", percentage(t.bpf_cpu_ratio)], ["Queue", percentage(t.queue_saturation)],
+      ["CPU", percentage(t.cpu_ratio)], ["BPF CPU", t.bpf_cpu_ratio < 0 ? unknown : percentage(t.bpf_cpu_ratio)], ["Queue", percentage(t.queue_saturation)],
       ["RSS bytes", t.rss_bytes], ["BPF map bytes", t.map_bytes], ["Spool bytes", t.spool_bytes],
       ["Events / s", t.event_rate], ["History", t.history_events], ["Gaps", t.total_gaps], ["Lost", t.lost_records],
       ["Clock", t.clock_source || unknown], ["Synced", t.clock_synced], ["Error", ns(t.clock_error_ns)],
@@ -433,7 +442,6 @@ export function installCausality({ refresh, saveState }) {
       box.append(element("p", "Event details unavailable on this graph page.", "meta"));
       return;
     }
-    const stamp = time => time ? [ns(time.normalized_ns), "±" + ns(time.uncertainty_ns)].join(" ") : "Point / open";
     box.append(element("p", operation(node), "badge"),
       facts([["Host", node.host], ["Provider", node.provider], ["Kind", node.kind],
         ["CPU", node.cpu], ["Rank", node.rank ?? state.ranks.get(eventName(node.event))],
@@ -460,6 +468,21 @@ export function installCausality({ refresh, saveState }) {
       facts([["Relation", edge.relation], ["Rule", edge.rule || unknown], ["Reason", edge.reason || unknown],
         ["Separation", bounds(edge.separation)]]),
       element("h3", "Evidence references"), limited(edge.evidence_refs, reference));
+    const explanation = overlapEvidence.get(edge.reason);
+    if (edge.grade === "OBSERVED" && explanation) {
+      const node = id => state.nodes.find(n => eventName(n.event) === eventName(id));
+      const interval = n => n ? [stamp(n.begin), n.end && stamp(n.end)].filter(Boolean).join(" – ") : unknown;
+      const observation = node(edge.prerequisite), dependent = node(edge.dependent);
+      const host = dependent?.host || observation?.host;
+      box.append(element("h3", "Observed overlap"), element("p", explanation),
+        element("p", "Overlap adds no serial work to the critical path.", "meta"),
+        facts([["Observation", interval(observation)], ["Context", interval(dependent)]]));
+      const gaps = state.report.unknown_reasons || [];
+      const plans = state.report.probe_plans?.length ? state.report.probe_plans : [state.report.suggested_probe_plan];
+      const relevant = plans.filter(p => host && p?.host === host && p.covered_gaps?.some(g => gaps.includes(g)));
+      if (relevant.length) box.append(element("h3", "Suggested collection on " + host),
+        limited(relevant, p => facts([["Sources", p.sources?.join(", ")], ["Covered gaps", p.covered_gaps.join(", ")]])));
+    }
     box.focus({ preventScroll: box.getBoundingClientRect().top >= 0 && box.getBoundingClientRect().top < innerHeight });
   }
 

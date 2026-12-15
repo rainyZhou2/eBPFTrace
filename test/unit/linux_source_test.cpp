@@ -3,12 +3,14 @@
 #include <linux/futex.h>
 #include <algorithm>
 #include <cerrno>
+#include <map>
 
 #include "agent/source/linux/cgroup.h"
 #include "agent/source/linux/decoder.h"
 #include "agent/source/linux/source.h"
 #include "agent/source/scheduler/quota_source.h"
 #include "agent/source/scheduler/state_machine.h"
+#include "causality/engine.h"
 #include "testutil.h"
 
 namespace etrace::agent::linux_source {
@@ -55,6 +57,33 @@ struct LinuxSourceTest : ::testing::Test, causality::IEventSink {
 		return causality::Status::Ok();
 	}
 	causality::Status flush(std::stop_token) override { return causality::Status::Ok(); }
+
+	v1::WindowInput window() const {
+		v1::WindowInput input;
+		input.set_tenant("tenant");
+		input.set_job_id(config.job_id);
+		input.set_revision(1);
+		input.set_begin_ns(1);
+		input.set_end_ns(1000);
+		std::map<std::string, uint64_t> sequences;
+		auto calibrate = [](v1::ClockStamp* stamp) {
+			stamp->set_normalized_ns(stamp->raw_ns());
+			stamp->set_uncertainty_ns(0);
+			stamp->set_calibration_epoch(1);
+		};
+		for (const auto& event : events) {
+			auto& copy = *input.add_events();
+			copy = event;
+			copy.mutable_id()->set_sequence(++sequences[copy.id().source_instance()]);
+			calibrate(copy.mutable_stamp());
+			if (copy.has_wait())
+				calibrate(copy.mutable_wait()->mutable_end());
+			if (copy.has_execution())
+				calibrate(copy.mutable_execution()->mutable_end());
+			*input.mutable_target() = copy.id();
+		}
+		return input;
+	}
 
 	void feed(unsigned kind, uint64_t ts, uint64_t object = 0, int64_t value = 0, uint32_t tid = 21) {
 		decoder.consume({.ts = ts,
@@ -450,6 +479,103 @@ TEST_F(LinuxSourceTest, BioCompletionAndSynchronousWaitShareOpaqueInstanceButMer
 	}
 }
 
+TEST_F(LinuxSourceTest, BioOverlapAfterPartialTransfersRetainsBytesAndCompletionToken) {
+	feed(LS_BIO_WAIT, 20, 456);
+	decoder.consume({.ts = 30, .object = 999, .value = 8192, .cpu = 4, .kind = LS_ISSUE, .sequence = 456});
+	feed(LS_COMPLETE, 40, 999, 4096);
+	EXPECT_TRUE(events.empty());
+	feed(LS_COMPLETE, 50, 999, 4096);
+	feed(LS_BIO_DONE, 50, 456);
+	feed(LS_BIO_WAIT_END, 60);
+	ASSERT_EQ(events.size(), 2u);
+	EXPECT_TRUE(has(events[0], "block_bytes", "8192"));
+	EXPECT_TRUE(has(events[1], "bio_completed"));
+	auto input = window();
+	const auto out = causality::solve(input);
+	ASSERT_EQ(out.edges_size(), 1);
+	EXPECT_EQ(out.edges(0).reason(), "verified_bio_overlap");
+	EXPECT_EQ(out.edges(0).grade(), v1::OBSERVED);
+	EXPECT_TRUE(out.root_candidates().empty());
+	EXPECT_FALSE(out.critical_path().duration().has_upper_ns());
+	auto targeted = input;
+	auto& unrelated = *targeted.add_events();
+	unrelated = input.events(0);
+	unrelated.mutable_id()->set_source_instance("other");
+	unrelated.clear_actor();
+	unrelated.clear_resources();
+	const auto partial = causality::solve(targeted, {.max_events = 2});
+	ASSERT_EQ(partial.edges_size(), 1);
+	EXPECT_TRUE(partial.truncated());
+	EXPECT_EQ(partial.edges(0).SerializeAsString(), out.edges(0).SerializeAsString());
+	EXPECT_FALSE(partial.critical_path().duration().has_upper_ns());
+	auto external = input;
+	external.set_targeted_slice(true);
+	external.set_truncated(true);
+	const auto unseen = causality::solve(external);
+	ASSERT_EQ(unseen.edges_size(), 1);
+	EXPECT_EQ(unseen.edges(0).grade(), v1::UNKNOWN_EVIDENCE);
+	EXPECT_EQ(unseen.edges(0).reason(), "incomplete_bio_index");
+	const auto truncated = causality::solve(input, {.max_edges = 0});
+	EXPECT_TRUE(truncated.truncated());
+	EXPECT_TRUE(truncated.edges().empty());
+	auto* gap = input.add_events();
+	*gap = input.events(0);
+	gap->mutable_id()->set_sequence(2);
+	gap->clear_resources();
+	gap->mutable_gap()->set_affected_source("block_io");
+	const auto lost = causality::solve(input);
+	ASSERT_EQ(lost.edges_size(), 1);
+	EXPECT_EQ(lost.edges(0).grade(), v1::UNKNOWN_EVIDENCE);
+	EXPECT_EQ(lost.edges(0).reason(), "coverage_gap");
+}
+
+TEST_F(LinuxSourceTest, BioOverlapRejectsMissingDuplicateMergedAndEarlyCompletions) {
+	for (unsigned mode = 0; mode < 5; ++mode) {
+		SCOPED_TRACE(mode);
+		decoder.configure(mode + 1, 1000);
+		events.clear();
+		feed(LS_BIO_WAIT, 20, 456);
+		decoder.consume({.ts = 30, .object = 999, .value = 8192, .cpu = 4, .kind = LS_ISSUE, .sequence = 456});
+		feed(LS_COMPLETE, 40, 999, 4096);
+		feed(LS_COMPLETE, 50, 999, 4096);
+		if (mode)
+			feed(LS_BIO_DONE, mode == 1 ? 49 : 51, 456);
+		if (mode == 2)
+			feed(LS_BIO_DONE, 52, 456);
+		if (mode == 3)
+			feed(LS_BIO_MERGE, 52, 456);
+		feed(LS_BIO_WAIT_END, 60, 0, mode == 4 ? -EIO : 0);
+		const auto out = causality::solve(window());
+		EXPECT_TRUE(std::ranges::none_of(out.edges(), [](const auto& e) { return e.grade() == v1::OBSERVED; }));
+		EXPECT_TRUE(std::ranges::find(out.unknown_reasons(), "missing_io_wait") != out.unknown_reasons().end());
+	}
+}
+
+TEST_F(LinuxSourceTest, CondvarWaitersRetainOutcomesWithoutInferringSignalOwnership) {
+	feed(LS_COND_WAIT, 20, 456);
+	feed(LS_COND_TIMED, 21, 456, 0, 22);
+	feed(LS_COND_SIGNAL, 22, 456, 0, 23);
+	feed(LS_COND_SIGNAL_END, 23, 0, 0, 23);
+	feed(LS_COND_BROADCAST, 24, 456, 0, 23);
+	feed(LS_COND_BROADCAST_END, 25, 0, 0, 23);
+	feed(LS_COND_WAIT_END, 26);
+	feed(LS_COND_TIMED_END, 27, 0, ETIMEDOUT, 22);
+	ASSERT_EQ(events.size(), 4u);
+	EXPECT_TRUE(has(events[0], "condvar_signal"));
+	EXPECT_TRUE(has(events[1], "condvar_broadcast"));
+	auto input = window();
+	for (int i : {2, 3}) {
+		*input.mutable_target() = input.events(i).id();
+		const auto out = causality::solve(input);
+		ASSERT_EQ(out.nodes_size(), 1);
+		EXPECT_EQ(out.nodes(0).operation(), i == 2 ? "SATISFIED" : "TIMED_OUT");
+		EXPECT_TRUE(out.edges().empty());
+		EXPECT_TRUE(out.root_candidates().empty());
+		EXPECT_TRUE(std::ranges::find(out.unknown_reasons(), "unverified_condvar_waker") !=
+		            out.unknown_reasons().end());
+	}
+}
+
 TEST_F(LinuxSourceTest, InterruptsAreNestedTerminalObservationsWithoutWakerInference) {
 	feed(LS_SOFTIRQ, 10, 3);
 	feed(LS_IRQ, 11, 23);
@@ -475,6 +601,10 @@ TEST_F(LinuxSourceTest, TcpSocketWaitUsesCookieAndRttWithNoRequestLevelBinding) 
 	EXPECT_TRUE(has(events.back(), "socket_cookie", "365"));
 	EXPECT_TRUE(has(events.back(), "tcp_srtt_us", "250"));
 	EXPECT_EQ(events.back().wait().mode(), v1::OPAQUE);
+	const auto out = causality::solve(window());
+	ASSERT_EQ(out.edges_size(), 1);
+	EXPECT_EQ(out.edges(0).reason(), "socket_retransmit_overlap");
+	EXPECT_EQ(out.edges(0).grade(), v1::OBSERVED);
 	feed(LS_TCP_WAIT, 20);
 	feed(LS_TCP_WAIT_END, 21, 0, -EINTR);
 	EXPECT_FALSE(has(events.back(), "socket_cookie"));

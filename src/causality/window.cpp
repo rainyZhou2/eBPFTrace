@@ -106,10 +106,12 @@ void mark_boundary(v1::Diagnosis& out, const v1::EventId& id, std::string_view r
 	boundary->set_reason(std::string(reason));
 }
 
-Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diagnosis& diagnosis) : budget_(budget) {
+Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diagnosis& diagnosis)
+    : budget_(budget), begin_ns_(input.begin_ns()), end_ns_(input.end_ns()) {
 	auto& coverage = *diagnosis.mutable_coverage();
 	const bool oversized = exceeds_budget(input, budget);
-	incomplete_candidates = input.truncated() || input.targeted_slice();
+	externally_sliced = input.truncated() || input.targeted_slice();
+	incomplete_candidates = externally_sliced;
 	incomplete_index = oversized || incomplete_candidates;
 	if (incomplete_index)
 		mark_boundary(diagnosis, input.target(),
@@ -138,6 +140,10 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 		if (oversized && !selected.contains(id)) {
 			if (event.job_id() != input.job_id())
 				continue;
+			for (const auto& r : event.resources()) {
+				if (r.kind() == "bio" && resources.contains(key(r)))
+					omitted_bios_.insert(key(r));
+			}
 			if (event.has_collective() || resources.contains(key(event.actor())) ||
 			    std::ranges::any_of(event.resources(),
 			                        [&](const auto& r) { return resources.contains(key(r)); }))
@@ -272,6 +278,18 @@ void Window::record_lifecycle(const v1::Event& event) {
 		lifetime.conflict = true;
 	else
 		*endpoint = &event;
+}
+
+bool Window::contains_interval(const v1::Event& event) const {
+	const auto begin = time_range(start(event));
+	const auto finish = time_range(dependency_time(event, true));
+	return begin && finish && begin->earliest >= begin_ns_ && begin->latest < end_ns_ &&
+	       begin->earliest <= finish->latest && finish->latest <= end_ns_;
+}
+
+bool Window::unique_bio_pair(const ResourceKey& resource) const {
+	const auto found = resource_index_.find(resource);
+	return !omitted_bios_.contains(resource) && found != resource_index_.end() && found->second.size() == 2;
 }
 
 const v1::Event* Window::find_event(const EventKey& id) const {

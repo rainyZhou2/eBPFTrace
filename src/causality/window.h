@@ -26,12 +26,19 @@ struct Window : public ResourceView {
 	std::set<std::string_view> gaps;
 	Collectives collectives;
 	bool incomplete_index = false;
+	bool externally_sliced = false;
 	bool incomplete_candidates = false;
 
+	bool contains_interval(const v1::Event& event) const;
+	bool unique_bio_pair(const ResourceKey& resource) const;
+	size_t candidate_limit() const noexcept { return budget_.max_edges; }
 	[[nodiscard]] bool interrupted() const noexcept { return budget_.interrupted(); }
 
 private:
 	SolveBudget budget_;
+	int64_t begin_ns_;
+	int64_t end_ns_;
+	std::set<ResourceKey> omitted_bios_;
 	bool lifecycle_incomplete_ = false;
 	void record_lifecycle(const v1::Event& event);
 	struct Lifetime {

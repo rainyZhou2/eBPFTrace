@@ -9,6 +9,11 @@
 
 namespace etrace::causality {
 
+enum class LinuxObservation { none, block, retransmit, memory, interrupt, migration };
+
+LinuxObservation linux_observation(const v1::Event& event);
+const v1::Identity* local_resource(const v1::Event& event, std::string_view kind);
+
 class RuleRegistry {
 public:
 	void register_rule(std::unique_ptr<ICorrelationRule> rule);

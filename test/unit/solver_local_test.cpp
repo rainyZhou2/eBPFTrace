@@ -68,6 +68,155 @@ protected:
 	}
 };
 
+TEST_F(LocalSolver, BioOverlapIsEvidenceButNotSerialWork) {
+	auto& request = slice("block_io", 30, 50);
+	*request.mutable_resources(0) = identity("block_request", "q:30");
+	*request.add_resources() = identity("bio", "op");
+	auto& service = slice("bio_wait", 20, 60);
+	*service.mutable_resources(0) = identity("bio", "op");
+	auto completed = identity("bio_completed", "op");
+	completed.set_generation(50);
+	*service.add_resources() = completed;
+	const auto out = solve(input);
+	ASSERT_EQ(out.edges_size(), 1);
+	EXPECT_EQ(out.edges(0).relation(), v1::OBSERVED_ASSOCIATION);
+	EXPECT_EQ(out.edges(0).grade(), v1::OBSERVED);
+	EXPECT_EQ(out.edges(0).reason(), "verified_bio_overlap");
+	EXPECT_EQ(out.edges(0).evidence_refs_size(), 2);
+	EXPECT_EQ(out.critical_path().duration().lower_ns(), 40u);
+	EXPECT_FALSE(out.edges(0).has_separation());
+	input.set_end_ns(55);
+	EXPECT_TRUE(reason(solve(input), "unverified_window_membership"));
+	EXPECT_NE(solve(input).edges(0).grade(), v1::OBSERVED);
+	input.set_end_ns(1000);
+	request.mutable_resources(1)->set_generation(2);
+	EXPECT_TRUE(reason(solve(input), "missing_io_wait"));
+	request.mutable_resources(1)->set_generation(1);
+	request.set_host_id("other");
+	EXPECT_EQ(solve(input).edges_size(), 0);
+	request.set_host_id("host");
+	service.mutable_resources(1)->set_generation(49);
+	EXPECT_NE(solve(input).edges(0).grade(), v1::OBSERVED);
+	service.mutable_resources(1)->set_generation(50);
+	*input.add_events() = request;
+	EXPECT_EQ(solve(input).edges(0).grade(), v1::OBSERVED);
+	input.mutable_events(2)->mutable_id()->set_sequence(2);
+	auto clipped = solve(input, {.max_events = 2});
+	ASSERT_TRUE(clipped.truncated());
+	ASSERT_EQ(clipped.edges_size(), 1);
+	EXPECT_NE(clipped.edges(0).grade(), v1::OBSERVED);
+	auto& dep = *service.add_dependencies();
+	dep.set_relation(v1::OBSERVED_ASSOCIATION);
+	*dep.mutable_resource() = request.resources(1);
+	*dep.mutable_prerequisite() = request.id();
+	const auto ambiguous = solve(input);
+	EXPECT_TRUE(reason(ambiguous, "ambiguous_bio_binding"));
+	EXPECT_TRUE(
+	        std::ranges::none_of(ambiguous.edges(), [](const auto& edge) { return edge.grade() == v1::OBSERVED; }));
+}
+
+TEST_F(LocalSolver, SocketOverlapUsesLocalCookieAndHalfOpenWait) {
+	auto& tx = slice("retransmit", 25, 25);
+	*tx.mutable_resources(0) = identity("socket_cookie", "365");
+	*tx.add_resources() = identity("tcp_retransmit", "365");
+	auto& wait = slice("socket", 20, 60);
+	*wait.mutable_resources(0) = tx.resources(0);
+	*wait.add_resources() = identity("tcp_wait_data", "wait");
+	wait.mutable_wait()->set_mode(v1::OPAQUE);
+	stamp(wait.mutable_wait()->mutable_end(), 60);
+	auto out = solve(input);
+	ASSERT_EQ(out.edges_size(), 1);
+	EXPECT_EQ(out.edges(0).reason(), "socket_retransmit_overlap");
+	EXPECT_EQ(out.edges(0).grade(), v1::OBSERVED);
+	EXPECT_EQ(out.edges(0).evidence_refs_size(), 2);
+	EXPECT_TRUE(out.root_candidates().empty());
+	tx.set_host_id("other");
+	EXPECT_TRUE(solve(input).edges().empty());
+	tx.set_host_id("host");
+	tx.mutable_resources(0)->set_generation(2);
+	EXPECT_TRUE(solve(input).edges().empty());
+	tx.mutable_resources(0)->set_generation(1);
+	stamp(tx.mutable_stamp(), 60);
+	stamp(tx.mutable_execution()->mutable_end(), 60);
+	EXPECT_TRUE(solve(input).edges().empty());
+	wait.mutable_resources()->DeleteSubrange(0, 1);
+	EXPECT_TRUE(reason(solve(input), "missing_socket_wait"));
+}
+
+TEST_F(LocalSolver, MemoryOverlapKeepsParentDurationAndRejectsReusedTid) {
+	auto& reclaim = slice("reclaim", 20, 40);
+	*reclaim.mutable_resources(0) = identity("direct_reclaim", "reclaim");
+	*reclaim.mutable_actor() = identity("thread", "20:21");
+	auto& compact = slice("compact", 30, 35);
+	*compact.mutable_resources(0) = identity("compaction", "compact");
+	*compact.mutable_actor() = reclaim.actor();
+	auto& fault = slice("fault", 10, 60);
+	*fault.mutable_resources(0) = identity("page_fault", "fault");
+	*fault.mutable_actor() = reclaim.actor();
+	const auto out = solve(input);
+	ASSERT_EQ(out.edges_size(), 2);
+	for (const auto& edge : out.edges()) {
+		EXPECT_EQ(edge.reason(), "nested_memory_service");
+		EXPECT_EQ(edge.grade(), v1::OBSERVED);
+	}
+	EXPECT_EQ(out.critical_path().duration().lower_ns(), 50u);
+	EXPECT_EQ(out.critical_path().critical_nodes_size(), 1);
+	compact.mutable_actor()->set_generation(2);
+	EXPECT_EQ(solve(input).edges_size(), 1);
+	stamp(reclaim.mutable_execution()->mutable_end(), 65);
+	EXPECT_TRUE(solve(input).edges().empty());
+}
+
+TEST_F(LocalSolver, RunnableOverlapCannotDisplaceThreadOrder) {
+	auto& prior = slice("scheduler", 10, 20);
+	prior.mutable_execution()->set_kind(v1::CPU_EXECUTION);
+	*prior.mutable_actor() = identity("thread", "t");
+	auto& run = slice("runnable", 20, 400);
+	run.mutable_execution()->set_kind(v1::CPU_RUNNABLE);
+	*run.mutable_actor() = prior.actor();
+	*run.mutable_resources(0) = identity("cpu", "1");
+	for (int i = 0; i < 130; ++i) {
+		auto& irq = slice("irq" + std::to_string(i), 21 + 2 * i, 22 + 2 * i);
+		*irq.mutable_resources(0) = run.resources(0);
+		*irq.add_resources() = identity("irq", "1:2");
+	}
+	*input.mutable_target() = run.id();
+	for (size_t n : {1, 500}) {
+		const auto result = solve(input, {.max_edges = n});
+		ASSERT_GE(result.edges_size(), 1);
+		EXPECT_EQ(result.edges(0).relation(), v1::THREAD_ORDER);
+		EXPECT_EQ(result.edges(0).grade(), v1::SEMANTIC);
+	}
+}
+
+TEST_F(LocalSolver, RunnableOverlapRequiresCpuAndMigrationRequiresActor) {
+	auto& interrupt = slice("irq", 15, 25);
+	*interrupt.mutable_resources(0) = identity("cpu", "4");
+	interrupt.mutable_resources(0)->set_partial(true);
+	interrupt.mutable_resources(0)->set_generation(0);
+	*interrupt.add_resources() = identity("irq", "4:23");
+	auto& move = slice("sched_detail", 40, 40);
+	*move.mutable_actor() = identity("thread", "20:21");
+	auto* transition = move.mutable_transition();
+	transition->set_previous(v1::RUNNABLE);
+	transition->set_next(v1::RUNNABLE);
+	transition->set_reason("sched_migrate_task");
+	transition->set_cpu(2);
+	auto& queue = slice("sched", 20, 60);
+	*queue.mutable_actor() = move.actor();
+	*queue.mutable_resources(0) = interrupt.resources(0);
+	queue.mutable_execution()->set_kind(v1::CPU_RUNNABLE);
+	auto out = solve(input);
+	ASSERT_EQ(out.edges_size(), 2);
+	EXPECT_TRUE(reason(out, "runnable_irq_overlap"));
+	EXPECT_TRUE(reason(out, "runnable_migration"));
+	EXPECT_EQ(out.critical_path().duration().lower_ns(), 40u);
+	EXPECT_FALSE(out.has_thread_blocked_ns());
+	queue.mutable_resources(0)->set_opaque_id("5");
+	move.mutable_actor()->set_generation(2);
+	EXPECT_TRUE(solve(input).edges().empty());
+}
+
 TEST_F(LocalSolver, OversizedWindowPreservesTargetClosureIndependentlyOfInputOrder) {
 	for (int n = 0; n < 100; ++n) {
 		slice("unrelated" + std::to_string(n), 20, 30);

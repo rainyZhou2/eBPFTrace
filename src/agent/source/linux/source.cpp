@@ -104,6 +104,8 @@ CapabilitySet capabilities_for(std::string_view error) {
 		cap.set_estimated_events_per_second(groups[i].cost);
 		if (groups[i].resolves)
 			cap.add_resolves(groups[i].resolves);
+		if (i == quota_id)
+			cap.add_prerequisites(std::string(names[detail]));
 		if (i == bio)
 			cap.add_prerequisites(std::string(names[block]));
 		if (i != sched)
@@ -265,6 +267,7 @@ public:
 					stat_only_ = true;
 					cap.set_configurable(true);
 					cap.set_version("cpu.stat/2;no-cfs-hook");
+					cap.clear_resolves();
 					cap.clear_unavailable_reason();
 				}
 			}

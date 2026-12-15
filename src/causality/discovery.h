@@ -7,7 +7,7 @@
 #include <tuple>
 #include <vector>
 
-#include "causality/window.h"
+#include "causality/rules.h"
 
 namespace etrace::causality {
 
@@ -50,6 +50,12 @@ private:
 	Timelines thread_order_;
 	Timelines stream_order_;
 	Timelines quota_samples_;
+	using ObservationKey = std::tuple<LinuxObservation, Actor, uint64_t>;
+	struct Observation {
+		const v1::Event* event;
+		uint64_t latest_end;
+	};
+	std::map<ObservationKey, std::vector<Observation>> observations_;
 };
 
 }  // namespace etrace::causality

@@ -153,8 +153,12 @@ static NodeBindings resolve(const Window& window, const DependencyIndex& index, 
 		bindings.push_back(&binding);
 	}
 	std::ranges::sort(bindings, [](const auto* a, const auto* b) {
-		return std::tuple(key(a->prerequisite()), a->relation(), key(a->resource())) <
-		       std::tuple(key(b->prerequisite()), b->relation(), key(b->resource()));
+		auto order = [](const auto* d) {
+			const bool context =
+			        d->relation() == v1::OBSERVED_ASSOCIATION || d->relation() == v1::INFERRED_ASSOCIATION;
+			return std::tuple(context, key(d->prerequisite()), d->relation(), key(d->resource()));
+		};
+		return order(a) < order(b);
 	});
 	std::set<ResourceKey> proven;
 

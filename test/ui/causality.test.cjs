@@ -143,6 +143,35 @@ test("evidence keeps unknown impact distinct from zero and allows graph and rank
   assert.match(await content("inspector"), /node-B#9007199254740992/);
 });
 
+test("Linux overlap shows both intervals, evidence limits and host-specific collection options", async t => {
+  const association = { prerequisite: event, dependent: target, relation: "OBSERVED_ASSOCIATION",
+    grade: "OBSERVED", reason: "verified_bio_overlap", rule: "R-BIO-01/1", evidence_refs: [target, event] };
+  const { page, click, content } = await inspect(t, {
+    report: { unknown_reasons: ["incomplete_wait_predicate", "missing_io_wait"],
+      probe_plans: [{ host: "a", sources: ["bio_wait"], covered_gaps: ["missing_io_wait"], ttl_seconds: 30 }] },
+    respond: ({ endpoint, params }) => {
+      if (endpoint !== "graph") return;
+      const rows = params.type === "edges" ? [association] : [
+        { ...nodes[0], operation: "RESOURCE_SERVICE", begin: stamp(30), end: stamp(50) },
+        { ...nodes[1], kind: "wait", operation: "SATISFIED", begin: stamp(20), end: stamp(60) }
+      ];
+      return { json: { graph_revision: revision, [params.type]: rows, next_offset: null } };
+    }
+  });
+  assert.match(await content("unknowns"), /missing_io_wait/);
+  await click("Causal graph");
+  await page.locator("#diag-graph button").filter({ hasText: "OBSERVED_ASSOCIATION" }).first().click();
+  const detail = await content("inspector");
+  assert.match(detail, /R-BIO-01\/1/);
+  assert.match(detail, /completion token/i);
+  assert.match(detail, /serial work/i);
+  assert.match(detail, /1723000000000000039/);
+  assert.match(detail, /1723000000000000069/);
+  assert.match(detail, /node-A#9007199254740992/);
+  assert.match(detail, /node-A#9007199254740993/);
+  assert.match(detail, /bio_wait/);
+});
+
 test("server cursors advance independently on a pinned revision and preserve back navigation", async t => {
   const { page, click, requests, content } = await inspect(t, { split: true });
   await click("Timeline");

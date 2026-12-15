@@ -84,6 +84,21 @@ DependencyIndex::DependencyIndex(const Window& window) : window_(window) {
 		if (window.interrupted())
 			return;
 		const auto& e = *event;
+		const auto type = linux_observation(e);
+		if (type != LinuxObservation::none && start(e).domain() == "monotonic") {
+			const v1::Identity* id = &e.actor();
+			if (type == LinuxObservation::block)
+				id = local_resource(e, "bio");
+			else if (type == LinuxObservation::retransmit)
+				id = local_resource(e, "socket_cookie");
+			else if (type == LinuxObservation::interrupt)
+				id = local_resource(e, "cpu");
+			if (id && valid(*id)) {
+				auto& timeline =
+				        observations_[{type, {e.host_id(), key(*id)}, start(e).calibration_epoch()}];
+				timeline.push_back({&e, dependency_time(e, true).raw_ns()});
+			}
+		}
 		identities(e, [&](const v1::Identity& r) {
 			auto add = [&](v1::Relation relation, std::string_view op = {}, uint64_t sequence = 0) {
 				producers_[{relation, e.host_id(), key(r), op, sequence}].add(e);
@@ -171,6 +186,16 @@ DependencyIndex::DependencyIndex(const Window& window) : window_(window) {
 				transfers_[{Collectives::key(e.collective()), key(r)}].add(e);
 			}
 		});
+	}
+	for (auto& [_, timeline] : observations_) {
+		if (window.interrupted())
+			return;
+		std::ranges::stable_sort(timeline, {}, [](const auto& item) { return start(*item.event).raw_ns(); });
+		uint64_t latest = 0;
+		for (auto& item : timeline) {
+			latest = std::max(latest, item.latest_end);
+			item.latest_end = latest;
+		}
 	}
 	for (auto& [_, timeline] : quota_samples_) {
 		Match prefix;
@@ -288,6 +313,59 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 		return true;
 	};
 
+	size_t remaining = std::min<size_t>(128, window_.candidate_limit());
+	auto overlaps = [&](LinuxObservation type, const v1::Identity& resource) {
+		if (!end(e) || start(e).domain() != "monotonic" || !elapsed(start(e), *end(e)))
+			return false;
+		const auto it = observations_.find({type, {e.host_id(), key(resource)}, start(e).calibration_epoch()});
+		if (it == observations_.end())
+			return false;
+		const auto& timeline = it->second;
+		auto before = std::ranges::lower_bound(timeline, end(e)->raw_ns(), {},
+		                                       [](const auto& item) { return start(*item.event).raw_ns(); });
+		bool found = false;
+		while (before != timeline.begin()) {
+			const auto& item = *--before;
+			const auto& candidate = *item.event;
+			const auto begin = start(candidate).raw_ns();
+			if (begin < start(e).raw_ns() &&
+			    (type != LinuxObservation::interrupt || item.latest_end <= start(e).raw_ns()))
+				break;
+			if (!remaining || window_.interrupted()) {
+				reasons.insert("discovery_budget_exhausted");
+				break;
+			}
+			--remaining;
+			if (type == LinuxObservation::interrupt &&
+			    dependency_time(candidate, true).raw_ns() <= start(e).raw_ns())
+				continue;
+			if (type == LinuxObservation::memory &&
+			    dependency_time(candidate, true).raw_ns() > end(e)->raw_ns())
+				continue;
+			found = true;
+			append(&candidate, resource, v1::OBSERVED_ASSOCIATION);
+		}
+		return found;
+	};
+	if (e.has_wait() || e.execution().kind() == v1::RESOURCE_SERVICE) {
+		if (const auto* bio = local_resource(e, "bio"); bio && !local_resource(e, "block_request")) {
+			const bool request = stable(*bio) && overlaps(LinuxObservation::block, *bio);
+			if (!request)
+				reasons.insert("missing_block_service");
+			if (!request || !local_resource(e, "bio_completed"))
+				reasons.insert("missing_io_wait");
+		}
+		if (e.has_wait() && local_resource(e, "tcp_wait_data")) {
+			if (const auto* socket = local_resource(e, "socket_cookie"); socket && stable(*socket))
+				overlaps(LinuxObservation::retransmit, *socket);
+			else
+				reasons.insert("missing_socket_wait");
+		}
+		if (e.has_wait() && local_resource(e, "condvar_wait"))
+			reasons.insert("unverified_condvar_waker");
+		if (e.has_execution() && local_resource(e, "page_fault") && stable(e.actor()))
+			overlaps(LinuxObservation::memory, e.actor());
+	}
 	if (e.has_wait()) {
 		if (e.wait().outcome() != v1::SATISFIED || e.wait().mode() == v1::OPAQUE) {
 			return result;
@@ -315,6 +393,12 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 				use(*match, e.actor(), v1::THREAD_ORDER);
 			}
 		}
+	}
+
+	if (e.execution().kind() == v1::CPU_RUNNABLE && stable(e.actor())) {
+		if (const auto* cpu = local_resource(e, "cpu"))
+			overlaps(LinuxObservation::interrupt, *cpu);
+		overlaps(LinuxObservation::migration, e.actor());
 	}
 
 	if (e.execution().kind() == v1::CPU_RUNNABLE) {

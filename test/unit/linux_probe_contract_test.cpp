@@ -89,6 +89,52 @@ void stamp(v1::ClockStamp* s, int t) {
 	s->set_uncertainty_ns(0);
 }
 
+TEST(LinuxProbeContract, WaitEvidenceControlsOnlyRelevantSources) {
+	v1::WindowInput input;
+	input.set_tenant("t");
+	input.set_job_id("j");
+	input.set_begin_ns(1);
+	input.set_end_ns(100);
+	input.set_revision(1);
+	auto& cap = *input.add_events();
+	cap = snapshot();
+	cap.set_job_id("j");
+	cap.set_schema_version(1);
+	cap.mutable_id()->set_source_instance("cap");
+	cap.mutable_id()->set_sequence(1);
+	stamp(cap.mutable_stamp(), 10);
+	auto& e = *input.add_events();
+	e.set_host_id("node");
+	e.set_provider("etrace-linux");
+	e.set_schema_version(1);
+	e.set_job_id("j");
+	e.mutable_id()->set_sequence(1);
+	e.mutable_id()->set_source_instance("wait");
+	stamp(e.mutable_stamp(), 20);
+	e.mutable_wait()->set_wait_id("op");
+	e.mutable_wait()->set_mode(v1::OPAQUE);
+	e.mutable_wait()->set_outcome(v1::SATISFIED);
+	stamp(e.mutable_wait()->mutable_end(), 30);
+	*input.mutable_target() = e.id();
+	auto* r = e.add_resources();
+	r->set_kind("tcp_wait_data");
+	r->set_scope("node");
+	r->set_opaque_id("op");
+	r->set_generation(20);
+	auto tcp = solve(input);
+	EXPECT_TRUE(std::ranges::equal(tcp.suggested_probe_plan().sources(), std::vector<std::string>{"tcp_socket"}));
+	r->set_kind("bio");
+	auto io = solve(input);
+	EXPECT_TRUE(std::ranges::equal(io.suggested_probe_plan().sources(),
+	                               std::vector<std::string>{"block_io", "bio_wait"}));
+	for (auto& c : *cap.mutable_capabilities()->mutable_sources()) {
+		if (c.name() == "bio_wait")
+			c.set_active(true);
+	}
+	io = solve(input);
+	EXPECT_TRUE(std::ranges::equal(io.suggested_probe_plan().sources(), std::vector<std::string>{"block_io"}));
+}
+
 TEST(LinuxProbeContract, LockDiagnosisControlsOnlyTheAssignedFamilyAndFollowup) {
 	v1::WindowInput input;
 	input.set_tenant("t");
@@ -232,6 +278,19 @@ TEST(LinuxProbeContract, RunnablePlacementGapStaysOnItsHost) {
 		}
 	}
 	EXPECT_TRUE(found) << out.DebugString();
+	auto* cg = e.add_resources();
+	cg->set_kind("cgroup_cpu");
+	cg->set_partial(true);
+	cg->set_opaque_id("1");
+	cg->set_scope("a");
+	auto quota = solve(input);
+	EXPECT_TRUE(std::ranges::equal(quota.suggested_probe_plan().sources(),
+	                               std::vector<std::string>{"sched_detail", "cgroup_quota"}));
+	for (auto& cap : *input.mutable_events(0)->mutable_capabilities()->mutable_sources()) {
+		if (cap.name() == "sched_detail")
+			cap.set_configurable(false);
+	}
+	EXPECT_FALSE(solve(input).has_suggested_probe_plan());
 }
 }  // namespace
 }  // namespace etrace::causality

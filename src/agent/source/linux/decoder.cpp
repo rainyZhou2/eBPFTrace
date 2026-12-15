@@ -94,11 +94,17 @@ struct Bio {
 	bool merged = false;
 };
 
+struct Request {
+	linux_record issue;
+	int64_t remaining;
+	uint64_t last;
+};
+
 struct Observations {
 	scheduler::StateMachine scheduler;
 	std::unordered_map<ThreadKey, Thread, scheduler::ThreadKeyHash> threads;
 	std::map<std::pair<uint32_t, uint64_t>, Lock> locks;
-	std::map<std::pair<uint32_t, uint64_t>, linux_record> requests;
+	std::map<std::pair<uint32_t, uint64_t>, Request> requests;
 	Runqueues queues;
 	std::map<uint32_t, std::vector<linux_record>> interrupts;
 	std::map<uint64_t, Bio> bios;
@@ -578,22 +584,24 @@ struct Decoder::State {
 				miss(block, "ambiguous_or_full_request_table");
 				return;
 			}
-			requests.emplace(key, r);
+			requests.emplace(key, Request{r, r.value, r.ts});
 			return;
 		}
 		if (it == requests.end())
 			return;
-		auto& begin = it->second;
-		if (r.kind == LS_REQUEUE || r.ts < begin.ts || r.value < 0 || r.value > begin.value) {
+		auto& [begin, remaining, last] = it->second;
+		if (r.kind == LS_REQUEUE || r.ts < last || r.value < 0 || r.value > remaining) {
 			requests.erase(it);
 			miss(block, "request_requeued_or_incomplete");
 			return;
 		}
-		begin.value -= r.value;
-		if (begin.value)
+		last = r.ts;
+		remaining -= r.value;
+		if (remaining)
 			return;
 		auto e = event(block, begin.ts);
 		resource(e, "block_request", std::format("{}:{}", r.cpu, begin.ts), begin.ts);
+		resource(e, "block_bytes", std::to_string(begin.value));
 		auto bio = data.bios.find(begin.sequence);
 		if (bio != data.bios.end() && !bio->second.merged && bio->second.begin.ts <= begin.ts)
 			resource(e, "bio", operation(bio->second.begin), bio->second.begin.ts);

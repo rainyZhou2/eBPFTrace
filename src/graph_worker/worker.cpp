@@ -15,6 +15,7 @@ struct Metrics {
 	prometheus::Counter& lost;
 	prometheus::Counter& commits;
 	prometheus::Counter& replays;
+	prometheus::Counter& backlog_polls;
 	prometheus::Counter& reused;
 	prometheus::Gauge& pending;
 	prometheus::Histogram& latency;
@@ -26,6 +27,8 @@ struct Metrics {
 	      lost(reg.counter("etrace_worker_lost_leases_total")),
 	      commits(reg.counter("etrace_worker_publications_total", "Publication attempts with confirmed results")),
 	      replays(reg.counter("etrace_worker_publication_replays_total", "Already visible matching revisions")),
+	      backlog_polls(
+	              reg.counter("etrace_worker_backlog_polls_total", "Immediate polls after a confirmed batch")),
 	      reused(reg.counter("etrace_worker_reused_nodes_total")),
 	      pending(reg.gauge("etrace_worker_pending", "Jobs in the most recent polling batch")),
 	      latency(reg.histogram("etrace_worker_run_seconds",
@@ -88,16 +91,16 @@ Visibility readback(Repository& repo, std::string_view tenant, const Job& job, c
 	return Visibility::confirmed;
 }
 
-void process(std::stop_token stop, Repository& repo, LeaseCoordinator& coordinator, std::string_view tenant, Job& job,
-             SolveBudget budget, const WorkerOptions& opts, IncrementalSolver& solver, Metrics& metrics,
-             const log::Logger& log) {
+bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinator& coordinator, std::string_view tenant,
+                         Job& job, SolveBudget budget, const WorkerOptions& opts, IncrementalSolver& solver,
+                         Metrics& metrics, const log::Logger& log) {
 	auto acquired = coordinator.acquire(partition_key(tenant, job), opts.worker_id, opts.lease_ttl);
 	if (!acquired)
-		return;
+		return false;
 	LeaseHeartbeat guard(coordinator, *acquired, opts.lease_ttl, log);
 	const auto committed = acquired->committed;
 	if (committed.revision > job.revision)
-		return;
+		return false;
 	const bool resuming = committed.revision == job.revision;
 	if (resuming)
 		job.input_cutoff = committed.cutoff;
@@ -135,16 +138,16 @@ void process(std::stop_token stop, Repository& repo, LeaseCoordinator& coordinat
 	try {
 		if (repo.cancelled(tenant, job.id)) {
 			coordinator.settled(*acquired);
-			return;
+			return false;
 		}
 		const auto latest = repo.diagnosis(tenant, job.id, job.revision);
 		if (latest && (latest->status() == "FAILED" || latest->status() == "CANCELLED")) {
 			coordinator.settled(*acquired);
-			return;
+			return false;
 		}
 		if (latest && latest->status() == "RETRYING" &&
 		    (latest->attempt() > job.attempts || latest->retry_after_ns() > unix_nano(now())))
-			return;
+			return false;
 		const auto load_start = Clock::now();
 		auto input = resuming ? committed_input(repo, tenant, job, budget)
 		                      : repo.load(tenant, job, budget.max_events, budget.max_input_bytes);
@@ -191,7 +194,7 @@ void process(std::stop_token stop, Repository& repo, LeaseCoordinator& coordinat
 					metrics.replays.Increment();
 				if (state != Visibility::deferred)
 					coordinator.settled(*acquired);
-				return;
+				return false;
 			}
 			if (budget.interrupted())
 				throw Error("snapshot save interrupted");
@@ -202,11 +205,11 @@ void process(std::stop_token stop, Repository& repo, LeaseCoordinator& coordinat
 		}
 		if (!guard.finish()) {
 			metrics.lost.Increment();
-			return;
+			return false;
 		}
 		const auto& lease = guard.lease();
 		if (stop.stop_requested() || repo.cancelled(tenant, job.id))
-			return;
+			return false;
 		if (budget.interrupted())
 			throw Error("publication timed out");
 		if (changed) {
@@ -214,12 +217,12 @@ void process(std::stop_token stop, Repository& repo, LeaseCoordinator& coordinat
 				metrics.lost.Increment();
 				log.warn("diagnosis publication rejected",
 				         {{"diagnosis", job.id}, {"revision", job.revision}});
-				return;
+				return false;
 			}
 		}
 		if (stop.stop_requested() || !coordinator.valid(lease)) {
 			metrics.lost.Increment();
-			return;
+			return false;
 		}
 		if (budget.interrupted() || recovery_expired(now()))
 			throw Error("publication timed out");
@@ -234,7 +237,7 @@ void process(std::stop_token stop, Repository& repo, LeaseCoordinator& coordinat
 			         {{"diagnosis", job.id}, {"revision", job.revision}, {"err", e}});
 		}
 		if (!changed)
-			return;
+			return false;
 		const auto state = readback(repo, tenant, job, diagnosis);
 		if (state == Visibility::missing)
 			throw PublicationError("publication_unconfirmed", true);
@@ -244,6 +247,7 @@ void process(std::stop_token stop, Repository& repo, LeaseCoordinator& coordinat
 		}
 		if (state != Visibility::deferred)
 			coordinator.settled(lease);
+		return state == Visibility::confirmed;
 	} catch (const InvalidSnapshot& e) {
 		fail(e, "committed_snapshot_invalid", false);
 	} catch (const SnapshotRetentionExceeded& e) {
@@ -255,6 +259,7 @@ void process(std::stop_token stop, Repository& repo, LeaseCoordinator& coordinat
 	} catch (const std::exception& e) {
 		fail(e, Clock::now() >= budget.deadline ? "diagnosis_timeout" : "processing_failed", true);
 	}
+	return false;
 }
 }  // namespace
 
@@ -263,27 +268,38 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 	telemetry::Registry fallback(false);
 	Metrics metrics(opts.registry ? *opts.registry : fallback);
 	IncrementalSolver solver;
+	constexpr size_t max_backlog_polls = 3;
+	size_t backlog_polls = 0;
 	while (!stop.stop_requested()) {
 		try {
 			auto jobs = repository.pending(tenant, opts.batch_limit);
 			metrics.pending.Set(static_cast<double>(jobs.size()));
+			size_t confirmed = 0;
 			for (auto& job : jobs) {
 				if (stop.stop_requested())
 					break;
 				auto started = Clock::now();
 				try {
-					process(stop, repository, coordinator, tenant, job, budget, opts, solver,
-					        metrics, log);
+					confirmed += process_and_confirm(stop, repository, coordinator, tenant, job,
+					                                 budget, opts, solver, metrics, log);
 				} catch (const std::exception& e) {
 					metrics.failures.Increment();
 					log.warn("worker coordination failed", {{"diagnosis", job.id}, {"err", e}});
 				}
 				metrics.latency.Observe(std::chrono::duration<double>(Clock::now() - started).count());
 			}
+			// ClickHouse caps a single job at half the requested batch.
+			if (confirmed >= std::max<size_t>(1, opts.batch_limit / 2) &&
+			    backlog_polls < max_backlog_polls && !stop.stop_requested()) {
+				++backlog_polls;
+				metrics.backlog_polls.Increment();
+				continue;
+			}
 		} catch (const std::exception& e) {
 			metrics.failures.Increment();
 			log.warn("diagnosis polling failed", {{"err", e}});
 		}
+		backlog_polls = 0;
 		sleep_for(stop, interval);
 	}
 }

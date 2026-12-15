@@ -46,6 +46,8 @@ protected:
 	int64_t retry_at = -1;
 	std::string failure;
 	double successes = 0;
+	double backlog_polls = 0;
+	int more_batches = 0;
 	enum class Fault { none, cancel, lost_reply, hidden, conflict, lose_after_save };
 	Fault fault = Fault::none;
 
@@ -64,18 +66,26 @@ protected:
 		input.set_end_ns(100);
 		*input.mutable_target() = job.request.target();
 	}
-	void attempt(Fault mode = Fault::none) {
+	void attempt(Fault mode = Fault::none, size_t batch_limit = 8) {
 		fault = mode;
 		stop = {};
 		polled = false;
 		failure.clear();
 		retry_at = -1;
 		telemetry::Registry metrics(false);
-		WorkerOptions options{.max_attempts = 2, .registry = &metrics};
+		WorkerOptions options{.batch_limit = batch_limit, .max_attempts = 2, .registry = &metrics};
 		run_worker(stop.get_token(), *this, lease, "tenant", 1ms, {}, options, log::Logger::discard());
 		successes = metrics.counter("etrace_worker_publications_total").Value();
+		backlog_polls = metrics.counter("etrace_worker_backlog_polls_total").Value();
 	}
 	std::vector<Job> pending(std::string_view, size_t) override {
+		if (polled && more_batches > 0) {
+			--more_batches;
+			++job.id.back();
+			lease.committed = {};
+			visible.reset();
+			return {job};
+		}
 		if (polled) {
 			stop.request_stop();
 			return {};
@@ -157,6 +167,23 @@ TEST(WorkerLease, LocalRetryPinsInputAndRejectsExpiredHolder) {
 	EXPECT_FALSE(coord.commit(*retry, {1, 123, std::string(64, 'b')}));
 	EXPECT_TRUE(coord.commit(*retry, record));
 	coord.release(*retry);
+}
+
+TEST_F(WorkerRenewal, BoundedPollingOnlyDrainsConfirmedBacklogs) {
+	more_batches = 3;
+	attempt(Fault::none, 2);
+	EXPECT_EQ(successes, 4);
+	EXPECT_EQ(backlog_polls, 3);
+	visible.reset();
+	lease.committed = {};
+	attempt(Fault::none, 8);
+	EXPECT_EQ(successes, 1);
+	EXPECT_EQ(backlog_polls, 0);
+	visible.reset();
+	lease.committed = {};
+	attempt(Fault::hidden, 2);
+	EXPECT_EQ(successes, 0);
+	EXPECT_EQ(backlog_polls, 0);
 }
 
 TEST_F(WorkerRenewal, StalePollCannotBypassRetryOrTerminalFailure) {

@@ -224,6 +224,10 @@ if(ETRACE_BUILD_TESTS)
   target_link_libraries(etrace_replay_tests PRIVATE etrace_app GTest::gtest GTest::gtest_main)
   add_test(NAME causality_replay_matrix COMMAND etrace_replay_tests)
 
+  add_executable(etrace_solver_benchmark EXCLUDE_FROM_ALL benchmark/causality/solver_scale.cpp)
+  target_link_libraries(etrace_solver_benchmark PRIVATE etrace_causality)
+  add_executable(etrace_truth_benchmark EXCLUDE_FROM_ALL benchmark/causality/truth.cpp)
+  target_link_libraries(etrace_truth_benchmark PRIVATE etrace_causality)
   add_executable(etrace_linux_pressure EXCLUDE_FROM_ALL benchmark/linux/pressure.cpp)
   target_link_libraries(etrace_linux_pressure PRIVATE etrace_agent)
 

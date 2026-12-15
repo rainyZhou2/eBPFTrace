@@ -47,8 +47,9 @@ public:
 	CaiState state() const noexcept { return cai_.state(); }
 
 private:
-	void push_policy(const CaiAction& action);
+	void push_policy(const CaiAction& action, uint32_t ttl = 0);
 
+	CaiBudget budget_;
 	CaiController cai_;
 	HistoryRing history_;
 	std::map<std::string, causality::IEventSource*> sources_;

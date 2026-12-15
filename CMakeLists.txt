@@ -174,6 +174,7 @@ etrace_library(etrace_agent
           src/agent/exporter/grpc.cpp src/agent/exporter/pyroscope.cpp
           src/agent/processor/container.cpp src/agent/processor/symbolize.cpp
           src/agent/source/capability.cpp src/agent/source/fact_pipeline.cpp
+          src/agent/fact_runtime.cpp src/agent/source/sdk_socket.cpp
           src/agent/source/linux/decoder.cpp src/agent/source/linux/cgroup.cpp src/agent/source/linux/source.cpp
           ${LINUX_BPF_SRC}
           src/agent/source/scheduler/state_machine.cpp src/agent/source/scheduler/quota_source.cpp

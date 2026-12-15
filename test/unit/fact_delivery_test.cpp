@@ -1,0 +1,149 @@
+#include <gtest/gtest.h>
+
+#include <set>
+#include <thread>
+
+#include "agent/source/fact_pipeline.h"
+#include "app/agent.h"
+#include "core/causality/ingest.h"
+#include "graph_worker/lease.h"
+
+namespace etrace {
+namespace {
+
+causality::v1::Event wait_event(std::string src, uint64_t raw) {
+	causality::v1::Event e;
+	e.set_schema_version(1);
+	e.set_provider("sched");
+	e.mutable_id()->set_source_instance(std::move(src));
+	e.mutable_stamp()->set_domain("monotonic");
+	e.mutable_stamp()->set_raw_ns(raw);
+	auto* interval = e.mutable_observation();
+	interval->set_kind(causality::v1::ObservedInterval::OFF_CPU_BLOCKED);
+	interval->mutable_end()->set_domain("monotonic");
+	interval->mutable_end()->set_raw_ns(raw + 8);
+	return e;
+}
+
+TEST(FactDelivery, CalibratesBothEndpointsAndFlushesTail) {
+	agent::FactPipeline p({.host_id = "node", .job_id = "job"});
+	p.add_clock_sample("monotonic", {1000, 2000});
+	ASSERT_TRUE(p.emit(wait_event("cpu", 1040)).ok());
+	EXPECT_TRUE(p.drain_batches(2060).empty());
+	ASSERT_TRUE(p.flush({}).ok());
+	auto out = p.drain_batches(2060);
+	ASSERT_EQ(out.size(), 1u);
+	const auto& e = out.front().events(0);
+	EXPECT_TRUE(causality::valid(e));
+	EXPECT_EQ(e.stamp().normalized_ns(), 2040);
+	EXPECT_EQ(e.observation().end().normalized_ns(), 2048);
+	EXPECT_EQ(e.id().sequence(), 1u);
+	EXPECT_TRUE(p.drain_batches(2060).empty());
+}
+
+TEST(FactDelivery, RejectsOtherJobAndNeverCombinesGapsFromDifferentSources) {
+	agent::FactPipeline p({.host_id = "node",
+	                       .job_id = "job",
+	                       .reorder_window_ns = 0,
+	                       .max_buffered_events = 1,
+	                       .max_batch_events = 1});
+	auto foreign = wait_event("cpu", 10);
+	foreign.set_job_id("elsewhere");
+	EXPECT_FALSE(p.emit(foreign).ok());
+	EXPECT_TRUE(p.emit(wait_event("cpu", 10)).ok());
+	EXPECT_FALSE(p.emit(wait_event("cpu", 20)).ok());
+	EXPECT_FALSE(p.emit(wait_event("io", 21)).ok());
+	auto out = p.drain_batches(30);
+	std::map<std::string, uint64_t> gaps;
+	for (const auto& batch : out) {
+		ASSERT_EQ(batch.events_size(), 1);
+		const auto& e = batch.events(0);
+		EXPECT_TRUE(causality::valid(e));
+		if (e.has_gap())
+			gaps.emplace(e.id().source_instance(), e.gap().first_missing());
+	}
+	EXPECT_EQ(gaps["cpu"], 2u);
+	EXPECT_EQ(gaps["io"], 1u);
+}
+
+TEST(FactDelivery, RejectsInvalidScopeAndUnrepresentableClock) {
+	agent::FactOptions options{.job_id = "job", .linux_events = true};
+	EXPECT_THROW(options.validate(), Error);
+	options.target_pid = 1;
+	EXPECT_NO_THROW(options.validate());
+	causality::ClockCalibrator clock;
+	clock.add_sample("monotonic", {1, 1000});
+	causality::v1::ClockStamp stamp;
+	clock.apply("monotonic", std::numeric_limits<int64_t>::max(), stamp);
+	EXPECT_FALSE(stamp.has_normalized_ns());
+	EXPECT_FALSE(stamp.has_uncertainty_ns());
+}
+
+TEST(FactDelivery, ConcurrentProducersAndDrainPreserveIds) {
+	agent::FactPipeline p({.host_id = "node", .job_id = "job", .reorder_window_ns = 0});
+	std::vector<std::jthread> producers;
+	for (int i = 0; i < 4; i++) {
+		producers.emplace_back([&] {
+			for (unsigned n = 0; n < 512; n++)
+				EXPECT_TRUE(p.emit(wait_event("cpu", n)).ok());
+		});
+	}
+	std::set<uint64_t> observed;
+	auto drain = [&] {
+		for (const auto& batch : p.drain_batches(1000))
+			for (const auto& e : batch.events())
+				EXPECT_TRUE(observed.insert(e.id().sequence()).second);
+	};
+	for (int i = 0; i < 10; i++)
+		drain();
+	producers.clear();
+	drain();
+	EXPECT_EQ(observed.size(), 2048u);
+	EXPECT_EQ(p.dropped_count(), 0u);
+}
+
+TEST(FactDelivery, SplitsBelowCollectorByteLimit) {
+	agent::FactPipeline p({.host_id = "node", .job_id = "job", .reorder_window_ns = 0});
+	for (int i = 0; i < 150; i++) {
+		auto e = wait_event("large", i);
+		e.mutable_transition()->set_reason(std::string(60000, 'x'));
+		ASSERT_TRUE(p.emit(std::move(e)).ok());
+	}
+	auto out = p.drain_batches(200);
+	ASSERT_GT(out.size(), 1u);
+	int count = 0;
+	for (const auto& batch : out) {
+		EXPECT_LE(batch.ByteSizeLong(), causality::kFactBatchBytes);
+		count += batch.events_size();
+	}
+	EXPECT_EQ(count, 150);
+}
+
+TEST(FactDelivery, EnablesIsolatedSdkAgentOnlyWithAuthenticatedTls) {
+	std::string cfg = R"(
+node: host1
+causality: {job_id: job-1, sdk_socket: /run/etrace/events.sock}
+exporter:
+  driver: grpc
+  options:
+    target: collector:4317
+    token: test
+    tls: {enabled: true}
+)";
+	EXPECT_NO_THROW(config::parse<app::agent::Config>(cfg));
+	cfg.replace(cfg.find("enabled: true"), 13, "enabled: false, allow_insecure: true");
+	EXPECT_THROW(config::parse<app::agent::Config>(cfg), Error);
+}
+
+TEST(WorkerLease, DoesNotReviveAnExpiredLease) {
+	causality::LocalLeaseCoordinator c;
+	auto lease = c.acquire("tenant:job", "worker", 0s);
+	EXPECT_FALSE(lease);
+	auto current = c.acquire("tenant:job", "worker", 10s);
+	ASSERT_TRUE(current);
+	EXPECT_FALSE(c.acquire("tenant:job", "worker", 10s));
+	c.release(*current);
+	EXPECT_FALSE(c.renew(*current, 10s));
+}
+}  // namespace
+}  // namespace etrace

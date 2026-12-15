@@ -1,0 +1,30 @@
+#pragma once
+
+#include <stop_token>
+#include <string>
+
+#include "core/causality/contracts.h"
+#include "platform/telemetry.h"
+
+namespace etrace::agent {
+
+// Each socket belongs to one job and accepts only local jobs running as the agent UID.
+class SdkSocket {
+public:
+	SdkSocket(std::string path, std::string host, causality::IEventSink& sink, telemetry::Registry& reg);
+	~SdkSocket();
+	SdkSocket(const SdkSocket&) = delete;
+	SdkSocket& operator=(const SdkSocket&) = delete;
+	void run(std::stop_token stop);
+
+private:
+	bool process(std::string_view bytes);
+	std::string path_;
+	std::string host_;
+	causality::IEventSink& sink_;
+	prometheus::Counter& rejected_;
+	int fd_ = -1;
+	int lock_ = -1;
+};
+
+}  // namespace etrace::agent

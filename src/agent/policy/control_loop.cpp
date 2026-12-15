@@ -1,4 +1,5 @@
 #include "agent/policy/control_loop.h"
+#include "platform/error.h"
 
 namespace etrace::agent::policy {
 
@@ -24,7 +25,7 @@ size_t HistoryRing::size() const {
 }
 
 ControlLoop::ControlLoop(CaiBudget budget, size_t history_capacity)
-    : cai_(budget), history_(history_capacity) {}
+    : budget_(budget), cai_(budget), history_(history_capacity) {}
 
 void ControlLoop::register_source(std::string name, causality::IEventSource* source) {
 	if (source) {
@@ -36,22 +37,27 @@ void ControlLoop::record_baseline_event(causality::v1::Event event) {
 	history_.push(std::move(event));
 }
 
-void ControlLoop::push_policy(const CaiAction& action) {
+void ControlLoop::push_policy(const CaiAction& action, uint32_t ttl) {
 	if (!action.probes_changed) {
 		return;
 	}
 	causality::ProbePolicy policy;
 	policy.policy_epoch = ++policy_epoch_;
 	policy.enabled_sources = action.active_sources;
+	policy.max_events_per_second = budget_.max_events_per_second;
+	policy.ttl_seconds = std::min(
+	        ttl, static_cast<uint32_t>(std::chrono::duration_cast<std::chrono::seconds>(budget_.max_ttl).count()));
 	for (auto& [_, src] : sources_) {
-		(void)src->reconfigure(policy);
+		auto status = src->reconfigure(policy);
+		if (!status.ok())
+			throw Error("probe reconfiguration failed: " + status.message);
 	}
 }
 
 CaiAction ControlLoop::apply_plan(std::chrono::steady_clock::time_point now, const causality::v1::ProbePlan& plan,
                                   const CaiTelemetry& telemetry) {
 	auto action = cai_.trigger(now, plan, telemetry);
-	push_policy(action);
+	push_policy(action, plan.ttl_seconds());
 	return action;
 }
 

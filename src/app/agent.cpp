@@ -34,7 +34,8 @@ void decode_fields(config::Fields& f, SpoolConfig& c) {
 void decode_fields(config::Fields& f, Config& c) {
 	decode_common(f, c.common);
 	f("node", c.node)("labels", c.labels)("proc_root", c.proc_root)("interval", c.interval)("spool", c.spool)(
-	        "retry", c.retry)("sources", c.sources)("processors", c.processors)("exporter", c.exporter);
+	        "retry", c.retry)("sources", c.sources)("processors", c.processors)("exporter", c.exporter)(
+	        "causality", c.causality);
 }
 
 void Config::validate() {
@@ -48,7 +49,19 @@ void Config::validate() {
 	if (interval < 1s) {
 		throw Error("interval must be at least 1s");
 	}
-	if (sources.empty()) {
+	if (!causality.job_id.empty() || causality.linux_events || !causality.sdk_socket.empty() ||
+	    causality.adaptive || !causality.startup_probes.empty() || !causality.allowed_probes.empty()) {
+		causality.validate();
+		if (exporter.driver != "grpc" || node.size() > 256 || spool.max_bytes < (8 << 20))
+			throw Error("facts require grpc, bounded node ID and at least 8 MiB spool");
+		auto opts = exporter.options_as<etrace::agent::grpcexp::Options>();
+		if (!opts.tls.enabled || opts.tls.insecure_skip_verify ||
+		    (opts.token.empty() && opts.tls.cert_file.empty()) || opts.max_send_msg_bytes < 65600)
+			throw Error("facts require authenticated TLS and a 65600 byte send budget");
+		if (labels.contains("job_attempt"))
+			throw Error("job_attempt is reserved for legacy fact conversion");
+	}
+	if (sources.empty() && !causality.linux_events && causality.sdk_socket.empty()) {
 		throw Error("at least one source is required");
 	}
 	if (exporter.driver.empty()) {
@@ -79,6 +92,17 @@ void run(std::stop_token st, const Config& cfg) {
 	pc.queue = &queue;
 	pc.retry = cfg.retry;
 	pc.log = log;
+	std::unique_ptr<etrace::agent::FactRuntime> facts;
+	if (!cfg.causality.job_id.empty()) {
+		facts = std::make_unique<etrace::agent::FactRuntime>(
+		        cfg.causality, cfg.exporter.options_as<etrace::agent::grpcexp::Options>(), cfg.node,
+		        cfg.spool.dir, cfg.spool.max_bytes, cfg.retry, deps);
+		pc.observe = [&facts](const auto& batch) { facts->observe(batch); };
+		admin.add_readiness_check("fact-spool", [&facts](Duration) {
+			if (facts->saturated())
+				throw Error("fact spool full");
+		});
+	}
 	etrace::agent::Pipeline pipe(std::move(pc), reg);
 
 	auto max_bytes = cfg.spool.max_bytes;
@@ -91,7 +115,25 @@ void run(std::stop_token st, const Config& cfg) {
 	log.info("agent starting", {{"node", cfg.node}, {"version", version}});
 	lifecycle::FuncComponent admin_c("admin", [&](std::stop_token s) { admin.run(s); });
 	lifecycle::FuncComponent pipe_c("pipeline", [&](std::stop_token s) { pipe.run(s); });
-	lifecycle::run(st, cfg.common.shutdown_timeout, {&admin_c, &pipe_c}, {[&] { pipe.close(); }});
+	lifecycle::FuncComponent collect("fact-collect", [&](std::stop_token s) { facts->collect(s); });
+	lifecycle::FuncComponent ship("fact-ship", [&](std::stop_token s) { facts->ship(s); });
+	lifecycle::FuncComponent sdk("fact-sdk", [&](std::stop_token s) { facts->receive(s); });
+	lifecycle::FuncComponent control("fact-control", [&](std::stop_token s) { facts->control(s); });
+	std::vector<lifecycle::Component*> services{&admin_c, &pipe_c};
+	if (facts) {
+		services.push_back(&collect);
+		services.push_back(&ship);
+		if (!cfg.causality.sdk_socket.empty())
+			services.push_back(&sdk);
+		if (cfg.causality.adaptive)
+			services.push_back(&control);
+	}
+	lifecycle::run(st, cfg.common.shutdown_timeout, services,
+	               {[&] {
+		                if (facts)
+			                facts->finish();
+	                },
+	                [&] { pipe.close(); }});
 }
 
 }  // namespace etrace::app::agent

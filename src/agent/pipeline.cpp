@@ -78,6 +78,13 @@ void Pipeline::collect(Time start, Time end) {
 	} catch (const std::exception& e) {
 		log_.warn("process failed", {{"batch", b.id}, {"err", e}});
 	}
+	if (c_.observe) {
+		try {
+			c_.observe(b);
+		} catch (const std::exception& e) {
+			log_.warn("fact observation failed", {{"err", e}, {"batch", b.id}});
+		}
+	}
 	etrace::v1::Batch pb;
 	wire::to_proto(b, pb);
 	std::string data;

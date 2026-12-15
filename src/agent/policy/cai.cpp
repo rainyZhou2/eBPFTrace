@@ -74,7 +74,7 @@ CaiAction CaiController::tick(std::chrono::steady_clock::time_point now, const C
 			return {.state = state_, .active_sources = active_sources_, .probes_changed = false};
 		case CaiState::triggered:
 		case CaiState::targeted:
-			if (now >= ttl_deadline_ && now - state_entered_ >= budget_.min_dwell) {
+			if (now >= ttl_deadline_) {
 				return enter_cooldown(now);
 			}
 			return {.state = state_, .active_sources = active_sources_, .probes_changed = false};

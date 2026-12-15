@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "agent/fact_runtime.h"
 #include "app/common.h"
 #include "platform/backoff.h"
 #include "platform/config.h"
@@ -27,6 +28,7 @@ struct Config {
 	std::vector<config::Plugin> sources;
 	std::vector<config::Plugin> processors;
 	config::Plugin exporter;
+	etrace::agent::FactOptions causality;
 
 	Config() { common.admin.listen = ":9431"; }
 	// validate fills node from the hostname when unset.

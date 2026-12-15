@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
 
+#include "agent/policy/control_loop.h"
 #include "graph_worker/k8s_lease.h"
 
 namespace etrace {
@@ -64,6 +65,19 @@ TEST(WorkerLease, RecoversImmutablePublicationAfterCrashBeforeStorage) {
 	EXPECT_TRUE(c.commit(*next, accepted));
 	accepted.digest = std::string(64, 'c');
 	EXPECT_FALSE(c.commit(*next, accepted));
+}
+
+TEST(ProbeBudget, TtlIsAHardLimitEvenDuringDwell) {
+	agent::policy::CaiController cai;
+	causality::v1::ProbePlan plan;
+	plan.add_sources("futex_sync");
+	plan.set_estimated_events_per_second(200);
+	plan.set_ttl_seconds(1);
+	auto t = std::chrono::steady_clock::now();
+	EXPECT_TRUE(cai.trigger(t, plan, {}).probes_changed);
+	auto expired = cai.tick(t + 1s, {});
+	EXPECT_TRUE(expired.probes_changed);
+	EXPECT_TRUE(expired.active_sources.empty());
 }
 }  // namespace
 }  // namespace etrace

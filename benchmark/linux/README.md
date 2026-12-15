@@ -6,14 +6,20 @@ Build the optional `etrace_linux_pressure` target with the same CMake settings a
 docker run --rm -v "$PWD:/src:ro" -v etrace-build:/build etrace-cpp-builder \
   cmake --build /build --target etrace_linux_pressure
 benchmark/linux/run.sh > /tmp/linux-pressure.ndjson
-python3 benchmark/linux/summarize.py < /tmp/linux-pressure.ndjson
+python3 benchmark/linux/summarize.py --gate < /tmp/linux-pressure.ndjson
 ```
 
 The harness rotates three modes for six rounds by default, giving each mode two trials at each position in the cycle. Set `CYCLES` to change the number of rounds and `BUILD_VOLUME` for an isolated build. Control runs without attaching BPF. Baseline enables scheduler collection. Targeted enables each configurable group with a 50,000 event/s limit. Unavailable groups are printed to stderr. Each measured child pins itself and a peer to one allowed CPU. After warming the arithmetic loop, both threads run 600 fixed computations each. The primary thread touches fresh anonymous pages, synchronizes ten anonymous temporary file writes and yields on every iteration. Both threads share an initialized mutex, which the peer periodically holds while asleep.
 
 The child reports its own work checksum, elapsed time and primary loop latency. Throughput counts primary operations over the full two-thread makespan. The collector measures its process CPU during the workload, its peak RSS including startup and the change in cgroup `nr_throttled`. Startup and kernel link teardown are outside the latency window. A counting sink consumes decoded facts without storage or network. A failed workload, reported source gap or missing scheduler output invalidates the comparison.
 
-## Six-round validation on 2026-12-15
+## Five-way CPU comparison
+
+Each cycle rotates through control, baseline, single, adaptive and targeted. Single enables only pthread mutex capture. Adaptive sends the same mutex gap through plan selection, local authorization and the controller. It samples process CPU, map bytes, ring saturation and available runtime statistics during the workload and withdraws the plan afterwards. Both narrow modes must observe all 1,200 acquisitions in every trial. Scheduling affects contention, so observed handoffs are reported separately. Each acquisition is a decoded fact. The benchmark does not score whether a particular release caused a wait.
+
+The gate requires six or more equal rounds, identical checksums, no reported gaps, scheduler records, and sampled adaptive cycles. Median baseline throughput loss must stay within 2%, its p99 increase within 3%, and narrow capture loss within 5%. The full stress group is reported separately. Use `--legacy` only to read archived three-way samples. Missing BPF statistics are null. Ring saturation is the last sample, map bytes are allocated payload capacity and RSS is collector high-water memory. The separate Compose scale test measures acknowledged payloads.
+
+## Earlier three-way validation on 2026-12-15
 
 The Release build based on c37aebf used GCC 14.2, C++20 and `-O3 -DNDEBUG` on a Docker Desktop ARM64 LinuxKit 7.0.14 VM with ten virtual CPUs. Other test containers were stopped. All 18 checksums were 18357833043449758095. Results are medians of six independent containers per mode. Latency changes compare the median of each trial's p99 with the corresponding control statistic.
 

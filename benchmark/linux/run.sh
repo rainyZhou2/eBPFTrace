@@ -10,10 +10,10 @@ if [[ ! $cycles =~ ^[1-9][0-9]?$ ]]; then
     echo 'CYCLES must be in [1,99]' >&2
     exit 2
 fi
-modes=(control baseline targeted)
+modes=(control baseline single adaptive targeted)
 for ((i=0; i<cycles; ++i)); do
-    for ((j=0; j<3; ++j)); do
-        mode=${modes[$(((i+j)%3))]}
+    for ((j=0; j<${#modes[@]}; ++j)); do
+        mode=${modes[$(((i+j)%${#modes[@]}))]}
         docker run --rm --network none --privileged --pid host --cpus 0.50 --memory 256m \
             -v "$volume:/build:ro" "$image" "$binary" "$mode"
     done

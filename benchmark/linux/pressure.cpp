@@ -1,3 +1,4 @@
+#include <poll.h>
 #include <sched.h>
 #include <sys/mman.h>
 #include <sys/resource.h>
@@ -17,7 +18,9 @@
 #include <stdexcept>
 #include <thread>
 
+#include "agent/policy/control_loop.h"
 #include "agent/source/linux/source.h"
+#include "analysis/probe_plan.h"
 
 namespace {
 using namespace std::chrono_literals;
@@ -193,9 +196,22 @@ public:
 	Child(const Child&) = delete;
 	Child& operator=(const Child&) = delete;
 	pid_t pid() const { return pid_; }
-	Trial run() {
+	template <class Tick>
+	Trial run(Tick tick) {
 		Trial trial{};
-		if (send(fd_, "s", 1, MSG_NOSIGNAL) != 1 || recv(fd_, &trial, sizeof(trial), 0) != sizeof(trial))
+		if (send(fd_, "s", 1, MSG_NOSIGNAL) != 1)
+			throw std::runtime_error("start workload");
+		pollfd ready{fd_, POLLIN, 0};
+		for (;;) {
+			auto rc = poll(&ready, 1, 200);
+			if (rc > 0)
+				break;
+			if (rc < 0 && errno != EINTR)
+				throw std::runtime_error("poll worker");
+			if (!rc)
+				tick();
+		}
+		if (recv(fd_, &trial, sizeof(trial), 0) != sizeof(trial))
 			throw std::runtime_error("workload failed");
 		int status;
 		pid_t result;
@@ -217,10 +233,12 @@ private:
 
 struct Counters : causality::IEventSink {
 	uint64_t events{}, gaps{}, runnable{}, competitor{}, cfs{}, matched{}, faults{}, handoffs{}, bios{}, requests{},
-	        irqs{}, reclaim{};
+	        irqs{}, reclaim{}, acquires{};
 
 	causality::Status emit(v1::Event e) override {
 		++events;
+		acquires += e.synchronization().action() == v1::Synchronization::ACQUIRE &&
+		            e.synchronization().outcome() == v1::SATISFIED;
 		gaps += e.has_gap();
 		bool queued = e.execution().kind() == v1::CPU_RUNNABLE;
 		runnable += queued;
@@ -245,12 +263,30 @@ int run(std::string_view mode) {
 	Child child;
 	Counters counters;
 	linux_source::Source source(child.pid());
+	agent::policy::ControlLoop loop({.max_events_per_second = 50000});
+	loop.register_source("linux", &source);
 	if (mode != "control") {
 		auto status = source.start({.host_id = "local", .job_id = "pressure", .max_events_per_second = 50000},
 		                           counters);
 		if (!status.ok())
 			throw std::runtime_error(status.message);
-		if (mode == "targeted") {
+		if (mode == "adaptive") {
+			v1::Event local;
+			local.set_host_id("local");
+			auto caps = source.capabilities();
+			local.set_provider(caps.provider);
+			for (auto& cap : caps.sources)
+				*local.mutable_capabilities()->add_sources() = std::move(cap);
+			auto proposed = causality::plan_probes(local, {"missing_mutex_release"}, 600, 1, 30);
+			auto plan = causality::authorized_plan(proposed, local, 600, 1, 30);
+			if (!plan || plan->sources_size() != 1 || plan->sources(0) != "pthread_lock" ||
+			    !loop.apply_plan(Clock::now(), *plan, {}).probes_changed)
+				throw std::runtime_error("adaptive lock plan rejected");
+		} else if (mode == "single") {
+			status = source.reconfigure({1, {"pthread_lock"}, 50000, 30});
+			if (!status.ok())
+				throw std::runtime_error(status.message);
+		} else if (mode == "targeted") {
 			causality::ProbePolicy policy{.policy_epoch = 1, .max_events_per_second = 50000};
 			for (const auto& cap : source.capabilities().sources) {
 				if (cap.configurable())
@@ -264,11 +300,40 @@ int run(std::string_view mode) {
 		}
 	}
 	std::this_thread::sleep_for(150ms);
+	const auto before = source.usage();
 	const auto initial = throttles();
 	const auto cpu_start = process_ms();
-	auto trial = child.run();
+	size_t checks = 0;
+	auto previous = before;
+	auto sample_start = Clock::now();
+	auto start_cpu = cpu_start;
+	auto trial = child.run([&] {
+		if (mode != "adaptive")
+			return;
+		auto current = source.usage();
+		auto ratio = current.runtime_ratio(previous);
+		const auto now = Clock::now();
+		auto cpu = process_ms();
+		agent::policy::CaiTelemetry health;
+		health.cpu_ratio =
+		        (cpu - start_cpu) / std::chrono::duration<double, std::milli>(now - sample_start).count();
+		health.bpf_runtime_known = ratio.has_value();
+		health.bpf_cpu_ratio = ratio.value_or(0);
+		health.map_bytes = current.map_bytes;
+		health.ring_saturation = current.ring_saturation;
+		if (loop.step(now, health).state != agent::policy::CaiState::targeted)
+			throw std::runtime_error("adaptive capture withdrawn during trial");
+		previous = current;
+		start_cpu = cpu;
+		sample_start = now;
+		++checks;
+	});
 	const auto cpu_ms = process_ms() - cpu_start;
 	const auto throttle_delta = throttles() - initial;
+	const auto after = source.usage();
+	const auto ratio = after.runtime_ratio(before);
+	if (mode == "adaptive" && !loop.kill(Clock::now()).probes_changed)
+		throw std::runtime_error("adaptive policy not retracted");
 	source.stop();
 	rusage usage{};
 	if (getrusage(RUSAGE_SELF, &usage))
@@ -280,6 +345,11 @@ int run(std::string_view mode) {
 	          << ",\"p95_us\":" << percentile(95) << ",\"p99_us\":" << percentile(99)
 	          << ",\"target_cpu_ms\":" << trial.cpu_ms << ",\"collector_cpu_ms\":" << cpu_ms
 	          << ",\"peak_rss_kib\":" << usage.ru_maxrss << ",\"throttles\":" << throttle_delta
+	          << ",\"bpf_runtime_ns\":"
+	          << (ratio ? std::to_string(after.bpf_runtime_ns - before.bpf_runtime_ns) : "null")
+	          << ",\"bpf_sample_ns\":" << (ratio ? std::to_string(after.sample_ns - before.sample_ns) : "null")
+	          << ",\"map_bytes\":" << after.map_bytes << ",\"ring_saturation\":" << after.ring_saturation
+	          << ",\"policy_checks\":" << checks << ",\"acquires\":" << counters.acquires
 	          << ",\"events\":" << counters.events << ",\"gaps\":" << counters.gaps
 	          << ",\"runnable\":" << counters.runnable << ",\"competitor\":" << counters.competitor
 	          << ",\"cfs\":" << counters.cfs << ",\"quota_matches\":" << counters.matched
@@ -293,8 +363,9 @@ int run(std::string_view mode) {
 int main(int argc, char** argv) {
 	try {
 		std::string_view mode = argc == 2 ? argv[1] : "";
-		if (mode != "control" && mode != "baseline" && mode != "targeted")
-			throw std::runtime_error("expected control, baseline or targeted");
+		if (mode != "control" && mode != "baseline" && mode != "targeted" && mode != "single" &&
+		    mode != "adaptive")
+			throw std::runtime_error("expected control, baseline, single, adaptive or targeted");
 		return run(mode);
 	} catch (const std::exception& error) {
 		std::cerr << error.what() << '\n';

@@ -42,7 +42,7 @@ CaiAction CaiController::enter_cooldown(std::chrono::steady_clock::time_point no
 
 CaiAction CaiController::trigger(std::chrono::steady_clock::time_point now, const causality::v1::ProbePlan& plan,
                                  const CaiTelemetry& telemetry) {
-	if (!telemetry.healthy()) {
+	if (!telemetry.healthy() || (state_ == CaiState::targeted && !telemetry.allows_expansion())) {
 		return enter_degraded(now);
 	}
 	if (state_ == CaiState::targeted && now >= ttl_deadline_)
@@ -51,7 +51,7 @@ CaiAction CaiController::trigger(std::chrono::steady_clock::time_point now, cons
 	    (state_ == CaiState::targeted && now - state_entered_ < budget_.min_dwell)) {
 		return {.state = state_, .active_sources = active_sources_, .probes_changed = false};
 	}
-	if (plan.sources().empty() || plan.ttl_seconds() == 0 ||
+	if (!telemetry.allows_expansion() || plan.sources().empty() || plan.ttl_seconds() == 0 ||
 	    plan.estimated_events_per_second() > budget_.max_events_per_second ||
 	    static_cast<uint32_t>(plan.sources_size()) > budget_.max_active_sources) {
 		return {.state = state_, .active_sources = active_sources_, .probes_changed = false};
@@ -69,7 +69,7 @@ CaiAction CaiController::trigger(std::chrono::steady_clock::time_point now, cons
 }
 
 CaiAction CaiController::tick(std::chrono::steady_clock::time_point now, const CaiTelemetry& telemetry) {
-	if (!telemetry.healthy()) {
+	if (!telemetry.healthy() || (state_ == CaiState::targeted && !telemetry.allows_expansion())) {
 		return enter_degraded(now);
 	}
 	switch (state_) {

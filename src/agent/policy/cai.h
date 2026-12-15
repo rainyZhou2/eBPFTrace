@@ -40,6 +40,9 @@ struct CaiTelemetry {
 	uint64_t rss_bytes = 0, max_rss_bytes = 0, map_bytes = 0, max_map_bytes = 0;
 	double bpf_cpu_ratio = 0, max_bpf_cpu_ratio = 0.1, ring_saturation = 0;
 	uint64_t event_rate = 0, max_event_rate = 0, export_bytes_per_second = 0, max_export_bytes_per_second = 0;
+	bool require_bpf_measurement = false;
+	bool bpf_runtime_known = false;
+	bool allows_expansion() const noexcept { return healthy() && (!require_bpf_measurement || bpf_runtime_known); }
 	bool healthy() const noexcept {
 		return !kill_switch && permission_ok && !conflict_detected && cpu_ratio <= max_cpu_ratio &&
 		       queue_saturation <= max_queue_saturation && ring_saturation <= max_queue_saturation &&

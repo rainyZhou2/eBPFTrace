@@ -47,7 +47,8 @@ public:
 	CaiState state() const noexcept { return cai_.state(); }
 
 private:
-	void push_policy(const CaiAction& action, uint32_t ttl = 0);
+	void push_policy(const CaiAction& action, std::chrono::steady_clock::time_point now, uint32_t ttl = 0);
+	std::chrono::steady_clock::time_point blocked_until_{};
 
 	CaiBudget budget_;
 	CaiController cai_;

@@ -62,7 +62,7 @@ void decode_fields(config::Fields& f, FactOptions& o) {
 	        "trigger_p99_ns", o.trigger_p99_ns)("trigger_step_ns", o.slo.step_ns)("trigger_ttft_ns", o.slo.ttft_ns)(
 	        "trigger_tpot_ns", o.slo.tpot_ns)("max_rss_bytes", o.max_rss_bytes)("max_map_bytes", o.max_map_bytes)(
 	        "max_export_bytes_per_second", o.max_export_bytes_per_second)("max_cpu_ratio", o.max_cpu_ratio)(
-	        "max_bpf_cpu_ratio", o.max_bpf_cpu_ratio);
+	        "max_bpf_cpu_ratio", o.max_bpf_cpu_ratio)("require_bpf_measurement", o.require_bpf_measurement);
 }
 
 void FactOptions::validate() const {
@@ -128,7 +128,9 @@ FactRuntime::FactRuntime(FactOptions options, const grpcexp::Options& transport,
       dropped_(deps.registry.counter("etrace_agent_fact_rejected_total")),
       retries_(deps.registry.counter("etrace_agent_fact_retries_total")),
       sent_(deps.registry.counter("etrace_agent_fact_batches_sent_total")),
-      state_(deps.registry.gauge("etrace_agent_probe_state")) {
+      state_(deps.registry.gauge("etrace_agent_probe_state")),
+      bpf_known_(deps.registry.gauge("etrace_agent_bpf_runtime_known")) {
+	telemetry_.set_bpf_cpu_ratio(-1);
 	sample_clock();
 	if (!options_.trusted_stall_socket.empty())
 		coverage_ = std::make_unique<SdkSocket>(options_.trusted_stall_socket, host_, pipeline_, deps.registry,
@@ -155,6 +157,9 @@ FactRuntime::FactRuntime(FactOptions options, const grpcexp::Options& transport,
 	                           [this] { return static_cast<double>(queue_.corrupted()); });
 	deps.registry.gauge_func("etrace_agent_fact_history_events", "",
 	                         [this] { return static_cast<double>(controller_.history().size()); });
+	deps.registry.counter_func(
+	        "etrace_agent_fact_payload_bytes_total", "Acknowledged fact payload bytes before transport framing",
+	        [this] { return static_cast<double>(exported_bytes_.load(std::memory_order_relaxed)); });
 	deps.registry.counter_func("etrace_agent_fact_gaps_total", "",
 	                           [this] { return static_cast<double>(gaps_.load(std::memory_order_relaxed)); });
 	deps.registry.gauge_func("etrace_agent_fact_spool_bytes", "",
@@ -423,10 +428,21 @@ void FactRuntime::control(std::stop_token stop) {
 	health.max_map_bytes = options_.max_map_bytes;
 	health.max_cpu_ratio = options_.max_cpu_ratio;
 	health.max_bpf_cpu_ratio = options_.max_bpf_cpu_ratio;
+	health.require_bpf_measurement = options_.require_bpf_measurement;
 	health.max_export_bytes_per_second = options_.max_export_bytes_per_second;
 	health.max_event_rate = options_.events_per_second;
-	do {
-		const auto t = Clock::now();
+	auto update = [&](bool cancel) {
+		try {
+			return cancel ? controller_.kill(Clock::now()) : controller_.step(Clock::now(), health);
+		} catch (const Error& e) {
+			capture_.cancel();
+			capture_allowed_ = false;
+			log_.warn("probe withdrawal failed", {{"err", e}});
+			report_loss("probe_withdrawal_failed", 1);
+			return policy::CaiAction{.state = controller_.state()};
+		}
+	};
+	auto sample = [&](Clock::time_point t) {
 		std::error_code ec;
 		health.kill_switch =
 		        !options_.kill_file.empty() && (std::filesystem::exists(options_.kill_file, ec) || ec);
@@ -435,9 +451,10 @@ void FactRuntime::control(std::stop_token stop) {
 			auto current = std::clock();
 			auto interval = std::chrono::duration<double>(t - last_tick).count();
 			auto usage = source_->usage();
-			if (usage.bpf_runtime_ns >= last_usage.bpf_runtime_ns)
-				health.bpf_cpu_ratio =
-				        (usage.bpf_runtime_ns - last_usage.bpf_runtime_ns) / 1e9 / interval;
+			auto ratio = usage.runtime_ratio(last_usage);
+			health.bpf_runtime_known = ratio.has_value();
+			health.bpf_cpu_ratio = ratio.value_or(0);
+			bpf_known_.Set(health.bpf_runtime_known ? 1 : 0);
 			health.map_bytes = usage.map_bytes;
 			health.ring_saturation = usage.ring_saturation;
 			last_usage = usage;
@@ -460,7 +477,16 @@ void FactRuntime::control(std::stop_token stop) {
 			health.conflict_detected = drops != observed || write_error_.load();
 			drops = observed;
 		}
-		auto action = controller_.step(t, health);
+		if (!source_->usage().bpf_runtime_known) {
+			health.bpf_runtime_known = false;
+			bpf_known_.Set(0);
+		}
+		health.conflict_detected |= write_error_.load() || losses() != drops;
+	};
+	do {
+		const auto t = Clock::now();
+		sample(t);
+		auto action = update(false);
 		const auto current_state = controller_.state();
 		if (current_state != policy::CaiState::targeted && current_state != policy::CaiState::baseline)
 			capture_.cancel();
@@ -473,7 +499,7 @@ void FactRuntime::control(std::stop_token stop) {
 				policy_changed_ = true;
 			}
 			telemetry_.set_cpu_ratio(health.cpu_ratio);
-			telemetry_.set_bpf_cpu_ratio(health.bpf_cpu_ratio);
+			telemetry_.set_bpf_cpu_ratio(health.bpf_runtime_known ? health.bpf_cpu_ratio : -1);
 			telemetry_.set_rss_bytes(health.rss_bytes);
 			telemetry_.set_map_bytes(health.map_bytes);
 			telemetry_.set_queue_saturation(health.queue_saturation);
@@ -482,7 +508,7 @@ void FactRuntime::control(std::stop_token stop) {
 		if (action.probes_changed)
 			log_.info("restored baseline probes", {{"state", policy::to_string(action.state)}});
 		state_.Set(static_cast<int>(controller_.state()));
-		if (t < next || !health.healthy())
+		if (t < next || !health.allows_expansion())
 			continue;
 		next = t + 2s;
 		v1::PlanAssignment assigned;
@@ -494,16 +520,17 @@ void FactRuntime::control(std::stop_token stop) {
 			log_.warn("probe control unavailable", {{"err", e}});
 			capture_.cancel();
 			capture_allowed_ = false;
-			controller_.kill(Clock::now());
+			update(true);
 			continue;
 		}
 		if (stop.stop_requested())
 			break;
-		if (!assigned.has_plan() || assigned.expires_ns() <= unix_nano(now())) {
+		sample(Clock::now());
+		if (!health.allows_expansion() || !assigned.has_plan() || assigned.expires_ns() <= unix_nano(now())) {
 			if (controller_.state() == policy::CaiState::targeted) {
 				capture_.cancel();
 				capture_allowed_ = false;
-				controller_.kill(Clock::now());
+				update(true);
 			}
 			continue;
 		}
@@ -513,7 +540,7 @@ void FactRuntime::control(std::stop_token stop) {
 				continue;
 			capture_.cancel();
 			capture_allowed_ = false;
-			controller_.kill(Clock::now());
+			update(true);
 		}
 		if (controller_.state() != policy::CaiState::baseline || key == last || assigned.round() >= 3)
 			continue;
@@ -533,7 +560,7 @@ void FactRuntime::control(std::stop_token stop) {
 			action = controller_.apply_plan(Clock::now(), *allowed, health);
 		} catch (const Error& e) {
 			log_.warn("targeted probes unavailable", {{"err", e}, {"diagnosis", assigned.diagnosis_id()}});
-			controller_.kill(Clock::now());
+			update(true);
 			report_loss("probe_reconfiguration_failed", 1);
 			continue;
 		}
@@ -547,7 +574,7 @@ void FactRuntime::control(std::stop_token stop) {
 			                                      {"sources", allowed->sources_size()}});
 		}
 	} while (sleep_for(stop, 200ms));
-	controller_.kill(Clock::now());
+	update(true);
 }
 
 }  // namespace etrace::agent

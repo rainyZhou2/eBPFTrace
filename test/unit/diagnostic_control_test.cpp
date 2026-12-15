@@ -2,7 +2,9 @@
 #include <nlohmann/json.hpp>
 
 #include "agent/policy/control_loop.h"
+#include "agent/source/linux/source.h"
 #include "graph_worker/k8s_lease.h"
+#include "platform/error.h"
 #include "query/calibration.h"
 
 namespace etrace {
@@ -113,6 +115,114 @@ TEST(ReplayCalibration, RequiresMatchingMeasuredBaselineAndIntervention) {
 	cal.observed_baseline_ns = 150;
 	cal.observed_scenario_ns = 125;
 	EXPECT_FALSE(query::calibrated_model(input, id, {cal}).calibrated);
+}
+
+TEST(ProbeBudget, MissingRuntimeCannotAuthorizeExtraProbes) {
+	agent::policy::CaiTelemetry sample;
+	EXPECT_TRUE(sample.allows_expansion());
+	sample.require_bpf_measurement = true;
+	EXPECT_FALSE(sample.allows_expansion());
+	EXPECT_TRUE(sample.healthy());
+	sample.bpf_runtime_known = true;
+	EXPECT_TRUE(sample.allows_expansion());
+	sample.bpf_cpu_ratio = .11;
+	EXPECT_FALSE(sample.allows_expansion());
+	using agent::linux_source::Usage;
+	Usage before{.bpf_runtime_ns = 100, .sample_ns = 1000, .bpf_runtime_known = true};
+	auto current = before;
+	EXPECT_FALSE(current.runtime_ratio(before));
+	current.sample_ns += 100;
+	current.bpf_runtime_ns += 5;
+	ASSERT_TRUE(current.runtime_ratio(before));
+	EXPECT_DOUBLE_EQ(*current.runtime_ratio(before), .05);
+	current.bpf_runtime_ns = 90;
+	EXPECT_FALSE(current.runtime_ratio(before));
+	current.bpf_runtime_ns = 110;
+	before.bpf_runtime_known = false;
+	EXPECT_FALSE(current.runtime_ratio(before));
+}
+
+class ProbeSource final : public causality::IEventSource {
+public:
+	std::vector<causality::ProbePolicy> attempts;
+	std::vector<std::string> enabled;
+	int failures = 0;
+	causality::CapabilitySet capabilities() const override { return {}; }
+	causality::Status start(const causality::SourceConfig&, causality::IEventSink&) override {
+		return causality::Status::Ok();
+	}
+	causality::Status reconfigure(const causality::ProbePolicy& p) override {
+		attempts.push_back(p);
+		if (failures > 0) {
+			--failures;
+			return causality::Status::Unavailable("probe rejected");
+		}
+		enabled = p.enabled_sources;
+		return causality::Status::Ok();
+	}
+	void stop() noexcept override {}
+};
+
+TEST(ProbeBudget, PartialAttachRollsBackWithNewEpochAndAllowsRecovery) {
+	using namespace agent::policy;
+	ProbeSource first, second;
+	ControlLoop loop({.cooldown = 1s});
+	loop.register_source("a", &first);
+	loop.register_source("b", &second);
+	auto now = std::chrono::steady_clock::now();
+	causality::v1::ProbePlan plan;
+	plan.add_sources("futex_sync");
+	plan.set_ttl_seconds(2);
+	plan.set_estimated_events_per_second(400);
+	second.failures = 1;
+	EXPECT_THROW(loop.apply_plan(now, plan, {}), Error);
+	EXPECT_NE(loop.state(), CaiState::targeted);
+	ASSERT_EQ(first.attempts.size(), 2u);
+	EXPECT_GT(first.attempts.back().policy_epoch, first.attempts.front().policy_epoch);
+	EXPECT_TRUE(first.enabled.empty());
+	loop.step(now + 2s, {});
+	ASSERT_TRUE(loop.apply_plan(now + 2s, plan, {}).probes_changed);
+	first.failures = 1;
+	EXPECT_THROW(loop.kill(now + 3s), Error);
+	EXPECT_TRUE(second.enabled.empty());
+	EXPECT_TRUE(first.enabled.empty());
+	EXPECT_NE(loop.state(), CaiState::targeted);
+}
+
+TEST(ProbeBudget, PersistentDetachFailureIsBoundedAndReported) {
+	using namespace agent::policy;
+	ProbeSource source;
+	ControlLoop loop;
+	loop.register_source("linux", &source);
+	auto now = std::chrono::steady_clock::now();
+	causality::v1::ProbePlan plan;
+	plan.add_sources("futex_sync");
+	plan.set_ttl_seconds(2);
+	ASSERT_TRUE(loop.apply_plan(now, plan, {}).probes_changed);
+	source.failures = 50;
+	EXPECT_THROW(loop.step(now + 1s, {.queue_saturation = 1}), Error);
+	EXPECT_EQ(loop.state(), CaiState::degraded);
+	EXPECT_LE(source.attempts.size(), 4u);
+	EXPECT_FALSE(loop.apply_plan(now + 1s, plan, {}).probes_changed);
+	EXPECT_EQ(source.attempts.front().ttl_seconds, 2u);
+}
+
+TEST(ProbeBudget, MeasurementLossRetractsTargetedOnly) {
+	using namespace agent::policy;
+	CaiController cai;
+	causality::v1::ProbePlan plan;
+	plan.add_sources("futex_sync");
+	plan.set_ttl_seconds(2);
+	auto t = std::chrono::steady_clock::now();
+	CaiTelemetry sample;
+	sample.require_bpf_measurement = true;
+	EXPECT_EQ(cai.tick(t, sample).state, CaiState::baseline);
+	EXPECT_FALSE(cai.trigger(t, plan, sample).probes_changed);
+	sample.bpf_runtime_known = true;
+	ASSERT_TRUE(cai.trigger(t, plan, sample).probes_changed);
+	sample.bpf_runtime_known = false;
+	EXPECT_TRUE(cai.tick(t + 1s, sample).probes_changed);
+	EXPECT_EQ(cai.state(), CaiState::degraded);
 }
 
 TEST(ProbeBudget, TtlIsAHardLimitEvenDuringDwell) {

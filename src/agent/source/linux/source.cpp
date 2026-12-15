@@ -304,6 +304,10 @@ public:
 			auto bytes = ring__avail_data_size(buffer);
 			out.ring_saturation = std::min(1.0, static_cast<double>(bytes) / ring__size(buffer));
 		}
+		out.sample_ns = monotonic();
+		unsigned stats = 0;
+		if (!(std::ifstream("/proc/sys/kernel/bpf_stats_enabled") >> stats) || !stats)
+			return out;
 		bpf_program* program;
 		bpf_object__for_each_program(program, object_.get()) {
 			const int fd = bpf_program__fd(program);
@@ -311,10 +315,13 @@ public:
 				continue;
 			bpf_prog_info info{};
 			uint32_t size = sizeof(info);
-			if (bpf_prog_get_info_by_fd(fd, &info, &size)) {
-				out.bpf_runtime_ns = 0;
-				break;
+			if (bpf_prog_get_info_by_fd(fd, &info, &size) ||
+			    size < offsetof(bpf_prog_info, run_cnt) + sizeof(info.run_cnt) ||
+			    info.run_time_ns > UINT64_MAX - out.bpf_runtime_ns) {
+				out.bpf_runtime_known = false;
+				return out;
 			}
+			out.bpf_runtime_known |= info.run_cnt > 0;
 			out.bpf_runtime_ns += info.run_time_ns;
 		}
 		return out;
@@ -750,6 +757,13 @@ causality::CapabilitySet Source::capabilities() const {
 		return inactive_;
 	std::lock_guard guard(runtime_->mu);
 	return runtime_->caps;
+}
+
+std::optional<double> Usage::runtime_ratio(const Usage& previous) const {
+	if (!previous.bpf_runtime_known || !bpf_runtime_known || sample_ns <= previous.sample_ns ||
+	    bpf_runtime_ns < previous.bpf_runtime_ns)
+		return {};
+	return static_cast<double>(bpf_runtime_ns - previous.bpf_runtime_ns) / (sample_ns - previous.sample_ns);
 }
 
 Usage Source::usage() const {

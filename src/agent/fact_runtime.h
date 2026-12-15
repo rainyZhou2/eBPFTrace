@@ -31,6 +31,7 @@ struct FactOptions {
 	uint32_t events_per_second = 5000;
 	uint64_t clock_error_ns = 1000000;
 	bool adaptive = false;
+	bool require_bpf_measurement = false;
 	std::vector<std::string> allowed_probes;
 	std::vector<std::string> startup_probes;
 	std::string kill_file;
@@ -86,6 +87,7 @@ private:
 	prometheus::Counter& retries_;
 	prometheus::Counter& sent_;
 	prometheus::Gauge& state_;
+	prometheus::Gauge& bpf_known_;
 	std::unique_ptr<SdkSocket> socket_, coverage_;
 	std::unique_ptr<linux_source::Source> source_;
 };

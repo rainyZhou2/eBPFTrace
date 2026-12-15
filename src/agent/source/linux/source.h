@@ -2,6 +2,7 @@
 
 #include <memory>
 #include <mutex>
+#include <optional>
 
 #include "core/causality/contracts.h"
 
@@ -11,6 +12,9 @@ struct Usage {
 	uint64_t bpf_runtime_ns = 0;
 	uint64_t map_bytes = 0;
 	double ring_saturation = 0;
+	uint64_t sample_ns = 0;
+	bool bpf_runtime_known = false;
+	std::optional<double> runtime_ratio(const Usage& previous) const;
 };
 
 // The sink must outlive stop() and must not call start or stop from its callback.

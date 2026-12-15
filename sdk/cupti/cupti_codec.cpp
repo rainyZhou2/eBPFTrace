@@ -67,7 +67,8 @@ std::optional<ActivityRecord> decode(const void* activity) noexcept {
 			r.external = e.externalId;
 			break;
 		}
-		case CUPTI_ACTIVITY_KIND_DRIVER: {
+		case CUPTI_ACTIVITY_KIND_DRIVER:
+		case CUPTI_ACTIVITY_KIND_RUNTIME: {
 			const auto& api = *static_cast<const CUpti_ActivityAPI*>(activity);
 			r.pid = api.processId;
 			r.tid = api.threadId;
@@ -185,7 +186,7 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 			return;
 		}
 	}
-	bool api = r.kind == CUPTI_ACTIVITY_KIND_DRIVER;
+	bool api = r.kind == CUPTI_ACTIVITY_KIND_DRIVER || r.kind == CUPTI_ACTIVITY_KIND_RUNTIME;
 	resources.push_back(command);
 	auto& activity = fact["activity"];
 	activity["correlation_id"] = r.correlation;

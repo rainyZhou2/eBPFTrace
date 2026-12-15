@@ -14,14 +14,14 @@
 namespace {
 using namespace etrace::sdk;
 using Queue = AsyncPublisher<ActivityRecord, CuptiCodec>;
-constexpr std::array kinds = {CUPTI_ACTIVITY_KIND_DEVICE,
-                              CUPTI_ACTIVITY_KIND_DRIVER,
-                              CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL,
-                              CUPTI_ACTIVITY_KIND_MEMCPY,
+constexpr std::array kinds = {CUPTI_ACTIVITY_KIND_DEVICE, CUPTI_ACTIVITY_KIND_DRIVER, CUPTI_ACTIVITY_KIND_RUNTIME,
+                              CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL, CUPTI_ACTIVITY_KIND_MEMCPY,
                               CUPTI_ACTIVITY_KIND_SYNCHRONIZATION,
+#if CUPTI_API_VERSION == 130001
+                              // In 12.8 SYNCHRONIZATION controls CUDA_EVENT and direct enable/disable is invalid.
                               CUPTI_ACTIVITY_KIND_CUDA_EVENT,
-                              CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION,
-                              CUPTI_ACTIVITY_KIND_GRAPH_TRACE};
+#endif
+                              CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION, CUPTI_ACTIVITY_KIND_GRAPH_TRACE};
 struct Buffer {
 	std::atomic_flag busy{};
 	alignas(16) std::array<uint8_t, 256 * 1024> data;

@@ -117,9 +117,15 @@ int main() {
 	assert(k["resources"].back()["kind"] == "cuda_external");
 	assert(!k["activity"].contains("stream_sequence"));
 	assert(!k["activity"].contains("launch_instance"));
+	api.kind = CUPTI_ACTIVITY_KIND_RUNTIME;
+	api.correlationId = 8;
+	auto runtime = submit(api);
+	assert(runtime["activity"]["activity_kind"] == "cuda_api");
+	assert(runtime["actor"]["kind"] == "thread");
 	kernel.graphId = 2;
 	kernel.correlationId = 8;
 	auto replay = submit(kernel);
+	assert(runtime["resources"][0] == replay["resources"][0]);
 	assert(replay["activity"]["launch_instance"] == 8);
 	kernel.start = 0;
 	assert(submit(kernel).contains("gap"));

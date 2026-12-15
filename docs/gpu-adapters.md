@@ -25,6 +25,13 @@ PYTHONPATH=sdk/framework python3 -m unittest discover -s test/sdk
 
 Module tests use the official header layouts and simulated boundary records. Runtime hardware acceptance is separate.
 
+On an isolated GPU runner, check registration, CUDA Runtime copy correlation and shutdown once per toolkit with the matching library and runtime on the loader path. CUDA 12.8 collects CUDA events through synchronization activities. CUDA 13.0 enables them explicitly.
+
+```sh
+ETRACE_TEST_GPU=1 ETRACE_TEST_LIBRARY="$PWD/bin/sdk/libetrace-cupti.so" \
+    PYTHONPATH=sdk/framework python3 -m unittest discover -s test/sdk -p test_session.py
+```
+
 ## Configure and run
 
 Use [agent.yaml](../configs/causality/agent.yaml) or [sdk-agent.yaml](../configs/causality/sdk-agent.yaml). Use an agent-owned private directory with a short absolute socket path. Agent and workload need the same effective UID. Restrict this trust domain to one job attempt. Use the host PID namespace for joining SDK thread IDs with Linux scheduling records. An optional `ETRACE_HOST_ID` must match the agent. Leaving it unset lets the agent fill host scope.
@@ -45,7 +52,7 @@ The clock bound must cover host synchronization error and GPU timestamp interpol
 
 Use `ActivitySession` in Python or call `etrace_activity_start` before CUDA initialization in C/C++. Alternatively set `CUDA_INJECTION64_PATH` to the absolute shared object path for driver injection. Choose one startup mechanism. There is no attach to an already running process. Start one session per process after fork and keep the adapter loaded until exit. On registration failure or another CUPTI subscriber, retain the host probes. Inspect stderr for ABI, availability, conflict, shutdown and dropped-record diagnostics.
 
-Driver API calls and kernel, memcpy and graph records share process-session correlation IDs. One command can produce multiple activities. CUDA event synchronization uses the recorded `cudaEventSyncId`. Zero timestamps yield a gap. Records with no device UUID do not acquire an invented global device identity. Graph launches use their correlation IDs. Internal graph edges and private driver symbols are unavailable. CUPTI delivery order cannot establish stream command sequence. The separate `CudaSemanticsSource` accepts ordered records from a caller that knows stream lifetime and enqueue order. Its timestamps are host monotonic nanoseconds. Supply a device completion timestamp to `record_event` only when observed. Use a fresh source per process incarnation and increase the stream generation after destruction. Call `stop` after producers stop and keep the sink alive through the call.
+Driver and Runtime API calls and kernel, memcpy and graph records share process-session correlation IDs. One command can produce multiple activities. CUDA event synchronization uses the recorded `cudaEventSyncId`. Zero timestamps yield a gap. Records with no device UUID do not acquire an invented global device identity. Graph launches use their correlation IDs. Internal graph edges and private driver symbols are unavailable. CUPTI delivery order cannot establish stream command sequence. The separate `CudaSemanticsSource` accepts ordered records from a caller that knows stream lifetime and enqueue order. Its timestamps are host monotonic nanoseconds. Supply a device completion timestamp to `record_event` only when observed. Use a fresh source per process incarnation and increase the stream generation after destruction. Call `stop` after producers stop and keep the sink alive through the call.
 
 The session owns sixteen 256 KiB buffers and a 4,096-record asynchronous queue. The worker serializes records, performs nonblocking sends and tracks backpressure. External-correlation storage is capped at 65,536 mappings. The optional `ActivitySession.prerequisite()` scope uses CUPTI CUSTOM2. Wrap only the preceding command that actually produces the collective input. Never wrap the collective itself.
 

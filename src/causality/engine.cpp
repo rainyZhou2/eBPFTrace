@@ -6,24 +6,16 @@
 #include <set>
 
 #include "analysis/critical_path.h"
-#include "analysis/probe_plan.h"
 #include "analysis/stall.h"
 #include "causality/discovery.h"
 #include "causality/interval_bounds.h"
 #include "causality/resource_graph.h"
 #include "causality/rules.h"
+#include "causality/solved.h"
 #include "causality/window.h"
 
 namespace etrace::causality {
 namespace {
-
-struct Solved {
-	v1::Diagnosis diagnosis;
-	std::vector<DagNode> graph;
-	std::vector<const v1::Event*> events;
-	std::map<EventKey, size_t> positions;
-	bool replayable = true;
-};
 
 bool complete_wait(const v1::WaitCondition& wait, const std::set<ResourceKey>& proven) {
 	if (wait.outcome() != v1::SATISFIED || !wait.has_end()) {
@@ -117,7 +109,73 @@ bool bounded_scope(const v1::WindowInput& input) {
 	       valid(input.target());
 }
 
-Solved build(const v1::WindowInput& input, const SolveBudget& budget) {
+}  // namespace
+
+namespace detail {
+
+static NodeBindings resolve(const Window& window, const DependencyIndex& index, const v1::Event& event,
+                            size_t remaining, v1::Diagnosis& out) {
+	NodeBindings resolved;
+	auto& reasons = resolved.reasons;
+	std::vector<const v1::Dependency*> bindings;
+	for (const auto& binding : event.dependencies()) {
+		bindings.push_back(&binding);
+	}
+	const auto discovered = index.discover(event, reasons);
+	std::set<const v1::Dependency*> indexed;
+	for (const auto& binding : discovered) {
+		if (window.incomplete_candidates)
+			indexed.insert(&binding);
+		bindings.push_back(&binding);
+	}
+	std::ranges::sort(bindings, [](const auto* a, const auto* b) {
+		return std::tuple(key(a->prerequisite()), a->relation(), key(a->resource())) <
+		       std::tuple(key(b->prerequisite()), b->relation(), key(b->resource()));
+	});
+	std::set<ResourceKey> proven;
+
+	for (const auto* binding : bindings) {
+		if (resolved.edges.size() >= remaining) {
+			mark_boundary(out, binding->prerequisite(), "edge_budget_exhausted");
+			break;
+		}
+		auto edge = evaluate(window, event, *binding);
+		if (edge.grade() == v1::SEMANTIC && indexed.contains(binding)) {
+			edge.set_grade(v1::OBSERVED);
+			edge.set_reason("incomplete_candidate_index");
+		}
+		if (out.truncated() && edge.reason() == "missing_prerequisite")
+			mark_boundary(out, binding->prerequisite(), "missing_prerequisite");
+		if (edge.grade() == v1::SEMANTIC && event.has_wait() &&
+		    !proven.insert(key(binding->resource())).second) {
+			quarantine(edge, "ambiguous_wait_binding");
+		}
+		resolved.edges.push_back(std::move(edge));
+	}
+	bool wait_complete =
+	        !event.has_wait() || (resolved.edges.size() == bindings.size() && complete_wait(event.wait(), proven));
+	if (event.has_wait()) {
+		for (const auto& edge : resolved.edges) {
+			wait_complete &= edge.grade() == v1::SEMANTIC;
+		}
+		if (!wait_complete) {
+			reasons.insert("incomplete_wait_predicate");
+		}
+	}
+	for (auto& edge : resolved.edges) {
+		if (edge.grade() != v1::SEMANTIC) {
+			reasons.insert(edge.reason());
+			continue;
+		}
+		if (!wait_complete) {
+			edge.set_grade(v1::OBSERVED);
+			edge.set_reason("incomplete_wait_predicate");
+		}
+	}
+	return resolved;
+}
+
+Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache* cache) {
 	Solved result;
 	auto& out = result.diagnosis;
 	out.set_status("PARTIAL");
@@ -132,6 +190,10 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget) {
 		return result;
 	}
 	const Window window(input, budget, out);
+	if (budget.interrupted()) {
+		interrupt_report(out, budget);
+		return result;
+	}
 	std::set<std::string> reasons;
 	if (out.coverage().conflicting_ids()) {
 		reasons.insert("conflicting_event_ids");
@@ -154,6 +216,8 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget) {
 		return result;
 	}
 
+	if (cache && !cache->prepare(input, window, budget))
+		cache = nullptr;
 	const DependencyIndex index(window);
 	auto& queue = result.events;
 	queue.push_back(target->second);
@@ -164,6 +228,10 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget) {
 	size_t normalized = 0;
 	for (size_t i = 0; i < queue.size(); ++i) {
 		const auto& event = *queue[i];
+		if (budget.interrupted()) {
+			interrupt_report(out, budget);
+			return result;
+		}
 		normalized += time_range(start(event)).has_value() && (!end(event) || time_range(*end(event)));
 		auto length = duration(event, reasons);
 		auto begin_time = time_range(start(event));
@@ -185,61 +253,28 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget) {
 		    (event.has_execution() && event.execution().kind() == v1::TARGET_BOUNDARY && i != 0)) {
 			result.replayable = false;
 		}
-		const int first_edge = out.edges_size();
-		std::vector<const v1::Dependency*> bindings;
-		for (const auto& binding : event.dependencies()) {
-			bindings.push_back(&binding);
+		const auto remaining = budget.max_edges - static_cast<size_t>(out.edges_size());
+		const auto* cached = cache ? cache->lookup(event) : nullptr;
+		NodeBindings fresh;
+		if (!cached || cached->edges.size() > remaining) {
+			fresh = resolve(window, index, event, remaining, out);
+			if (cache && !out.truncated())
+				cache->remember(event, fresh, budget.max_result_bytes);
+			cached = &fresh;
 		}
-		const auto discovered = index.discover(event, reasons);
-		for (const auto& binding : discovered) {
-			bindings.push_back(&binding);
-		}
-		std::ranges::sort(bindings, [](const auto* a, const auto* b) {
-			return std::tuple(key(a->prerequisite()), a->relation(), key(a->resource())) <
-			       std::tuple(key(b->prerequisite()), b->relation(), key(b->resource()));
-		});
-		std::set<ResourceKey> proven;
+		reasons.insert(cached->reasons.begin(), cached->reasons.end());
 		std::set<size_t> unique_parents;
-		for (const auto* binding : bindings) {
-			if (static_cast<size_t>(out.edges_size()) >= budget.max_edges) {
-				out.set_truncated(true);
-				break;
-			}
-			auto edge = evaluate(window, event, *binding);
-			if (edge.grade() == v1::SEMANTIC && event.has_wait() &&
-			    !proven.insert(key(binding->resource())).second) {
-				quarantine(edge, "ambiguous_wait_binding");
-			}
-			for (const auto& id : edge.evidence_refs()) {
-				evidence.insert(key(id));
-			}
-			*out.add_edges() = std::move(edge);
-		}
-		bool wait_complete = !event.has_wait() || complete_wait(event.wait(), proven);
-		if (event.has_wait()) {
-			for (int n = first_edge; n < out.edges_size(); ++n) {
-				const auto& edge = out.edges(n);
-				wait_complete &= edge.grade() == v1::SEMANTIC;
-			}
-			if (!wait_complete) {
-				reasons.insert("incomplete_wait_predicate");
-			}
-		}
-		for (int n = first_edge; n < out.edges_size(); ++n) {
-			auto& edge = *out.mutable_edges(n);
-			if (edge.grade() != v1::SEMANTIC) {
-				reasons.insert(edge.reason());
+		for (const auto& resolved : cached->edges) {
+			auto& edge = *out.add_edges();
+			edge = resolved;
+			for (const auto& id : edge.evidence_refs())
+				evidence.insert(key(window.events.at(key(id))->id()));
+			if (edge.grade() != v1::SEMANTIC)
 				continue;
-			}
-			if (!wait_complete) {
-				edge.set_grade(v1::OBSERVED);
-				edge.set_reason("incomplete_wait_predicate");
-				continue;
-			}
-			auto id = key(edge.prerequisite());
-			auto [parent, inserted] = result.positions.emplace(id, queue.size());
+			const auto id = key(edge.prerequisite());
+			const auto* observation = window.events.at(id);
+			auto [parent, inserted] = result.positions.emplace(key(observation->id()), queue.size());
 			if (inserted) {
-				const auto* observation = window.events.at(id);
 				reached.insert(observation);
 				queue.push_back(observation);
 				result.graph.emplace_back();
@@ -251,7 +286,7 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget) {
 
 	index.append_peer_context(out, evidence, budget.max_edges);
 	if (reasons.contains("discovery_budget_exhausted") || reasons.contains("cuda_gate_budget_exhausted")) {
-		out.set_truncated(true);
+		mark_boundary(out, input.target(), "discovery_budget_exhausted");
 	}
 	window.collectives.report(out, reached, window.events);
 	for (const auto& collective : out.collectives()) {
@@ -266,12 +301,25 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget) {
 	out.set_clock_quality(normalized == queue.size() ? "calibrated" : normalized ? "mixed" : "protocol_only");
 
 	ResourceGraph rg;
-	rg.build(window, budget.max_edges - static_cast<size_t>(out.edges_size()));
-	if (rg.truncated()) {
-		out.set_truncated(true);
-	}
+	rg.build(window, budget.max_edges - static_cast<size_t>(out.edges_size()), &reached);
+	if (rg.truncated())
+		mark_boundary(out, input.target(), "resource_graph_budget_exhausted");
 	for (const auto& cycle : rg.detect_cycles()) {
+		if (out.wait_cycles_size() >= 64) {
+			mark_boundary(out, input.target(), "wait_cycle_budget_exhausted");
+			break;
+		}
+		auto* detail = out.add_wait_cycles();
+		detail->set_reason(cycle.reason);
+		for (const auto& id : cycle.evidence) {
+			*detail->add_evidence_refs() = window.events.at(id)->id();
+			evidence.insert(id);
+		}
 		reasons.insert(cycle.confirmed ? "confirmed_wait_for_cycle" : "candidate_wait_for_cycle");
+	}
+	if (budget.interrupted()) {
+		interrupt_report(out, budget);
+		return result;
 	}
 	if (out.truncated()) {
 		reasons.insert("budget_exhausted");
@@ -328,190 +376,16 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget) {
 				reasons.insert("unquantified_local_queue");
 		}
 	}
-	measure_stalls(out, input, window.events, evidence);
-	if (!reasons.empty()) {
-		std::map<std::string_view, const v1::Event*> latest;
-		for (const auto& [_, event] : window.events) {
-			if (!event->has_capabilities() || event->host_id() != target->second->host_id() ||
-			    window.gaps.contains(event->id().source_instance())) {
-				continue;
-			}
-			auto [entry, inserted] = latest.emplace(event->provider(), event);
-			if (!inserted && start(*entry->second).has_normalized_ns() &&
-			    start(*event).has_normalized_ns() &&
-			    start(*event).normalized_ns() > start(*entry->second).normalized_ns()) {
-				entry->second = event;
-			}
-		}
-		for (const auto& [_, event] : latest) {
-			auto plan = plan_probes(*event, reasons, 1000, 8, 30);
-			if (plan.covered_gaps_size() > out.suggested_probe_plan().covered_gaps_size()) {
-				*out.mutable_suggested_probe_plan() = std::move(plan);
-			}
-		}
-		if (out.has_suggested_probe_plan()) {
-			evidence.insert(key(out.suggested_probe_plan().capability_evidence()));
-		}
-	}
-	for (const auto& id : evidence) {
-		const auto& event = *window.events.at(id);
-		*out.add_evidence_refs() = event.id();
-		auto* node = out.add_nodes();
-		*node->mutable_event() = event.id();
-		node->set_host(event.host_id());
-		node->set_provider(event.provider());
-		const auto position = result.positions.find(id);
-		if (position != result.positions.end() && position->second < path.slack_ns.size() && reasons.empty()) {
-			node->set_slack_ns(path.slack_ns[position->second]);
-		}
-		if (event.has_execution()) {
-			node->set_operation(v1::WorkKind_Name(event.execution().kind()));
-		} else if (event.has_activity() && event.activity().activity_kind().size() <= 128) {
-			node->set_operation(event.activity().activity_kind());
-		} else if (event.has_collective()) {
-			node->set_operation(v1::Phase_Name(event.collective().phase()));
-		} else if (event.has_transition() && event.transition().reason().size() <= 128) {
-			node->set_operation(event.transition().reason());
-		}
-		*node->mutable_begin() = start(event);
-		if (auto finish = end(event)) {
-			*node->mutable_end() = *finish;
-		}
-		if (event.has_observation()) {
-			node->set_kind(v1::ObservedInterval::Kind_Name(event.observation().kind()));
-		} else {
-			const auto* field = event.GetDescriptor()->FindFieldByNumber(event.payload_case());
-			node->set_kind(std::string(field->name()));
-		}
-	}
-	for (const auto& reason : reasons) {
-		out.add_unknown_reasons(reason);
-	}
-	if (reasons.empty()) {
-		out.set_status("COMPLETE");
-	}
-	if (out.ByteSizeLong() > 8 * 1024 * 1024) {
-		out.set_truncated(true);
-		out.set_status("PARTIAL");
-		out.add_unknown_reasons("result_byte_budget_exhausted");
-		out.clear_edges();
-		out.clear_nodes();
-		out.clear_collectives();
-		out.clear_critical_path();
-		out.clear_evidence_refs();
-		out.clear_root_candidates();
-		out.clear_thread_blocked_ns();
-		out.clear_peer_gpu_impact_ns();
-	}
+	if (!out.truncated())
+		measure_stalls(out, input, window.events, evidence);
+	finish_report(result, window, path, evidence, reasons, budget);
 	return result;
 }
 
-}  // namespace
+}  // namespace detail
 
 v1::Diagnosis solve(const v1::WindowInput& input, const SolveBudget& budget) {
-	return build(input, budget).diagnosis;
-}
-
-namespace {
-
-v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Intervention>& changes,
-                      CalibrationCheck calibration, const SolveBudget& budget, bool use_window_measurement) {
-	v1::Simulation simulation;
-	simulation.set_graph_revision(input.revision());
-	simulation.set_status("model_unvalidated");
-	if (!calibration.calibrated || (!use_window_measurement && !calibration.observed_baseline_ns)) {
-		return simulation;
-	}
-	const auto result = build(input, budget);
-	if (result.diagnosis.status() != "COMPLETE" || !result.replayable) {
-		simulation.set_status("incomplete_execution_model");
-		return simulation;
-	}
-	simulation.set_status("invalid_intervention");
-	if (changes.empty() || changes.size() > 128) {
-		return simulation;
-	}
-	std::map<size_t, uint64_t> reductions;
-	for (const auto& change : changes) {
-		auto found = result.positions.find(key(change.event()));
-		if (found == result.positions.end() || change.reduction_ns() == 0 ||
-		    change.reduction_ns() > result.graph[found->second].duration.value_or(0) ||
-		    !reductions.emplace(found->second, change.reduction_ns()).second) {
-			return simulation;
-		}
-	}
-	simulation.set_status("model_unvalidated");
-	std::map<std::pair<std::string_view, ResourceKey>, size_t> pool_index;
-	std::vector<ResourcePoolSpec> pools;
-	std::vector<SimTask> tasks;
-	int64_t earliest = input.end_ns();
-	for (size_t i = 0; i < result.events.size(); ++i) {
-		const auto& e = *result.events[i];
-		earliest = std::min(earliest, e.stamp().normalized_ns());
-		auto& task = tasks.emplace_back();
-		task.duration_ns = result.graph[i].duration.value();
-		task.prerequisites = result.graph[i].prerequisites;
-		if (!e.has_replay_resource()) {
-			continue;
-		}
-		const auto& spec = e.replay_resource();
-		if (spec.discipline() != v1::ReplayResource::FIFO_PRIORITY || !spec.capacity() ||
-		    !has_resource(e, spec.pool()) || e.execution().kind() == v1::TARGET_BOUNDARY) {
-			simulation.set_status("unknown_resource_discipline");
-			return simulation;
-		}
-		auto [it, inserted] = pool_index.emplace(std::make_pair(e.host_id(), key(spec.pool())), pools.size());
-		if (inserted) {
-			pools.push_back({std::to_string(it->second), spec.capacity()});
-		} else if (pools[it->second].capacity != spec.capacity()) {
-			simulation.set_status("invalid_resource_capacity");
-			return simulation;
-		}
-		task.resource_pool = pools[it->second].name;
-		task.priority = spec.priority();
-	}
-	if (use_window_measurement) {
-		const auto finish = end(*result.events.front())->normalized_ns();
-		if (finish < earliest) {
-			return simulation;
-		}
-		calibration.observed_baseline_ns = distance(earliest, finish);
-	}
-	simulation.set_observed_baseline_ns(*calibration.observed_baseline_ns);
-	const auto baseline = simulate_discrete_events(tasks, pools, 0);
-	if (!baseline.valid) {
-		simulation.set_status(baseline.status);
-		return simulation;
-	}
-	simulation.set_predicted_baseline_ns(baseline.makespan_ns);
-	if (!validate_baseline_calibration(baseline.makespan_ns, calibration)) {
-		return simulation;
-	}
-	const auto scenario = simulate_discrete_events(tasks, pools, 0, reductions);
-	if (!scenario.valid) {
-		simulation.set_status(scenario.status);
-		return simulation;
-	}
-	simulation.set_scenario_ns(scenario.makespan_ns);
-	if (scenario.makespan_ns > baseline.makespan_ns) {
-		simulation.set_status("predicted_regression");
-		return simulation;
-	}
-	simulation.set_status(pools.empty() ? "fixed_dag_prediction" : "resource_constrained_prediction");
-	simulation.set_benefit_ns(baseline.makespan_ns - scenario.makespan_ns);
-	return simulation;
-}
-
-}  // namespace
-
-v1::Simulation simulate(const v1::WindowInput& input, const std::vector<v1::Intervention>& changes,
-                        const CalibrationCheck& calibration, const SolveBudget& budget) {
-	return replay(input, changes, calibration, budget, false);
-}
-
-v1::Simulation simulate(const v1::WindowInput& input, const std::vector<v1::Intervention>& changes, bool calibrated,
-                        const SolveBudget& budget) {
-	return replay(input, changes, CalibrationCheck{.calibrated = calibrated}, budget, true);
+	return detail::build(input, budget).diagnosis;
 }
 
 }  // namespace etrace::causality

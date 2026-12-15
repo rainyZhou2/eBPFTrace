@@ -1,0 +1,38 @@
+#pragma once
+
+#include "analysis/critical_path.h"
+#include "causality/window.h"
+
+namespace etrace::causality::detail {
+
+struct Solved {
+	v1::Diagnosis diagnosis;
+	std::vector<DagNode> graph;
+	std::vector<const v1::Event*> events;
+	std::map<EventKey, size_t> positions;
+	bool replayable = true;
+};
+
+struct NodeBindings {
+	std::set<std::string> reasons;
+	std::vector<v1::DependencyEdge> edges;
+};
+
+struct GraphCache {
+	using OwnedKey = std::pair<std::string, uint64_t>;
+	v1::WindowInput snapshot;
+	std::map<OwnedKey, NodeBindings> resolved;
+	size_t bytes = 0;
+	size_t reused = 0;
+
+	bool prepare(const v1::WindowInput& input, const Window& window, const SolveBudget& budget);
+	const NodeBindings* lookup(const v1::Event& event);
+	void remember(const v1::Event& event, const NodeBindings& bindings, size_t limit);
+};
+
+Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache* cache = nullptr);
+void finish_report(Solved& result, const Window& window, const Path& path, std::set<EventKey>& evidence,
+                   const std::set<std::string>& reasons, const SolveBudget& budget);
+void interrupt_report(v1::Diagnosis& out, const SolveBudget& budget);
+
+}  // namespace etrace::causality::detail

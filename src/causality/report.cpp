@@ -1,0 +1,324 @@
+#include "causality/solved.h"
+
+#include <algorithm>
+#include <charconv>
+#include <limits>
+#include <tuple>
+
+#include "analysis/probe_plan.h"
+
+namespace etrace::causality::detail {
+namespace {
+
+void append_branches(Solved& result, const Path& path, const SolveBudget& budget) {
+	if (!path.duration || path.critical_parents.empty())
+		return;
+	auto& critical = *result.diagnosis.mutable_critical_path();
+	struct Frame {
+		size_t node;
+		size_t next = 0;
+	};
+	std::vector<Frame> stack{{0}};
+	size_t remaining = 8192;
+	while (!stack.empty()) {
+		auto& frame = stack.back();
+		const auto& parents = path.critical_parents[frame.node];
+		if (parents.empty()) {
+			if (static_cast<size_t>(critical.branches_size()) >= budget.max_branches ||
+			    stack.size() > remaining || budget.interrupted()) {
+				critical.set_branches_truncated(true);
+				return;
+			}
+			auto* branch = critical.add_branches();
+			for (auto it = stack.rbegin(); it != stack.rend(); ++it)
+				*branch->add_nodes() = result.events[it->node]->id();
+			remaining -= stack.size();
+		}
+		if (frame.next == parents.size())
+			stack.pop_back();
+		else
+			stack.push_back({parents[frame.next++]});
+	}
+}
+
+struct Witness {
+	EventKey next;
+	v1::EvidenceGrade grade;
+	std::string_view reason;
+	size_t hops;
+};
+
+void rank_causes(Solved& result, const Window& window, const Path& path, bool complete, const SolveBudget& budget) {
+	auto& out = result.diagnosis;
+	if (!path.duration || out.truncated())
+		return;
+	std::map<EventKey, Witness> links;
+	links.emplace(key(out.target()), Witness{{}, v1::SEMANTIC, {}, 0});
+	// Prefer a tight edge when the same root reaches the target along multiple paths.
+	for (auto it = path.critical_parents.begin(); it != path.critical_parents.end(); ++it) {
+		const auto child = static_cast<size_t>(it - path.critical_parents.begin());
+		for (auto parent : *it)
+			links.try_emplace(key(result.events[parent]->id()),
+			                  Witness{key(result.events[child]->id()), v1::SEMANTIC, {}, 0});
+	}
+	for (const auto& edge : out.edges()) {
+		if (edge.grade() == v1::SEMANTIC)
+			links.try_emplace(key(edge.prerequisite()),
+			                  Witness{key(edge.dependent()), v1::SEMANTIC, {}, 0});
+	}
+	for (auto grade : {v1::OBSERVED, v1::INFERRED}) {
+		for (const auto& edge : out.edges()) {
+			if (edge.grade() != grade)
+				continue;
+			auto child = links.find(key(edge.dependent()));
+			if (child != links.end())
+				links.try_emplace(key(edge.prerequisite()),
+				                  Witness{child->first, grade, edge.reason(), child->second.hops + 1});
+		}
+	}
+	struct Candidate {
+		EventKey event;
+		v1::EvidenceGrade grade;
+		std::string_view reason;
+		std::optional<uint64_t> duration;
+		size_t hops;
+	};
+	std::vector<Candidate> candidates;
+	for (const auto& root : out.root_candidates()) {
+		const auto node = result.positions.at(key(root));
+		candidates.push_back({key(root), v1::SEMANTIC, "critical_work_duration",
+		                      complete ? result.graph[node].duration : std::nullopt, 0});
+	}
+	for (const auto& [id, witness] : links) {
+		if (witness.grade != v1::SEMANTIC)
+			candidates.push_back({id, witness.grade, witness.reason, {}, witness.hops});
+	}
+	std::ranges::sort(candidates, [](const auto& a, const auto& b) {
+		if (a.grade != b.grade)
+			return a.grade < b.grade;
+		if (a.duration != b.duration)
+			return a.duration > b.duration;
+		return std::tie(a.hops, a.event) < std::tie(b.hops, b.event);
+	});
+	size_t remaining = 8192;
+	for (const auto& candidate : candidates) {
+		if (static_cast<size_t>(out.ranked_causes_size()) >= budget.max_ranked_causes || budget.interrupted())
+			break;
+		auto* ranked = out.add_ranked_causes();
+		*ranked->mutable_event() = window.events.at(candidate.event)->id();
+		ranked->set_grade(candidate.grade);
+		ranked->set_reason(std::string(candidate.reason));
+		if (candidate.duration)
+			ranked->set_attributable_ns(*candidate.duration);
+		auto id = candidate.event;
+		while (id.second && remaining) {
+			*ranked->add_path() = window.events.at(id)->id();
+			--remaining;
+			id = links.at(id).next;
+		}
+		if (id.second)
+			ranked->clear_path();
+	}
+}
+
+void attach_plans(v1::Diagnosis& out, const Window& window, const std::set<std::string>& reasons,
+                  std::set<EventKey>& evidence) {
+	if (reasons.empty())
+		return;
+	std::set<std::string_view> hosts;
+	for (const auto& id : evidence)
+		hosts.insert(window.events.at(id)->host_id());
+	using Scope = std::pair<std::string_view, std::string_view>;
+	std::map<Scope, const v1::Event*> latest;
+	for (const auto& [_, event] : window.events) {
+		if (!event->has_capabilities() || !hosts.contains(event->host_id()) ||
+		    window.gaps.contains(event->id().source_instance()))
+			continue;
+		auto [entry, inserted] = latest.emplace(Scope{event->host_id(), event->provider()}, event);
+		if (!inserted && start(*event).has_normalized_ns() &&
+		    (!start(*entry->second).has_normalized_ns() ||
+		     start(*event).normalized_ns() > start(*entry->second).normalized_ns()))
+			entry->second = event;
+	}
+	std::map<std::string_view, v1::ProbePlan> selected;
+	for (const auto& [scope, event] : latest) {
+		if (window.interrupted())
+			return;
+		auto plan = plan_probes(*event, reasons, 1000, 8, 30);
+		if (plan.sources().empty())
+			continue;
+		auto& current = selected[scope.first];
+		if (plan.covered_gaps_size() > current.covered_gaps_size() ||
+		    (plan.covered_gaps_size() == current.covered_gaps_size() &&
+		     plan.estimated_events_per_second() < current.estimated_events_per_second()))
+			current = std::move(plan);
+	}
+	const auto& target_host = window.events.at(key(out.target()))->host_id();
+	for (auto& [host, plan] : selected) {
+		if (out.probe_plans_size() >= 64) {
+			mark_boundary(out, plan.capability_evidence(), "probe_plan_budget_exhausted");
+			break;
+		}
+		evidence.insert(key(plan.capability_evidence()));
+		if (host == target_host || !out.has_suggested_probe_plan())
+			*out.mutable_suggested_probe_plan() = plan;
+		*out.add_probe_plans() = std::move(plan);
+	}
+}
+
+void describe(v1::GraphNode& node, const v1::Event& event) {
+	*node.mutable_event() = event.id();
+	node.set_host(event.host_id());
+	node.set_provider(event.provider());
+	if (event.has_actor())
+		*node.mutable_actor() = event.actor();
+	*node.mutable_resources() = event.resources();
+	for (const auto& r : event.resources()) {
+		if (r.kind() == "cpu") {
+			const auto& id = r.opaque_id();
+			uint32_t cpu;
+			const auto [end, status] = std::from_chars(id.data(), id.data() + id.size(), cpu);
+			if (status == std::errc{} && end == id.data() + id.size())
+				node.set_cpu(cpu);
+		}
+	}
+	if (event.has_execution()) {
+		node.set_operation(v1::WorkKind_Name(event.execution().kind()));
+	} else if (event.has_activity() && event.activity().activity_kind().size() <= 128) {
+		node.set_operation(event.activity().activity_kind());
+	} else if (event.has_collective()) {
+		node.set_rank(event.collective().rank());
+		node.set_operation(v1::Phase_Name(event.collective().phase()));
+	} else if (event.has_transition()) {
+		if (event.transition().reason().size() <= 128)
+			node.set_operation(event.transition().reason());
+		if (event.transition().has_cpu())
+			node.set_cpu(event.transition().cpu());
+	}
+	*node.mutable_begin() = start(event);
+	if (auto finish = end(event))
+		*node.mutable_end() = *finish;
+	if (event.has_observation()) {
+		node.set_kind(v1::ObservedInterval::Kind_Name(event.observation().kind()));
+	} else {
+		const auto* field = event.GetDescriptor()->FindFieldByNumber(event.payload_case());
+		node.set_kind(std::string(field->name()));
+	}
+}
+
+void trim_report(v1::Diagnosis& out, size_t limit) {
+	if (out.ByteSizeLong() <= limit)
+		return;
+	v1::Diagnosis partial;
+	partial.set_status("PARTIAL");
+	partial.set_tenant(out.tenant());
+	partial.set_job_id(out.job_id());
+	partial.set_clock_quality(out.clock_quality());
+	partial.set_graph_revision(out.graph_revision());
+	*partial.mutable_target() = out.target();
+	*partial.mutable_coverage() = out.coverage();
+	partial.add_unknown_reasons("result_byte_budget_exhausted");
+	mark_boundary(partial, out.target(), "result_byte_budget_exhausted");
+	std::map<EventKey, const v1::GraphNode*> nodes;
+	for (const auto& node : out.nodes())
+		nodes.emplace(key(node.event()), &node);
+	std::set<EventKey> included;
+	size_t bytes = partial.ByteSizeLong();
+	auto include = [&](const v1::EventId& id) {
+		if (included.contains(key(id)))
+			return true;
+		auto node = nodes.find(key(id));
+		if (node == nodes.end())
+			return false;
+		const auto size = node->second->ByteSizeLong() + id.ByteSizeLong() + 16;
+		if (bytes > limit || size > limit - bytes)
+			return false;
+		bytes += size;
+		*partial.add_nodes() = *node->second;
+		partial.mutable_nodes(partial.nodes_size() - 1)->clear_slack_ns();
+		*partial.add_evidence_refs() = id;
+		included.insert(key(id));
+		return true;
+	};
+	if (include(out.target())) {
+		for (const auto& edge : out.edges()) {
+			const auto size = edge.ByteSizeLong() + 8;
+			if (!std::ranges::all_of(edge.evidence_refs(), include) || size > limit - bytes)
+				break;
+			*partial.add_edges() = edge;
+			bytes += size;
+		}
+	}
+	out.Swap(&partial);
+}
+
+}  // namespace
+
+void interrupt_report(v1::Diagnosis& out, const SolveBudget& budget) {
+	const bool cancelled = budget.stop.stop_requested();
+	const char* reason = cancelled ? "cancelled" : "deadline_exceeded";
+	out.set_status(cancelled ? "CANCELLED" : "PARTIAL");
+	mark_boundary(out, out.target(), reason);
+	out.add_unknown_reasons(reason);
+	out.clear_critical_path();
+	out.clear_root_candidates();
+	out.clear_ranked_causes();
+	out.clear_reference_baseline_ns();
+	out.clear_reference_model();
+	out.clear_critical_path_delay_ns();
+	out.clear_amplification();
+	out.clear_peer_gpu_impact_ns();
+	out.clear_thread_blocked_ns();
+	out.clear_probe_plans();
+	out.clear_suggested_probe_plan();
+	for (auto& node : *out.mutable_nodes())
+		node.clear_slack_ns();
+}
+
+void finish_report(Solved& result, const Window& window, const Path& path, std::set<EventKey>& evidence,
+                   const std::set<std::string>& reasons, const SolveBudget& budget) {
+	auto& out = result.diagnosis;
+	attach_plans(out, window, reasons, evidence);
+	const bool complete = reasons.empty() && !out.truncated();
+	if (!out.truncated()) {
+		append_branches(result, path, budget);
+		rank_causes(result, window, path, complete, budget);
+	} else {
+		out.clear_root_candidates();
+		out.mutable_critical_path()->mutable_duration()->clear_upper_ns();
+	}
+	for (const auto& id : evidence) {
+		if (budget.interrupted()) {
+			interrupt_report(out, budget);
+			return;
+		}
+		const auto& event = *window.events.at(id);
+		*out.add_evidence_refs() = event.id();
+		auto& node = *out.add_nodes();
+		describe(node, event);
+		const auto position = result.positions.find(id);
+		if (complete && position != result.positions.end() && position->second < path.slack_ns.size())
+			node.set_slack_ns(path.slack_ns[position->second]);
+	}
+	for (const auto& reason : reasons)
+		out.add_unknown_reasons(reason);
+	if (complete) {
+		out.set_status("COMPLETE");
+		if (budget.reference_baseline_ns && !budget.reference_model.empty() &&
+		    budget.reference_model.size() <= 128 && path.duration &&
+		    *path.duration >= *budget.reference_baseline_ns) {
+			const auto delay = *path.duration - *budget.reference_baseline_ns;
+			out.set_critical_path_delay_ns(delay);
+			out.set_reference_baseline_ns(*budget.reference_baseline_ns);
+			out.set_reference_model(budget.reference_model);
+			if (delay && out.has_peer_gpu_impact_ns() && out.root_candidates_size() == 1)
+				out.set_amplification(static_cast<double>(out.peer_gpu_impact_ns()) /
+				                      static_cast<double>(delay));
+		}
+	}
+	trim_report(out, budget.max_result_bytes);
+	if (budget.interrupted())
+		interrupt_report(out, budget);
+}
+
+}  // namespace etrace::causality::detail

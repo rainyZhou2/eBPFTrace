@@ -80,6 +80,7 @@ Path critical_path(const std::vector<DagNode>& graph, size_t target, const std::
 
 	std::vector<bool> critical(graph.size());
 	critical[target] = true;
+	path.critical_parents.resize(graph.size());
 	for (auto i = ready.rbegin(); i != ready.rend(); ++i) {
 		if (!critical[*i]) {
 			continue;
@@ -91,6 +92,7 @@ Path critical_path(const std::vector<DagNode>& graph, size_t target, const std::
 		for (auto parent : graph[*i].prerequisites) {
 			if (longest[parent] == longest[*i] - weights[*i]) {
 				critical[parent] = true;
+				path.critical_parents[*i].push_back(parent);
 			}
 		}
 	}

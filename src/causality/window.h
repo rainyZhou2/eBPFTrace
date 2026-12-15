@@ -11,6 +11,8 @@
 
 namespace etrace::causality {
 
+void mark_boundary(v1::Diagnosis& out, const v1::EventId& event, std::string_view reason);
+
 struct Window : public ResourceView {
 	Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diagnosis& diagnosis);
 
@@ -23,8 +25,15 @@ struct Window : public ResourceView {
 	std::map<EventKey, const v1::Event*> events;
 	std::set<std::string_view> gaps;
 	Collectives collectives;
+	bool incomplete_index = false;
+	bool incomplete_candidates = false;
+
+	[[nodiscard]] bool interrupted() const noexcept { return budget_.interrupted(); }
 
 private:
+	SolveBudget budget_;
+	bool lifecycle_incomplete_ = false;
+	void record_lifecycle(const v1::Event& event);
 	struct Lifetime {
 		const v1::Event* create = nullptr;
 		const v1::Event* destroy = nullptr;

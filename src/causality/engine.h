@@ -1,6 +1,10 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
+#include <optional>
+#include <stop_token>
+#include <string>
 #include <vector>
 
 #include "analysis/counterfactual.h"
@@ -12,7 +16,21 @@ struct SolveBudget {
 	size_t max_events = 50000;
 	size_t max_edges = 100000;
 	size_t max_input_bytes = 32 * 1024 * 1024;
+	std::stop_token stop;
+	std::chrono::steady_clock::time_point deadline = std::chrono::steady_clock::time_point::max();
+	std::optional<uint64_t> reference_baseline_ns;
+	std::string reference_model;
+	size_t max_result_bytes = 8 * 1024 * 1024;
+	size_t max_branches = 32;
+	size_t max_ranked_causes = 64;
+
+	[[nodiscard]] bool interrupted() const noexcept {
+		return stop.stop_requested() || (deadline != std::chrono::steady_clock::time_point::max() &&
+		                                 std::chrono::steady_clock::now() >= deadline);
+	}
 };
+
+std::string scenario_key(const std::vector<v1::Intervention>& changes, bool holdout = false);
 
 v1::Diagnosis solve(const v1::WindowInput& input, const SolveBudget& budget = {});
 v1::Simulation simulate(const v1::WindowInput& input, const std::vector<v1::Intervention>& changes,

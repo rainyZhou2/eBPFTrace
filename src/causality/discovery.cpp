@@ -58,8 +58,31 @@ void DependencyIndex::Match::add(const v1::Event& event) {
 	}
 }
 
+int64_t DependencyIndex::thread_time(const v1::Event& event, const v1::ClockStamp& stamp) const {
+	const auto it = monotonic_epochs_.find({event.host_id(), key(event.actor())});
+	return it != monotonic_epochs_.end() && it->second ? static_cast<int64_t>(stamp.raw_ns())
+	                                                   : stamp.normalized_ns();
+}
+
 DependencyIndex::DependencyIndex(const Window& window) : window_(window) {
+	// Independent wall-clock fits can reverse adjacent local events. Use raw time only for a single clock epoch.
 	for (const auto& [_, event] : window.events) {
+		if (window.interrupted())
+			return;
+		if (event->actor().kind() != "thread")
+			continue;
+		const auto& begin = start(*event);
+		const auto& finish = dependency_time(*event, true);
+		auto [it, inserted] = monotonic_epochs_.try_emplace(Actor{event->host_id(), key(event->actor())},
+		                                                    begin.calibration_epoch());
+		if ((!inserted && it->second != begin.calibration_epoch()) || begin.domain() != "monotonic" ||
+		    !comparable(*event, begin, *event, finish) || begin.raw_ns() > INT64_MAX ||
+		    finish.raw_ns() > INT64_MAX)
+			it->second = 0;
+	}
+	for (const auto& [_, event] : window.events) {
+		if (window.interrupted())
+			return;
 		const auto& e = *event;
 		identities(e, [&](const v1::Identity& r) {
 			auto add = [&](v1::Relation relation, std::string_view op = {}, uint64_t sequence = 0) {
@@ -82,7 +105,7 @@ DependencyIndex::DependencyIndex(const Window& window) : window_(window) {
 				      e.wait().mode() != v1::OPAQUE) ||
 				     (e.synchronization().action() == v1::Synchronization::ACQUIRE &&
 				      e.synchronization().outcome() == v1::SATISFIED))) {
-					auto& slot = thread_order_[{e.host_id(), key(r)}][finish.normalized_ns()];
+					auto& slot = thread_order_[{e.host_id(), key(r)}][thread_time(e, finish)];
 					if (slot.first && same_lock_handoff(*slot.first, e)) {
 						return;
 					}
@@ -94,13 +117,20 @@ DependencyIndex::DependencyIndex(const Window& window) : window_(window) {
 						slot.add(e);
 					}
 				}
+			} else if (r.kind() == "cfs_rq_throttle" && stable(r) &&
+			           e.execution().kind() == v1::RESOURCE_SERVICE) {
+				add(v1::OBSERVED_ASSOCIATION);
 			} else if (r.kind() == "cgroup_cpu" && e.execution().kind() == v1::RESOURCE_SERVICE &&
 			           e.execution().has_end() && time_range(e.execution().end()) &&
 			           std::ranges::any_of(e.resources(), [](const auto& identity) {
 				           return identity.kind() == "cpu_stat_delta" ||
 				                  identity.kind() == "cfs_rq_candidate";
 			           })) {
-				quota_samples_[{e.host_id(), key(r)}][e.execution().end().normalized_ns()].add(e);
+				if (time_range(start(e)) &&
+				    start(e).normalized_ns() < e.execution().end().normalized_ns()) {
+					auto& samples = quota_samples_[{e.host_id(), key(r)}][start(e).normalized_ns()];
+					samples.keep_latest_end(e);
+				}
 			} else if (r.kind() == "lock" && e.synchronization().action() == v1::Synchronization::RELEASE) {
 				add(v1::OBSERVED_ASSOCIATION);
 				if (!e.synchronization().matched_operation().empty()) {
@@ -142,15 +172,36 @@ DependencyIndex::DependencyIndex(const Window& window) : window_(window) {
 			}
 		});
 	}
+	for (auto& [_, timeline] : quota_samples_) {
+		Match prefix;
+		for (auto& [begin, sample] : timeline) {
+			prefix.keep_latest_end(*sample.first);
+			if (sample.second)
+				prefix.keep_latest_end(*sample.second);
+			sample = prefix;
+		}
+	}
+}
+
+void DependencyIndex::Match::keep_latest_end(const v1::Event& event) {
+	if (first == &event || second == &event)
+		return;
+	const auto finish = event.execution().end().normalized_ns();
+	if (!first || first->execution().end().normalized_ns() < finish) {
+		second = first;
+		first = &event;
+	} else if (!second || second->execution().end().normalized_ns() < finish) {
+		second = &event;
+	}
 }
 
 const DependencyIndex::Match* DependencyIndex::preceding(const Timelines& timelines, const v1::Event& e,
-                                                         const v1::Identity& r) {
+                                                         const v1::Identity& r, int64_t at) {
 	auto it = timelines.find({e.host_id(), key(r)});
 	if (it == timelines.end() || !time_range(start(e))) {
 		return nullptr;
 	}
-	auto before = it->second.upper_bound(start(e).normalized_ns());
+	auto before = it->second.upper_bound(at);
 	return before == it->second.begin() ? nullptr : &std::prev(before)->second;
 }
 
@@ -159,14 +210,14 @@ DependencyIndex::Match DependencyIndex::quota_overlap(const v1::Event& e, const 
 	if (it == quota_samples_.end() || !time_range(start(e)) || !time_range(e.execution().end())) {
 		return {};
 	}
-	auto sample = it->second.upper_bound(start(e).normalized_ns());
-	if (sample == it->second.end()) {
+	auto sample = it->second.lower_bound(e.execution().end().normalized_ns());
+	if (sample == it->second.begin()) {
 		return {};
 	}
+	--sample;
 	Match result;
 	for (const auto* service : {sample->second.first, sample->second.second}) {
-		if (service && time_range(start(*service)) &&
-		    start(*service).normalized_ns() < e.execution().end().normalized_ns()) {
+		if (service && service->execution().end().normalized_ns() > start(e).normalized_ns()) {
 			result.add(*service);
 		}
 	}
@@ -255,16 +306,23 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 	const auto phase = e.collective().phase();
 	if ((launch(e) || phase == v1::HOST_ARRIVAL || cpu_work(e)) && e.actor().kind() == "thread" &&
 	    time_range(start(e)) && !explicit_keys.contains({v1::THREAD_ORDER, key(e.actor())})) {
-		if (const auto* match = preceding(thread_order_, e, e.actor())) {
+		const auto at = thread_time(e, start(e));
+		if (const auto* match = preceding(thread_order_, e, e.actor(), at)) {
 			if (invalidates_thread(*match->first)) {
 				reasons.insert("thread_lifetime_boundary");
 			} else if (!cpu_work(e) ||
-			           dependency_time(*match->first, true).normalized_ns() == start(e).normalized_ns()) {
+			           thread_time(*match->first, dependency_time(*match->first, true)) == at) {
 				use(*match, e.actor(), v1::THREAD_ORDER);
 			}
 		}
 	}
 
+	if (e.execution().kind() == v1::CPU_RUNNABLE) {
+		for (const auto& resource : e.resources()) {
+			if (resource.kind() == "cfs_rq_throttle" && stable(resource))
+				find(resource, v1::OBSERVED_ASSOCIATION);
+		}
+	}
 	const v1::Identity* group = nullptr;
 	identities(e, [&](const v1::Identity& r) {
 		if (r.kind() == "cgroup_cpu" && e.execution().kind() == v1::CPU_RUNNABLE) {
@@ -298,7 +356,7 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 			}
 			if (!e.activity().has_stream_sequence() ||
 			    (seq > 1 && !find(r, v1::CUDA_STREAM_ORDER, {}, seq - 1))) {
-				if (const auto* match = preceding(stream_order_, e, r)) {
+				if (const auto* match = preceding(stream_order_, e, r, start(e).normalized_ns())) {
 					use(*match, r, v1::OBSERVED_ASSOCIATION);
 				}
 				reasons.insert("missing_cuda_stream_order");
@@ -365,6 +423,8 @@ void DependencyIndex::append_peer_context(v1::Diagnosis& report, std::set<EventK
 	}
 	std::set<std::string> gaps;
 	for (size_t i = 0; i < peers.size(); ++i) {
+		if (window_.interrupted())
+			return;
 		const auto& event = *peers[i];
 		auto bindings = discover(event, gaps);
 		for (const auto& binding : event.dependencies()) {

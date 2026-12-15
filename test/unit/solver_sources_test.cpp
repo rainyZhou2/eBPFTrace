@@ -104,6 +104,32 @@ TEST_F(SolverSources, SchedulerFactsFeedFrameworkArrivalWithClockError) {
 	EXPECT_FALSE(report.has_peer_gpu_impact_ns());
 }
 
+TEST_F(SolverSources, HostArrivalUsesLocalMonotonicOrderAcrossClockFits) {
+	feed(LS_IN, 100);
+	feed(LS_SLEEP, 150);
+	feed(LS_WAKE, 200);
+	feed(LS_IN, 230);
+	feed(LS_SLEEP, 242);
+	arrive(1243);
+	for (auto& event : *input.mutable_events()) {
+		if (!event.has_collective())
+			continue;
+		auto* stamp = event.mutable_stamp();
+		stamp->set_domain("monotonic");
+		stamp->set_raw_ns(240);
+		stamp->set_uncertainty_ns(4);
+	}
+	auto report = causality::solve(input);
+	EXPECT_TRUE(linked(report, v1::THREAD_ORDER, v1::SEMANTIC));
+	EXPECT_FALSE(linked(report, v1::THREAD_ORDER, v1::CONFLICT));
+	EXPECT_TRUE(linked(report, v1::SCHED_WAKE, v1::SEMANTIC));
+	for (auto& event : *input.mutable_events())
+		if (event.has_collective())
+			event.mutable_stamp()->set_calibration_epoch(2);
+	report = causality::solve(input);
+	EXPECT_FALSE(linked(report, v1::THREAD_ORDER, v1::SEMANTIC));
+}
+
 TEST_F(SolverSources, ShortRunnableDelaySurvivesAsAnUnquantifiedCandidate) {
 	feed(LS_IN, 100);
 	feed(LS_SLEEP, 150);

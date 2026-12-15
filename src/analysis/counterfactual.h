@@ -29,10 +29,21 @@ struct SimResult {
 	std::vector<uint64_t> finish_ns;
 };
 
+struct CalibrationScope {
+	std::string tenant;
+	std::string job_id;
+	std::string target_source;
+	uint64_t target_sequence = 0;
+	uint64_t revision = 0;
+	std::string scenario_key;
+	bool holdout = false;
+};
+
 struct CalibrationCheck {
 	bool calibrated = false;
 	double max_relative_error = 0.10;
 	std::optional<uint64_t> observed_baseline_ns;
+	std::optional<CalibrationScope> scope;
 };
 
 // Deterministic resource-constrained discrete-event simulator for

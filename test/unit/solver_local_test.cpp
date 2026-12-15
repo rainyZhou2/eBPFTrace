@@ -1,0 +1,565 @@
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <stop_token>
+
+#include "causality/engine.h"
+#include "causality/incremental.h"
+#include "core/causality/facts.h"
+
+namespace etrace::causality {
+namespace {
+
+class LocalSolver : public testing::Test {
+protected:
+	v1::WindowInput input;
+
+	void SetUp() override {
+		input.set_tenant("tenant");
+		input.set_job_id("job");
+		input.set_revision(4);
+		input.set_begin_ns(10);
+		input.set_end_ns(1000);
+	}
+
+	static void stamp(v1::ClockStamp* at, uint64_t ns) {
+		at->set_domain("monotonic");
+		at->set_calibration_epoch(1);
+		at->set_raw_ns(ns);
+		at->set_normalized_ns(ns);
+		at->set_uncertainty_ns(0);
+	}
+
+	static v1::Identity identity(std::string kind, std::string id) {
+		v1::Identity resource;
+		resource.set_kind(std::move(kind));
+		resource.set_scope("host");
+		resource.set_opaque_id(std::move(id));
+		resource.set_generation(1);
+		return resource;
+	}
+
+	v1::Event& slice(std::string source, uint64_t begin, uint64_t finish) {
+		auto& event = *input.add_events();
+		event.mutable_id()->set_source_instance(std::move(source));
+		event.mutable_id()->set_sequence(1);
+		event.set_schema_version(1);
+		event.set_job_id(input.job_id());
+		event.set_host_id("host");
+		event.set_provider("linux");
+		stamp(event.mutable_stamp(), begin);
+		stamp(event.mutable_execution()->mutable_end(), finish);
+		event.mutable_execution()->set_kind(v1::RESOURCE_SERVICE);
+		event.mutable_execution()->set_predecessors_complete(true);
+		*event.add_resources() = identity("execution_fence", "join");
+		*input.mutable_target() = event.id();
+		return event;
+	}
+
+	static void after(v1::Event& dependent, const v1::Event& prerequisite) {
+		auto& dep = *dependent.add_dependencies();
+		*dep.mutable_prerequisite() = prerequisite.id();
+		*dep.mutable_resource() = prerequisite.resources(0);
+		dep.set_relation(v1::EXECUTION_ORDER);
+	}
+
+	static bool reason(const v1::Diagnosis& out, std::string_view name) {
+		return std::ranges::find(out.unknown_reasons(), name) != out.unknown_reasons().end();
+	}
+};
+
+TEST_F(LocalSolver, OversizedWindowPreservesTargetClosureIndependentlyOfInputOrder) {
+	for (int n = 0; n < 100; ++n) {
+		slice("unrelated" + std::to_string(n), 20, 30);
+	}
+	auto& first = slice("first", 40, 60);
+	auto& second = slice("second", 60, 90);
+	after(second, first);
+	auto& target = slice("target", 90, 95);
+	after(target, second);
+	for (int attempt = 0; attempt < 2; ++attempt) {
+		auto out = solve(input, {.max_events = 3});
+		ASSERT_TRUE(out.truncated());
+		EXPECT_EQ(out.status(), "PARTIAL");
+		EXPECT_FALSE(out.boundaries().empty());
+		EXPECT_FALSE(out.critical_path().duration().has_upper_ns());
+		ASSERT_EQ(out.edges_size(), 2);
+		EXPECT_EQ(out.edges(0).grade(), v1::SEMANTIC);
+		EXPECT_EQ(out.edges(1).grade(), v1::SEMANTIC);
+		EXPECT_EQ(out.critical_path().duration().lower_ns(), 55u);
+		EXPECT_EQ(out.coverage().accepted_events(), 3u);
+		input.mutable_events()->SwapElements(0, input.events_size() - 1);
+	}
+	auto out = solve(input, {.max_input_bytes = target.ByteSizeLong() + second.ByteSizeLong()});
+	EXPECT_TRUE(out.truncated());
+	ASSERT_GE(out.edges_size(), 1);
+	EXPECT_EQ(out.edges(0).grade(), v1::SEMANTIC);
+	EXPECT_FALSE(out.has_critical_path_delay_ns());
+}
+
+TEST_F(LocalSolver, TargetedSliceKeepsEvidenceButCannotClaimCompletionOrCalibratedBenefit) {
+	auto& first = slice("a", 20, 40);
+	auto& second = slice("b", 40, 50);
+	after(second, first);
+	input.set_targeted_slice(true);
+	input.set_truncated(true);
+	const auto out = solve(input);
+	ASSERT_EQ(out.edges_size(), 1);
+	EXPECT_EQ(out.edges(0).grade(), v1::SEMANTIC);
+	EXPECT_TRUE(out.truncated());
+	EXPECT_EQ(out.status(), "PARTIAL");
+	EXPECT_FALSE(out.critical_path().duration().has_upper_ns());
+	EXPECT_FALSE(out.nodes(0).has_slack_ns());
+	v1::Intervention change;
+	*change.mutable_event() = first.id();
+	change.set_reduction_ns(10);
+	EXPECT_FALSE(simulate(input, {change}, true).has_benefit_ns());
+}
+
+TEST_F(LocalSolver, SensitiveFactsCannotBeLostOutsideSelectedWindow) {
+	auto& first = slice("service", 20, 40);
+	auto& second = slice("target", 40, 50);
+	after(second, first);
+	auto& gap = slice("health", 45, 45);
+	gap.mutable_gap()->set_affected_source("service");
+	*input.mutable_target() = second.id();
+	auto out = solve(input, {.max_events = 2});
+	ASSERT_EQ(out.edges_size(), 1);
+	EXPECT_EQ(out.edges(0).grade(), v1::UNKNOWN_EVIDENCE);
+	EXPECT_TRUE(reason(out, "coverage_gap"));
+	input.mutable_events()->RemoveLast();
+	*input.add_events() = first;
+	input.mutable_events(2)->mutable_execution()->set_kind(v1::CPU_EXECUTION);
+	out = solve(input, {.max_events = 2});
+	EXPECT_TRUE(reason(out, "conflicting_event_ids"));
+	EXPECT_EQ(out.coverage().conflicting_ids(), 1u);
+}
+
+TEST_F(LocalSolver, CrossWindowLifecycleCanInvalidateButCannotBecomeWork) {
+	auto& first = slice("service", 20, 40);
+	auto& second = slice("target", 40, 50);
+	after(second, first);
+	auto& context = *input.add_lifecycle_context();
+	context = first;
+	context.mutable_id()->set_source_instance("life");
+	stamp(context.mutable_stamp(), 5);
+	context.mutable_lifecycle()->set_action(v1::ResourceLifecycle::DESTROY);
+	*context.mutable_lifecycle()->mutable_resource() = first.resources(0);
+	auto out = solve(input);
+	ASSERT_EQ(out.edges_size(), 1);
+	EXPECT_EQ(out.edges(0).grade(), v1::UNKNOWN_EVIDENCE);
+	EXPECT_TRUE(reason(out, "unverified_resource_lifetime"));
+	context.mutable_lifecycle()->set_action(v1::ResourceLifecycle::CREATE);
+	out = solve(input);
+	EXPECT_EQ(out.edges(0).grade(), v1::SEMANTIC);
+	EXPECT_EQ(out.critical_path().duration().upper_ns(), 30u);
+}
+
+TEST_F(LocalSolver, EqualBranchesHaveSeparateWitnessPathsAndPreserveCandidateGrade) {
+	auto& a = slice("a", 20, 60);
+	auto& b = slice("b", 20, 60);
+	auto& c = slice("c", 20, 30);
+	auto& join = slice("target", 60, 70);
+	after(join, a);
+	after(join, b);
+	auto out = solve(input);
+	ASSERT_EQ(out.critical_path().branches_size(), 2);
+	ASSERT_EQ(out.ranked_causes_size(), 2);
+	EXPECT_EQ(out.ranked_causes(0).event().source_instance(), "a");
+	EXPECT_EQ(out.ranked_causes(1).event().source_instance(), "b");
+	for (const auto& cause : out.ranked_causes()) {
+		EXPECT_EQ(cause.grade(), v1::SEMANTIC);
+		ASSERT_EQ(cause.path_size(), 2);
+		EXPECT_EQ(cause.path(1).source_instance(), "target");
+	}
+	after(join, c);
+	join.mutable_dependencies(2)->set_relation(v1::INFERRED_ASSOCIATION);
+	out = solve(input);
+	EXPECT_EQ(out.status(), "PARTIAL");
+	ASSERT_EQ(out.ranked_causes_size(), 3);
+	EXPECT_EQ(out.ranked_causes(2).grade(), v1::INFERRED);
+	EXPECT_FALSE(out.ranked_causes(2).has_attributable_ns());
+	EXPECT_EQ(out.root_candidates_size(), 2);
+}
+
+TEST_F(LocalSolver, JointReplayMeasuresNonAdditiveEffectsAndSensitivity) {
+	auto& a = slice("quota", 20, 60);
+	auto& b = slice("io", 20, 60);
+	auto& join = slice("target", 60, 70);
+	after(join, a);
+	after(join, b);
+	v1::Intervention one, two;
+	*one.mutable_event() = a.id();
+	*two.mutable_event() = b.id();
+	one.set_reduction_ns(15);
+	one.set_minimum_reduction_ns(5);
+	one.set_maximum_reduction_ns(20);
+	two.set_reduction_ns(15);
+	const auto out = simulate(input, {one, two}, true);
+	ASSERT_EQ(out.benefit_ns(), 15u);
+	ASSERT_EQ(out.effects_size(), 2);
+	EXPECT_EQ(out.benefit_bounds().lower_ns(), 5u);
+	EXPECT_EQ(out.benefit_bounds().upper_ns(), 15u);
+	for (const auto& effect : out.effects()) {
+		EXPECT_TRUE(effect.has_standalone_benefit_ns());
+		EXPECT_EQ(effect.standalone_benefit_ns(), 0u);
+		EXPECT_EQ(effect.marginal_benefit_ns(), 15u);
+	}
+	one.set_maximum_reduction_ns(50);
+	EXPECT_FALSE(simulate(input, {one, two}, true).has_benefit_ns());
+}
+
+TEST_F(LocalSolver, CapacityInterventionChangesPoolOnceAndRejectsUnknownDiscipline) {
+	auto& a = slice("lockA", 20, 55);
+	auto& b = slice("lockB", 55, 85);
+	auto& join = slice("target", 85, 85);
+	join.mutable_execution()->set_kind(v1::TARGET_BOUNDARY);
+	for (auto* service : {&a, &b}) {
+		after(join, *service);
+		auto& pool = *service->add_resources();
+		pool = identity("replay_pool", "io");
+		*service->mutable_replay_resource()->mutable_pool() = pool;
+		service->mutable_replay_resource()->set_discipline(v1::ReplayResource::FIFO_PRIORITY);
+		service->mutable_replay_resource()->set_capacity(1);
+	}
+	v1::Intervention change;
+	*change.mutable_event() = a.id();
+	change.set_capacity(2);
+	auto out = simulate(input, {change}, true);
+	EXPECT_EQ(out.status(), "resource_constrained_prediction");
+	EXPECT_EQ(out.benefit_ns(), 30u);
+	auto other = change;
+	*other.mutable_event() = b.id();
+	EXPECT_FALSE(simulate(input, {change, other}, true).has_benefit_ns());
+	a.mutable_replay_resource()->clear_discipline();
+	EXPECT_FALSE(simulate(input, {change}, true).has_benefit_ns());
+}
+
+TEST_F(LocalSolver, CancellationAndDeadlineAreDistinctAndFailClosed) {
+	slice("target", 30, 60);
+	std::stop_source source;
+	source.request_stop();
+	const auto cancelled = solve(input, {.stop = source.get_token()});
+	EXPECT_EQ(cancelled.status(), "CANCELLED");
+	EXPECT_TRUE(reason(cancelled, "cancelled"));
+	const auto timeout = solve(input, {.deadline = std::chrono::steady_clock::now()});
+	EXPECT_EQ(timeout.status(), "PARTIAL");
+	EXPECT_TRUE(timeout.truncated());
+	EXPECT_TRUE(reason(timeout, "deadline_exceeded"));
+	EXPECT_FALSE(timeout.has_critical_path());
+}
+
+TEST_F(LocalSolver, ReferenceIsExplicitAndRequiresCompleteCriticalPath) {
+	auto& first = slice("service", 100, 150);
+	EXPECT_FALSE(solve(input).has_critical_path_delay_ns());
+	const SolveBudget budget{.reference_baseline_ns = 35, .reference_model = "experiment-v2"};
+	const auto out = solve(input, budget);
+	ASSERT_TRUE(out.has_critical_path_delay_ns());
+	EXPECT_EQ(out.critical_path_delay_ns(), 15u);
+	EXPECT_EQ(out.reference_baseline_ns(), 35u);
+	EXPECT_EQ(out.reference_model(), "experiment-v2");
+	first.mutable_execution()->set_predecessors_complete(false);
+	EXPECT_FALSE(solve(input, budget).has_critical_path_delay_ns());
+}
+
+TEST_F(LocalSolver, ActiveWaitCycleIncludesOwnersAndNeverCombinesDifferentHosts) {
+	auto& acquireA = slice("acquire-a", 20, 20);
+	auto& acquireB = slice("acquire-b", 21, 21);
+	auto& waitA = slice("wait-a", 25, 25);
+	auto& waitB = slice("wait-b", 26, 26);
+	for (auto* acquired : {&acquireA, &acquireB}) {
+		auto& sync = *acquired->mutable_synchronization();
+		sync.set_action(v1::Synchronization::ACQUIRE);
+		sync.set_outcome(v1::SATISFIED);
+		*acquired->mutable_actor() = identity("thread", acquired->id().source_instance());
+		*acquired->mutable_resources(0) = identity("lock", acquired->id().source_instance());
+	}
+	for (auto* waiter : {&waitA, &waitB}) {
+		*waiter->mutable_actor() = waiter == &waitA ? acquireA.actor() : acquireB.actor();
+		auto& wait = *waiter->mutable_wait();
+		wait.set_mode(v1::ALL);
+		*wait.add_prerequisites() = waiter == &waitA ? acquireB.resources(0) : acquireA.resources(0);
+	}
+	auto out = solve(input);
+	ASSERT_EQ(out.wait_cycles_size(), 1);
+	EXPECT_EQ(out.wait_cycles(0).evidence_refs_size(), 4);
+	EXPECT_TRUE(reason(out, "confirmed_wait_for_cycle"));
+	waitB.mutable_wait()->set_mode(v1::ANY);
+	out = solve(input);
+	EXPECT_TRUE(reason(out, "candidate_wait_for_cycle"));
+	acquireA.set_host_id("different");
+	waitB.set_host_id("different");
+	EXPECT_TRUE(solve(input).wait_cycles().empty());
+}
+
+TEST_F(LocalSolver, ProbePlanSelectionIncludesOnlyParticipatingHosts) {
+	auto& a = slice("a", 20, 60);
+	auto& b = slice("b", 60, 90);
+	a.set_host_id("secondary");
+	after(b, a);
+	b.mutable_dependencies(0)->set_relation(v1::OBSERVED_ASSOCIATION);
+	for (const auto* host : {"secondary", "host", "irrelevant"}) {
+		auto& snap = slice(std::string("cap-") + host, 12, 12);
+		snap.set_host_id(host);
+		auto* probe = snap.mutable_capabilities()->add_sources();
+		probe->set_name("cpu");
+		probe->set_configurable(true);
+		probe->set_estimated_events_per_second(1);
+		probe->add_resolves("association_only");
+	}
+	*input.mutable_target() = b.id();
+	const auto out = solve(input);
+	ASSERT_EQ(out.probe_plans_size(), 2);
+	EXPECT_TRUE(out.has_suggested_probe_plan());
+	EXPECT_EQ(out.probe_plans(0).host(), "host");
+	EXPECT_EQ(out.probe_plans(1).host(), "secondary");
+}
+
+TEST_F(LocalSolver, VerifiedThrottleIsLocalEvidenceAndDoesNotDoubleCountRunnableTime) {
+	auto& quota = slice("throttle", 20, 60);
+	auto& queue = slice("runnable", 40, 80);
+	queue.mutable_execution()->set_kind(v1::CPU_RUNNABLE);
+	*queue.mutable_actor() = identity("thread", "task");
+	for (auto* event : {&quota, &queue}) {
+		auto* throttle = event->add_resources();
+		*throttle = identity("cfs_rq_throttle", "12:2");
+		throttle->set_generation(20);
+		*event->add_resources() = identity("cgroup_cpu", "12");
+		auto& cpu = *event->add_resources();
+		cpu = identity("cpu", "2");
+		cpu.set_partial(true);
+	}
+	auto out = solve(input);
+	EXPECT_EQ(out.critical_path().duration().lower_ns(), 40u);
+	ASSERT_EQ(out.edges_size(), 1);
+	EXPECT_EQ(out.edges(0).grade(), v1::OBSERVED);
+	EXPECT_EQ(out.edges(0).reason(), "verified_cfs_rq_overlap");
+	ASSERT_EQ(out.nodes_size(), 2);
+	EXPECT_EQ(out.nodes(0).cpu(), 2u);
+	EXPECT_TRUE(out.nodes(0).has_actor());
+	quota.mutable_resources(1)->set_generation(2);
+	EXPECT_TRUE(solve(input).edges().empty());
+}
+
+TEST_F(LocalSolver, WarmCacheMatchesColdSolveAfterScopedChangesAndLateLoss) {
+	auto& left = slice("left", 20, 30);
+	auto& right = slice("right", 30, 40);
+	after(right, left);
+	IncrementalSolver solver;
+	auto compare = [&] { EXPECT_EQ(solver.solve(input).SerializeAsString(), solve(input).SerializeAsString()); };
+	compare();
+	EXPECT_EQ(solver.reused_nodes(), 0u);
+	input.set_revision(5);
+	compare();
+	EXPECT_EQ(solver.reused_nodes(), 2u);
+	auto& unrelated = slice("other", 80, 90);
+	unrelated.clear_resources();
+	*input.mutable_target() = right.id();
+	compare();
+	EXPECT_EQ(solver.reused_nodes(), 2u);
+	stamp(left.mutable_execution()->mutable_end(), 31);
+	compare();
+	EXPECT_EQ(solver.reused_nodes(), 0u);
+	unrelated.mutable_gap()->set_affected_source("left");
+	compare();
+	EXPECT_EQ(solver.reused_nodes(), 0u);
+	input.set_tenant("another");
+	compare();
+	EXPECT_EQ(solver.reused_nodes(), 0u);
+}
+
+TEST_F(LocalSolver, UnrelatedOpenWaitDoesNotConsumeTargetBudget) {
+	auto& target = slice("target", 20, 40);
+	auto& wait = slice("unrelated", 30, 30);
+	*wait.mutable_actor() = identity("thread", "stranded");
+	wait.mutable_wait()->set_mode(v1::ALL);
+	*wait.mutable_wait()->add_prerequisites() = identity("thread", "stranded");
+	*input.mutable_target() = target.id();
+	auto out = solve(input, {.max_edges = 0});
+	EXPECT_EQ(out.status(), "COMPLETE");
+	EXPECT_TRUE(out.wait_cycles().empty());
+	EXPECT_FALSE(out.truncated());
+}
+
+TEST_F(LocalSolver, LocalResourceIndexCanProveAdjacentOrderOnlyWithUniqueProducer) {
+	auto& other = slice("other", 15, 20);
+	other.clear_resources();
+	auto& before = slice("previous", 20, 30);
+	auto& target = slice("target", 30, 40);
+	for (auto* e : {&before, &target}) {
+		e->clear_resources();
+		*e->mutable_actor() = identity("thread", "worker");
+		e->mutable_execution()->set_kind(v1::CPU_EXECUTION);
+	}
+	auto out = solve(input, {.max_events = 2});
+	ASSERT_EQ(out.edges_size(), 1);
+	EXPECT_EQ(out.edges(0).grade(), v1::SEMANTIC);
+	EXPECT_EQ(out.status(), "PARTIAL");
+	auto& duplicate = *input.add_events();
+	duplicate = before;
+	duplicate.mutable_id()->set_source_instance("ambiguous");
+	out = solve(input, {.max_events = 2});
+	EXPECT_TRUE(std::ranges::none_of(out.edges(), [](const auto& e) { return e.grade() == v1::SEMANTIC; }));
+}
+
+TEST_F(LocalSolver, QuotaIntervalLookupIncludesNestedOverlapsAndExcludesLaterWork) {
+	auto& later = slice("later", 70, 75);
+	auto& enclosing = slice("enclosing", 20, 90);
+	auto& queue = slice("queue", 30, 45);
+	for (auto* e : {&later, &enclosing, &queue}) {
+		*e->add_resources() = identity("cgroup_cpu", "cg");
+		*e->add_resources() = identity("cpu_stat_delta", "interval");
+	}
+	queue.mutable_execution()->set_kind(v1::CPU_RUNNABLE);
+	auto out = solve(input);
+	ASSERT_EQ(out.edges_size(), 1);
+	EXPECT_EQ(out.edges(0).prerequisite().source_instance(), "enclosing");
+	EXPECT_EQ(out.edges(0).grade(), v1::INFERRED);
+}
+
+TEST_F(LocalSolver, ResultByteBudgetKeepsConnectedEvidenceAndNoCompleteMetrics) {
+	auto& root = slice("root", 10, 20);
+	const v1::Event* previous = &root;
+	for (int i = 0; i < 100; ++i) {
+		auto& next = slice(std::to_string(i), 20 + i, 21 + i);
+		after(next, *previous);
+		previous = &next;
+	}
+	auto out = solve(input, {.reference_baseline_ns = 50, .reference_model = "v1", .max_result_bytes = 2048});
+	EXPECT_EQ(out.status(), "PARTIAL");
+	EXPECT_LE(out.ByteSizeLong(), 2048u);
+	EXPECT_TRUE(out.truncated());
+	EXPECT_FALSE(out.has_critical_path_delay_ns());
+	ASSERT_GT(out.edges_size(), 0);
+	EXPECT_EQ(out.edges(0).dependent().source_instance(), "99");
+	for (const auto& edge : out.edges()) {
+		for (const auto& ref : edge.evidence_refs()) {
+			EXPECT_TRUE(std::ranges::any_of(out.nodes(), [&](const auto& node) {
+				return key(node.event()) == key(ref) && !node.has_slack_ns();
+			}));
+		}
+	}
+}
+
+TEST_F(LocalSolver, BranchEnumerationIsBoundedAcrossRepeatedDiamonds) {
+	const auto* previous = &slice("root", 10, 15);
+	for (int level = 0; level < 20; ++level) {
+		const auto start = 15 + 2 * level;
+		auto& left = slice("left" + std::to_string(level), start, start + 1);
+		auto& right = slice("right" + std::to_string(level), start, start + 1);
+		auto& join = slice("join" + std::to_string(level), start + 1, start + 2);
+		after(left, *previous);
+		after(right, *previous);
+		after(join, left);
+		after(join, right);
+		previous = &join;
+	}
+	const auto out = solve(input, {.max_branches = 3});
+	ASSERT_EQ(out.critical_path().branches_size(), 3);
+	EXPECT_TRUE(out.critical_path().branches_truncated());
+	EXPECT_EQ(out.critical_path().critical_nodes_size(), 61);
+	EXPECT_EQ(out.critical_path().duration().upper_ns(), 45u);
+}
+
+TEST_F(LocalSolver, RootAmplificationExcludesTheRootDeviceAndRequiresTrustedCompleteCoverage) {
+	auto& queue = slice("queue", 20, 60);
+	queue.mutable_execution()->set_kind(v1::CPU_RUNNABLE);
+	*queue.mutable_actor() = identity("thread", "worker");
+	auto& arrival = slice("arrival", 60, 60);
+	*arrival.mutable_actor() = queue.actor();
+	auto& ready = slice("ready", 65, 65);
+	auto& peer = slice("peer", 90, 90);
+	peer.set_host_id("node2");
+	for (auto* event : {&arrival, &ready, &peer}) {
+		event->set_point_predecessors_complete(true);
+		auto& group = *event->add_resources();
+		group = identity("collective_group", "group");
+		group.set_scope("job");
+		if (event != &arrival) {
+			auto& link = *event->add_resources();
+			link = identity("collective_transfer", "xfer");
+			link.set_scope("job");
+		}
+		auto& c = *event->mutable_collective();
+		c.set_group_uuid("group");
+		c.set_membership_epoch(1);
+		c.set_sequence_namespace("test");
+		c.set_sequence(2);
+		c.set_rank(event == &peer ? 1 : 0);
+		c.add_members(0);
+		c.add_members(1);
+		c.set_phase(event == &arrival ? v1::HOST_ARRIVAL : (event == &ready ? v1::DEVICE_READY : v1::TRANSFER));
+		c.mutable_operation()->set_name("allreduce");
+		c.mutable_operation()->set_dtype("float32");
+		c.mutable_operation()->set_count(32);
+		*c.mutable_device() = identity("gpu", event == &peer ? "gpu1" : "gpu0");
+	}
+	auto& measured = slice("measured", 40, 60);
+	measured.set_host_id("node2");
+	auto& stall = *measured.mutable_device_stall();
+	*stall.mutable_upstream_phase() = ready.id();
+	*stall.mutable_blocked_phase() = peer.id();
+	stamp(stall.mutable_end(), 60);
+	stall.set_activity_coverage_complete(true);
+	*stall.mutable_device() = peer.collective().device();
+	*stall.mutable_physical_device() = stall.device();
+	*input.mutable_target() = peer.id();
+	const SolveBudget baseline{.reference_baseline_ns = 30, .reference_model = "isolated-control"};
+	auto out = solve(input, baseline);
+	ASSERT_EQ(out.status(), "COMPLETE");
+	EXPECT_EQ(out.peer_gpu_impact_ns(), 20u);
+	EXPECT_EQ(out.critical_path_delay_ns(), 10u);
+	EXPECT_DOUBLE_EQ(out.amplification(), 2.0);
+	stall.set_activity_coverage_complete(false);
+	EXPECT_FALSE(solve(input, baseline).has_amplification());
+	stall.set_activity_coverage_complete(true);
+	peer.set_host_id("host");
+	measured.set_host_id("host");
+	*ready.mutable_collective()->mutable_device() = peer.collective().device();
+	out = solve(input, baseline);
+	EXPECT_FALSE(out.has_peer_gpu_impact_ns());
+	EXPECT_FALSE(out.has_amplification());
+}
+
+TEST_F(LocalSolver, ResourceReplayRejectsUnmodeledPoolMembers) {
+	auto& omitted = slice("omitted", 10, 20);
+	auto& target = slice("target", 20, 60);
+	for (auto* service : {&omitted, &target}) {
+		auto& pool = *service->add_resources();
+		pool = identity("replay_pool", "io");
+		*service->mutable_replay_resource()->mutable_pool() = pool;
+		service->mutable_replay_resource()->set_discipline(v1::ReplayResource::FIFO_PRIORITY);
+		service->mutable_replay_resource()->set_capacity(1);
+	}
+	v1::Intervention change;
+	*change.mutable_event() = target.id();
+	change.set_capacity(2);
+	const auto out = simulate(input, {change}, true);
+	EXPECT_FALSE(out.has_benefit_ns());
+	EXPECT_EQ(out.status(), "incomplete_resource_pool");
+}
+
+TEST_F(LocalSolver, ReplayUsesCalibratedServiceSlicesForQuotaLockAndIo) {
+	auto& quota = slice("quota", 10, 40);
+	*quota.add_resources() = identity("cfs_rq_throttle", "32:1");
+	auto& lock = slice("owner", 40, 65);
+	*lock.add_resources() = identity("lock", "mutex");
+	auto& io = slice("service", 65, 95);
+	*io.add_resources() = identity("block_request", "request");
+	after(lock, quota);
+	after(io, lock);
+	std::vector<v1::Intervention> changes;
+	for (auto* task : {&quota, &lock, &io}) {
+		auto& change = changes.emplace_back();
+		*change.mutable_event() = task->id();
+		change.set_reduction_ns(10);
+	}
+	const auto out = simulate(input, changes, CalibrationCheck{true, 0.1, 85});
+	ASSERT_EQ(out.benefit_ns(), 30u);
+	EXPECT_EQ(out.scenario_ns(), 55u);
+	for (const auto* label : {"fixed_quota_delay_slice", "fixed_lock_service_order", "fixed_io_service_demand"})
+		EXPECT_NE(std::ranges::find(out.assumptions(), std::string_view(label)), out.assumptions().end());
+}
+
+}  // namespace
+}  // namespace etrace::causality

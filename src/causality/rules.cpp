@@ -81,6 +81,32 @@ v1::DependencyEdge classify_edge(v1::DependencyEdge edge, v1::EvidenceGrade grad
 	return edge;
 }
 
+bool verified_throttle(const Window& window, const v1::Event& quota, const v1::Event& queue,
+                       const v1::Identity& resource) {
+	const std::string_view name = resource.opaque_id();
+	const auto delimiter = name.find(':');
+	if (delimiter == std::string_view::npos || resource.scope() != quota.host_id() ||
+	    resource.generation() != start(quota).raw_ns() || quota.host_id() != queue.host_id() ||
+	    quota.execution().kind() != v1::RESOURCE_SERVICE || queue.execution().kind() != v1::CPU_RUNNABLE ||
+	    !stable(queue.actor()) || !has_resource(quota, resource) || !has_resource(queue, resource) ||
+	    !window.lifecycle_allows(quota, resource) || !window.lifecycle_allows(queue, resource) ||
+	    window.gaps.contains(quota.id().source_instance()) || window.gaps.contains(queue.id().source_instance()) ||
+	    !end(quota) || !end(queue) || !elapsed(start(quota), *end(quota)) || !elapsed(start(queue), *end(queue)) ||
+	    !comparable(quota, start(quota), queue, start(queue)) ||
+	    std::max(start(quota).raw_ns(), start(queue).raw_ns()) >= end(quota)->raw_ns() ||
+	    end(quota)->raw_ns() > end(queue)->raw_ns())
+		return false;
+	const auto member = [](const v1::Event& event, std::string_view kind, std::string_view label) {
+		return std::ranges::any_of(event.resources(), [&](const auto& r) {
+			return r.kind() == kind && r.opaque_id() == label && r.scope() == event.host_id();
+		});
+	};
+	const auto group = name.substr(0, delimiter);
+	const auto cpu = name.substr(delimiter + 1);
+	return member(quota, "cpu", cpu) && member(queue, "cpu", cpu) && member(quota, "cgroup_cpu", group) &&
+	       (member(queue, "cgroup_cpu", group) || member(queue, "cgroup_ancestor", group));
+}
+
 using PredicateFn = bool (*)(const ResourceView&, const v1::Event&, const v1::Event&, const v1::Identity&);
 
 class PredicateRule final : public ICorrelationRule {
@@ -370,6 +396,12 @@ v1::DependencyEdge evaluate(const Window& window, const v1::Event& dependent, co
 	}
 	const auto& prerequisite = *before;
 	*edge.add_evidence_refs() = prerequisite.id();
+	if (binding.relation() == v1::OBSERVED_ASSOCIATION && binding.resource().kind() == "cfs_rq_throttle") {
+		edge.set_rule("R-QUOTA-02/1");
+		if (verified_throttle(window, prerequisite, dependent, binding.resource()))
+			return classify_edge(std::move(edge), v1::OBSERVED, "verified_cfs_rq_overlap");
+		return classify_edge(std::move(edge), v1::UNKNOWN_EVIDENCE, "unverified_cfs_rq_overlap");
+	}
 	if (binding.relation() == v1::INFERRED_ASSOCIATION && binding.resource().kind() == "cgroup_cpu" &&
 	    prerequisite.host_id() == dependent.host_id() && prerequisite.execution().kind() == v1::RESOURCE_SERVICE &&
 	    dependent.execution().kind() == v1::CPU_RUNNABLE) {

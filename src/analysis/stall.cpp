@@ -140,6 +140,7 @@ void gpu_loss(v1::Diagnosis& out, const v1::WindowInput& input, const std::map<E
 
 	std::map<DeviceKey, Intervals> idle;
 	std::map<DeviceKey, bool> physical_modes;
+	std::map<DeviceKey, DeviceKey> physical_parents;
 	std::set<Link> covered;
 	std::set<EventKey> supports;
 	for (const auto& [id, event] : events) {
@@ -163,6 +164,13 @@ void gpu_loss(v1::Diagnosis& out, const v1::WindowInput& input, const std::map<E
 		}
 		auto device = DeviceKey{event->host_id(), key(device_id)};
 		auto physical = DeviceKey{event->host_id(), key(parent_id)};
+		const auto& upstream = *events.at(link.first);
+		const auto& origin = upstream.collective().device();
+		if (upstream.host_id() == blocked.host_id() &&
+		    (!stable(origin) || key(origin) == key(device_id) || key(origin) == key(parent_id)))
+			return;
+		if (physical_parents.emplace(device, physical).first->second != physical)
+			return;
 		auto [mode, inserted] = physical_modes.emplace(physical, partition);
 		const auto interval = measured_interval(*event, input);
 		const auto boundary = time_range(start(blocked));

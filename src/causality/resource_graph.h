@@ -12,6 +12,7 @@ namespace etrace::causality {
 
 struct DeadlockCandidate {
 	std::vector<ResourceKey> cycle;
+	std::vector<EventKey> evidence;
 	bool confirmed = false;
 	std::string reason;
 };
@@ -21,18 +22,22 @@ struct DeadlockCandidate {
 // without corrupting critical-path computation (SPEC §8).
 class ResourceGraph {
 public:
-	void build(const Window& window, size_t edge_limit = SolveBudget{}.max_edges);
+	void build(const Window& window, size_t edge_limit = SolveBudget{}.max_edges,
+	           const std::set<const v1::Event*>* roots = nullptr);
 	std::vector<DeadlockCandidate> detect_cycles() const;
 	bool truncated() const noexcept { return truncated_; }
 	size_t edge_count() const noexcept { return edge_count_; }
 
 private:
+	using Participant = std::pair<std::string_view, ResourceKey>;
 	struct Target {
-		ResourceKey to;
+		Participant to;
 		bool complete_identity = false;
+		EventKey waiter;
+		EventKey owner;
 	};
 
-	std::map<ResourceKey, std::vector<Target>> adj_;
+	std::map<Participant, std::vector<Target>> adj_;
 	bool has_gaps_ = false;
 	bool truncated_ = false;
 	size_t edge_count_ = 0;

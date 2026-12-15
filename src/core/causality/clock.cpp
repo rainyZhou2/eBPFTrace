@@ -70,7 +70,12 @@ void ClockCalibrator::add_sample(const std::string& domain, ClockSample sample) 
 	auto& st = domains_[domain];
 	if (!st.samples.empty()) {
 		const auto& prev = st.samples.back();
-		if (sample.provider_ns < prev.provider_ns || sample.host_ns < prev.host_ns) {
+		const auto dx = sample.provider_ns - prev.provider_ns;
+		const auto dy = sample.host_ns - prev.host_ns;
+		// A positive wall step can fit two samples exactly. Bound host drift to 1000 ppm.
+		const auto drift = dx > dy ? dx - dy : dy - dx;
+		const bool step = domain == "monotonic" && drift > dx / 1000 && drift - dx / 1000 > max_residual_ns_;
+		if (sample.provider_ns < prev.provider_ns || sample.host_ns < prev.host_ns || step) {
 			st.samples.clear();
 			st.fit.epoch += 1;
 		}

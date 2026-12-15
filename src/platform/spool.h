@@ -3,9 +3,11 @@
 #include <atomic>
 #include <cstdint>
 #include <deque>
-#include <mutex>
 #include <optional>
+#include <semaphore>
 #include <string>
+#include <string_view>
+#include <vector>
 
 namespace etrace::spool {
 
@@ -14,39 +16,37 @@ struct Record {
 	std::string data;
 };
 
-// Spool is a bounded, crash-safe FIFO of opaque records on local disk. Each
-// record is one file written via rename, so a crash never leaves a partial
-// record visible. When the byte budget is exceeded the oldest records are
-// evicted.
+// One writer process owns each directory. Record contents remain readable by older agents.
 class Spool {
 public:
-	// Opening recovers records left by a previous run and removes partial
-	// writes. max_bytes <= 0 disables the budget.
 	Spool(std::string dir, int64_t max_bytes);
-
-	void put(std::string_view data);
-	// peek returns the oldest readable record, or nullopt when empty.
+	void put(std::string_view data, std::vector<Record>* evictions = nullptr);
 	std::optional<Record> peek();
 	void ack(const std::string& id);
-
-	size_t size() const;
-	int64_t bytes() const;
+	void quarantine(const std::string& id);
+	size_t size() const { return count_.load(); }
+	int64_t bytes() const { return size_.load(); }
 	uint64_t evicted() const { return evicted_.load(); }
+	uint64_t corrupted() const { return corrupted_.load(); }
 
 private:
 	struct Entry {
 		std::string name;
 		int64_t size;
 	};
-	void remove_locked(size_t i);
-
+	void remove(size_t i, bool damaged);
+	void erase(const std::string& id, bool damaged);
+	void trim(std::vector<Record>*);
+	void trim_bad();
+	std::optional<Record> read(const Entry& entry);
 	std::string dir_;
 	int64_t max_bytes_;
-	mutable std::mutex mu_;
-	std::atomic<uint64_t> seq_{0};
-	int64_t size_ = 0;
+	std::binary_semaphore io_{1};
+	std::atomic<size_t> count_{0};
+	std::atomic<int64_t> size_{0};
 	std::deque<Entry> entries_;
-	std::atomic<uint64_t> evicted_{0};
+	std::deque<Entry> bad_;
+	int64_t bad_bytes_ = 0;
+	std::atomic<uint64_t> evicted_{0}, corrupted_{0};
 };
-
 }  // namespace etrace::spool

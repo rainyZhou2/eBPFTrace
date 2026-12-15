@@ -1,159 +1,249 @@
 #include "platform/spool.h"
 
 #include <fcntl.h>
+#include <sys/stat.h>
 #include <unistd.h>
-
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
 #include <format>
-#include <fstream>
-#include <sstream>
+#include <limits>
 
+#include "platform/digest.h"
 #include "platform/error.h"
 #include "platform/time.h"
 
 namespace fs = std::filesystem;
-
 namespace etrace::spool {
-
 namespace {
 
-constexpr std::string_view kSuffix = ".rec";
-
 [[noreturn]] void fail(std::string_view op, const std::string& path) {
-	throw Error(std::format("spool: {} {}: {}", op, path, std::strerror(errno)));
+	const auto err = errno;
+	throw Error(std::format("spool: {} {}: {}", op, path, std::strerror(err)));
 }
 
-void write_sync(const std::string& path, std::string_view data) {
-	int fd = ::open(path.c_str(), O_CREAT | O_EXCL | O_WRONLY | O_CLOEXEC, 0600);
-	if (fd < 0) {
-		fail("write", path);
+struct File {
+	int fd;
+	explicit File(const std::string& p, int flags) : fd(::open(p.c_str(), flags | O_NOFOLLOW | O_CLOEXEC, 0600)) {
+		if (fd < 0)
+			fail("open", p);
 	}
-	size_t off = 0;
-	while (off < data.size()) {
-		ssize_t n = ::write(fd, data.data() + off, data.size() - off);
-		if (n < 0) {
-			if (errno == EINTR) {
-				continue;
-			}
-			int saved = errno;
+	File(const File&) = delete;
+	File& operator=(const File&) = delete;
+	~File() {
+		if (fd >= 0)
 			::close(fd);
-			errno = saved;
-			fail("write", path);
+	}
+	void sync(const std::string& p) {
+		if (::fsync(fd))
+			fail("sync", p);
+		int f = fd;
+		fd = -1;
+		if (::close(f))
+			fail("close", p);
+	}
+};
+struct Permit {
+	std::binary_semaphore& io;
+	explicit Permit(std::binary_semaphore& v) : io(v) {
+		if (!io.try_acquire_for(10s))
+			throw Error("spool I/O busy");
+	}
+	Permit(const Permit&) = delete;
+	Permit& operator=(const Permit&) = delete;
+	~Permit() { io.release(); }
+};
+void sync_dir(const std::string& dir) {
+	File(dir, O_DIRECTORY | O_RDONLY).sync(dir);
+}
+void write_sync(const std::string& path, std::string_view data) {
+	File f(path, O_CREAT | O_EXCL | O_WRONLY);
+	try {
+		while (!data.empty()) {
+			auto n = ::write(f.fd, data.data(), data.size());
+			if (n < 0 && errno == EINTR)
+				continue;
+			if (n <= 0)
+				fail("write", path);
+			data.remove_prefix(static_cast<size_t>(n));
 		}
-		off += static_cast<size_t>(n);
-	}
-	if (::fsync(fd) != 0) {
-		int saved = errno;
-		::close(fd);
-		errno = saved;
-		fail("sync", path);
-	}
-	if (::close(fd) != 0) {
-		fail("close", path);
+		f.sync(path);
+	} catch (...) {
+		if (::unlink(path.c_str()) != 0)
+			fail("cleanup", path);
+		throw;
 	}
 }
-
+constexpr int64_t max_record = 256LL << 20;
 }  // namespace
 
 Spool::Spool(std::string dir, int64_t max_bytes) : dir_(std::move(dir)), max_bytes_(max_bytes) {
-	std::error_code ec;
-	fs::create_directories(dir_, ec);
-	if (ec) {
-		throw Error(std::format("spool: mkdir {}: {}", dir_, ec.message()));
-	}
-	fs::permissions(dir_, fs::perms::owner_all, fs::perm_options::replace, ec);
-	for (const auto& de : fs::directory_iterator(dir_, ec)) {
+	fs::create_directories(dir_);
+	if (!fs::is_directory(fs::symlink_status(dir_)))
+		throw Error("invalid spool directory");
+	fs::permissions(dir_, fs::perms::owner_all, fs::perm_options::replace);
+	for (auto& de : fs::directory_iterator(dir_)) {
 		auto name = de.path().filename().string();
+		if (!name.ends_with(".rec") && !name.ends_with(".rec.bad") && !name.ends_with(".rec.tmp"))
+			continue;
+		if (!fs::is_regular_file(de.symlink_status()))
+			throw Error("spool: non-regular entry");
 		if (name.ends_with(".tmp")) {
-			fs::remove(de.path(), ec);
+			fs::remove(de.path());
 			continue;
 		}
-		if (!name.ends_with(kSuffix)) {
-			continue;
+		auto sz = de.file_size();
+		if (sz > static_cast<uint64_t>(INT64_MAX - bad_bytes_ - size_.load()))
+			throw Error("spool size overflow");
+		Entry e{name, static_cast<int64_t>(sz)};
+		if (name.ends_with(".bad")) {
+			bad_bytes_ += e.size;
+			bad_.push_back(std::move(e));
+		} else {
+			size_ += e.size;
+			entries_.push_back(std::move(e));
 		}
-		auto sz = fs::file_size(de.path(), ec);
-		if (ec) {
-			continue;
-		}
-		entries_.push_back(Entry{name, static_cast<int64_t>(sz)});
-		size_ += static_cast<int64_t>(sz);
 	}
-	if (ec) {
-		throw Error(std::format("spool: read dir {}: {}", dir_, ec.message()));
-	}
-	std::sort(entries_.begin(), entries_.end(), [](const Entry& a, const Entry& b) { return a.name < b.name; });
+	std::ranges::sort(entries_, {}, &Entry::name);
+	std::ranges::sort(bad_, {}, &Entry::name);
+	count_ = entries_.size();
+	trim_bad();
+	trim(nullptr);
+	sync_dir(dir_);
 }
 
-void Spool::put(std::string_view data) {
-	auto name = std::format("{:020}-{:06}{}", unix_nano(now()), (seq_.fetch_add(1) + 1) % 1000000, kSuffix);
-	auto final_path = (fs::path(dir_) / name).string();
-	auto tmp = final_path + ".tmp";
-	try {
-		write_sync(tmp, data);
-	} catch (...) {
-		::unlink(tmp.c_str());
-		throw;
+void Spool::put(std::string_view data, std::vector<Record>* losses) {
+	if (data.empty() || data.size() > max_record ||
+	    (max_bytes_ > 0 && data.size() > static_cast<uint64_t>(max_bytes_)))
+		throw Error("spool record outside byte budget");
+	auto hash = sha256_hex(data);
+	Permit permit(io_);
+	// A backwards wall step must not change FIFO order after restart.
+	uint64_t stamp = static_cast<uint64_t>(unix_nano(now()));
+	if (!entries_.empty() && entries_.back().name.size() >= 27 && entries_.back().name[20] == '-') {
+		const auto token = entries_.back().name.substr(0, 20);
+		if (token.find_first_not_of("0123456789") == std::string::npos) {
+			auto prev = std::stoull(token);
+			if (prev >= INT64_MAX)
+				throw Error("invalid spool timestamp");
+			if (prev >= stamp)
+				stamp = prev + 1;
+		}
 	}
-	if (::rename(tmp.c_str(), final_path.c_str()) != 0) {
-		int saved = errno;
-		::unlink(tmp.c_str());
-		errno = saved;
-		fail("rename", tmp);
+	auto name = std::format("{:020}-000000-sha256-{}.rec", stamp, hash);
+	auto path = (fs::path(dir_) / name).string();
+	auto tmp = path + ".tmp";
+	write_sync(tmp, data);
+	if (::rename(tmp.c_str(), path.c_str()) != 0) {
+		auto err = errno;
+		if (::unlink(tmp.c_str()) != 0)
+			fail("cleanup", tmp);
+		errno = err;
+		fail("rename", path);
 	}
-	std::lock_guard lock(mu_);
-	entries_.push_back(Entry{name, static_cast<int64_t>(data.size())});
+	entries_.push_back({name, static_cast<int64_t>(data.size())});
 	size_ += static_cast<int64_t>(data.size());
-	while (max_bytes_ > 0 && size_ > max_bytes_ && entries_.size() > 1) {
-		remove_locked(0);
-		evicted_.fetch_add(1);
+	count_ = entries_.size();
+	sync_dir(dir_);
+	trim(losses);
+}
+
+std::optional<Record> Spool::read(const Entry& e) {
+	if (e.size <= 0 || e.size > max_record)
+		return {};
+	const auto path = (fs::path(dir_) / e.name).string();
+	File f(path, O_RDONLY | O_NONBLOCK);
+	struct stat st{};
+	if (::fstat(f.fd, &st))
+		fail("stat", path);
+	if (!S_ISREG(st.st_mode) || st.st_size != e.size)
+		return {};
+	std::string data(static_cast<size_t>(e.size), '\0');
+	size_t off = 0;
+	while (off < data.size()) {
+		auto n = ::read(f.fd, data.data() + off, data.size() - off);
+		if (n < 0 && errno == EINTR)
+			continue;
+		if (n < 0)
+			fail("read", path);
+		if (n == 0)
+			return {};
+		off += static_cast<size_t>(n);
 	}
+	if (auto pos = e.name.find("-sha256-");
+	    pos != std::string::npos && e.name.substr(pos + 8) != sha256_hex(data) + ".rec")
+		return {};
+	return Record{e.name, std::move(data)};
 }
 
 std::optional<Record> Spool::peek() {
-	std::lock_guard lock(mu_);
+	Permit permit(io_);
 	while (!entries_.empty()) {
-		const auto& e = entries_.front();
-		std::ifstream in(fs::path(dir_) / e.name, std::ios::binary);
-		if (in) {
-			std::ostringstream ss;
-			ss << in.rdbuf();
-			if (in.good() || in.eof()) {
-				return Record{e.name, ss.str()};
-			}
-		}
-		remove_locked(0);
+		if (auto r = read(entries_.front()))
+			return r;
+		remove(0, true);
 	}
-	return std::nullopt;
+	return {};
 }
 
 void Spool::ack(const std::string& id) {
-	std::lock_guard lock(mu_);
-	for (size_t i = 0; i < entries_.size(); i++) {
-		if (entries_[i].name == id) {
-			remove_locked(i);
-			return;
+	erase(id, false);
+}
+void Spool::quarantine(const std::string& id) {
+	erase(id, true);
+}
+void Spool::erase(const std::string& id, bool damaged) {
+	Permit permit(io_);
+	auto it = std::ranges::find(entries_, id, &Entry::name);
+	if (it != entries_.end())
+		remove(static_cast<size_t>(it - entries_.begin()), damaged);
+}
+
+void Spool::trim(std::vector<Record>* losses) {
+	size_t captured = 0;
+	while ((max_bytes_ > 0 && size_ > max_bytes_) || entries_.size() > 262144) {
+		if (losses && captured + entries_.front().size <= static_cast<size_t>(16 << 20) &&
+		    losses->size() < 256) {
+			auto r = read(entries_.front());
+			if (!r) {
+				remove(0, true);
+				continue;
+			}
+			captured += r->data.size();
+			losses->push_back(std::move(*r));
 		}
+		remove(0, false);
+		++evicted_;
 	}
 }
-
-size_t Spool::size() const {
-	std::lock_guard lock(mu_);
-	return entries_.size();
+void Spool::trim_bad() {
+	while (!bad_.empty() &&
+	       (bad_.size() > 16 ||
+	        bad_bytes_ > std::min<int64_t>(max_bytes_ > 0 ? max_bytes_ : 64LL << 20, 64LL << 20))) {
+		auto path = (fs::path(dir_) / bad_.front().name).string();
+		if (::unlink(path.c_str()))
+			fail("prune", path);
+		bad_bytes_ -= bad_.front().size;
+		bad_.pop_front();
+	}
 }
-
-int64_t Spool::bytes() const {
-	std::lock_guard lock(mu_);
-	return size_;
-}
-
-void Spool::remove_locked(size_t i) {
-	auto& e = entries_[i];
-	::unlink((fs::path(dir_) / e.name).c_str());
+void Spool::remove(size_t i, bool damaged) {
+	const auto& e = entries_[i];
+	auto path = (fs::path(dir_) / e.name).string();
+	if (damaged) {
+		if (::rename(path.c_str(), (path + ".bad").c_str()))
+			fail("quarantine", path);
+		++corrupted_;
+		bad_.push_back({e.name + ".bad", e.size});
+		bad_bytes_ += e.size;
+	} else if (::unlink(path.c_str()))
+		fail("unlink", path);
 	size_ -= e.size;
 	entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
+	count_ = entries_.size();
+	if (damaged)
+		trim_bad();
+	sync_dir(dir_);
 }
-
 }  // namespace etrace::spool

@@ -17,6 +17,7 @@ Pipeline::Pipeline(PipelineConfig c, telemetry::Registry& reg)
 	auto* q = c_.queue;
 	reg.gauge_func("etrace_agent_queue_batches", "", [q] { return static_cast<double>(q->size()); });
 	reg.gauge_func("etrace_agent_queue_bytes", "", [q] { return static_cast<double>(q->bytes()); });
+	reg.counter_func("etrace_agent_queue_corrupt_total", "", [q] { return static_cast<double>(q->corrupted()); });
 	reg.counter_func("etrace_agent_queue_evicted_total", "", [q] { return static_cast<double>(q->evicted()); });
 }
 
@@ -31,7 +32,14 @@ void Pipeline::run(std::stop_token st) {
 		}
 		log_.info("source started", {{"source", s->name()}});
 	}
-	std::jthread shipper([this, st] { ship(st); });
+	std::jthread shipper([this](std::stop_token token) {
+		try {
+			ship(token);
+		} catch (const std::exception& e) {
+			log_.error("queue shipper stopped", {{"err", e}});
+		}
+	});
+	std::stop_callback shutdown(st, [&] { shipper.request_stop(); });
 
 	auto window_start = now();
 	auto next = std::chrono::steady_clock::now() + c_.interval;
@@ -109,35 +117,43 @@ void Pipeline::collect(Time start, Time end) {
 void Pipeline::ship(std::stop_token st) {
 	int attempt = 0;
 	while (!st.stop_requested()) {
-		auto rec = c_.queue->peek();
-		if (!rec) {
-			std::unique_lock lock(wake_mu_);
-			if (!wake_cv_.wait(lock, st, [this] { return wake_; })) {
-				return;
-			}
-			wake_ = false;
-			continue;
-		}
 		try {
-			deliver(st, *rec);
-			c_.queue->ack(rec->id);
-			exported_.Add({{"result", "ok"}}).Increment();
-			attempt = 0;
-		} catch (const PermanentError& e) {
-			log_.error("dropping rejected batch", {{"record", rec->id}, {"err", e}});
-			c_.queue->ack(rec->id);
-			exported_.Add({{"result", "dropped"}}).Increment();
-			attempt = 0;
+			auto rec = c_.queue->peek();
+			if (!rec) {
+				std::unique_lock lock(wake_mu_);
+				if (!wake_cv_.wait(lock, st, [this] { return wake_; })) {
+					return;
+				}
+				wake_ = false;
+				continue;
+			}
+			try {
+				deliver(st, *rec);
+				c_.queue->ack(rec->id);
+				exported_.Add({{"result", "ok"}}).Increment();
+				attempt = 0;
+			} catch (const PermanentError& e) {
+				log_.error("dropping rejected batch", {{"record", rec->id}, {"err", e}});
+				c_.queue->ack(rec->id);
+				exported_.Add({{"result", "dropped"}}).Increment();
+				attempt = 0;
+			} catch (const std::exception& e) {
+				if (st.stop_requested()) {
+					return;
+				}
+				exported_.Add({{"result", "retry"}}).Increment();
+				log_.warn("export failed, will retry",
+				          {{"record", rec->id}, {"attempt", attempt}, {"err", e}});
+				if (!c_.retry.wait(st, attempt)) {
+					return;
+				}
+				attempt = std::min(attempt + 1, 30);
+			}
 		} catch (const std::exception& e) {
-			if (st.stop_requested()) {
+			log_.error("queue I/O failed", {{"err", e}});
+			if (!c_.retry.wait(st, attempt))
 				return;
-			}
-			exported_.Add({{"result", "retry"}}).Increment();
-			log_.warn("export failed, will retry", {{"record", rec->id}, {"attempt", attempt}, {"err", e}});
-			if (!c_.retry.wait(st, attempt)) {
-				return;
-			}
-			attempt++;
+			attempt = std::min(attempt + 1, 30);
 		}
 	}
 }

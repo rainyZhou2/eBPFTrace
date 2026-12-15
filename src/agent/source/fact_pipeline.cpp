@@ -36,6 +36,51 @@ FactPipeline::FactPipeline(FactPipelineConfig cfg)
 	}
 }
 
+std::vector<v1::CoverageGap> delivery_gaps(const v1::FactBatch& batch, const std::string& reason) {
+	std::vector<const v1::Event*> events;
+	for (const auto& e : batch.events())
+		if (!e.has_gap())
+			events.push_back(&e);
+	std::ranges::sort(events, {}, [](auto* e) { return causality::key(e->id()); });
+	std::vector<v1::CoverageGap> gaps;
+	for (auto* e : events) {
+		const auto& id = e->id();
+		if (gaps.empty() || gaps.back().affected_source() != id.source_instance() ||
+		    id.sequence() - gaps.back().last_missing() > 1) {
+			auto& gap = gaps.emplace_back();
+			gap.set_first_missing(id.sequence());
+			gap.set_affected_source(id.source_instance());
+			gap.set_reason(reason);
+		}
+		auto& gap = gaps.back();
+		gap.set_last_missing(id.sequence());
+		if (e->stamp().has_normalized_ns()) {
+			const auto* finish = causality::end(*e);
+			auto t = e->stamp().normalized_ns(),
+			     end = finish && finish->has_normalized_ns() ? finish->normalized_ns() : t;
+			if (!gap.has_first_time_ns() || gap.first_time_ns() > t)
+				gap.set_first_time_ns(t);
+			if (!gap.has_last_time_ns() || gap.last_time_ns() < end)
+				gap.set_last_time_ns(end);
+		}
+	}
+	return gaps;
+}
+void FactPipeline::set_sync(TimeSync sync) {
+	std::lock_guard lock(mu_);
+	if (sync.offset_ns < -60000000000LL || sync.offset_ns > 60000000000LL || sync.error_ns > 120000000000ULL)
+		throw std::invalid_argument("invalid time synchronization bounds");
+	if (!sync_.source.empty() &&
+	    (sync.source != sync_.source || sync.synced != sync_.synced ||
+	     static_cast<uint64_t>(std::abs(sync.offset_ns - sync_.offset_ns)) > sync.error_ns + sync_.error_ns))
+		++sync_epoch_;
+	sync_ = std::move(sync);
+}
+uint64_t FactPipeline::epoch() const {
+	std::lock_guard lock(mu_);
+	return calibrator_.calibration("monotonic").epoch + sync_epoch_;
+}
+
 void FactPipeline::add_clock_sample(const std::string& domain, causality::ClockSample sample) {
 	std::lock_guard lock(mu_);
 	calibrator_.add_sample(domain, sample);
@@ -66,15 +111,37 @@ causality::Status FactPipeline::emit(v1::Event event) {
 		id->set_sequence(seq + 1);
 	}
 	auto normalize = [&](v1::ClockStamp* stamp) {
-		if (!stamp || stamp->has_normalized_ns())
+		if (!stamp)
 			return;
-		auto domain = stamp->domain();
-		calibrator_.apply(domain, stamp->raw_ns(), *stamp);
-		// Preserve uncalibrated device time without inventing a wall clock.
-		if (!stamp->calibration_epoch())
-			stamp->set_calibration_epoch(1);
-		if (stamp->has_uncertainty_ns())
-			stamp->set_uncertainty_ns(std::max(stamp->uncertainty_ns(), cfg_.clock_error_ns));
+		if (!stamp->has_normalized_ns()) {
+			auto domain = stamp->domain();
+			calibrator_.apply(domain, stamp->raw_ns(), *stamp);
+			// Preserve uncalibrated device time without inventing a wall clock.
+			if (!stamp->calibration_epoch())
+				stamp->set_calibration_epoch(1);
+			if (stamp->has_uncertainty_ns())
+				stamp->set_uncertainty_ns(std::max(stamp->uncertainty_ns(), cfg_.clock_error_ns));
+		}
+		if (sync_.source.empty() || !stamp->has_normalized_ns())
+			return;
+		if (!sync_.synced || !stamp->has_uncertainty_ns() ||
+		    stamp->uncertainty_ns() > UINT64_MAX - sync_.error_ns)
+			stamp->clear_uncertainty_ns();
+		else
+			stamp->set_uncertainty_ns(stamp->uncertainty_ns() + sync_.error_ns);
+		const auto t = stamp->normalized_ns();
+		if ((sync_.offset_ns > 0 && t > INT64_MAX - sync_.offset_ns) ||
+		    (sync_.offset_ns < 0 && t < INT64_MIN - sync_.offset_ns)) {
+			stamp->clear_normalized_ns();
+			stamp->clear_uncertainty_ns();
+		} else
+			stamp->set_normalized_ns(t + sync_.offset_ns);
+		const auto bump =
+		        sync_epoch_ + (stamp->domain() == "unix" ? calibrator_.calibration("monotonic").epoch - 1 : 0);
+		if (stamp->calibration_epoch() > UINT64_MAX - bump)
+			stamp->set_calibration_epoch(0);
+		else
+			stamp->set_calibration_epoch(stamp->calibration_epoch() + bump);
 	};
 	normalize(event.mutable_stamp());
 	normalize(finish(event));
@@ -93,9 +160,23 @@ causality::Status FactPipeline::emit(v1::Event event) {
 			*g.mutable_stamp() = event.stamp();
 			*g.mutable_id() = *id;
 			g.mutable_gap()->set_first_missing(id->sequence());
+			g.mutable_gap()->set_affected_source(source);
+			if (event.stamp().has_normalized_ns())
+				g.mutable_gap()->set_first_time_ns(event.stamp().normalized_ns());
 			g.mutable_gap()->set_reason("reorder_buffer_overflow");
 		}
-		g.mutable_gap()->set_last_missing(id->sequence());
+		g.mutable_gap()->set_first_missing(std::min(id->sequence(), g.gap().first_missing()));
+		g.mutable_gap()->set_last_missing(std::max(id->sequence(), g.gap().last_missing()));
+		if (event.stamp().has_normalized_ns()) {
+			const auto* finish = causality::end(event);
+			auto t = event.stamp().normalized_ns();
+			const auto last =
+			        finish && finish->has_normalized_ns() ? std::max(t, finish->normalized_ns()) : t;
+			if (!g.gap().has_first_time_ns() || g.gap().first_time_ns() > t)
+				g.mutable_gap()->set_first_time_ns(t);
+			if (!g.gap().has_last_time_ns() || g.gap().last_time_ns() < last)
+				g.mutable_gap()->set_last_time_ns(last);
+		}
 		return Status::BudgetExhausted("reorder window buffer full");
 	}
 	if (!reorder_.push(std::move(event)))

@@ -20,7 +20,14 @@ CONFIGURE = cmake -S /src -B /build -G Ninja \
 
 all: build
 
-.PHONY: test-causality-e2e test-known-delay
+.PHONY: test-causality-e2e test-known-delay test-causality-cpu
+test-causality-cpu: build
+	$(MAKE) test
+	$(MAKE) test-known-delay
+	PYTHONPATH=sdk/framework python3 -m unittest discover -s test/sdk
+	ETRACE_FAILURES=1 test/e2e/causality/run.sh
+	ETRACE_REPLICATED=1 test/e2e/causality/run.sh
+
 test-known-delay:
 	$(IN_BUILDER) sh -c '$(CONFIGURE) >/dev/null && ninja -C /build etrace_known_delay && /build/etrace_known_delay'
 
@@ -37,7 +44,7 @@ build:
 		cp /build/etrace /out/etrace-linux-$(HOST_ARCH)
 
 test: scenarios
-	$(IN_BUILDER) sh -c '$(CONFIGURE) >/dev/null && ninja -C /build etrace_tests etrace_causality_tests etrace_replay_tests && /build/etrace_tests && /build/etrace_causality_tests && /build/etrace_replay_tests'
+	$(IN_BUILDER) sh -c '$(CONFIGURE) >/dev/null && ninja -C /build etrace_tests etrace_causality_tests etrace_replay_tests etrace_truth_benchmark && /build/etrace_tests && /build/etrace_causality_tests && /build/etrace_replay_tests && /build/etrace_truth_benchmark'
 
 # Copies the BPF test binary out of the build volume for test/kernel/qemu.
 kernel-bin:
@@ -59,7 +66,7 @@ test-clickhouse:
 	docker run --rm --network etrace-test -e ETRACE_CLICKHOUSE_ADDR=etrace-ch:9000 \
 		-e ETRACE_CLICKHOUSE_USER=etrace -e ETRACE_CLICKHOUSE_PASSWORD=etrace \
 		-v $(CURDIR):/src -v $(BUILD_VOLUME):/build $(BUILDER) \
-		sh -c '$(CONFIGURE) >/dev/null && ninja -C /build etrace_tests && /build/etrace_tests --gtest_filter=ClickHouse.*'; \
+		sh -c '$(CONFIGURE) >/dev/null && ninja -C /build etrace_tests && /build/etrace_tests --gtest_filter=ClickHouse.*:WindowStorage.*'; \
 	status=$$?; docker rm -f etrace-ch >/dev/null; exit $$status
 
 scenarios:

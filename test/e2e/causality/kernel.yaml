@@ -5,6 +5,7 @@ services:
     privileged: true
     volumes:
       - ../../../sdk/framework:/sdk:ro
+      - ${KEYS:?}/agent.yaml:/keys/agent.yaml:ro
       - ./workload.py:/workload.py:ro
       - ../../../benchmark/causality/cpu.py:/cpu.py:ro
     environment: {PYTHONPATH: /sdk}

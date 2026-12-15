@@ -34,7 +34,7 @@ services:
   collector:
     <<: *server
     environment: {<<: *env, ETRACE_INGEST_TOKEN: "${ETRACE_INGEST_TOKEN:?}"}
-    command: [etrace, collector, -config, /config/collector.yaml]
+    command: [etrace, collector, -config, /keys/collector.yaml]
     depends_on:
       clickhouse: {condition: service_healthy}
   worker:
@@ -43,8 +43,8 @@ services:
     depends_on: [collector]
   query:
     <<: *server
-    environment: {<<: *env, ETRACE_QUERY_TOKEN: "${ETRACE_QUERY_TOKEN:?}"}
-    command: [etrace, query, -config, /config/query.yaml]
+    environment: {<<: *env, ETRACE_READ_TOKEN: "${ETRACE_READ_TOKEN:?}", ETRACE_OTHER_TOKEN: "${ETRACE_OTHER_TOKEN:?}", ETRACE_QUERY_TOKEN: "${ETRACE_QUERY_TOKEN:?}"}
+    command: [etrace, query, -config, /keys/query.yaml]
     depends_on: [collector]
   agent0:
     <<: *runtime
@@ -61,7 +61,7 @@ services:
       - ./test.py:/test.py:ro
       - ${KEYS:?}/ca.pem:/keys/ca.pem:ro
       - state:/sockets
-    environment: {ETRACE_QUERY_TOKEN: "${ETRACE_QUERY_TOKEN:?}", PYTHONPATH: /sdk}
+    environment: {ETRACE_READ_TOKEN: "${ETRACE_READ_TOKEN:?}", ETRACE_OTHER_TOKEN: "${ETRACE_OTHER_TOKEN:?}", ETRACE_QUERY_TOKEN: "${ETRACE_QUERY_TOKEN:?}", PYTHONPATH: /sdk}
     command: [python, -B, /test.py]
 volumes:
   state: {}

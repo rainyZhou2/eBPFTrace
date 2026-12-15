@@ -13,9 +13,10 @@ headers = {"Authorization": "Bearer " + os.environ["ETRACE_QUERY_TOKEN"],
            "Content-Type": "application/json", "Idempotency-Key": "rank-skew-1"}
 
 
-def api(path, body=None):
+def api(path, body=None, token=None):
+    credentials = headers if not token else {**headers, "Authorization": "Bearer " + token}
     data = json.dumps(body).encode() if body is not None else None
-    req = urllib.request.Request("https://query:8080/api/v1/" + path, data, headers)
+    req = urllib.request.Request("https://query:8080/api/v1/" + path, data, credentials)
     with urllib.request.urlopen(req, timeout=4, context=context) as r:
         return json.load(r)
 
@@ -49,13 +50,20 @@ eventually(ready)
 if os.environ.get("ETRACE_SEND_OFFLINE") == "1":
     op = Collective("recovered", 1, 1, 1, (0, 1), "all_reduce", 32, "float32", 128)
     with EventSender("/sockets/a1.sock", job_id="training-1", clock_error_ns=1000000) as sender:
-        assert sender.emit(op, "HOST_ARRIVAL")
+        captured = time.time_ns()
+        assert sender.emit(op, "HOST_ARRIVAL", captured)
+    with open("/sockets/offline_ns", "x", encoding="ascii") as stamp:
+        stamp.write(str(captured))
     raise SystemExit(0)
 
 if os.environ.get("ETRACE_FAILURES") == "1":
+    with open("/sockets/offline_ns", encoding="ascii") as stamp:
+        captured = int(stamp.read())
+
     def recovered():
-        data = api("targets?job_id=training-1")
-        return [r for r in data["targets"] if r.get("group") == "recovered"]
+        data = api(f"targets?job_id=training-1&begin_ns={captured-1}&end_ns={captured+1}")
+        return [r for r in data["targets"]
+                if r.get("group") == "recovered" and int(r["time_ns"]) == captured]
 
     assert len(eventually(recovered)) == 1
     print("PASS: persisted fact delivered after collector outage, agent crash and database restart")
@@ -81,6 +89,32 @@ try:
 except urllib.error.HTTPError as conflict:
     assert conflict.code == 409
 path = "diagnoses/" + result["id"]
+
+
+reader = os.environ["ETRACE_READ_TOKEN"]
+other = os.environ["ETRACE_OTHER_TOKEN"]
+assert api(path, token=reader)["read_only"]
+assert result["id"] in {d["id"] for d in api("diagnoses?job_id=training-1", token=reader)["items"]}
+assert not api("diagnoses?job_id=training-2", token=other)["items"]
+assert api(path + "/followups", token=reader)["children"] == []
+assert api("targets?job_id=training-1", token=reader)["read_only"]
+for route, payload, credential, expected in (
+        (path + "/cancel", {}, reader, 403),
+        (path + "/simulate", {}, reader, 403),
+        ("diagnoses", request, other, 403),
+        ("diagnoses?job_id=training-1", None, other, 403),
+        ("diagnoses", dict(request, round=1), None, 400),
+        ("targets?job_id=training-1", None, other, 403),
+        ("capabilities?node=node-0", None, reader, 403),
+        *((path + suffix, None, other, 404) for suffix in
+          ("", "/followups", "/graph", "/critical-path", "/collectives")),
+        (path + "/cancel", {}, other, 404)):
+    try:
+        api(route, payload, credential)
+        raise AssertionError("unauthorized access to " + route)
+    except urllib.error.HTTPError as exc:
+        assert exc.code == expected, (exc, route)
+print("PASS: job ownership and read-only enforcement on TLS APIs")
 
 
 def published():
@@ -128,18 +162,47 @@ print("PASS: scoped TLS ingest, two ranks, partial -> late revision, skew, calib
 
 
 if os.environ.get("ETRACE_KERNEL") == "1":
+    def latest():
+        observations = api("capabilities?node=node-0&job_id=training-1", token=reader)["observations"]
+        return max(observations, key=lambda item: int(item["event"]["sequence"]), default=None)
+
+    def active(observation):
+        return {p["name"] for p in observation["capabilities"]["sources"] if p["active"]}
+
+    def wait_baseline():
+        current = eventually(latest)
+        sequence = int(current["event"]["sequence"])
+
+        def restored():
+            observation = latest()
+            return (observation and int(observation["event"]["sequence"]) > sequence
+                    and observation["capabilities"]["telemetry"]["policy_state"] == "BASELINE"
+                    and active(observation) == {"sched_base"})
+
+        eventually(restored)
+
+    # Keep the first scenario's policy changes outside this diagnosis.
+    scenario_begin = time.time_ns()
+    wait_baseline()
+    with open("/sockets/scheduler-ready", "x", encoding="ascii") as marker:
+        marker.write("start")
     headers["Idempotency-Key"] = "scheduler-to-rank"
-    # Join an arrival emitted by the process that was actually scheduled.
+    # Freeze the target page before later scheduler events can displace the measured arrival.
+    eventually(lambda: os.path.exists("/sockets/arrival"))
+    with open("/sockets/arrival", encoding="ascii") as marker:
+        arrival_end = int(marker.read())
+    arrival_page = f"targets?job_id=training-1&begin_ns={scenario_begin}&end_ns={arrival_end}"
+
     def kernel_target():
-        data = api("targets?job_id=training-1")
+        data = api(arrival_page)
         waits = [r for r in data["targets"] if r.get("relation") == "SCHED_WAKE"]
         arrivals = [r for r in data["targets"] if r.get("group") == "linux" and r.get("phase") == "HOST_ARRIVAL"]
-        if waits and any(t["collective_sequence"] == "9" for t in arrivals):
-            return arrivals[0]
+        if waits:
+            return next((t for t in arrivals if t["collective_sequence"] == "9"), None)
 
     target = eventually(kernel_target)
     eventually(lambda: any(t.get("group") == "linux" and t.get("phase") == "DEVICE_READY"
-                           for t in api("targets?job_id=training-1")["targets"]))
+                           for t in api(arrival_page)["targets"]))
     peer = Collective("linux", 1, int(target["collective_sequence"]), 1, (0, 1),
                       "all_reduce", 32, "float32", 128)
     with EventSender("/sockets/a1.sock", job_id="training-1", clock_error_ns=1000000) as sender:
@@ -154,7 +217,12 @@ if os.environ.get("ETRACE_KERNEL") == "1":
 
     destination = eventually(receiver)
     end = time.time_ns()
-    req = dict(job_id="training-1", begin_ns=str(end - 60_000_000_000), end_ns=str(end), target=target["event"])
+    def scheduler_advanced():
+        rows = api(f"targets?job_id=training-1&begin_ns={end}")["targets"]
+        return any(r["host"] == "node-0" and r.get("relation") == "SCHED_WAKE" for r in rows)
+
+    eventually(scheduler_advanced)
+    req = dict(job_id="training-1", begin_ns=str(scenario_begin), end_ns=str(end), target=target["event"])
     path = "diagnoses/" + api("diagnoses", req)["id"]
     report = eventually(published)
     rev = report["graph_revision"]
@@ -167,16 +235,28 @@ if os.environ.get("ETRACE_KERNEL") == "1":
                and "host_arrival_skew" in c for c in collectives), collectives[:3]
     plan = report["suggested_probe_plan"]
 
-    def active():
-        snapshots = api("capabilities?node=node-0")["observations"]
-        last = max(snapshots, key=lambda s: int(s["event"]["sequence"]))
-        return {s["name"] for s in last["capabilities"]["sources"] if s["active"]}
+    def plan_enabled():
+        observation = latest()
+        return (observation["capabilities"]["telemetry"]["policy_state"] == "TARGETED"
+                and set(plan["sources"]) <= active(observation))
 
     assert set(plan["sources"]) <= {"block_io", "vm_reclaim", "cgroup_quota", "pthread_lock", "futex_sync"}
     assert plan["sources"]
-    eventually(lambda: set(plan["sources"]) <= active())
+    eventually(plan_enabled)
+    children = eventually(lambda: api(path + "/followups", token=reader)["children"])
+    assert len(children) == 1 and children[0]["round"] == 1, children
+    child = "diagnoses/" + children[0]["id"]
+    def followup():
+        item = api(child, token=reader)
+        return item if int(item["graph_revision"]) > 0 else None
+    observed = eventually(followup)
+    assert observed["parent_id"] == path.split("/")[-1] and observed["target"] != target["event"]
+    caps = api("capabilities?node=node-0&job_id=training-1", token=reader)
+    assert any(o["capabilities"]["telemetry"]["clock_source"] for o in caps["observations"])
     assert api(path + "/cancel", {})["status"] == "CANCELLED"
-    eventually(lambda: active() == {"sched_base"})
+    assert api(child)["status"] == "CANCELLED"
+    print("PASS: fresh wait under probe plan created a scoped followup and inherited cancellation")
+    wait_baseline()
     print("PASS: plan applied by the Linux agent and reverted on cancellation")
     print("PASS: eBPF sleep/wake -> same-thread SDK arrival -> rank skew in the published graph")
 
@@ -192,3 +272,22 @@ if os.environ.get("ETRACE_KERNEL") == "1":
     assert receiver_report["root_candidates"] and int(receiver_report["thread_blocked_ns"]) > 0, receiver_report
     assert receiver_report["peer_gpu_impact_ns"] is None
     print("PASS: remote transfer target -> protocol binding -> Linux root, no invented GPU impact")
+    assert api(path + "/cancel", {})["status"] == "CANCELLED"
+
+    wait_baseline()
+    with EventSender("/sockets/a0.sock", job_id="training-1", clock_error_ns=1000000) as sender:
+        started = time.time_ns()
+        time.sleep(.015)
+        assert sender.emit_latency("TTFT", started, time.time_ns())
+
+    def triggered():
+        items = api("diagnoses?job_id=training-1", token=reader)["items"]
+        return next((row for row in items if row["automatic"]), None)
+
+    automatic = eventually(triggered)
+    path = "diagnoses/" + automatic["id"]
+    report = eventually(published)
+    assert report["round"] == 0 and report["peer_gpu_impact_ns"] is None
+    nodes = api(path + "/graph?type=nodes&revision=" + report["graph_revision"])["nodes"]
+    assert any(n["kind"] == "TTFT" and n["event"] == report["target"] for n in nodes), nodes[:1]
+    print("PASS: local TTFT threshold -> durable job -> read-only discovery of automatic diagnosis")

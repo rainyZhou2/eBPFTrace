@@ -1,0 +1,22 @@
+<clickhouse>
+  <macros>
+    <shard>01</shard>
+    <replica from_env="REPLICA_NAME"/>
+  </macros>
+  <zookeeper><node><host>clickhouse</host><port>9181</port></node></zookeeper>
+  <remote_servers>
+    <diagnostics>
+      <shard>
+        <internal_replication>true</internal_replication>
+        <replica>
+          <host>clickhouse</host><port>9000</port>
+          <user>etrace</user><password from_env="CLICKHOUSE_PASSWORD"/>
+        </replica>
+        <replica>
+          <host>replica</host><port>9000</port>
+          <user>etrace</user><password from_env="CLICKHOUSE_PASSWORD"/>
+        </replica>
+      </shard>
+    </diagnostics>
+  </remote_servers>
+</clickhouse>

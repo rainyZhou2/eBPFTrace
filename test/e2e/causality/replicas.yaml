@@ -1,0 +1,22 @@
+services:
+  clickhouse:
+    hostname: clickhouse
+    environment: {REPLICA_NAME: clickhouse}
+    volumes:
+      - ./keeper.xml:/etc/clickhouse-server/config.d/keeper.xml:ro
+      - ./cluster.xml:/etc/clickhouse-server/config.d/cluster.xml:ro
+  replica:
+    hostname: replica
+    extends: {file: compose.yaml, service: clickhouse}
+    environment: {REPLICA_NAME: replica}
+    volumes:
+      - ./cluster.xml:/etc/clickhouse-server/config.d/cluster.xml:ro
+    depends_on:
+      clickhouse: {condition: service_healthy}
+  collector:
+    depends_on:
+      replica: {condition: service_healthy}
+  worker:
+    command: [etrace, graph-worker, -config, /keys/worker.yaml]
+    volumes:
+      - ${KEYS:?}/worker.yaml:/keys/worker.yaml:ro

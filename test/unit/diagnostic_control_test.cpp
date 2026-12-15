@@ -3,6 +3,7 @@
 
 #include "agent/policy/control_loop.h"
 #include "graph_worker/k8s_lease.h"
+#include "query/calibration.h"
 
 namespace etrace {
 namespace {
@@ -65,6 +66,53 @@ TEST(WorkerLease, RecoversImmutablePublicationAfterCrashBeforeStorage) {
 	EXPECT_TRUE(c.commit(*next, accepted));
 	accepted.digest = std::string(64, 'c');
 	EXPECT_FALSE(c.commit(*next, accepted));
+}
+
+TEST(ReplayCalibration, RequiresMatchingMeasuredBaselineAndIntervention) {
+	const std::string id(64, 'a');
+	causality::v1::WindowInput input;
+	input.set_revision(2);
+	input.set_tenant("tenant");
+	input.set_job_id("job");
+	input.set_end_ns(200);
+	auto& e = *input.add_events();
+	e.set_schema_version(1);
+	e.set_job_id("job");
+	e.set_provider("test");
+	e.set_host_id("host");
+	e.mutable_id()->set_source_instance("test");
+	e.mutable_id()->set_sequence(1);
+	auto* stream = e.add_resources();
+	stream->set_kind("cuda_stream");
+	stream->set_opaque_id("s");
+	stream->set_scope("gpu");
+	stream->set_generation(1);
+	auto* op = e.mutable_activity();
+	op->set_activity_kind("kernel");
+	op->set_stream_sequence(1);
+	op->set_predecessors_complete(true);
+	auto stamp = [](auto* time, uint64_t ns) {
+		time->set_domain("monotonic");
+		time->set_raw_ns(ns);
+		time->set_normalized_ns(ns);
+		time->set_uncertainty_ns(0);
+		time->set_calibration_epoch(1);
+	};
+	stamp(e.mutable_stamp(), 10);
+	stamp(op->mutable_end(), 110);
+	*input.mutable_target() = e.id();
+	query::Calibration cal{id, 2, 100, 75, "test", 1, 25};
+	EXPECT_NO_THROW(cal.validate());
+	EXPECT_TRUE(query::calibrated_model(input, id, {cal}).calibrated);
+	cal.observed_scenario_ns = 50;
+	EXPECT_FALSE(query::calibrated_model(input, id, {cal}).calibrated);
+	cal.observed_scenario_ns = 75;
+	cal.revision = 1;
+	EXPECT_FALSE(query::calibrated_model(input, id, {cal}).calibrated);
+	cal.revision = 2;
+	cal.observed_baseline_ns = 150;
+	cal.observed_scenario_ns = 125;
+	EXPECT_FALSE(query::calibrated_model(input, id, {cal}).calibrated);
 }
 
 TEST(ProbeBudget, TtlIsAHardLimitEvenDuringDwell) {

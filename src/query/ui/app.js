@@ -35,8 +35,8 @@
     return q;
   }
 
-  function getJSON(path, q) {
-    return fetch(path + "?" + q.toString()).then(function (r) {
+  function getJSON(path, q, options) {
+    return fetch(path + "?" + q.toString(), options).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (body) {
         if (!r.ok) throw new Error(body.error || r.statusText);
         return body;
@@ -49,6 +49,7 @@
     q.set("tab", tab);
     var tid = document.getElementById("trace-id").value.trim();
     if (tid) q.set("trace_id", tid);
+    if (tab === "causality" && diag("id").value) q.set("diagnosis", diag("id").value);
     history.replaceState(null, "", "#" + q.toString());
   }
 
@@ -56,6 +57,7 @@
     var q = new URLSearchParams(location.hash.slice(1));
     q.forEach(function (v, k) {
       if (k === "tab") tab = v;
+      else if (k === "diagnosis") diag("id").value = v;
       else if (k === "trace_id") document.getElementById("trace-id").value = v;
       else if (form.elements[k]) form.elements[k].value = v;
     });
@@ -213,28 +215,116 @@
 
   function evLabel(id) { return id ? (id.source_instance + "#" + id.sequence) : ""; }
 
-  function loadCausality() {
-    var id = (document.getElementById("diag-id").value || "").trim();
-    var sum = document.getElementById("diag-summary");
-    var imp = document.getElementById("diag-impact");
+  function diag(name) { return document.getElementById("diag-" + name); }
+  var targetWindow, requestNumber = 0, pageNumber = 0, snapshot, pollTimer;
+  var pageSize = 200;
+
+  async function findTargets() {
+    var job = diag("job").value.trim(), trace = diag("trace").value.trim();
+    diag("create").disabled = true;
+    diag("target").replaceChildren();
+    diag("window").textContent = "";
+    targetWindow = undefined;
+    if (!job) throw new Error("Enter a job attempt");
+    var result = await getJSON("/api/v1/targets", new URLSearchParams({ job_id: job, trace_id: trace }));
+    if (job !== diag("job").value.trim() || trace !== diag("trace").value.trim()) return;
+    targetWindow = { job_id: job, begin_ns: result.begin_ns, end_ns: result.end_ns };
+    result.targets.forEach(function (t) {
+      var detail = t.phase ? t.operation + " " + t.phase + " rank " + t.rank : t.work || t.relation || t.kind;
+      var when = new Date(Number(t.time_ns) / 1e6).toISOString();
+      var opt = el("option", [when, t.host, t.provider, detail, evLabel(t.event)].join(" · "));
+      opt.value = JSON.stringify(t.event);
+      diag("target").appendChild(opt);
+    });
+    diag("create").disabled = !result.targets.length;
+    diag("window").textContent = result.targets.length + " events in the last minute" + (result.truncated ? " (partial)" : "");
+  }
+
+  function postDiagnosis(path, body, key) {
+    var headers = { "Content-Type": "application/json" };
+    if (key) headers["Idempotency-Key"] = key;
+    return getJSON(path, new URLSearchParams(), { method: "POST", headers: headers, body: JSON.stringify(body) });
+  }
+
+  function onAction(name, action) {
+    var button = diag(name);
+    button.addEventListener("click", async function () {
+      button.disabled = true;
+      showError("");
+      try { await action(); } catch (e) { showError(e.message); }
+      finally { button.disabled = false; }
+    });
+  }
+
+  function clearReport() {
+    diag("impact").textContent = "";
+    diag("page").textContent = "";
+    ["prev", "next", "cancel"].forEach(function (name) { diag(name).disabled = true; });
+    ["diag-timeline", "diag-graph", "diag-collectives"].forEach(function (name) {
+      fillTable(name, [], function () { return []; });
+    });
+  }
+
+  async function loadCausality(retries) {
+    clearTimeout(pollTimer);
+    clearReport();
+    var id = diag("id").value.trim(), serial = ++requestNumber;
+    var sum = diag("summary");
     if (!id) {
-      sum.textContent = "Enter a diagnosis id from POST /api/v1/diagnoses";
-      imp.textContent = "";
-      fillTable("diag-timeline", [], function () { return []; });
-      fillTable("diag-graph", [], function () { return []; });
-      fillTable("diag-collectives", [], function () { return []; });
-      return Promise.resolve();
+      sum.textContent = "Choose a recent event or load an existing diagnosis.";
+      return;
     }
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(id)) throw new Error("Invalid diagnosis ID");
     var base = "/api/v1/diagnoses/" + encodeURIComponent(id);
-    return Promise.all([
-      getJSON(base, new URLSearchParams()),
-      getJSON(base + "/graph", new URLSearchParams({ type: "nodes", limit: "200" })),
-      getJSON(base + "/graph", new URLSearchParams({ type: "edges", limit: "200" })),
-      getJSON(base + "/collectives", new URLSearchParams()),
-    ]).then(function (all) {
-      var diag = all[0], nodes = all[1].nodes || [], edges = all[2].edges || [], colls = (all[3].collectives || []);
-      sum.textContent = "status=" + diag.status + " rev=" + diag.graph_revision + " clock=" + diag.clock_quality + (diag.truncated ? " TRUNCATED" : "");
+    sum.textContent = "Loading…";
+    var report = await getJSON(base, new URLSearchParams());
+    if (serial !== requestNumber || diag("id").value.trim() !== id) return;
+    sum.textContent = report.status;
+    diag("cancel").disabled = report.status === "CANCELLED";
+    if (report.status === "QUEUED" && (retries || 0) < 20) {
+      pollTimer = setTimeout(function () {
+        if (tab === "causality" && serial === requestNumber) {
+          loadCausality((retries || 0) + 1).catch(function (e) { showError(e.message); });
+        }
+      }, 1000);
+    }
+    if (!Number(report.graph_revision)) return;
+    snapshot = { report: report, base: base, id: id, serial: serial };
+    await showPage(0);
+  }
+
+  async function showPage(page) {
+    var current = snapshot;
+    var report = current.report, rev = report.graph_revision;
+    var offset = page * pageSize;
+    async function part(type) {
+      if (current[type] !== undefined && offset >= current[type]) return {};
+      var q = new URLSearchParams({ type: type, limit: pageSize, revision: rev, offset: offset });
+      var result = await getJSON(current.base + "/graph", q);
+      if (result.graph_revision !== rev) throw new Error("Diagnosis changed. Reload the report.");
+      if (result.next_offset == null) current[type] = offset + result[type].length;
+      return result;
+    }
+    var all = await Promise.all([part("nodes"), part("edges"), current.matrix ||
+      getJSON(current.base + "/collectives", new URLSearchParams({ revision: rev }))]);
+    if (requestNumber !== current.serial || current.id !== diag("id").value.trim()) return;
+    if (all[2].graph_revision !== rev) throw new Error("Diagnosis changed. Reload the report.");
+    current.matrix = all[2];
+    pageNumber = page;
+    diag("page").textContent = "Graph page " + (page + 1);
+    diag("prev").disabled = page === 0;
+    diag("next").disabled = all[0].next_offset == null && all[1].next_offset == null;
+    diag("summary").textContent = report.status + " · revision " + rev + " · clock " + report.clock_quality +
+      (report.truncated ? " · truncated" : "");
+    renderReport(report, all[0].nodes || [], all[1].edges || [], all[2].collectives || []);
+  }
+
+  function renderReport(diag, nodes, edges, colls) {
+      var imp = document.getElementById("diag-impact");
       imp.textContent = JSON.stringify({
+        target: diag.target,
+        critical_path: diag.critical_path,
+        suggested_probe_plan: diag.suggested_probe_plan,
         root_candidates: diag.root_candidates || [],
         unknown_reasons: diag.unknown_reasons || [],
         coverage: diag.coverage || {},
@@ -244,7 +334,7 @@
       }, null, 2);
       fillTable("diag-timeline", nodes, function (n) {
         return [
-          { text: evLabel(n.event), code: true }, { text: n.kind || "" },
+          { text: evLabel(n.event), code: true }, { text: n.operation || n.kind || "" },
           { text: n.host || "" }, { text: n.provider || "" },
           { text: (n.begin && n.begin.raw_ns) || "", num: true },
           { text: (n.end && n.end.raw_ns) || "open", num: true },
@@ -267,8 +357,34 @@
           { text: c.incomplete ? "yes" : "no" },
         ];
       });
-    });
   }
+
+  onAction("find", findTargets);
+  ["job", "trace"].forEach(function (name) {
+    diag(name).addEventListener("input", function () { diag("create").disabled = true; targetWindow = undefined; });
+  });
+  onAction("create", async function () {
+    if (!targetWindow || !diag("target").value) throw new Error("Find recent events first");
+    var request = Object.assign({}, targetWindow, { target: JSON.parse(diag("target").value) });
+    var result = await postDiagnosis("/api/v1/diagnoses", request, "web-" + crypto.randomUUID());
+    diag("id").value = result.id;
+    refresh();
+  });
+  onAction("cancel", async function () {
+    var id = diag("id").value.trim();
+    await postDiagnosis("/api/v1/diagnoses/" + encodeURIComponent(id) + "/cancel", {});
+    refresh();
+  });
+  diag("id").addEventListener("input", function () {
+    ++requestNumber;
+    clearReport();
+    diag("summary").textContent = "";
+  });
+  ["prev", "next"].forEach(function (name) {
+    diag(name).addEventListener("click", function () {
+      showPage(pageNumber + (name === "prev" ? -1 : 1)).catch(function (e) { showError(e.message); });
+    });
+  });
 
   var loaders = { flame: loadFlame, causes: loadCauses, events: loadEvents, trace: loadTrace, causality: loadCausality };
 

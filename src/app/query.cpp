@@ -17,7 +17,8 @@ void decode_fields(config::Fields& f, Config& c) {
 	f("http", c.http)("max_range", c.max_range)("trace_lookback", c.trace_lookback)(
 	        "max_chain_depth", c.max_chain_depth)("max_events", c.max_events)(
 	        "trust_forwarded_for", c.trust_forwarded_for)("auth", c.auth)("rate_limit", c.rate_limit)(
-	        "storage", c.storage)("trace_backend", c.trace_backend)("causality_tenant", c.causality_tenant);
+	        "storage", c.storage)("trace_backend", c.trace_backend)("causality_tenant", c.causality_tenant)(
+	        "simulation_calibrations", c.simulation_calibrations);
 }
 
 void Config::validate() const {
@@ -29,6 +30,13 @@ void Config::validate() const {
 	effective.allow_mtls = http.tls.enabled && http.tls.require_client_cert;
 	effective.check();
 	rate_limit.validate();
+	if (simulation_calibrations.size() > 256 || (!simulation_calibrations.empty() && causality_tenant.empty()))
+		throw Error("simulation calibrations require a tenant and at most 256 entries");
+	std::set<std::pair<std::string, uint64_t>> bound;
+	for (const auto& cal : simulation_calibrations) {
+		if (!bound.emplace(cal.diagnosis_id, cal.revision).second)
+			throw Error("duplicate graph calibration");
+	}
 	if (!causality_tenant.empty() && (causality_tenant.size() > 128 || !storage::supports_causality(storage) ||
 	                                  auth.allow_unauthenticated || !http.tls.enabled)) {
 		throw Error("diagnosis API requires tenant-scoped authentication, TLS and enabled ClickHouse storage");
@@ -58,7 +66,8 @@ void run(std::stop_token st, const Config& cfg) {
 	handler.routes(srv.server());
 	std::optional<etrace::query::DiagnosisRoutes> diagnoses;
 	if (!cfg.causality_tenant.empty()) {
-		diagnoses.emplace(dynamic_cast<causality::Repository&>(*store), cfg.causality_tenant, log);
+		diagnoses.emplace(dynamic_cast<causality::Repository&>(*store), cfg.causality_tenant, log,
+		                  cfg.simulation_calibrations);
 		diagnoses->routes(srv.server());
 	}
 	etrace::query::ui::routes(srv.server());

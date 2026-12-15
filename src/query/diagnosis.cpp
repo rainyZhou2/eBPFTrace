@@ -13,6 +13,7 @@
 #include "causality/engine.h"
 #include "core/causality/facts.h"
 #include "platform/digest.h"
+#include "platform/hex.h"
 #include "platform/http.h"
 #include "platform/time.h"
 
@@ -29,8 +30,8 @@ struct ClientError {
 
 bool token(std::string_view value) {
 	return !value.empty() && value.size() <= 128 && std::ranges::all_of(value, [](unsigned char c) {
-		return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '-' ||
-		       c == '_';
+		return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '.' ||
+		       c == '-' || c == '_';
 	});
 }
 
@@ -61,8 +62,9 @@ std::string encode(const google::protobuf::Message& message) {
 
 }  // namespace
 
-DiagnosisRoutes::DiagnosisRoutes(causality::Repository& repo, std::string tenant, log::Logger log)
-    : repo_(repo), tenant_(std::move(tenant)), log_(std::move(log)) {}
+DiagnosisRoutes::DiagnosisRoutes(causality::Repository& repo, std::string tenant, log::Logger log,
+                                 std::vector<Calibration> calibrations)
+    : repo_(repo), tenant_(std::move(tenant)), log_(std::move(log)), calibrations_(std::move(calibrations)) {}
 
 void DiagnosisRoutes::routes(httplib::Server& server) {
 	auto guarded = [this](auto run) {
@@ -80,6 +82,11 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		};
 	};
 	auto read = [this](const httplib::Request& req, std::optional<uint64_t> revision = {}) {
+		if (!revision && req.has_param("revision")) {
+			revision = number<uint64_t>(req, "revision", 0);
+			if (!*revision)
+				throw ClientError{400, "invalid revision"};
+		}
 		auto report = repo_.diagnosis(tenant_, req.matches[1].str(), revision);
 		if (!report) {
 			throw ClientError{404, "diagnosis or revision not found"};
@@ -103,6 +110,71 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		           }
 		           http::write_json(res, 200, body.dump());
 	           }));
+	server.Get("/api/v1/targets", guarded([this](const auto& req, auto& res) {
+		           const auto job_id = req.get_param_value("job_id");
+		           auto trace = req.get_param_value("trace_id");
+		           const auto end = number<int64_t>(req, "end_ns", unix_nano(now()));
+		           const auto begin =
+		                   number<int64_t>(req, "begin_ns", end > 60000000000LL ? end - 60000000000LL : 0);
+		           if (!token(job_id) || begin <= 0 || end <= begin || end - begin > kMaxWindowNs ||
+		               begin < unix_nano(now() - 24h) || end > unix_nano(now()) ||
+		               (!trace.empty() && !is_lower_hex(trace, 32)))
+			           throw ClientError{400, "invalid job, completed time window or trace"};
+		           causality::Job job;
+		           job.request.set_job_id(job_id);
+		           job.request.set_begin_ns(begin);
+		           job.request.set_end_ns(end);
+		           job.revision = 1;
+		           job.input_cutoff = unix_nano(now());
+		           const causality::SolveBudget budget;
+		           const auto input = repo_.load(tenant_, job, budget.max_events, budget.max_input_bytes);
+		           Json result{{"begin_ns", std::to_string(begin)},
+		                       {"end_ns", std::to_string(end)},
+		                       {"truncated", input.truncated()},
+		                       {"targets", Json::array()}};
+		           std::vector<const v1::Event*> items;
+		           for (const auto& event : input.events()) {
+			           if (event.has_capabilities() || event.has_gap() || !valid(event))
+				           continue;
+			           if (!trace.empty() && trace != hex_encode(std::span(reinterpret_cast<const uint8_t*>(
+			                                                                       event.trace_id().data()),
+			                                                               event.trace_id().size())))
+				           continue;
+			           items.push_back(&event);
+		           }
+		           std::ranges::sort(items, [](const auto* a, const auto* b) {
+			           if (a->stamp().normalized_ns() != b->stamp().normalized_ns())
+				           return a->stamp().normalized_ns() > b->stamp().normalized_ns();
+			           return key(a->id()) < key(b->id());
+		           });
+		           for (auto* e : items) {
+			           if (result["targets"].size() >= 256) {
+				           result["truncated"] = true;
+				           break;
+			           }
+			           Json row{
+			                   {"event", Json::parse(encode(e->id()))},
+			                   {"host", e->host_id()},
+			                   {"provider", e->provider()},
+			                   {"time_ns", std::to_string(e->stamp().normalized_ns())},
+			                   {"kind",
+			                    std::string(
+			                            e->GetDescriptor()->FindFieldByNumber(e->payload_case())->name())}};
+			           if (e->has_wait())
+				           row["relation"] = v1::Relation_Name(e->wait().completion_relation());
+			           if (e->has_execution())
+				           row["work"] = v1::WorkKind_Name(e->execution().kind());
+			           if (e->has_collective()) {
+				           row["group"] = e->collective().group_uuid();
+				           row["collective_sequence"] = std::to_string(e->collective().sequence());
+				           row["rank"] = e->collective().rank();
+				           row["phase"] = v1::Phase_Name(e->collective().phase());
+				           row["operation"] = e->collective().operation().name();
+			           }
+			           result["targets"].push_back(std::move(row));
+		           }
+		           http::write_json(res, 200, result.dump());
+	           }));
 	server.Post("/api/v1/diagnoses", guarded([this](const auto& req, auto& res) {
 		            const auto key = req.get_header_value("Idempotency-Key");
 		            if (!token(key) || req.body.size() > 8192) {
@@ -116,7 +188,9 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		                command.begin_ns() < unix_nano(now() - 24h) || command.end_ns() > unix_nano(now())) {
 			            throw ClientError{400, "invalid job, completed window or target"};
 		            }
-		            const auto id = sha256_hex(key + ":" + command.SerializeAsString());
+		            const auto previous = sha256_hex(key + ":" + command.SerializeAsString());
+		            const auto id = repo_.diagnosis(tenant_, previous, {}) ? previous
+		                                                                   : sha256_hex("diagnosis:v2:" + key);
 		            repo_.submit(tenant_, id, command);
 		            res.set_header("Location", "/api/v1/diagnoses/" + id);
 		            http::write_json(res, 202, Json{{"id", id}, {"status", "ACCEPTED"}}.dump());
@@ -187,7 +261,8 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		           report.clear_critical_path();
 		           http::write_json(res, 200, encode(report));
 	           }));
-	server.Post(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/simulate)", guarded([this, read](const auto& req, auto& res) {
+	server.Post(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/simulate)",
+	            guarded([this, read](const auto& req, auto& res) {
 		            v1::SimulationRequest scenario;
 		            if (req.body.size() > 65536 ||
 		                !google::protobuf::json::JsonStringToMessage(req.body, &scenario).ok() ||
@@ -216,10 +291,10 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 			                                     .dump());
 			            return;
 		            }
-		            const bool calibrated = req.get_param_value("calibrated") == "true";
+		            const auto check = calibrated_model(*input, id, calibrations_);
 		            std::vector<v1::Intervention> changes(scenario.interventions().begin(),
-		                                                scenario.interventions().end());
-		            auto sim = causality::simulate(*input, changes, calibrated, budget);
+		                                                  scenario.interventions().end());
+		            auto sim = causality::simulate(*input, changes, check, budget);
 		            auto body = Json::parse(encode(sim));
 		            if (!sim.has_benefit_ns()) {
 			            body["benefit_ns"] = nullptr;

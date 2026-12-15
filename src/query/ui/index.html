@@ -71,12 +71,28 @@
 
   <section id="causality" class="tab">
     <div class="toolbar">
+      <input id="diag-job" placeholder="Job attempt" aria-label="Job attempt" maxlength="128">
+      <input id="diag-trace" placeholder="Trace ID (optional)" aria-label="Trace ID" size="32" maxlength="32">
+      <button id="diag-find" type="button">Find recent events</button>
+      <span id="diag-window" class="meta" role="status"></span>
+    </div>
+    <div class="toolbar">
+      <select id="diag-target" aria-label="Target event"></select>
+      <button id="diag-create" type="button" disabled>Diagnose</button>
+    </div>
+    <div class="toolbar">
       <input id="diag-id" placeholder="diagnosis id" size="40">
       <button id="diag-go" type="button">Load</button>
-      <span id="diag-summary" class="meta"></span>
+      <button id="diag-cancel" type="button" disabled>Cancel diagnosis</button>
+      <span id="diag-summary" role="status" class="meta"></span>
     </div>
     <h3>1. Evidence, Unknowns &amp; Impact Report</h3>
     <pre id="diag-impact" class="meta"></pre>
+    <div class="toolbar">
+      <button id="diag-prev" type="button" disabled>Previous</button>
+      <span id="diag-page" class="meta"></span>
+      <button id="diag-next" type="button" disabled>Next</button>
+    </div>
     <h3>2. Target Execution Timeline</h3>
     <table id="diag-timeline"><thead><tr><th>event</th><th>kind</th><th>host</th><th>provider</th><th class="num">begin_ns</th><th class="num">end_ns</th></tr></thead><tbody></tbody></table>
     <h3>3. Causal Resource Graph</h3>

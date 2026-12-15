@@ -97,6 +97,33 @@ TEST_F(WindowStorage, LateDeliveryGapCoversItsOriginalWindow) {
 	auto input = store->load("tenant", job, 10, 8192);
 	EXPECT_GT(causality::solve(input).coverage().sources_with_gaps(), 0);
 }
+TEST_F(WindowStorage, TenantBacklogCannotStarveOrPopulateAnotherTenantsWindow) {
+	for (char suffix = 'a'; suffix <= 'f'; ++suffix)
+		store->submit("busy", std::string(64, suffix), job.request);
+	auto other = job.request;
+	*other.mutable_target() = make("quiet", 1).id();
+	store->submit("quiet", job.id, other);
+	*batch.add_events() = make("zz", 1);
+	store->write_facts("busy", batch);
+	batch.clear_events();
+	*batch.add_events() = make("quiet", 1);
+	store->write_facts("quiet", batch);
+	auto busy = store->pending("busy", 4);
+	ASSERT_EQ(busy.size(), 2u);
+	for (const auto& task : busy)
+		EXPECT_EQ(task.request.target().source_instance(), "zz");
+	auto quiet = store->pending("quiet", 4);
+	ASSERT_EQ(quiet.size(), 1u);
+	ASSERT_EQ(quiet.front().id, job.id);
+	ASSERT_EQ(quiet.front().request.target().source_instance(), "quiet");
+	auto input = store->load("quiet", quiet.front(), 10, 8192);
+	ASSERT_EQ(input.events_size(), 1);
+	EXPECT_EQ(input.events(0).id().source_instance(), "quiet");
+	store->cancel("busy", job.id);
+	EXPECT_EQ(store->pending("quiet", 4).size(), 1u);
+	EXPECT_TRUE(store->pending("absent", 4).empty());
+	EXPECT_FALSE(store->diagnosis("absent", job.id, {}));
+}
 TEST_F(WindowStorage, CalibrationRemainsBoundAfterQueryRestart) {
 	store->submit("tenant", job.id, job.request);
 	*batch.add_events() = make("zz", 1);

@@ -224,6 +224,9 @@ if(ETRACE_BUILD_TESTS)
   target_link_libraries(etrace_replay_tests PRIVATE etrace_app GTest::gtest GTest::gtest_main)
   add_test(NAME causality_replay_matrix COMMAND etrace_replay_tests)
 
+  add_executable(etrace_linux_pressure EXCLUDE_FROM_ALL benchmark/linux/pressure.cpp)
+  target_link_libraries(etrace_linux_pressure PRIVATE etrace_agent)
+
   add_executable(etrace_known_delay EXCLUDE_FROM_ALL benchmark/causality/known_delay.cpp)
   target_compile_options(etrace_known_delay PRIVATE ${ETRACE_WARNINGS})
   target_link_libraries(etrace_known_delay PRIVATE etrace_query)

@@ -12,4 +12,4 @@ causality:
   linux_events: true
   target_pid: ${ETRACE_PID:?host PID required}
   adaptive: true
-  allowed_probes: [cgroup_quota, futex_sync, block_io, vm_reclaim, pthread_lock]
+  allowed_probes: [sched_detail, cgroup_quota, futex_sync, block_io, vm_reclaim, pthread_lock]

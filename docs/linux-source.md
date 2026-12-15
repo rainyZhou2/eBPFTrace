@@ -69,7 +69,7 @@ The solver scopes Linux gaps to the host that supplied the evidence. A runnable 
 
 The agent recomputes dependencies and cost with its current allowlist and remaining TTL. If the proposed sources, gaps or cost change, it declines the assignment. Disable adaptive capture to roll back while continuing baseline collection.
 
-The BIO check requires one local request and one wait with matching generation, complete byte transfers and a completion marker inside the wait. It produces an observation with both event references. A partial external slice cannot establish uniqueness. In a resident oversized window the solver also checks omitted rows for a competing BIO. The agent enables block service before BIO waiting. Runqueue quota tracking depends on placement tracking. A counter-only quota source does not claim it can match an exact queue.
+The BIO check associates two local service intervals by generation and completion token. A synchronous wait additionally requires a unique request, matching transfer bytes and a completion marker inside the wait. Both forms produce an observation with both event references. A partial external slice cannot establish uniqueness. In a resident oversized window the solver also checks omitted rows for a competing BIO. The agent enables block service before BIO waiting. Runqueue quota tracking depends on placement tracking. A counter-only quota source does not claim it can match an exact queue.
 
 The graph shows local socket retransmission, same-thread nested memory service, IRQ and migration intersections as context. They contribute no additional serial duration. Condition wait outcomes remain separate from signal ownership. Under edge pressure the solver retains thread predecessors ahead of optional observations.
 

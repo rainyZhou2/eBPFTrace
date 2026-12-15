@@ -33,7 +33,7 @@
 ```yaml
 causality:
   adaptive: true
-  allowed_probes: [futex_sync, cgroup_quota, block_io, vm_reclaim, pthread_lock]
+  allowed_probes: [sched_detail, cgroup_quota, futex_sync, block_io, vm_reclaim, pthread_lock]
   auto_followups: true
   trigger_wait_ns: 50000000
   trigger_p99_ns: 10000000
@@ -47,6 +47,8 @@ causality:
   max_map_bytes: 67108864
   max_export_bytes_per_second: 4194304
 ```
+
+升级已有配置时，配额追采需要同时允许 `sched_detail` 和 `cgroup_quota`。只授权后者时 Agent 会拒绝缺少依赖的计划。同步 BIO 追采需要 `block_io` 和 `bio_wait`。示例保留 `vm_reclaim` 的手动授权。按需缩小白名单即可限制追采范围。
 
 在框架真正观测到的边界调用 `EventSender.emit_latency("TTFT", begin_ns, end_ns)`。两个时间戳采用 Unix 纳秒，类型还可以是 `STEP` 和 `TPOT`。上报的是实测区间，只凭该区间不能推断设备空闲或确认因果边。
 

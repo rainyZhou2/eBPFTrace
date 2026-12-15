@@ -6,7 +6,7 @@ const operation = node => node.operation || node.kind || unknown;
 const ns = number => number == null ? unknown : number + " ns";
 const stamp = time => time ? [ns(time.normalized_ns), "±" + ns(time.uncertainty_ns)].join(" ") : "Point / open";
 const overlapEvidence = new Map([
-  ["verified_bio_overlap", "The local block request and synchronous wait share a BIO identity and completion token. The request explains only the observed service interval."],
+  ["verified_bio_overlap", "Local intervals share a BIO identity and completion token. The request explains only the observed service interval."],
   ["socket_retransmit_overlap", "The same local socket retransmitted during this wait. Remote congestion and request identity remain unknown."],
   ["nested_memory_service", "The same thread performed this memory service inside the parent interval. The parent duration already includes it."],
   ["runnable_irq_overlap", "An interrupt ran on the recorded CPU during queueing. Its duration cannot be charged to this thread."],

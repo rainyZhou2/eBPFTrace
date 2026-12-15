@@ -99,13 +99,36 @@ ETRACE_KERNEL=1 test/e2e/causality/run.sh
 test/e2e/causality/ha.sh
 ```
 
-第一条包括普通构建、回放和标注案例、定时干预、Python SDK、断连恢复和双副本测试。第二条使用独立 ClickHouse 运行存储契约测试。原有 Make 目标会先移除名为 `etrace-ch` 的容器，只能在没有同名业务容器的测试环境运行。内核场景要求允许在隔离 Linux 环境加载 BPF。最后一条需要 Kind 与 kubectl。双副本场景只有一个 Keeper 和一个分片，验证复制及读取，未覆盖 Keeper 多数派丢失。Kind 验证 Worker 强杀后的接管。控制阶段由 SDK 发送，GPU、NCCL、RDMA 和生产负载仍需另外验收。
+第一条包括普通构建、回放和标注案例、定时干预、Python SDK、断连恢复和双副本测试。第二条使用独立 ClickHouse 运行存储契约测试。原有 Make 目标会先移除名为 `etrace-ch` 的容器，只能在没有同名业务容器的测试环境运行。内核场景要求允许在隔离 Linux 环境加载 BPF。最后一条需要 Kind 与 kubectl。双副本场景只有一个 Keeper 和一个分片，验证复制及读取，未覆盖 Keeper 多数派丢失。Kind 验证原 Worker 暂停、接管者恢复连接及旧进程恢复。控制阶段由 SDK 发送，GPU、NCCL、RDMA 和生产负载仍需另外验收。
 
 `WorkerRenewal.*` 通过可控存储和租约边界重放保存快照后丢失租约、CAS 后退出、响应丢失、取消、摘要冲突和重试耗尽。Kind 脚本在首版可见后暂停原 Worker，隔离接管者的控制网络，恢复连接后核对迟到修订，再强杀接管者并恢复原进程，检查取消后的迟到事实和子任务。脚本输出轮询批次积压采样峰值、请求恢复连接到 Query 可见的时间，以及按版本统计的输入和结果摘要、重试次数。双副本脚本同步并比较两个本地表的版本和摘要。进程内故障注入无法证明对应网络故障已在真实集群复现。脚本需在独立测试环境运行，历史结果不覆盖新增场景。
 
 参见[压力对照](../benchmark/linux/README.md)、[求解器规模与标注结果](../benchmark/causality/solver-report.md)、[浏览器及告警测试](ui.md)。
 
-### 2026-12-15 本地验证记录
+### M17 至 M21 的 CPU 验收记录
+
+2026-12-15 在 ARM64 LinuxKit 隔离环境验证，基线为 `956647a`。详见[试验口径与原始数据](../benchmark/causality/solver-report.md#m17-to-m21-cpu-acceptance)。短测入口为 `make test-cpu-diagnosis`。CPU 负载与故障注入在一次性环境单独运行。
+
+| 检查 | 本轮结果 |
+| --- | --- |
+| 组件与真实存储 | 137 项 CPU 单元测试、16 项 ClickHouse 测试通过。覆盖两个租户同任务 ID、快照保留和取消、延迟副本、可见版本与重试上限。 |
+| 内核与界面 | 3 项 LinuxKernel、16 项 Chrome、8 项框架 SDK、6 项 QEMU 驱动脚本测试、3 项压力门槛测试通过。未重新启动 QEMU 内核矩阵。 |
+| 并发和内存 | 对解码、归因、策略、Worker 及相关测试做定向插桩，ASan/UBSan 与独立 TSan 各通过 52 项。首次混用 TSan 和非插桩的 Protobuf 生成代码出现访问异常，同步重编生成代码和求解器后复测通过。第三方库没有全量重编。 |
+| 真实事件与协议 | 互斥锁释放和等待进入求解器，移除释放后不再确认语义边。双 Agent 核对调度线程、代际、方向、重发、迟到修订与子诊断撤销。跨 Rank 阶段由受控 CPU 程序发送，设备影响保持未知。 |
+| 规模与延迟 | 两台 Agent、单 Worker，单窗口一万条应用事件、四个独立窗口、同窗口十六个目标各测五轮。按每轮最慢目标，从最后到达到可查的 p95 分别为 0.967、1.928、2.510 秒。五轮 p95 与 p99 均为样本最大值。 |
+| 恢复 | Agent 与存储重启、双副本、Kind 接管各七轮。最后两轮核对 Lease 提交摘要、截止时间和发布版本。Kind 重连至修订可见最长 6.302 秒，租约 TTL 为 8 秒。单 Keeper 和单机多容器不能证明多数派故障可恢复。 |
+
+Worker 在一轮确认发布至少半批任务时最多连续追加三次轮询。未确认的写入、已可见的重放、取消和租约丢失不计入触发量。观察 `etrace_worker_backlog_polls_total`、`etrace_worker_pending`、`etrace_worker_input_seconds`、`etrace_worker_solver_seconds`、`etrace_worker_persist_seconds` 与存储延迟。若追加轮询使存储持续过载，先限制自动触发和追采，待积压消化后回退到 `e2b488b` 前的轮询实现。保留快照与历史版本。
+
+规模复测从仓库根目录执行以下命令。两个多目标场景分别使用不同时间区间和共享输入。每次运行自动清理本次 Compose 项目。
+
+```sh
+make test-cpu-scale
+SCALE_LAYOUT=disjoint SCALE_WINDOWS=4 make test-cpu-scale
+SCALE_WINDOWS=16 make test-cpu-scale
+```
+
+### 2026-12-15 M6 至 M12 历史验证记录
 
 本次基于 `c37aebf` 上的 M6 至 M12 改动，使用 Docker Desktop 的 ARM64 LinuxKit 7.0.14、GCC 14.2 和 ClickHouse 24.8。以下结果仅覆盖隔离环境。
 

@@ -195,7 +195,7 @@ class EventSender:
         self.host_monotonic = host_monotonic
         self._lock = threading.Lock()
         self._seen = OrderedDict()
-        self._source = uuid.uuid4().hex
+        self._sources = {}
         self._pid = os.getpid()
         self.sequence = self.dropped = self.invalid = 0
         self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -217,8 +217,14 @@ class EventSender:
         with self._lock:
             if key is not None and key in self._seen:
                 return False
+            # The solver binds each source instance to exactly one host and provider.
+            provider = fact["provider"]
+            if provider not in self._sources:
+                self._sources[provider] = (uuid.uuid4().hex, 0)
+            source, previous = self._sources[provider]
+            self._sources[provider] = (source, previous + 1)
             self.sequence += 1
-            fact["id"] = dict(source_instance=self._source, sequence=self.sequence)
+            fact["id"] = dict(source_instance=source, sequence=previous + 1)
             payload = json.dumps(fact, separators=(",", ":"), ensure_ascii=False).encode()
             try:
                 if len(payload) <= 65536 and self._socket.sendto(payload, self.path) == len(payload):

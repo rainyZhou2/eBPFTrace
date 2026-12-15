@@ -108,6 +108,21 @@ class FrameworkTests(unittest.TestCase):
         self.assertEqual(self.sender.emit_dump(dump, rank=4, membership_epoch=8), 1)
         self.assertEqual(self.read()["collective"]["phase"], "ENQUEUED")
 
+    def test_live_and_flight_recorder_have_independent_source_sequences(self):
+        row = dict(collective_seq_id=8, process_group=["2", "dp"], profiling_name="nccl:all_reduce",
+                   numel=2, dtype="float32", state="completed", time_created_ns=102,
+                   time_discovered_completed_ns=110)
+        dump = {"entries": [row], "pg_config": {"2": {"ranks": [0, 4]}}}
+        self.assertTrue(self.sender.emit(self.op, "HOST_ARRIVAL", 101))
+        self.assertEqual(self.sender.emit_dump(dump, rank=4, membership_epoch=7), 2)
+        self.assertTrue(self.sender.emit(self.op, "ENQUEUED", 104))
+        first, start, end, last = [self.read()["id"] for _ in range(4)]
+        self.assertNotEqual(first["source_instance"], start["source_instance"])
+        for a, b in ((first, last), (start, end)):
+            self.assertEqual(a["source_instance"], b["source_instance"])
+            self.assertEqual([a["sequence"], b["sequence"]], [1, 2])
+        self.assertEqual(self.sender.sequence, 4)
+
     def test_json_capture_uses_supported_two_argument_entrypoint(self):
         import sys
         from types import SimpleNamespace

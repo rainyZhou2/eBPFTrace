@@ -6,6 +6,7 @@
 #include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -24,11 +25,13 @@ namespace {
 }
 }  // namespace
 
-SdkSocket::SdkSocket(std::string path, std::string host, causality::IEventSink& sink, telemetry::Registry& reg)
+SdkSocket::SdkSocket(std::string path, std::string host, causality::IEventSink& sink, telemetry::Registry& reg,
+                     uint32_t coverage_pid)
     : path_(std::move(path)),
       host_(std::move(host)),
       sink_(sink),
-      rejected_(reg.counter("etrace_agent_sdk_rejected_total")) {
+      rejected_(reg.counter(coverage_pid ? "etrace_agent_coverage_rejected_total" : "etrace_agent_sdk_rejected_total")),
+      coverage_pid_(coverage_pid) {
 	sockaddr_un addr{};
 	addr.sun_family = AF_UNIX;
 	if (path_.empty() || path_[0] != '/' || path_.size() >= sizeof(addr.sun_path) ||
@@ -45,6 +48,11 @@ SdkSocket::SdkSocket(std::string path, std::string host, causality::IEventSink& 
 		fail("open lock");
 	bool bound = false;
 	try {
+		if (coverage_pid_) {
+			pid_fd_ = static_cast<int>(::syscall(SYS_pidfd_open, coverage_pid_, 0));
+			if (pid_fd_ < 0)
+				fail("pin trusted producer");
+		}
 		if (::flock(lock_, LOCK_EX | LOCK_NB) != 0)
 			fail("lock");
 		fd_ = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -70,6 +78,8 @@ SdkSocket::SdkSocket(std::string path, std::string host, causality::IEventSink& 
 		if (::chmod(path_.c_str(), 0600))
 			fail("restrict");
 	} catch (...) {
+		if (pid_fd_ >= 0)
+			::close(pid_fd_);
 		if (fd_ >= 0)
 			::close(fd_);
 		if (bound)
@@ -80,6 +90,8 @@ SdkSocket::SdkSocket(std::string path, std::string host, causality::IEventSink& 
 }
 
 SdkSocket::~SdkSocket() {
+	if (pid_fd_ >= 0)
+		::close(pid_fd_);
 	::close(fd_);
 	::unlink(path_.c_str());
 	::close(lock_);
@@ -89,13 +101,18 @@ bool SdkSocket::process(std::string_view bytes) {
 	namespace v1 = causality::v1;
 	v1::Event e;
 	if (!google::protobuf::json::JsonStringToMessage(bytes, &e).ok() || !causality::valid(e.id()) ||
-	    e.has_capabilities() || !e.dependencies().empty() || e.has_device_stall())
+	    e.has_capabilities() || !e.dependencies().empty() || e.has_device_stall() != (coverage_pid_ != 0))
 		return false;
+	if (coverage_pid_) {
+		if (e.host_id().empty())
+			e.set_host_id(host_);
+		return e.host_id() == host_ && causality::valid_device_evidence(e) && sink_.emit(std::move(e)).ok();
+	}
 	static const std::set<std::string> providers = {"etrace-cupti", "etrace-nccl", "etrace-pytorch",
 	                                                "etrace-pytorch-fr", "etrace-rdma"};
 	if (!providers.contains(e.provider()))
 		return false;
-	if (!e.has_gap() &&
+	if (!e.has_gap() && causality::latency_kind(e).empty() &&
 	    !((e.provider() == "etrace-cupti" && (e.has_activity() || e.has_wait() || e.has_synchronization())) ||
 	      (e.provider() == "etrace-rdma" && e.has_rdma()) ||
 	      ((e.provider() == "etrace-pytorch" || e.provider() == "etrace-pytorch-fr" ||
@@ -151,7 +168,11 @@ void SdkSocket::run(std::stop_token stop) {
 			continue;
 		}
 		std::memcpy(&sender, CMSG_DATA(header), sizeof(sender));
-		if (sender.uid != ::geteuid() || !process({data.data(), static_cast<size_t>(count)}))
+		pollfd peer{pid_fd_, POLLIN, 0};
+		if (sender.uid != ::geteuid() ||
+		    (coverage_pid_ &&
+		     (static_cast<uint32_t>(sender.pid) != coverage_pid_ || ::poll(&peer, 1, 0) != 0)) ||
+		    !process({data.data(), static_cast<size_t>(count)}))
 			rejected_.Increment();
 	}
 }

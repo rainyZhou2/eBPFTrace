@@ -37,9 +37,16 @@ struct CaiTelemetry {
 	bool conflict_detected = false;
 	bool kill_switch = false;
 
+	uint64_t rss_bytes = 0, max_rss_bytes = 0, map_bytes = 0, max_map_bytes = 0;
+	double bpf_cpu_ratio = 0, max_bpf_cpu_ratio = 0.1, ring_saturation = 0;
+	uint64_t event_rate = 0, max_event_rate = 0, export_bytes_per_second = 0, max_export_bytes_per_second = 0;
 	bool healthy() const noexcept {
 		return !kill_switch && permission_ok && !conflict_detected && cpu_ratio <= max_cpu_ratio &&
-		       queue_saturation <= max_queue_saturation;
+		       queue_saturation <= max_queue_saturation && ring_saturation <= max_queue_saturation &&
+		       (!max_rss_bytes || rss_bytes <= max_rss_bytes) &&
+		       (!max_map_bytes || map_bytes <= max_map_bytes) && bpf_cpu_ratio <= max_bpf_cpu_ratio &&
+		       (!max_event_rate || event_rate <= max_event_rate) &&
+		       (!max_export_bytes_per_second || export_bytes_per_second <= max_export_bytes_per_second);
 	}
 };
 

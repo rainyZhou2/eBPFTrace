@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "agent/fact_runtime.h"
+#include "agent/policy/capture.h"
 #include "agent/source/fact_pipeline.h"
 #include "agent/source/time_sync.h"
 #include "collector/causality/capture.h"
@@ -84,6 +85,85 @@ TEST(Capture, TrustedCoverageAndBackpressureOverGrpc) {
 		EXPECT_NE(std::string(error.what()).find("code = 8"), std::string::npos);
 	}
 	EXPECT_EQ(sink.batches.load(), 1u);
+}
+TEST(Capture, KeepsFrozenStartAndRequiresNewWait) {
+	agent::policy::Capture session(0, 0, true);
+	agent::policy::HistoryRing history(2);
+	history.push(wait_event(base - 10000));
+	v1::PlanAssignment assignment;
+	assignment.set_diagnosis_id(std::string(64, 'b'));
+	assignment.set_revision(1);
+	assignment.set_expires_ns(base + 500000);
+	session.arm(assignment, base, history);
+	history.push(wait_event());
+	history.push(wait_event());
+	v1::FactBatch b;
+	*b.add_events() = wait_event(base - 20);
+	EXPECT_FALSE(session.detect(b, history, base + 2000));
+	*b.add_events() = wait_event(base + 50, 2);
+	ASSERT_TRUE(session.detect(b, history, base + 2000));
+	EXPECT_EQ(b.trigger().history_begin_ns(), base - 10000);
+	EXPECT_EQ(b.trigger().target().sequence(), 2);
+	EXPECT_FALSE(session.detect(b, history, base + 3000));
+	auto request = collector::capture_request(b, &assignment, base + 2000);
+	ASSERT_TRUE(request);
+	EXPECT_EQ(request->parent_revision(), 1);
+	EXPECT_EQ(request->round(), 1);
+	assignment.set_revision(2);
+	EXPECT_FALSE(collector::capture_request(b, &assignment, base + 2000));
+	assignment.set_revision(1);
+	assignment.set_round(3);
+	EXPECT_FALSE(collector::capture_request(b, &assignment, base + 2000));
+	EXPECT_FALSE(collector::capture_request(b, nullptr, base + 2000));
+	session.arm(assignment, base, history);
+	session.cancel();
+	EXPECT_FALSE(session.detect(b, history, base + 3000));
+}
+TEST(Capture, ApplicationLatencyTriggersOnlyWithMatchingLocalBudget) {
+	agent::policy::HistoryRing history(8);
+	agent::policy::Capture session(0, 0, false, {.ttft_ns = 900});
+	auto e = wait_event();
+	auto finish = e.wait().end();
+	e.set_provider("etrace-pytorch");
+	*e.mutable_observation()->mutable_end() = finish;
+	e.mutable_observation()->set_kind(v1::ObservedInterval::STEP);
+	v1::FactBatch b;
+	*b.add_events() = e;
+	EXPECT_FALSE(session.detect(b, history, base + 2000));
+	b.mutable_events(0)->mutable_observation()->set_kind(v1::ObservedInterval::TTFT);
+	EXPECT_TRUE(session.detect(b, history, base + 2000));
+	EXPECT_EQ(b.trigger().reason(), "TTFT");
+	EXPECT_TRUE(collector::capture_request(b, nullptr, base + 2000));
+	b.mutable_trigger()->set_reason("TPOT");
+	EXPECT_FALSE(collector::capture_request(b, nullptr, base + 2000));
+}
+TEST(Capture, LocalAnomalyIsBoundedAndTargetMustBeReal) {
+	agent::policy::HistoryRing history(8);
+	agent::policy::Capture session(999, 0, false);
+	v1::FactBatch b;
+	*b.add_events() = wait_event();
+	ASSERT_TRUE(session.detect(b, history, base + 2000));
+	ASSERT_TRUE(collector::capture_request(b, nullptr, base + 2000));
+	EXPECT_FALSE(session.detect(b, history, base + 3000));
+	EXPECT_FALSE(collector::capture_request(b, nullptr, base + 301000000000));
+	b.mutable_trigger()->mutable_target()->set_sequence(2);
+	EXPECT_FALSE(collector::capture_request(b, nullptr, base + 2000));
+}
+TEST(Capture, P99NeedsEnoughObservationsAndHealthGates) {
+	agent::policy::HistoryRing history(8);
+	agent::policy::Capture session(0, 999, false);
+	v1::FactBatch b;
+	for (size_t i = 0; i < 99; ++i)
+		*b.add_events() = wait_event(base, i + 1);
+	EXPECT_FALSE(session.detect(b, history, base + 2000));
+	b.clear_events();
+	*b.add_events() = wait_event(base, 100);
+	ASSERT_TRUE(session.detect(b, history, base + 2000));
+	EXPECT_EQ(b.trigger().reason(), "p99");
+	agent::policy::CaiTelemetry health;
+	health.rss_bytes = 501;
+	health.max_rss_bytes = 500;
+	EXPECT_FALSE(health.healthy());
 }
 TEST(HostClock, ExternalOffsetsExpireAndNeverGrantFalseCertainty) {
 	auto raw = R"({"source":"ptp","observed_ns":1700000000000000000,"offset_ns":-1500,"uncertainty_ns":1000})";

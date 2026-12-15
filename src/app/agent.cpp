@@ -50,18 +50,23 @@ void Config::validate() {
 		throw Error("interval must be at least 1s");
 	}
 	if (!causality.job_id.empty() || causality.linux_events || !causality.sdk_socket.empty() ||
+	    !causality.trusted_stall_socket.empty() || causality.trusted_stall_pid || causality.triggers() ||
 	    causality.adaptive || !causality.startup_probes.empty() || !causality.allowed_probes.empty()) {
 		causality.validate();
 		if (exporter.driver != "grpc" || node.size() > 256 || spool.max_bytes < (8 << 20))
 			throw Error("facts require grpc, bounded node ID and at least 8 MiB spool");
 		auto opts = exporter.options_as<etrace::agent::grpcexp::Options>();
 		if (!opts.tls.enabled || opts.tls.insecure_skip_verify ||
-		    (opts.token.empty() && opts.tls.cert_file.empty()) || opts.max_send_msg_bytes < 65600)
-			throw Error("facts require authenticated TLS and a 65600 byte send budget");
+		    (opts.token.empty() && opts.tls.cert_file.empty()) ||
+		    opts.max_send_msg_bytes < (causality.triggers() ? 66624 : 65600))
+			throw Error(
+			        "facts require authenticated TLS and sufficient send budget for a 64 KiB fact plus "
+			        "metadata");
 		if (labels.contains("job_attempt"))
 			throw Error("job_attempt is reserved for legacy fact conversion");
 	}
-	if (sources.empty() && !causality.linux_events && causality.sdk_socket.empty()) {
+	if (sources.empty() && !causality.linux_events && causality.sdk_socket.empty() &&
+	    causality.trusted_stall_socket.empty()) {
 		throw Error("at least one source is required");
 	}
 	if (exporter.driver.empty()) {
@@ -118,6 +123,7 @@ void run(std::stop_token st, const Config& cfg) {
 	lifecycle::FuncComponent collect("fact-collect", [&](std::stop_token s) { facts->collect(s); });
 	lifecycle::FuncComponent ship("fact-ship", [&](std::stop_token s) { facts->ship(s); });
 	lifecycle::FuncComponent sdk("fact-sdk", [&](std::stop_token s) { facts->receive(s); });
+	lifecycle::FuncComponent stalls("fact-coverage", [&](std::stop_token s) { facts->receive_stalls(s); });
 	lifecycle::FuncComponent control("fact-control", [&](std::stop_token s) { facts->control(s); });
 	std::vector<lifecycle::Component*> services{&admin_c, &pipe_c};
 	if (facts) {
@@ -125,6 +131,8 @@ void run(std::stop_token st, const Config& cfg) {
 		services.push_back(&ship);
 		if (!cfg.causality.sdk_socket.empty())
 			services.push_back(&sdk);
+		if (!cfg.causality.trusted_stall_socket.empty())
+			services.push_back(&stalls);
 		if (cfg.causality.adaptive)
 			services.push_back(&control);
 	}

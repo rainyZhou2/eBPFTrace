@@ -51,6 +51,18 @@ class FrameworkTests(unittest.TestCase):
             self.assertTrue(new.emit(self.op, "HOST_ARRIVAL"))
         self.assertNotEqual(first["id"]["source_instance"], self.read()["id"]["source_instance"])
 
+    def test_application_latency_is_an_observation_with_no_invented_dependency(self):
+        for kind in ("STEP", "TTFT", "TPOT"):
+            self.assertTrue(self.sender.emit_latency(kind, 100, 140))
+            event = self.read()
+            self.assertEqual(event["observation"]["kind"], kind)
+            self.assertEqual(event["observation"]["end"]["normalized_ns"], 140)
+            self.assertEqual(event["stamp"]["raw_ns"], 100)
+            self.assertNotIn("dependencies", event)
+        for args in (("GPU_HOST_WAIT", 100, 120), ("TTFT", 100, 99), ("TPOT", 1, 2**63)):
+            with self.assertRaises(ValueError):
+                self.sender.emit_latency(*args)
+
     def test_live_arrival_preserves_kernel_clock(self):
         with sdk.EventSender(self.path, job_id="j", clock_error_ns=1000000, host_monotonic=True) as sender:
             self.assertTrue(sender.emit(self.op, "HOST_ARRIVAL"))

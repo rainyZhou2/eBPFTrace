@@ -170,7 +170,7 @@ etrace_library(etrace_symbol
 etrace_library(etrace_unwind SOURCES src/unwind/unwind.cpp DEPS etrace_symbol)
 etrace_library(etrace_agent
   SOURCES src/agent/pipeline.cpp src/agent/plugins.cpp src/agent/policy.cpp
-          src/agent/source/time_sync.cpp src/agent/policy/cai.cpp src/agent/policy/control_loop.cpp
+          src/agent/policy/capture.cpp src/agent/source/time_sync.cpp src/agent/policy/cai.cpp src/agent/policy/control_loop.cpp
           src/agent/exporter/grpc.cpp src/agent/exporter/pyroscope.cpp
           src/agent/processor/container.cpp src/agent/processor/symbolize.cpp
           src/agent/source/capability.cpp src/agent/source/fact_pipeline.cpp

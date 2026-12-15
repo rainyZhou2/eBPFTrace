@@ -3,6 +3,7 @@
 #include <atomic>
 
 #include "agent/exporter/grpc.h"
+#include "agent/policy/capture.h"
 #include "agent/policy/control_loop.h"
 #include "agent/source/fact_pipeline.h"
 #include "agent/source/linux/source.h"
@@ -15,6 +16,16 @@ namespace etrace::agent {
 struct FactOptions {
 	std::string job_id;
 	std::string sdk_socket;
+	std::string trusted_stall_socket;
+	uint32_t trusted_stall_pid = 0;
+	std::string clock_mode = "configured";
+	std::string clock_file;
+	bool auto_followups = false;
+	Duration probe_cooldown = 5s;
+	policy::SloThresholds slo;
+	uint64_t trigger_wait_ns = 0, trigger_p99_ns = 0;
+	uint64_t max_rss_bytes = 0, max_map_bytes = 0, max_export_bytes_per_second = 0;
+	double max_cpu_ratio = 0.25, max_bpf_cpu_ratio = 0.1;
 	bool linux_events = false;
 	uint32_t target_pid = 0;
 	uint32_t events_per_second = 5000;
@@ -23,6 +34,7 @@ struct FactOptions {
 	std::vector<std::string> allowed_probes;
 	std::vector<std::string> startup_probes;
 	std::string kill_file;
+	bool triggers() const { return auto_followups || trigger_wait_ns || trigger_p99_ns || slo.enabled(); }
 	void validate() const;
 };
 void decode_fields(config::Fields& f, FactOptions& o);
@@ -36,6 +48,7 @@ public:
 	void collect(std::stop_token stop);
 	void ship(std::stop_token stop);
 	void receive(std::stop_token stop);
+	void receive_stalls(std::stop_token stop);
 	void control(std::stop_token stop);
 	void finish();
 	void observe(const model::Batch& batch);
@@ -48,6 +61,8 @@ private:
 	void persist();
 	void sample_clock();
 	void report_loss(std::string reason, uint64_t count);
+	void report_batch_loss(const causality::v1::FactBatch& batch, const std::string& reason);
+	void submit_gap(causality::v1::CoverageGap gap);
 
 	FactOptions options_;
 	std::string host_;
@@ -59,12 +74,19 @@ private:
 	grpcexp::Exporter transport_;
 	FactPipeline pipeline_;
 	policy::ControlLoop controller_;
+	policy::Capture capture_;
+	std::atomic<bool> write_error_{false}, capture_allowed_{false}, policy_changed_{false};
+	std::atomic<uint64_t> event_count_{0}, exported_bytes_{0};
+	std::mutex telemetry_mutex_;
+	causality::v1::CaptureTelemetry telemetry_;
+	prometheus::Gauge& synced_;
+	prometheus::Gauge& clock_error_;
 	std::atomic<uint64_t> gaps_{0};
 	prometheus::Counter& dropped_;
 	prometheus::Counter& retries_;
 	prometheus::Counter& sent_;
 	prometheus::Gauge& state_;
-	std::unique_ptr<SdkSocket> socket_;
+	std::unique_ptr<SdkSocket> socket_, coverage_;
 	std::unique_ptr<linux_source::Source> source_;
 };
 

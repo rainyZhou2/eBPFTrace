@@ -258,6 +258,22 @@ class EventSender:
             fact["resources"].append(_identity("collective_transfer", _label(transfer_id), op.membership_epoch, self.job))
         return self._send(fact)
 
+    def emit_latency(self, kind, begin_ns, end_ns):
+        if kind not in ("STEP", "TTFT", "TPOT"):
+            raise ValueError("unsupported latency observation")
+        begin = _number(begin_ns, 63, 1)
+        end = _number(end_ns, 63, 1)
+        if end <= begin or end + self.error >= 1 << 63:
+            raise ValueError("invalid application time interval")
+
+        def stamp(ns):
+            return dict(domain="unix", raw_ns=ns, normalized_ns=ns,
+                        uncertainty_ns=self.error, calibration_epoch=1)
+
+        return self._send(dict(schema_version=1, job_id=self.job, host_id=self.host,
+                               provider="etrace-pytorch", stamp=stamp(begin),
+                               observation=dict(kind=kind, end=stamp(end))))
+
     def emit_dump(self, dump, *, rank, membership_epoch):
         entries, config = dump.get("entries", []), dump.get("pg_config", {})
         if not isinstance(entries, (list, tuple)) or len(entries) > 65536 or not isinstance(config, dict):

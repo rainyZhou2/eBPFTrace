@@ -45,7 +45,10 @@ CaiAction CaiController::trigger(std::chrono::steady_clock::time_point now, cons
 	if (!telemetry.healthy()) {
 		return enter_degraded(now);
 	}
-	if (state_ == CaiState::cooldown || state_ == CaiState::degraded) {
+	if (state_ == CaiState::targeted && now >= ttl_deadline_)
+		return enter_cooldown(now);
+	if (state_ == CaiState::cooldown || state_ == CaiState::degraded ||
+	    (state_ == CaiState::targeted && now - state_entered_ < budget_.min_dwell)) {
 		return {.state = state_, .active_sources = active_sources_, .probes_changed = false};
 	}
 	if (plan.sources().empty() || plan.ttl_seconds() == 0 ||

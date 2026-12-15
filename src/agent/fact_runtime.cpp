@@ -1,11 +1,15 @@
 #include "agent/fact_runtime.h"
 
+#include <unistd.h>
 #include <algorithm>
+#include <cmath>
 #include <ctime>
 #include <filesystem>
 #include <format>
+#include <fstream>
 #include <set>
 
+#include "agent/source/linux/catalog.h"
 #include "analysis/probe_plan.h"
 #include "core/causality/ingest.h"
 #include "platform/digest.h"
@@ -48,7 +52,14 @@ v1::Event catalog(causality::CapabilitySet caps, const FactOptions& options) {
 void decode_fields(config::Fields& f, FactOptions& o) {
 	f("job_id", o.job_id)("sdk_socket", o.sdk_socket)("linux_events", o.linux_events)("target_pid", o.target_pid)(
 	        "events_per_second", o.events_per_second)("clock_error_ns", o.clock_error_ns)("adaptive", o.adaptive)(
-	        "allowed_probes", o.allowed_probes)("startup_probes", o.startup_probes)("kill_file", o.kill_file);
+	        "allowed_probes", o.allowed_probes)("startup_probes", o.startup_probes)("kill_file", o.kill_file)(
+	        "trusted_stall_socket", o.trusted_stall_socket)("trusted_stall_pid", o.trusted_stall_pid)(
+	        "clock_mode", o.clock_mode)("clock_file", o.clock_file)("auto_followups", o.auto_followups)(
+	        "probe_cooldown", o.probe_cooldown)("trigger_wait_ns", o.trigger_wait_ns)(
+	        "trigger_p99_ns", o.trigger_p99_ns)("trigger_step_ns", o.slo.step_ns)("trigger_ttft_ns", o.slo.ttft_ns)(
+	        "trigger_tpot_ns", o.slo.tpot_ns)("max_rss_bytes", o.max_rss_bytes)("max_map_bytes", o.max_map_bytes)(
+	        "max_export_bytes_per_second", o.max_export_bytes_per_second)("max_cpu_ratio", o.max_cpu_ratio)(
+	        "max_bpf_cpu_ratio", o.max_bpf_cpu_ratio);
 }
 
 void FactOptions::validate() const {
@@ -60,6 +71,19 @@ void FactOptions::validate() const {
 		throw Error("linux_events requires a positive target_pid");
 	if (!events_per_second || events_per_second > 100000 || clock_error_ns > 60000000000ULL)
 		throw Error("invalid causality clock or source budget");
+	if ((trusted_stall_socket.empty() != (!trusted_stall_pid)) || trusted_stall_pid > INT32_MAX ||
+	    (!trusted_stall_socket.empty() &&
+	     (!std::filesystem::path(trusted_stall_socket).is_absolute() || trusted_stall_socket == sdk_socket)))
+		throw Error("device coverage requires a separate socket and trusted producer PID");
+	if ((clock_mode != "configured" && clock_mode != "kernel" && clock_mode != "file") ||
+	    (clock_mode == "file" ? !std::filesystem::path(clock_file).is_absolute() : !clock_file.empty()))
+		throw Error("invalid host clock source");
+	if (probe_cooldown < 1s || probe_cooldown > 300s || !(max_cpu_ratio > 0 && max_cpu_ratio <= 1024) ||
+	    !(max_bpf_cpu_ratio > 0 && max_bpf_cpu_ratio <= 1024) || trigger_wait_ns > 60000000000ULL ||
+	    trigger_p99_ns > 60000000000ULL || (!adaptive && triggers()) ||
+	    (slo.enabled() &&
+	     (sdk_socket.empty() || std::max({slo.step_ns, slo.ttft_ns, slo.tpot_ns}) > 60000000000ULL)))
+		throw Error("invalid adaptive budget or trigger");
 	if (adaptive && (!linux_events || allowed_probes.empty() || !startup_probes.empty()))
 		throw Error("adaptive probing needs linux_events, an allowlist and no static deep probes");
 	if (!linux_events && !startup_probes.empty())
@@ -70,8 +94,8 @@ void FactOptions::validate() const {
 		std::set<std::string> names;
 		for (const auto& name : probes) {
 			if (!names.insert(name).second ||
-			    (name != "cgroup_quota" && name != "futex_sync" && name != "vm_reclaim" &&
-			     name != "block_io" && name != "pthread_lock"))
+			    (name == "sched_base" ||
+			     std::ranges::find(linux_source::names, name) == linux_source::names.end()))
 				throw Error("invalid or repeated Linux probe");
 		}
 	}
@@ -90,14 +114,21 @@ FactRuntime::FactRuntime(FactOptions options, const grpcexp::Options& transport,
       pipeline_({.host_id = host_,
                  .job_id = options_.job_id,
                  .max_batch_bytes =
-                         std::min(causality::kFactBatchBytes, static_cast<size_t>(transport.max_send_msg_bytes)),
+                         std::min(causality::kFactBatchBytes, static_cast<size_t>(transport.max_send_msg_bytes)) -
+                         (options_.triggers() ? 1024u : 0u),
                  .clock_error_ns = options_.clock_error_ns}),
-      controller_({.max_events_per_second = options_.events_per_second}, 256),
+      controller_({.max_events_per_second = options_.events_per_second, .cooldown = options_.probe_cooldown}, 256),
+      capture_(options_.trigger_wait_ns, options_.trigger_p99_ns, options_.auto_followups, options_.slo),
+      synced_(deps.registry.gauge("etrace_agent_clock_synced")),
+      clock_error_(deps.registry.gauge("etrace_agent_clock_error_ns")),
       dropped_(deps.registry.counter("etrace_agent_fact_rejected_total")),
       retries_(deps.registry.counter("etrace_agent_fact_retries_total")),
       sent_(deps.registry.counter("etrace_agent_fact_batches_sent_total")),
       state_(deps.registry.gauge("etrace_agent_probe_state")) {
 	sample_clock();
+	if (!options_.trusted_stall_socket.empty())
+		coverage_ = std::make_unique<SdkSocket>(options_.trusted_stall_socket, host_, pipeline_, deps.registry,
+		                                        options_.trusted_stall_pid);
 	if (!options_.sdk_socket.empty())
 		socket_ = std::make_unique<SdkSocket>(options_.sdk_socket, host_, pipeline_, deps.registry);
 	if (options_.linux_events) {
@@ -114,6 +145,10 @@ FactRuntime::FactRuntime(FactOptions options, const grpcexp::Options& transport,
 		}
 		controller_.register_source("linux", source_.get());
 	}
+	if (queue_.evicted())
+		report_loss("spool_restart_eviction", queue_.evicted());
+	deps.registry.counter_func("etrace_agent_fact_corrupt_total", "",
+	                           [this] { return static_cast<double>(queue_.corrupted()); });
 	deps.registry.gauge_func("etrace_agent_fact_history_events", "",
 	                         [this] { return static_cast<double>(controller_.history().size()); });
 	deps.registry.counter_func("etrace_agent_fact_gaps_total", "",
@@ -127,8 +162,24 @@ FactRuntime::FactRuntime(FactOptions options, const grpcexp::Options& transport,
 }
 
 void FactRuntime::sample_clock() {
-	const auto mono = std::chrono::duration_cast<Duration>(Clock::now().time_since_epoch()).count();
-	pipeline_.add_clock_sample("monotonic", {static_cast<uint64_t>(mono), static_cast<uint64_t>(unix_nano(now()))});
+	auto sync = read_sync(options_.clock_mode, options_.clock_file, unix_nano(now()));
+	auto start = Clock::now();
+	const auto wall = unix_nano(now());
+	auto width = std::chrono::duration_cast<Duration>(Clock::now() - start);
+	const auto mono = std::chrono::duration_cast<Duration>(start.time_since_epoch()) + width / 2;
+	sync.error_ns += width.count() / 2;
+	if (options_.clock_mode != "configured")
+		pipeline_.set_sync(sync);
+	pipeline_.add_clock_sample("monotonic", {static_cast<uint64_t>(mono.count()), static_cast<uint64_t>(wall)});
+	const auto epoch = pipeline_.epoch();
+	synced_.Set(options_.clock_mode == "configured" ? -1 : (sync.synced ? 1 : 0));
+	clock_error_.Set(static_cast<double>(options_.clock_error_ns + sync.error_ns));
+	std::lock_guard lock(telemetry_mutex_);
+	telemetry_.set_clock_source(sync.source);
+	telemetry_.set_clock_synced(sync.synced);
+	telemetry_.set_calibration_epoch(epoch);
+	telemetry_.set_clock_offset_ns(sync.offset_ns);
+	telemetry_.set_clock_error_ns(options_.clock_error_ns + sync.error_ns);
 }
 
 causality::Status FactRuntime::emit(v1::Event e) {
@@ -185,66 +236,115 @@ void FactRuntime::observe(const model::Batch& batch) {
 }
 
 void FactRuntime::report_loss(std::string reason, uint64_t count) {
+	v1::CoverageGap gap;
+	gap.set_reason(std::move(reason));
+	gap.set_first_missing(1);
+	gap.set_last_missing(count);
+	submit_gap(std::move(gap));
+}
+void FactRuntime::report_batch_loss(const v1::FactBatch& batch, const std::string& reason) {
+	auto ranges = delivery_gaps(batch, reason);
+	for (auto& gap : ranges)
+		submit_gap(std::move(gap));
+}
+void FactRuntime::submit_gap(v1::CoverageGap gap) {
 	v1::Event e;
 	e.set_schema_version(1);
 	e.set_provider("etrace-agent");
 	e.mutable_id()->set_source_instance("delivery");
 	wall_time(e.mutable_stamp(), now(), options_.clock_error_ns);
-	e.mutable_gap()->set_reason(std::move(reason));
-	e.mutable_gap()->set_first_missing(1);
-	e.mutable_gap()->set_last_missing(count);
+	*e.mutable_gap() = std::move(gap);
 	if (!emit(std::move(e)).ok())
 		log_.warn("could not report fact loss");
 }
 
 void FactRuntime::heartbeat() {
-	if (!source_)
-		return;
-	auto caps = catalog(source_->capabilities(), options_);
+	causality::CapabilitySet snapshot;
+	if (source_)
+		snapshot = source_->capabilities();
+	else
+		snapshot.provider = "etrace-agent";
+	auto caps = catalog(std::move(snapshot), options_);
+	auto* stats = caps.mutable_capabilities()->mutable_telemetry();
+	{
+		std::lock_guard lock(telemetry_mutex_);
+		*stats = telemetry_;
+	}
+	for (const auto& probe : caps.capabilities().sources())
+		if (probe.active())
+			stats->add_active_probes(probe.name());
+	stats->set_history_events(static_cast<uint32_t>(controller_.history().size()));
+	stats->set_total_gaps(gaps_.load());
+	stats->set_spool_bytes(queue_.bytes());
+	stats->set_lost_records(queue_.corrupted() + queue_.evicted() + pipeline_.dropped_count());
+	if (!options_.adaptive)
+		stats->set_policy_state("STATIC");
 	if (!emit(std::move(caps)).ok())
 		log_.warn("capability snapshot dropped");
 }
 
 void FactRuntime::persist() {
-	auto before = queue_.evicted();
-	bool has_data = false;
+	bool failed = false, attempted = false;
 	for (auto& batch : pipeline_.drain_batches(unix_nano(now()))) {
-		has_data |= std::ranges::any_of(batch.events(), [](const auto& event) { return !event.has_gap(); });
-		std::string bytes;
-		if (!batch.SerializeToString(&bytes))
-			throw Error("cannot encode fact batch");
-		queue_.put(bytes);
-		for (const auto& event : batch.events()) {
-			if (event.has_gap())
-				gaps_.fetch_add(1, std::memory_order_relaxed);
-			if (options_.adaptive && !event.has_capabilities() && event.provider() == "etrace-linux")
-				controller_.record_baseline_event(event);
+		attempted = true;
+		if (options_.adaptive && capture_allowed_.load())
+			capture_.detect(batch, controller_.history(), unix_nano(now()));
+		event_count_.fetch_add(batch.events_size(), std::memory_order_relaxed);
+		auto before = queue_.evicted();
+		std::vector<spool::Record> losses;
+		try {
+			queue_.put(batch.SerializeAsString(), &losses);
+			for (auto& event : batch.events()) {
+				if (event.has_gap())
+					++gaps_;
+				if (options_.adaptive && !event.has_capabilities() && !event.has_gap() &&
+				    event.provider() == "etrace-linux")
+					controller_.record_baseline_event(event);
+			}
+		} catch (const Error& e) {
+			failed = true;
+			dropped_.Increment(batch.events_size());
+			log_.error("fact persistence failed", {{"err", e}, {"batch", batch.batch_id()}});
+			report_batch_loss(batch, "fact_persistence_uncertain");
 		}
+		auto count = queue_.evicted() - before;
+		for (auto& record : losses) {
+			v1::FactBatch lost;
+			if (lost.ParseFromString(record.data)) {
+				report_batch_loss(lost, "fact_spool_eviction");
+				if (count)
+					--count;
+			}
+		}
+		if (count)
+			report_loss("fact_spool_eviction_unknown_range", count);
 	}
-	if (auto lost = queue_.evicted() - before; lost > 0) {
-		log_.warn("fact spool evicted batches", {{"count", lost}});
-		if (has_data)
-			report_loss("fact_spool_eviction", lost);
-	}
+	if (attempted)
+		write_error_ = failed;
 }
 
 bool FactRuntime::saturated() const {
-	return queue_.bytes() >= max_bytes_;
+	return write_error_.load() || queue_.bytes() >= max_bytes_;
 }
 
 void FactRuntime::collect(std::stop_token stop) {
 	auto next = Clock::now();
 	heartbeat();
 	do {
-		if (Clock::now() >= next + 5s) {
+		const bool periodic = Clock::now() >= next + 5s;
+		if (periodic) {
 			next = Clock::now();
 			sample_clock();
-			heartbeat();
 		}
+		if (policy_changed_.exchange(false) || periodic)
+			heartbeat();
 		persist();
 	} while (sleep_for(stop, 250ms));
 }
 
+void FactRuntime::receive_stalls(std::stop_token stop) {
+	coverage_->run(stop);
+}
 void FactRuntime::receive(std::stop_token stop) {
 	socket_->run(stop);
 }
@@ -260,23 +360,35 @@ void FactRuntime::finish() {
 
 void FactRuntime::ship(std::stop_token stop) {
 	int attempt = 0;
+	uint64_t corrupt = 0;
 	while (!stop.stop_requested()) {
-		auto record = queue_.peek();
-		if (!record) {
-			sleep_for(stop, 100ms);
-			continue;
-		}
-		v1::FactBatch batch;
 		try {
-			if (!batch.ParseFromString(record->data) || batch.events().empty())
-				throw PermanentError("invalid queued fact batch");
-			transport_.export_facts(stop, batch);
-			sent_.Increment();
-		} catch (const PermanentError& e) {
-			log_.error("rejected fact batch", {{"err", e}, {"record", record->id}});
-			dropped_.Increment();
-			if (std::ranges::any_of(batch.events(), [](const auto& e) { return !e.has_gap(); }))
-				report_loss("rejected_fact_batch", 1);
+			auto record = queue_.peek();
+			if (auto count = queue_.corrupted(); count > corrupt) {
+				report_loss("corrupt_fact_record", count - corrupt);
+				corrupt = count;
+			}
+			if (!record) {
+				sleep_for(stop, 100ms);
+				continue;
+			}
+			v1::FactBatch batch;
+			if (!batch.ParseFromString(record->data) || batch.events().empty()) {
+				queue_.quarantine(record->id);
+				dropped_.Increment();
+				continue;
+			}
+			try {
+				transport_.export_facts(stop, batch);
+				sent_.Increment();
+				exported_bytes_.fetch_add(record->data.size(), std::memory_order_relaxed);
+			} catch (const PermanentError& e) {
+				log_.error("rejected fact batch", {{"err", e}, {"record", record->id}});
+				dropped_.Increment(batch.events_size());
+				report_batch_loss(batch, "rejected_fact_batch");
+			}
+			queue_.ack(record->id);
+			attempt = 0;
 		} catch (const std::exception& e) {
 			if (stop.stop_requested())
 				return;
@@ -285,10 +397,7 @@ void FactRuntime::ship(std::stop_token stop) {
 			if (!retry_.wait(stop, attempt))
 				return;
 			attempt = std::min(30, attempt + 1);
-			continue;
 		}
-		queue_.ack(record->id);
-		attempt = 0;
 	}
 }
 
@@ -296,13 +405,22 @@ void FactRuntime::control(std::stop_token stop) {
 	v1::PlanRequest req;
 	req.set_host_id(host_);
 	req.set_job_id(options_.job_id);
-	std::string last;
+	std::pair<std::string, uint64_t> last;
+	auto enabled_at = Clock::time_point{};
+	auto last_usage = source_->usage();
+	uint64_t events = event_count_.load(), bytes = exported_bytes_.load();
 	auto next = Clock::now();
 	auto last_cpu = std::clock();
 	auto last_tick = next;
 	auto losses = [this] { return pipeline_.dropped_count() + gaps_.load(std::memory_order_relaxed); };
 	auto drops = losses();
 	policy::CaiTelemetry health;
+	health.max_rss_bytes = options_.max_rss_bytes;
+	health.max_map_bytes = options_.max_map_bytes;
+	health.max_cpu_ratio = options_.max_cpu_ratio;
+	health.max_bpf_cpu_ratio = options_.max_bpf_cpu_ratio;
+	health.max_export_bytes_per_second = options_.max_export_bytes_per_second;
+	health.max_event_rate = options_.events_per_second;
 	do {
 		const auto t = Clock::now();
 		std::error_code ec;
@@ -311,15 +429,52 @@ void FactRuntime::control(std::stop_token stop) {
 		health.queue_saturation = static_cast<double>(queue_.bytes()) / max_bytes_;
 		if (t - last_tick >= 1s) {
 			auto current = std::clock();
+			auto interval = std::chrono::duration<double>(t - last_tick).count();
+			auto usage = source_->usage();
+			if (usage.bpf_runtime_ns >= last_usage.bpf_runtime_ns)
+				health.bpf_cpu_ratio =
+				        (usage.bpf_runtime_ns - last_usage.bpf_runtime_ns) / 1e9 / interval;
+			health.map_bytes = usage.map_bytes;
+			health.ring_saturation = usage.ring_saturation;
+			last_usage = usage;
+			auto new_events = event_count_.load(), new_bytes = exported_bytes_.load();
+			health.event_rate = static_cast<uint64_t>((new_events - events) / interval);
+			health.export_bytes_per_second = static_cast<uint64_t>((new_bytes - bytes) / interval);
+			events = new_events;
+			bytes = new_bytes;
+			uint64_t pages = 0, resident = 0;
+			const auto page_size = ::sysconf(_SC_PAGESIZE);
+			if (std::ifstream("/proc/self/statm") >> pages >> resident && page_size > 0)
+				health.rss_bytes = resident * static_cast<uint64_t>(page_size);
+			else if (health.max_rss_bytes)
+				health.rss_bytes = UINT64_MAX;
 			health.cpu_ratio = static_cast<double>(current - last_cpu) / CLOCKS_PER_SEC /
 			                   std::chrono::duration<double>(t - last_tick).count();
 			last_cpu = current;
 			last_tick = t;
 			auto observed = losses();
-			health.conflict_detected = drops != observed;
+			health.conflict_detected = drops != observed || write_error_.load();
 			drops = observed;
 		}
 		auto action = controller_.step(t, health);
+		const auto current_state = controller_.state();
+		if (current_state != policy::CaiState::targeted && current_state != policy::CaiState::baseline)
+			capture_.cancel();
+		capture_allowed_ = health.healthy() && (current_state == policy::CaiState::baseline ||
+		                                        current_state == policy::CaiState::targeted);
+		{
+			std::lock_guard lock(telemetry_mutex_);
+			if (telemetry_.policy_state() != policy::to_string(current_state)) {
+				telemetry_.set_policy_state(policy::to_string(current_state));
+				policy_changed_ = true;
+			}
+			telemetry_.set_cpu_ratio(health.cpu_ratio);
+			telemetry_.set_bpf_cpu_ratio(health.bpf_cpu_ratio);
+			telemetry_.set_rss_bytes(health.rss_bytes);
+			telemetry_.set_map_bytes(health.map_bytes);
+			telemetry_.set_queue_saturation(health.queue_saturation);
+			telemetry_.set_event_rate(health.event_rate);
+		}
 		if (action.probes_changed)
 			log_.info("restored baseline probes", {{"state", policy::to_string(action.state)}});
 		state_.Set(static_cast<int>(controller_.state()));
@@ -333,19 +488,30 @@ void FactRuntime::control(std::stop_token stop) {
 			if (stop.stop_requested())
 				break;
 			log_.warn("probe control unavailable", {{"err", e}});
+			capture_.cancel();
+			capture_allowed_ = false;
 			controller_.kill(Clock::now());
 			continue;
 		}
 		if (stop.stop_requested())
 			break;
 		if (!assigned.has_plan() || assigned.expires_ns() <= unix_nano(now())) {
-			if (controller_.state() == policy::CaiState::targeted)
+			if (controller_.state() == policy::CaiState::targeted) {
+				capture_.cancel();
+				capture_allowed_ = false;
 				controller_.kill(Clock::now());
+			}
 			continue;
 		}
-		if (controller_.state() == policy::CaiState::targeted && assigned.diagnosis_id() != last)
+		const auto key = std::pair{assigned.diagnosis_id(), assigned.revision()};
+		if (controller_.state() == policy::CaiState::targeted && key != last) {
+			if (assigned.diagnosis_id() == last.first && t - enabled_at < 5s)
+				continue;
+			capture_.cancel();
+			capture_allowed_ = false;
 			controller_.kill(Clock::now());
-		if (controller_.state() != policy::CaiState::baseline || assigned.diagnosis_id() == last)
+		}
+		if (controller_.state() != policy::CaiState::baseline || key == last || assigned.round() >= 3)
 			continue;
 		const auto& plan = assigned.plan();
 		if (plan.host() != host_ || plan.provider() != "etrace-linux" || plan.sources_size() > 8)
@@ -369,8 +535,10 @@ void FactRuntime::control(std::stop_token stop) {
 			continue;
 		}
 		if (action.probes_changed) {
-			last = assigned.diagnosis_id();
-			log_.info("targeted probes enabled", {{"diagnosis", last},
+			last = key;
+			enabled_at = Clock::now();
+			capture_.arm(assigned, unix_nano(now()), controller_.history());
+			log_.info("targeted probes enabled", {{"diagnosis", last.first},
 			                                      {"history_events", controller_.history().size()},
 			                                      {"ttl_seconds", remaining},
 			                                      {"sources", allowed.sources_size()}});

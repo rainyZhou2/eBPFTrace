@@ -11,7 +11,8 @@ namespace etrace::agent {
 // Each socket belongs to one job and accepts only local jobs running as the agent UID.
 class SdkSocket {
 public:
-	SdkSocket(std::string path, std::string host, causality::IEventSink& sink, telemetry::Registry& reg);
+	SdkSocket(std::string path, std::string host, causality::IEventSink& sink, telemetry::Registry& reg,
+	          uint32_t coverage_pid = 0);
 	~SdkSocket();
 	SdkSocket(const SdkSocket&) = delete;
 	SdkSocket& operator=(const SdkSocket&) = delete;
@@ -25,6 +26,8 @@ private:
 	prometheus::Counter& rejected_;
 	int fd_ = -1;
 	int lock_ = -1;
+	uint32_t coverage_pid_;
+	int pid_fd_ = -1;
 };
 
 }  // namespace etrace::agent

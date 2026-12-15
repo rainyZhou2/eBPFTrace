@@ -1,0 +1,114 @@
+#pragma once
+
+#include <sys/un.h>
+#include <atomic>
+#include <condition_variable>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <string_view>
+#include <thread>
+#include <vector>
+
+#include <nlohmann/json.hpp>
+
+namespace etrace::sdk {
+using Json = nlohmann::json;
+uint64_t unix_ns() noexcept;
+uint64_t setting(const char* name);
+Json identity(std::string_view kind, std::string_view value, uint64_t generation, std::string_view scope);
+
+// One writer per source. Failed sends consume sequence numbers.
+class Publisher {
+public:
+	explicit Publisher(std::string provider);
+	~Publisher();
+	Publisher(const Publisher&) = delete;
+	Publisher& operator=(const Publisher&) = delete;
+	const std::string& instance() const { return instance_; }
+	const std::string& host() const { return host_; }
+	const std::string& job() const { return job_; }
+	Json thread(uint32_t pid, uint32_t tid) const;
+	Json stamp(uint64_t ns) const;
+	bool send(Json event, uint64_t ns) noexcept;
+	void gap(uint64_t count, std::string_view reason) noexcept;
+	uint64_t dropped() const { return dropped_.load(); }
+
+private:
+	std::string provider_, instance_, host_, job_;
+	uint64_t error_, sequence_ = 0;
+	std::atomic<uint64_t> dropped_{0};
+	sockaddr_un address_{};
+	int fd_ = -1;
+	pid_t pid_;
+};
+
+template <class Record, class Codec>
+class AsyncPublisher {
+public:
+	explicit AsyncPublisher(const char* provider, size_t capacity = 4096)
+	    : destination_(provider), queue_(capacity), worker_([this] { run(); }) {}
+	~AsyncPublisher() { finish(); }
+	void finish() noexcept {
+		if (!worker_.joinable())
+			return;
+		{
+			std::lock_guard guard(mutex_);
+			closing_ = true;
+		}
+		ready_.notify_one();
+		worker_.join();
+	}
+	void push(const Record& record) noexcept {
+		std::lock_guard guard(mutex_);
+		if (closing_ || count_ == queue_.size()) {
+			lose(1);
+			return;
+		}
+		queue_[(head_ + count_) % queue_.size()] = record;
+		++count_;
+		ready_.notify_one();
+	}
+	void lose(uint64_t count) noexcept {
+		pending_.fetch_add(count);
+		lost_.fetch_add(count);
+	}
+	uint64_t dropped() const noexcept { return lost_.load() + destination_.dropped(); }
+
+private:
+	void run() noexcept {
+		for (;;) {
+			Record record{};
+			bool done;
+			{
+				std::unique_lock lock(mutex_);
+				ready_.wait(lock, [&] { return closing_ || count_; });
+				done = !count_;
+				if (!done) {
+					record = queue_[head_];
+					head_ = (head_ + 1) % queue_.size();
+					--count_;
+				}
+			}
+			if (auto n = pending_.exchange(0))
+				destination_.gap(n, "provider_records_dropped");
+			if (done)
+				return;
+			try {
+				codec_(destination_, record);
+			} catch (...) {
+				lose(1);
+			}
+		}
+	}
+	Publisher destination_;
+	Codec codec_;
+	std::vector<Record> queue_;
+	std::mutex mutex_;
+	std::condition_variable ready_;
+	size_t head_ = 0, count_ = 0;
+	bool closing_ = false;
+	std::atomic<uint64_t> lost_{0}, pending_{0};
+	std::jthread worker_;
+};
+}  // namespace etrace::sdk

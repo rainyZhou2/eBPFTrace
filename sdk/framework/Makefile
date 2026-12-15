@@ -1,0 +1,45 @@
+# SPDX-License-Identifier: Apache-2.0
+OUT ?= ../../bin/sdk
+CUDA_HOME ?= /usr/local/cuda
+CUPTI_HOME ?= $(CUDA_HOME)/extras/CUPTI
+CUPTI_LIB ?= -L$(CUPTI_HOME)/lib64 -L$(CUDA_HOME)/lib64 -lcupti
+NCCL_HEADERS ?= /usr/local/src/nccl/ext-profiler/example
+VERBS_LIB ?= -libverbs
+CPPFLAGS += -I. -I../cupti -I../rdma
+CXXFLAGS ?= -O2
+CXXFLAGS += -std=c++20 -Wall -Wextra -Wpedantic -fPIC -pthread
+LDFLAGS += -pthread
+.PHONY: all nccl cupti rdma test
+all: nccl cupti rdma
+nccl: $(OUT)/libnccl-profiler-etrace.so
+cupti: $(OUT)/libetrace-cupti.so
+rdma: $(OUT)/libetrace-verbs.so
+$(OUT):
+	mkdir -p $@
+$(OUT)/publisher.o: publisher.cpp publisher.h | $(OUT)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+$(OUT)/nccl.o: ../nccl/plugin.cpp publisher.h | $(OUT)
+	$(CXX) $(CPPFLAGS) -isystem $(NCCL_HEADERS) $(CXXFLAGS) -c $< -o $@
+$(OUT)/cupti_%.o: ../cupti/cupti_%.cpp ../cupti/cupti_codec.h ../cupti/etrace_activity.h publisher.h | $(OUT)
+	$(CXX) $(CPPFLAGS) -isystem $(CUDA_HOME)/include -isystem $(CUPTI_HOME)/include $(CXXFLAGS) -c $< -o $@
+$(OUT)/verbs_tracker.o: ../rdma/verbs_tracker.cpp ../rdma/verbs_tracker.h publisher.h | $(OUT)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+$(OUT)/verbs.o: ../rdma/etrace_verbs.cpp ../rdma/etrace_verbs.h ../rdma/verbs_tracker.h publisher.h | $(OUT)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+$(OUT)/libnccl-profiler-etrace.so: $(OUT)/publisher.o $(OUT)/nccl.o
+	$(CXX) -shared -Wl,-z,defs $(LDFLAGS) $^ -o $@
+$(OUT)/libetrace-cupti.so: $(OUT)/publisher.o $(OUT)/cupti_codec.o $(OUT)/cupti_session.o
+	$(CXX) -shared -Wl,-z,defs,-z,nodelete $(LDFLAGS) $^ $(CUPTI_LIB) -o $@
+$(OUT)/libetrace-verbs.so: $(OUT)/publisher.o $(OUT)/verbs.o $(OUT)/verbs_tracker.o
+	$(CXX) -shared -Wl,-z,defs $(LDFLAGS) $^ $(VERBS_LIB) -o $@
+$(OUT)/native_test: ../../test/sdk/native_test.cpp $(OUT)/publisher.o $(OUT)/cupti_codec.o $(OUT)/nccl.o $(OUT)/verbs_tracker.o
+	$(CXX) $(CPPFLAGS) -isystem $(CUDA_HOME)/include -isystem $(CUPTI_HOME)/include -isystem $(NCCL_HEADERS) $(CXXFLAGS) -UNDEBUG $(LDFLAGS) $^ -o $@
+test: $(OUT)/native_test
+test-rdma: $(OUT)/verbs_test
+test test-rdma:
+	@set -eu; work=$$(mktemp -d); trap 'rm -f "$$work/test.sock"; rmdir "$$work"' EXIT; \
+	ETRACE_FACT_SOCKET="$$work/test.sock" ETRACE_HOST_ID=node ETRACE_JOB_ID=job ETRACE_CLOCK_ERROR_NS=1000 ETRACE_MEMBERSHIP_EPOCH=9 $<
+
+.PHONY: test-rdma
+$(OUT)/verbs_test: ../../test/sdk/verbs_test.cpp $(OUT)/publisher.o $(OUT)/verbs.o $(OUT)/verbs_tracker.o
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG $(LDFLAGS) $^ $(VERBS_LIB) -o $@

@@ -1,0 +1,120 @@
+import base64
+import dataclasses
+import json
+import os
+import socket
+import tempfile
+import unittest
+
+import etrace_flight_recorder as sdk
+
+
+class FrameworkTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory(dir="/tmp")
+        self.addCleanup(directory.cleanup)
+        self.path = directory.name + "/facts.sock"
+        self.server = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(self.server.close)
+        self.server.bind(self.path)
+        self.server.settimeout(1)
+        self.op = sdk.Collective("dp", 3, 1, 4, (0, 4), "all_reduce", 2, "float32", 8)
+        self.sender = sdk.EventSender(self.path, host_id="h", job_id="j", clock_error_ns=7)
+        self.addCleanup(self.sender.close)
+
+    def read(self):
+        data = self.server.recv(65536)
+        if os.environ.get("ETRACE_PROTO_TEST"):
+            from causality.v1.events_pb2 import Event
+            from google.protobuf.json_format import Parse
+            Parse(data, Event())
+        return json.loads(data)
+
+    def test_wire_identity_phase_and_sequence(self):
+        self.assertTrue(self.sender.emit(self.op, "HOST_ARRIVAL", 101))
+        self.assertTrue(self.sender.emit(self.op, "ENQUEUED", 103))
+        first, second = self.read(), self.read()
+        self.assertEqual(first["schema_version"], 1)
+        self.assertEqual(first["provider"], "etrace-pytorch")
+        self.assertEqual(first["actor"]["kind"], "thread")
+        self.assertEqual(first["stamp"]["uncertainty_ns"], 7)
+        self.assertEqual(first["stamp"]["normalized_ns"], 101)
+        self.assertEqual(first["resources"][0]["generation"], 3)
+        self.assertEqual(first["resources"][0]["scope"], "j")
+        self.assertEqual(base64.b64decode(first["resources"][0]["opaque_id"]), b"dp")
+        self.assertEqual(first["collective"]["members"], [0, 4])
+        self.assertEqual(first["id"]["source_instance"], second["id"]["source_instance"])
+        self.assertEqual([first["id"]["sequence"], second["id"]["sequence"]], [1, 2])
+        self.assertNotIn("outcome", second["collective"])
+        self.assertNotIn("dependencies", second)
+        with sdk.EventSender(self.path, job_id="j", clock_error_ns=7) as new:
+            self.assertTrue(new.emit(self.op, "HOST_ARRIVAL"))
+        self.assertNotEqual(first["id"]["source_instance"], self.read()["id"]["source_instance"])
+
+    def test_live_arrival_preserves_kernel_clock(self):
+        with sdk.EventSender(self.path, job_id="j", clock_error_ns=1000000, host_monotonic=True) as sender:
+            self.assertTrue(sender.emit(self.op, "HOST_ARRIVAL"))
+            stamp = self.read()["stamp"]
+            self.assertEqual(stamp["domain"], "monotonic")
+            self.assertGreater(stamp["raw_ns"], 0)
+            self.assertGreaterEqual(stamp["uncertainty_ns"], 1000000)
+            self.assertTrue(sender.emit(self.op, "HOST_ARRIVAL", 100))
+            self.assertEqual(self.read()["stamp"]["domain"], "unix")
+
+    def test_reject_mismatch_and_nonblocking_loss(self):
+        for fields in [dict(rank=3), dict(members=(4, 4)), dict(membership_epoch=0),
+                       dict(nbytes=1 << 64), dict(sequence=-1), dict(root=1)]:
+            with self.subTest(fields=fields), self.assertRaises(ValueError):
+                dataclasses.replace(self.op, **fields)
+        with self.assertRaises(ValueError):
+            self.sender.emit(self.op, "made_up")
+        with self.assertRaises(ValueError):
+            self.sender.emit(self.op, "HOST_ARRIVAL", 0)
+        self.server.close()
+        self.assertFalse(self.sender.emit(self.op, "HOST_ARRIVAL"))
+        self.assertEqual(self.sender.dropped, 1)
+
+    def test_flight_recorder_real_shape_and_redaction(self):
+        row = dict(collective_seq_id=8, process_group=["2", "dp"], profiling_name="nccl:all_reduce",
+                   input_sizes=[[2, 3]], input_dtypes=["Float"], state="completed",
+                   time_created_ns=100, time_discovered_started_ns=140,
+                   time_discovered_completed_ns=180, frames=["private"])
+        dump = {"entries": [row], "pg_config": {"2": {"ranks": "[0, 4]"}}}
+        self.assertEqual(self.sender.emit_dump(dump, rank=4, membership_epoch=7), 3)
+        events = [self.read() for _ in range(3)]
+        self.assertEqual([e["collective"]["phase"] for e in events],
+                         ["ENQUEUED", "DEVICE_READY", "DEVICE_COMPLETE"])
+        self.assertEqual(events[-1]["stamp"]["normalized_ns"], 140)
+        self.assertGreaterEqual(events[-1]["stamp"]["uncertainty_ns"], 47)
+        self.assertNotIn("private", repr(events))
+        self.assertNotIn("actor", events[0])
+        self.assertEqual(events[0]["collective"]["bytes"], 24)
+        self.assertEqual(events[0]["collective"]["rank"], 4)
+        self.assertEqual(events[0]["collective"]["sequence"], 8)
+        self.assertEqual(self.sender.emit_dump(dump, rank=4, membership_epoch=7), 0)
+        row.update(state="retired", time_discovered_started_ns=None, time_discovered_completed_ns=None)
+        self.assertEqual(self.sender.emit_dump(dump, rank=4, membership_epoch=8), 1)
+        self.assertEqual(self.read()["collective"]["phase"], "ENQUEUED")
+
+    def test_json_capture_uses_supported_two_argument_entrypoint(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        data = {"entries": [], "pg_config": {}}
+        api = SimpleNamespace(_dump_nccl_trace_json=lambda include, active: json.dumps(data))
+        dist = SimpleNamespace(get_rank=lambda: 0)
+        torch = SimpleNamespace(_C=SimpleNamespace(_distributed_c10d=api), distributed=dist)
+        with patch.dict(sys.modules, {"torch": torch, "torch.distributed": dist}):
+            self.assertEqual(self.sender.capture(membership_epoch=1), 0)
+
+    def test_no_invented_timestamp_or_membership(self):
+        row = dict(collective_seq_id=1, rank=0, process_group=["a", "train"],
+                   state="completed", profiling_name="nccl:all_reduce", numel=1, dtype="float32")
+        params = dict(job_id="j", host_id="h", job_attempt="a", membership_epoch=2)
+        for change in ({}, dict(members=[1, 0]), dict(members=[1], time_created_ns=2),
+                       dict(members=[0], time_created_ns=5, time_discovered_completed_ns=2)):
+            self.assertIsNone(sdk.translate_flight_recorder_entry(row | change, **params))
+
+
+if __name__ == "__main__":
+    unittest.main()

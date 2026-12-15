@@ -1,0 +1,11 @@
+node: "${NODE_NAME:?node required}"
+interval: 1s
+exporter:
+  driver: grpc
+  options:
+    target: "${ETRACE_COLLECTOR:?collector required}"
+    token: "${ETRACE_INGEST_TOKEN:?token required}"
+    tls: {enabled: true, ca_file: /keys/ca.pem}
+causality:
+  job_id: "${ETRACE_JOB_ID:?job attempt required}"
+  sdk_socket: "${ETRACE_FACT_SOCKET:?local SDK socket required}"

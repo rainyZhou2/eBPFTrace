@@ -1,0 +1,11 @@
+tenant: "${ETRACE_CAUSALITY_TENANT:?tenant required}"
+poll_interval: 1s
+storage:
+  driver: clickhouse
+  options:
+    addrs: ["${CLICKHOUSE_ADDR:?ClickHouse required}"]
+    database: etrace
+    username: "${CLICKHOUSE_USER}"
+    password: "${CLICKHOUSE_PASSWORD}"
+    causality_enabled: true
+    auto_migrate: false

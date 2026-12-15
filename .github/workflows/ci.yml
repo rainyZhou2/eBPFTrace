@@ -51,6 +51,11 @@ jobs:
       - name: Unit tests
         run: make test BUILDER="${BUILDER_IMAGE}"
 
+      - name: Check the SDK and UI
+        run: |
+          PYTHONPATH=sdk/framework python3 -m unittest discover -s test/sdk
+          node --check src/query/ui/app.js
+
       - name: Build the e2e inputs
         if: matrix.arch == 'amd64'
         run: make e2e-scenario BUILDER="${BUILDER_IMAGE}"
@@ -185,6 +190,9 @@ jobs:
 
       - name: Make the e2e inputs executable
         run: chmod +x bin/etrace-linux-amd64 test/scenario/*-amd64
+
+      - name: Verify two-agent diagnosis and late revisions
+        run: ETRACE_FAILURES=1 test/e2e/causality/run.sh
 
       - name: Run the e2e stack
         run: test/e2e/stack/run.sh

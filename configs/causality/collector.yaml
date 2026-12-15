@@ -1,0 +1,14 @@
+grpc:
+  listen: ":4317"
+  tls: {enabled: true, cert_file: /keys/server.pem, key_file: /keys/server.key}
+causality_tenant: "${ETRACE_CAUSALITY_TENANT:?tenant required}"
+tokens: ["${ETRACE_INGEST_TOKEN:?token required}"]
+storage:
+  driver: clickhouse
+  options:
+    addrs: ["${CLICKHOUSE_ADDR:?ClickHouse required}"]
+    database: etrace
+    username: "${CLICKHOUSE_USER}"
+    password: "${CLICKHOUSE_PASSWORD}"
+    causality_enabled: true
+    auto_migrate: true

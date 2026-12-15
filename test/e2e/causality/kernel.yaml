@@ -1,0 +1,13 @@
+services:
+  agent0:
+    image: python:3.12-slim
+    pid: host
+    privileged: true
+    volumes:
+      - ../../../sdk/framework:/sdk:ro
+      - ./workload.py:/workload.py:ro
+      - ../../../benchmark/causality/cpu.py:/cpu.py:ro
+    environment: {PYTHONPATH: /sdk}
+    command: [python, -B, /workload.py]
+  client:
+    environment: {ETRACE_KERNEL: "1"}

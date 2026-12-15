@@ -1,0 +1,16 @@
+http:
+  listen: ":8080"
+  tls: {enabled: true, cert_file: /keys/server.pem, key_file: /keys/server.key}
+auth:
+  tokens: ["${ETRACE_QUERY_TOKEN:?token required}"]
+rate_limit: {enabled: true, rate: 20, burst: 40}
+causality_tenant: "${ETRACE_CAUSALITY_TENANT:?tenant required}"
+storage:
+  driver: clickhouse
+  options:
+    addrs: ["${CLICKHOUSE_ADDR:?ClickHouse required}"]
+    database: etrace
+    username: "${CLICKHOUSE_USER}"
+    password: "${CLICKHOUSE_PASSWORD}"
+    causality_enabled: true
+    auto_migrate: false

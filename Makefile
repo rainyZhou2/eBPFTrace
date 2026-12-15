@@ -20,6 +20,13 @@ CONFIGURE = cmake -S /src -B /build -G Ninja \
 
 all: build
 
+.PHONY: test-causality-e2e test-known-delay
+test-known-delay:
+	$(IN_BUILDER) sh -c '$(CONFIGURE) >/dev/null && ninja -C /build etrace_known_delay && /build/etrace_known_delay'
+
+test-causality-e2e: build
+	HOST_ARCH=$(HOST_ARCH) test/e2e/causality/run.sh
+
 builder:
 	docker buildx build --load $(BUILDER_BUILD_ARGS) -f build/cpp-builder.Dockerfile -t $(BUILDER) .
 

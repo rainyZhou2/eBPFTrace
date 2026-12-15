@@ -1,0 +1,17 @@
+services:
+  worker: &leader
+    hostname: holder-a
+    command: [etrace, graph-worker, -config, /lease/worker.yaml]
+    networks: [default, control]
+    volumes:
+      - ${ETRACE_LEASE_DIR:?}:/lease:ro
+  replacement:
+    <<: *leader
+    extends: {file: compose.yaml, service: worker}
+    hostname: holder-b
+  client:
+    environment: {ETRACE_HA: "1"}
+networks:
+  control:
+    external: true
+    name: ${KIND_EXPERIMENTAL_DOCKER_NETWORK:?}

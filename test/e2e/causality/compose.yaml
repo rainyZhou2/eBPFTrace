@@ -1,0 +1,67 @@
+x-runtime: &runtime
+  image: ${ETRACE_RUNTIME_IMAGE:-python:3.12-slim}
+  volumes:
+    - ../../../bin/etrace-linux-${HOST_ARCH:-arm64}:/usr/local/bin/etrace:ro
+    - ../../../configs/causality:/config:ro
+    - ${KEYS:?}/ca.pem:/keys/ca.pem:ro
+    - state:/sockets
+  environment: &env
+    CLICKHOUSE_ADDR: clickhouse:9000
+    CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?}
+    CLICKHOUSE_USER: etrace
+    ETRACE_CAUSALITY_TENANT: isolated
+x-server: &server
+  <<: *runtime
+  volumes:
+    - ../../../bin/etrace-linux-${HOST_ARCH:-arm64}:/usr/local/bin/etrace:ro
+    - ../../../configs/causality:/config:ro
+    - ${KEYS:?}:/keys:ro
+x-agent: &agent
+  ETRACE_INGEST_TOKEN: ${ETRACE_INGEST_TOKEN:?}
+  ETRACE_COLLECTOR: collector:4317
+  ETRACE_JOB_ID: training-1
+
+services:
+  clickhouse:
+    image: ${CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:24.8}
+    environment:
+      CLICKHOUSE_USER: etrace
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?}
+    healthcheck:
+      test: ["CMD-SHELL", "clickhouse-client --user etrace --password $$CLICKHOUSE_PASSWORD -q 'SELECT 1'"]
+      interval: 2s
+      retries: 30
+  collector:
+    <<: *server
+    environment: {<<: *env, ETRACE_INGEST_TOKEN: "${ETRACE_INGEST_TOKEN:?}"}
+    command: [etrace, collector, -config, /config/collector.yaml]
+    depends_on:
+      clickhouse: {condition: service_healthy}
+  worker:
+    <<: *runtime
+    command: [etrace, graph-worker, -config, /config/graph-worker.yaml]
+    depends_on: [collector]
+  query:
+    <<: *server
+    environment: {<<: *env, ETRACE_QUERY_TOKEN: "${ETRACE_QUERY_TOKEN:?}"}
+    command: [etrace, query, -config, /config/query.yaml]
+    depends_on: [collector]
+  agent0:
+    <<: *runtime
+    environment: {<<: *agent, NODE_NAME: node-0, ETRACE_FACT_SOCKET: /sockets/a0.sock}
+    command: [etrace, agent, -config, /config/sdk-agent.yaml]
+  agent1:
+    <<: *runtime
+    environment: {<<: *agent, NODE_NAME: node-1, ETRACE_FACT_SOCKET: /sockets/a1.sock}
+    command: [etrace, agent, -config, /config/sdk-agent.yaml]
+  client:
+    image: python:3.12-slim
+    volumes:
+      - ../../../sdk/framework:/sdk:ro
+      - ./test.py:/test.py:ro
+      - ${KEYS:?}/ca.pem:/keys/ca.pem:ro
+      - state:/sockets
+    environment: {ETRACE_QUERY_TOKEN: "${ETRACE_QUERY_TOKEN:?}", PYTHONPATH: /sdk}
+    command: [python, -B, /test.py]
+volumes:
+  state: {}

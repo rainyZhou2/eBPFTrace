@@ -1,0 +1,30 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: etrace-graph-worker
+  namespace: etrace
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: etrace-graph-worker
+  namespace: etrace
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create", "get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: etrace-graph-worker
+  namespace: etrace
+subjects:
+  - kind: ServiceAccount
+    name: etrace-graph-worker
+    namespace: etrace
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: etrace-graph-worker

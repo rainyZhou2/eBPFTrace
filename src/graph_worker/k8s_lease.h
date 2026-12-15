@@ -57,11 +57,11 @@ class K8sLeaseCoordinator final : public LeaseCoordinator {
 public:
 	K8sLeaseCoordinator(LeaseHttpClient& http, std::string ns);
 
-	std::optional<Lease> acquire(std::string_view partition_key, std::string_view holder_id,
-	                             Duration ttl) override;
+	std::optional<Lease> acquire(std::string_view partition_key, std::string_view holder_id, Duration ttl) override;
 	bool renew(const Lease& lease, Duration ttl) override;
 	bool valid(const Lease& lease) const override;
 	void release(const Lease& lease) override;
+	bool commit(const Lease& lease, const Publication& next) override;
 
 private:
 	std::string lease_name(std::string_view partition_key) const;

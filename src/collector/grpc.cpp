@@ -5,6 +5,7 @@
 
 #include "collector/causality/legacy.h"
 #include "core/causality/facts.h"
+#include "storage/causality.h"
 #include "wire/wire.h"
 
 namespace etrace::collector {
@@ -55,6 +56,25 @@ grpc::Status GrpcHandler::Push(grpc::ServerContext* ctx, const etrace::v1::PushR
 	} catch (...) {
 		log_.error("grpc handler failed with a non-standard exception", {{"method", "Push"}});
 		return grpc::Status(grpc::StatusCode::INTERNAL, "internal error");
+	}
+}
+
+grpc::Status GrpcHandler::PollPlan(grpc::ServerContext* ctx, const causality::v1::PlanRequest* req,
+                                   causality::v1::PlanAssignment* resp) {
+	if (!authorized(*ctx))
+		return {grpc::StatusCode::UNAUTHENTICATED, "invalid token"};
+	auto* repository = dynamic_cast<causality::Repository*>(facts_);
+	if (!repository)
+		return {grpc::StatusCode::UNIMPLEMENTED, "diagnostics disabled"};
+	if (req->job_id().empty() || req->job_id().size() > 128 || req->host_id().empty() ||
+	    req->host_id().size() > 256)
+		return {grpc::StatusCode::INVALID_ARGUMENT, "invalid probe scope"};
+	try {
+		*resp = repository->probe_plan(tenant_, *req);
+		return grpc::Status::OK;
+	} catch (const std::exception& e) {
+		log_.warn("probe plan read failed", {{"err", e}});
+		return {grpc::StatusCode::UNAVAILABLE, "diagnosis storage unavailable"};
 	}
 }
 

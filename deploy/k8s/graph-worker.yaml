@@ -9,6 +9,9 @@ data:
       listen: ":9434"
     tenant: "${ETRACE_CAUSALITY_TENANT:?causality tenant is required}"
     poll_interval: 2s
+    lease:
+      k8s_enabled: "${ETRACE_LEASE_ENABLED:?set worker lease mode}"
+      ttl: 30s
     storage:
       driver: clickhouse
       options:
@@ -62,6 +65,8 @@ spec:
             - name: admin
               containerPort: 9434
           env:
+            - name: ETRACE_LEASE_ENABLED
+              value: "false"
             - name: ETRACE_CAUSALITY_TENANT
               valueFrom: {secretKeyRef: {name: etrace-causality, key: tenant}}
             - name: CLICKHOUSE_ADDR

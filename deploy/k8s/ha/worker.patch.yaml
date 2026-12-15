@@ -1,0 +1,19 @@
+spec:
+  template:
+    spec:
+      serviceAccountName: etrace-graph-worker
+      automountServiceAccountToken: true
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app: etrace-graph-worker
+      containers:
+        - name: graph-worker
+          env:
+            - name: ETRACE_LEASE_ENABLED
+              value: "true"

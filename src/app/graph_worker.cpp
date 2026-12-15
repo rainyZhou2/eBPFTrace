@@ -12,9 +12,9 @@
 namespace etrace::app::graph_worker {
 
 void decode_fields(config::Fields& f, LeaseConfig& c) {
-	f("k8s_enabled", c.k8s_enabled)("worker_id", c.worker_id)("ttl", c.ttl)(
-	        "k8s_api_server", c.k8s_api_server)("k8s_namespace", c.k8s_namespace)(
-	        "k8s_token_file", c.k8s_token_file)("k8s_ca_file", c.k8s_ca_file)("k8s_timeout", c.k8s_timeout);
+	f("k8s_enabled", c.k8s_enabled)("worker_id", c.worker_id)("ttl", c.ttl)("k8s_api_server", c.k8s_api_server)(
+	        "k8s_namespace", c.k8s_namespace)("k8s_token_file", c.k8s_token_file)("k8s_ca_file", c.k8s_ca_file)(
+	        "k8s_timeout", c.k8s_timeout);
 }
 
 void LeaseConfig::validate() const {
@@ -24,8 +24,8 @@ void LeaseConfig::validate() const {
 	if (k8s_timeout < 100ms || k8s_timeout > 1min) {
 		throw Error("k8s_timeout must be between 100ms and 1m");
 	}
-	if (!k8s_api_server.empty() && !parse_http_url(k8s_api_server)) {
-		throw Error("k8s_api_server must be an http(s) URL");
+	if (!k8s_api_server.empty() && (!k8s_api_server.starts_with("https://") || !parse_http_url(k8s_api_server))) {
+		throw Error("k8s_api_server must be an https URL");
 	}
 }
 
@@ -75,8 +75,7 @@ void run(std::stop_token stop, const Config& c) {
 		        .timeout = c.lease.k8s_timeout,
 		});
 		coordinator = std::make_unique<causality::K8sLeaseCoordinator>(*k8s_http, k8s_http->ns());
-		log.info("graph worker HA lease enabled",
-		         {{"worker_id", worker_id}, {"namespace", k8s_http->ns()}});
+		log.info("graph worker HA lease enabled", {{"worker_id", worker_id}, {"namespace", k8s_http->ns()}});
 	} else {
 		coordinator = std::make_unique<causality::LocalLeaseCoordinator>();
 	}

@@ -71,6 +71,8 @@ public:
 	void execute(const std::string& sql);
 
 	void write_facts(std::string_view tenant, const causality::v1::FactBatch& batch) override;
+	causality::v1::PlanAssignment probe_plan(std::string_view tenant,
+	                                         const causality::v1::PlanRequest& request) override;
 	void submit(std::string_view tenant, std::string_view id,
 	            const causality::v1::DiagnosisRequest& request) override;
 	std::vector<causality::v1::Event> capabilities(std::string_view tenant, std::string_view node) override;

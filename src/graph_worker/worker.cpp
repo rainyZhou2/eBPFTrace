@@ -9,17 +9,20 @@ namespace etrace::causality {
 namespace {
 
 std::string partition_key(std::string_view tenant, const Job& job) {
-	return std::format("{}:{}:{}:{}", tenant, job.request.job_id(), job.request.begin_ns(), job.request.end_ns());
+	return std::format("{}:{}:{}:{}:{}", tenant, job.request.job_id(), job.request.begin_ns(), job.request.end_ns(),
+	                   job.id);
 }
 
 struct ScopedLease {
 	LeaseCoordinator& coordinator;
 	Lease lease;
-	bool active = true;
+	const log::Logger& log;
 
 	~ScopedLease() {
-		if (active) {
+		try {
 			coordinator.release(lease);
+		} catch (const std::exception& e) {
+			log.warn("worker lease release failed", {{"err", e}});
 		}
 	}
 };
@@ -30,7 +33,7 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
                 Duration interval, const SolveBudget& budget, const WorkerOptions& opts, const log::Logger& log) {
 	while (!stop.stop_requested()) {
 		try {
-			for (const auto& job : repository.pending(tenant, opts.batch_limit)) {
+			for (auto job : repository.pending(tenant, opts.batch_limit)) {
 				if (stop.stop_requested()) {
 					break;
 				}
@@ -39,7 +42,12 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 				if (!acquired) {
 					continue;
 				}
-				ScopedLease guard{coordinator, *acquired};
+				ScopedLease guard{coordinator, *acquired, log};
+				const auto& committed = guard.lease.committed;
+				if (committed.revision > job.revision)
+					continue;
+				if (committed.revision == job.revision)
+					job.input_cutoff = committed.cutoff;
 				try {
 					auto input =
 					        repository.load(tenant, job, budget.max_events, budget.max_input_bytes);
@@ -49,12 +57,25 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 					if (stop.stop_requested() || !coordinator.valid(guard.lease)) {
 						continue;
 					}
-					auto diagnosis = fingerprint == job.previous_input_hash
-					                         ? v1::Diagnosis{}
-					                         : solve(input, budget);
-					if (!stop.stop_requested() && coordinator.renew(guard.lease, opts.lease_ttl)) {
-						repository.publish(tenant, job, diagnosis, fingerprint);
+					auto diagnosis = fingerprint == job.previous_input_hash ? v1::Diagnosis{}
+					                                                        : solve(input, budget);
+					if (stop.stop_requested() || !coordinator.renew(guard.lease, opts.lease_ttl))
+						continue;
+					if (fingerprint != job.previous_input_hash) {
+						const auto digest =
+						        sha256_hex(fingerprint + diagnosis.SerializeAsString());
+						if (!coordinator.commit(guard.lease,
+						                        {job.revision, job.input_cutoff, digest})) {
+							log.warn("diagnosis publication rejected",
+							         {{"diagnosis", job.id}, {"revision", job.revision}});
+							continue;
+						}
+					} else if (committed.revision == job.revision) {
+						log.warn("committed snapshot changed", {{"diagnosis", job.id}});
+						continue;
 					}
+					if (!stop.stop_requested() && coordinator.valid(guard.lease))
+						repository.publish(tenant, job, diagnosis, fingerprint);
 				} catch (const std::exception& e) {
 					log.warn("diagnosis processing failed", {{"diagnosis", job.id}, {"err", e}});
 				}

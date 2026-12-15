@@ -21,6 +21,8 @@ public:
 	grpc::Status Push(grpc::ServerContext* ctx, const etrace::v1::PushRequest* req,
 	                  etrace::v1::PushResponse* resp) override;
 
+	grpc::Status PollPlan(grpc::ServerContext* ctx, const causality::v1::PlanRequest* req,
+	                      causality::v1::PlanAssignment* resp) override;
 	grpc::Status PushFacts(grpc::ServerContext* ctx, const causality::v1::FactBatch* req,
 	                       etrace::v1::PushResponse* resp) override;
 

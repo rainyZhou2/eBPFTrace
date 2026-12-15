@@ -18,9 +18,34 @@ namespace {
 
 using Json = nlohmann::json;
 
-int64_t unix_seconds_now() {
-	return std::chrono::duration_cast<std::chrono::seconds>(std::chrono::system_clock::now().time_since_epoch())
-	        .count();
+std::string micro_time() {
+	const auto t = now();
+	return std::format("{}.{:06}Z", format_rfc3339nano(t).substr(0, 19), (unix_nano(t) % 1000000000) / 1000);
+}
+
+bool live(const Json& spec) {
+	auto renewed = parse_rfc3339(spec.value("renewTime", ""));
+	auto seconds = spec.value("leaseDurationSeconds", int64_t{});
+	return renewed && seconds > 0 && seconds <= 600 && *renewed > now() - std::chrono::seconds(seconds);
+}
+
+constexpr auto kPublication = "etrace.io/publication";
+
+Publication publication(const Json& resource) {
+	const auto& meta = resource.at("metadata");
+	if (!meta.contains("annotations") || !meta.at("annotations").contains(kPublication))
+		return {};
+	const auto record = Json::parse(meta.at("annotations").at(kPublication).get<std::string>());
+	Publication result{record.at("revision").get<uint64_t>(), record.at("cutoff").get<int64_t>(),
+	                   record.at("digest").get<std::string>()};
+	if (!result.revision || result.cutoff <= 0 || result.digest.size() != 64)
+		throw Error("invalid publication metadata");
+	return result;
+}
+
+bool owns(const Json& spec, const Lease& lease) {
+	return spec.value("holderIdentity", "") == lease.holder_id &&
+	       spec.value("leaseTransitions", uint64_t{}) == lease.fencing_token && live(spec);
 }
 
 std::string read_trimmed_file(const std::string& path) {
@@ -65,7 +90,7 @@ K8sClientConfig resolve_in_cluster_config(K8sClientConfig cfg) {
 InClusterLeaseHttpClient::InClusterLeaseHttpClient(K8sClientConfig cfg)
     : cfg_(resolve_in_cluster_config(std::move(cfg))) {
 	auto parsed = parse_http_url(cfg_.api_server);
-	if (!parsed) {
+	if (!parsed || !cfg_.api_server.starts_with("https://")) {
 		throw Error("invalid Kubernetes API server URL for K8sLeaseCoordinator");
 	}
 	cfg_.api_server = parsed->origin();
@@ -106,7 +131,9 @@ HttpResponse InClusterLeaseHttpClient::send(const char* method, const std::strin
 	return {res->status, res->body};
 }
 
-HttpResponse InClusterLeaseHttpClient::get(const std::string& path) { return send("GET", path, nullptr); }
+HttpResponse InClusterLeaseHttpClient::get(const std::string& path) {
+	return send("GET", path, nullptr);
+}
 
 HttpResponse InClusterLeaseHttpClient::post(const std::string& path, const std::string& json_body) {
 	return send("POST", path, &json_body);
@@ -116,8 +143,7 @@ HttpResponse InClusterLeaseHttpClient::put(const std::string& path, const std::s
 	return send("PUT", path, &json_body);
 }
 
-K8sLeaseCoordinator::K8sLeaseCoordinator(LeaseHttpClient& http, std::string ns)
-    : http_(http), ns_(std::move(ns)) {}
+K8sLeaseCoordinator::K8sLeaseCoordinator(LeaseHttpClient& http, std::string ns) : http_(http), ns_(std::move(ns)) {}
 
 std::string K8sLeaseCoordinator::lease_name(std::string_view partition_key) const {
 	return "etrace-" + sha256_hex(std::string(partition_key)).substr(0, 24);
@@ -135,7 +161,8 @@ std::optional<Lease> K8sLeaseCoordinator::acquire(std::string_view partition_key
                                                   Duration ttl) {
 	const auto name = lease_name(partition_key);
 	const auto ttl_sec = std::max<int64_t>(1, std::chrono::duration_cast<std::chrono::seconds>(ttl).count());
-	const int64_t now_sec = unix_seconds_now();
+	if (holder_id.empty() || ttl <= 0s || ttl > 10min)
+		return std::nullopt;
 
 	auto get_res = http_.get(lease_path(name));
 	if (get_res.status == 404) {
@@ -147,7 +174,7 @@ std::optional<Lease> K8sLeaseCoordinator::acquire(std::string_view partition_key
 		         {{"holderIdentity", std::string(holder_id)},
 		          {"leaseDurationSeconds", ttl_sec},
 		          {"leaseTransitions", 1},
-		          {"renewTime", std::to_string(now_sec)}}},
+		          {"renewTime", micro_time()}}},
 		};
 		auto post_res = http_.post(collection_path(), body.dump());
 		if (post_res.status < 200 || post_res.status >= 300) {
@@ -155,7 +182,8 @@ std::optional<Lease> K8sLeaseCoordinator::acquire(std::string_view partition_key
 		}
 		auto created = Json::parse(post_res.body, nullptr, false);
 		uint64_t token = 1;
-		if (!created.is_discarded() && created.contains("spec") && created["spec"].contains("leaseTransitions")) {
+		if (!created.is_discarded() && created.contains("spec") &&
+		    created["spec"].contains("leaseTransitions")) {
 			token = created["spec"]["leaseTransitions"].get<uint64_t>();
 		}
 		return Lease{
@@ -174,22 +202,23 @@ std::optional<Lease> K8sLeaseCoordinator::acquire(std::string_view partition_key
 		return std::nullopt;
 	}
 	const std::string cur_holder = current["spec"].value("holderIdentity", "");
-	const int64_t cur_renew = std::stoll(current["spec"].value("renewTime", "0"));
-	const int64_t cur_dur = current["spec"].value("leaseDurationSeconds", ttl_sec);
+
 	uint64_t transitions = current["spec"].value("leaseTransitions", uint64_t{0});
 
-	const bool expired = (now_sec - cur_renew) >= cur_dur;
-	if (!cur_holder.empty() && cur_holder != holder_id && !expired) {
+	const bool expired = !live(current["spec"]);
+	if (!cur_holder.empty() && !parse_rfc3339(current["spec"].value("renewTime", "")))
+		return std::nullopt;
+	if (!cur_holder.empty() && !expired) {
 		return std::nullopt;
 	}
-	if (cur_holder != holder_id) {
+	if (cur_holder != holder_id || expired) {
 		transitions += 1;
 	}
 
 	current["spec"]["holderIdentity"] = std::string(holder_id);
 	current["spec"]["leaseDurationSeconds"] = ttl_sec;
 	current["spec"]["leaseTransitions"] = transitions;
-	current["spec"]["renewTime"] = std::to_string(now_sec);
+	current["spec"]["renewTime"] = micro_time();
 
 	auto put_res = http_.put(lease_path(name), current.dump());
 	if (put_res.status < 200 || put_res.status >= 300) {
@@ -200,12 +229,23 @@ std::optional<Lease> K8sLeaseCoordinator::acquire(std::string_view partition_key
 	        .holder_id = std::string(holder_id),
 	        .fencing_token = transitions,
 	        .expires_at = std::chrono::steady_clock::now() + ttl,
+	        .committed = publication(current),
 	};
 }
 
 bool K8sLeaseCoordinator::renew(const Lease& lease, Duration ttl) {
-	auto res = acquire(lease.partition_key, lease.holder_id, ttl);
-	return res.has_value() && res->fencing_token == lease.fencing_token;
+	if (std::chrono::steady_clock::now() >= lease.expires_at || ttl <= 0s || ttl > 10min)
+		return false;
+	const auto path = lease_path(lease_name(lease.partition_key));
+	const auto result = http_.get(path);
+	if (result.status != 200)
+		return false;
+	auto current = Json::parse(result.body, nullptr, false);
+	if (!current.contains("spec") || !owns(current["spec"], lease))
+		return false;
+	current["spec"]["renewTime"] = micro_time();
+	current["spec"]["leaseDurationSeconds"] = std::chrono::ceil<std::chrono::seconds>(ttl).count();
+	return http_.put(path, current.dump()).status == 200;
 }
 
 bool K8sLeaseCoordinator::valid(const Lease& lease) const {
@@ -220,8 +260,33 @@ bool K8sLeaseCoordinator::valid(const Lease& lease) const {
 	if (current.is_discarded() || !current.contains("spec")) {
 		return false;
 	}
-	return current["spec"].value("holderIdentity", "") == lease.holder_id &&
-	       current["spec"].value("leaseTransitions", uint64_t{0}) == lease.fencing_token;
+	return owns(current["spec"], lease);
+}
+
+bool K8sLeaseCoordinator::commit(const Lease& lease, const Publication& next) {
+	if (!next.revision || next.cutoff <= 0 || next.digest.size() != 64 ||
+	    std::chrono::steady_clock::now() >= lease.expires_at)
+		return false;
+	auto path = lease_path(lease_name(lease.partition_key));
+	auto res = http_.get(path);
+	if (res.status != 200)
+		return false;
+	auto resource = Json::parse(res.body, nullptr, false);
+	if (!resource.contains("spec") || !resource.contains("metadata") ||
+	    !resource["metadata"].contains("resourceVersion") || !owns(resource["spec"], lease))
+		return false;
+	const auto previous = publication(resource);
+	if (previous.revision == next.revision)
+		return previous.cutoff == next.cutoff && previous.digest == next.digest;
+	if (previous.revision && (previous.revision + 1 != next.revision || previous.cutoff > next.cutoff))
+		return false;
+	// This resourceVersion CAS freezes one input and result before any ClickHouse visibility.
+	resource["metadata"]["annotations"][kPublication] = Json{
+	        {"revision", next.revision},
+	        {"cutoff", next.cutoff},
+	        {"digest", next.digest},
+	        {"token", lease.fencing_token}}.dump();
+	return http_.put(path, resource.dump()).status == 200;
 }
 
 void K8sLeaseCoordinator::release(const Lease& lease) {

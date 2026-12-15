@@ -49,6 +49,7 @@ TEST(ClickHouse, CausalityRetriesLateRevisionAndTenantIsolation) {
 	const auto current = unix_nano(now());
 	options.database = "etrace_causality_test_" + std::to_string(current);
 	options.causality_enabled = true;
+	options.max_open_conns = 1;
 	storage::clickhouse::Store store(options);
 	struct Database {
 		storage::clickhouse::Store& store;
@@ -109,7 +110,23 @@ TEST(ClickHouse, CausalityRetriesLateRevisionAndTenantIsolation) {
 	auto solved = causality::solve(scoped);
 	EXPECT_EQ(solved.status(), "COMPLETE");
 	EXPECT_EQ(solved.critical_path().duration().upper_ns(), 25u);
+	auto* plan = solved.mutable_suggested_probe_plan();
+	plan->set_host("node");
+	plan->set_provider("etrace-linux");
+	plan->set_ttl_seconds(30);
+	plan->add_sources("futex_sync");
 	store.publish("tenant", jobs[0], solved, "loaded");
+	v1::PlanRequest poll;
+	poll.set_host_id("node");
+	poll.set_job_id("job");
+	EXPECT_EQ(store.probe_plan("tenant", poll).diagnosis_id(), "req");
+	EXPECT_FALSE(store.probe_plan("other", poll).has_plan());
+	poll.set_host_id("other");
+	EXPECT_FALSE(store.probe_plan("tenant", poll).has_plan());
+	poll.set_host_id("node");
+	auto stale = solved;
+	stale.set_status("FAILED");
+	EXPECT_THROW(store.publish("tenant", jobs[0], stale, "bad"), causality::RequestConflict);
 	const auto first_revision = store.diagnosis("tenant", "req", 1);
 	ASSERT_TRUE(first_revision);
 	EXPECT_EQ(first_revision->status(), "PARTIAL");
@@ -121,6 +138,7 @@ TEST(ClickHouse, CausalityRetriesLateRevisionAndTenantIsolation) {
 	const auto cancelled = store.diagnosis("tenant", "req", {});
 	ASSERT_TRUE(cancelled);
 	EXPECT_EQ(cancelled->status(), "CANCELLED");
+	EXPECT_FALSE(store.probe_plan("tenant", poll).has_plan());
 	EXPECT_FALSE(store.cancel("other", "req"));
 }
 

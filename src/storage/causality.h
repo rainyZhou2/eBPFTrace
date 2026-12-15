@@ -30,6 +30,7 @@ public:
 
 class Repository : public FactWriter {
 public:
+	virtual v1::PlanAssignment probe_plan(std::string_view tenant, const v1::PlanRequest& request) = 0;
 	virtual void submit(std::string_view tenant, std::string_view id, const v1::DiagnosisRequest& request) = 0;
 	virtual std::vector<v1::Event> capabilities(std::string_view tenant, std::string_view node) = 0;
 	virtual bool cancel(std::string_view tenant, std::string_view id) = 0;

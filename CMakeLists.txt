@@ -123,6 +123,13 @@ add_custom_command(OUTPUT ${BPF_DWARF} COMMAND ${BPF_CLANG} ${BPF_CFLAGS} -DETRA
 etrace_embed(BPF_FP_SRC etrace::agent::offcpu::objects offcpu_fp ${BPF_FP})
 etrace_embed(BPF_DWARF_SRC etrace::agent::offcpu::objects offcpu_dwarf ${BPF_DWARF})
 
+set(LINUX_SOURCE ${CMAKE_SOURCE_DIR}/src/agent/source/linux)
+set(LINUX_BPF ${CMAKE_BINARY_DIR}/bpf/linux_${BPF_ARCH}.bpf.o)
+add_custom_command(OUTPUT ${LINUX_BPF}
+  COMMAND ${BPF_CLANG} ${BPF_CFLAGS} -c ${LINUX_SOURCE}/linux.bpf.c -o ${LINUX_BPF}
+  DEPENDS ${LINUX_SOURCE}/linux.bpf.c ${LINUX_SOURCE}/abi.h VERBATIM)
+etrace_embed(LINUX_BPF_SRC etrace::agent::linux_source::objects linux_core ${LINUX_BPF})
+
 etrace_embed(UI_INDEX etrace::query::ui::assets index_html ${CMAKE_SOURCE_DIR}/src/query/ui/index.html)
 etrace_embed(UI_JS etrace::query::ui::assets app_js ${CMAKE_SOURCE_DIR}/src/query/ui/app.js)
 etrace_embed(UI_CSS etrace::query::ui::assets app_css ${CMAKE_SOURCE_DIR}/src/query/ui/app.css)
@@ -167,6 +174,8 @@ etrace_library(etrace_agent
           src/agent/exporter/grpc.cpp src/agent/exporter/pyroscope.cpp
           src/agent/processor/container.cpp src/agent/processor/symbolize.cpp
           src/agent/source/capability.cpp src/agent/source/fact_pipeline.cpp
+          src/agent/source/linux/decoder.cpp src/agent/source/linux/cgroup.cpp src/agent/source/linux/source.cpp
+          ${LINUX_BPF_SRC}
           src/agent/source/scheduler/state_machine.cpp src/agent/source/scheduler/quota_source.cpp
           src/agent/source/synchronization/futex_lock.cpp src/agent/source/memory/vm_reclaim.cpp
           src/agent/source/block/blk_io.cpp src/agent/source/rdma/verbs_rdma.cpp
@@ -214,7 +223,7 @@ if(ETRACE_BUILD_TESTS)
   add_test(NAME causality_replay_matrix COMMAND etrace_replay_tests)
 
   # Loads BPF programs; run it privileged in the host PID namespace.
-  add_executable(etrace_kernel_tests test/kernel/offcpu_kernel_test.cpp)
+  add_executable(etrace_kernel_tests test/kernel/offcpu_kernel_test.cpp test/kernel/linux_kernel_test.cpp)
   target_compile_options(etrace_kernel_tests PRIVATE ${ETRACE_WARNINGS})
   target_link_libraries(etrace_kernel_tests PRIVATE etrace_agent GTest::gtest GTest::gtest_main -static-libstdc++ -static-libgcc)
 endif()

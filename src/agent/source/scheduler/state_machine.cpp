@@ -50,8 +50,9 @@ TransitionRecord StateMachine::transition(const ThreadKey& k, causality::v1::Sta
 
 TransitionRecord StateMachine::on_switch_in(const ThreadKey& k, uint64_t ts_ns, uint32_t cpu) {
 	auto it = threads_.find(k);
-	if (it != threads_.end() && it->second.initialized && it->second.state == causality::v1::RUNNING) {
-		// Missing switch-out before switch-in: degrade prior interval to UNKNOWN.
+	if (it != threads_.end() && it->second.initialized &&
+	    (it->second.state == causality::v1::RUNNING || it->second.state == causality::v1::BLOCKED)) {
+		// Without switch-out or successful wakeup the runnable boundary is unknown.
 		if (ts_ns >= it->second.since_ns) {
 			accumulate(it->second, causality::v1::UNKNOWN, ts_ns - it->second.since_ns);
 		}

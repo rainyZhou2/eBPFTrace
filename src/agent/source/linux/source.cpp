@@ -1,0 +1,579 @@
+#include "agent/source/linux/source.h"
+
+#include <bpf/bpf.h>
+#include <bpf/btf.h>
+#include <bpf/libbpf.h>
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
+#include <bitset>
+#include <cerrno>
+#include <chrono>
+#include <cstring>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <set>
+#include <stdexcept>
+#include <thread>
+
+#include "agent/source/linux/catalog.h"
+#include "agent/source/linux/cgroup.h"
+#include "agent/source/linux/decoder.h"
+
+namespace etrace::agent::linux_source {
+namespace objects {
+extern const std::string_view linux_core;
+}
+
+namespace {
+using namespace std::chrono_literals;
+using Clock = std::chrono::steady_clock;
+using causality::CapabilitySet;
+using causality::Status;
+using Object = std::unique_ptr<bpf_object, decltype(&bpf_object__close)>;
+using Btf = std::unique_ptr<btf, decltype(&btf__free)>;
+using Ring = std::unique_ptr<ring_buffer, decltype(&ring_buffer__free)>;
+using Link = std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)>;
+using Links = std::vector<Link>;
+using Enabled = std::bitset<names.size()>;
+
+struct ProbeGroup {
+	std::array<const char*, 7> programs;
+	uint32_t cost;
+	const char* resolves;
+};
+
+constexpr std::array<ProbeGroup, names.size()> groups{{
+        {{"ls_switch", "ls_waking", "ls_wake", "ls_new", "ls_fork", "ls_exec", "ls_exit"}, 500, "missing_prerequisite"},
+        {{"ls_futex", "ls_futex_end"}, 400, "unsupported_dependency_binding"},
+        {{"ls_mutex"}, 600, "missing_lock_release"},
+        {{"ls_reclaim", "ls_reclaim_end"}, 300, "incomplete_execution_model"},
+        {{"ls_issue", "ls_complete", "ls_requeue"}, 300, "incomplete_execution_model"},
+        {{"ls_throttle", "ls_unthrottle"}, 100, "incomplete_wait_predicate"},
+}};
+
+CapabilitySet capabilities_for(std::string_view error) {
+	CapabilitySet set;
+	set.provider = "etrace-linux";
+	for (size_t i = 0; i < groups.size(); ++i) {
+		auto& cap = set.sources.emplace_back();
+		cap.set_name(std::string(names[i]));
+		cap.set_unavailable_reason(std::string(error));
+		cap.set_version("core/1");
+		cap.set_estimated_events_per_second(groups[i].cost);
+		cap.add_resolves(groups[i].resolves);
+		if (i != sched)
+			cap.add_prerequisites(std::string(names[sched]));
+		if (i == mutex)
+			cap.add_resolves("unverified_resource_lifetime");
+	}
+	return set;
+}
+
+uint64_t monotonic() {
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
+}
+
+std::string library_path(const std::string& proc, uint32_t pid) {
+	if (!pid)
+		return {};
+	auto base = std::filesystem::path(proc) / std::to_string(pid);
+	std::ifstream maps(base / "maps");
+	std::string line;
+	for (unsigned i = 0; i < 16384 && std::getline(maps, line); ++i) {
+		auto start = line.find('/');
+		if (start == std::string::npos || line.find("r-xp") == std::string::npos)
+			continue;
+		std::filesystem::path path(line.substr(start));
+		if (path.filename() == "libc.so.6" && std::ranges::find(path, "..") == path.end()) {
+			return (base / "root" / path.relative_path()).string();
+		}
+	}
+	return {};
+}
+
+bool trace_arity(const btf* types, const char* name, unsigned expected) {
+	auto id = btf__find_by_name_kind(types, name, BTF_KIND_TYPEDEF);
+	if (id < 0)
+		return false;
+	auto* type = btf__type_by_id(types, id);
+	auto* ptr = type ? btf__type_by_id(types, type->type) : nullptr;
+	auto* proto = ptr && btf_is_ptr(ptr) ? btf__type_by_id(types, ptr->type) : nullptr;
+	return proto && btf_is_func_proto(proto) && btf_vlen(proto) == expected + 1;
+}
+
+class Probes {
+public:
+	explicit Probes(uint32_t pid) : pid_(pid) {}
+
+	void load(const std::string& proc, CapabilitySet& caps) {
+		Btf types(btf__load_vmlinux_btf(), btf__free);
+		if (!types)
+			throw std::runtime_error("missing_kernel_btf");
+		extended_ = trace_arity(types.get(), "btf_trace_sched_switch", 4);
+		library_ = library_path(proc, pid_);
+		Enabled allowed;
+		allowed.set();
+		auto disable = [&](SourceId id, const char* reason) {
+			allowed.reset(id);
+			caps.sources[id].set_unavailable_reason(reason);
+		};
+		if (library_.empty() ||
+		    libbpf_probe_bpf_helper(BPF_PROG_TYPE_KPROBE, BPF_FUNC_get_attach_cookie, nullptr) != 1) {
+			disable(mutex, pid_ ? "missing_pthread_library_or_cookie" : "requires_target_pid");
+		}
+		if (!trace_arity(types.get(), "btf_trace_block_rq_issue", 1) ||
+		    !trace_arity(types.get(), "btf_trace_block_rq_requeue", 1) ||
+		    !trace_arity(types.get(), "btf_trace_block_rq_complete", 3)) {
+			disable(block, "unverified_block_request_abi");
+		}
+		if (btf__find_by_name_kind(types.get(), "throttle_cfs_rq", BTF_KIND_FUNC) < 0 ||
+		    btf__find_by_name_kind(types.get(), "unthrottle_cfs_rq", BTF_KIND_FUNC) < 0) {
+			disable(quota_id, "missing_cfs_hooks");
+		}
+		if (!try_load(allowed)) {
+			Enabled verified;
+			verified.set(sched);
+			if (!try_load(verified))
+				throw std::runtime_error(std::format("scheduler_bpf_load_errno_{}", errno));
+			for (size_t i = 1; i < groups.size(); ++i) {
+				if (!allowed.test(i))
+					continue;
+				auto trial = verified;
+				if (try_load(trial.set(i))) {
+					verified = trial;
+				} else {
+					caps.sources[i].set_unavailable_reason("bpf_verifier_rejected");
+				}
+			}
+			allowed = verified;
+		}
+		control_ = map_fd("control");
+		records = map_fd("records");
+		losses = map_fd("losses");
+		for (size_t i = 0; i < groups.size(); ++i) {
+			auto& cap = caps.sources[i];
+			if (allowed.test(i)) {
+				try {
+					auto trial = attach(i);
+					if (i == sched)
+						links_[sched] = std::move(trial);
+					cap.set_configurable(i != sched);
+					cap.set_active(i == sched);
+				} catch (const std::runtime_error& e) {
+					if (i == sched)
+						throw;
+					cap.set_unavailable_reason(e.what());
+				}
+			}
+			if (i == quota_id && access("/sys/fs/cgroup/cpu.stat", R_OK) == 0) {
+				if (!cap.configurable()) {
+					stat_only_ = true;
+					cap.set_configurable(true);
+					cap.set_version("cpu.stat/2;no-cfs-hook");
+					cap.clear_unavailable_reason();
+				}
+			}
+		}
+		publish(1);
+	}
+
+	void configure(Enabled selected, uint64_t revision) {
+		std::array<Links, names.size()> pending;
+		for (size_t i = 1; i < groups.size(); ++i) {
+			if (selected.test(i) && links_[i].empty() && !(i == quota_id && stat_only_)) {
+				pending[i] = attach(i);
+			}
+		}
+		publish(revision);
+		for (size_t i = 1; i < groups.size(); ++i) {
+			if (!selected.test(i)) {
+				links_[i].clear();
+			} else if (!pending[i].empty()) {
+				links_[i] = std::move(pending[i]);
+			}
+		}
+	}
+
+	void detach() noexcept {
+		for (auto& group : links_)
+			group.clear();
+	}
+
+	int records = -1;
+	int losses = -1;
+
+private:
+	bool try_load(Enabled allowed) {
+		const auto elf = objects::linux_core;
+		Object candidate(bpf_object__open_mem(elf.data(), elf.size(), nullptr), bpf_object__close);
+		if (!candidate)
+			throw std::runtime_error("invalid_linux_core_object");
+		auto* unused =
+		        bpf_object__find_program_by_name(candidate.get(), extended_ ? "ls_switch" : "ls_switch_ext");
+		if (!unused || bpf_program__set_autoload(unused, false))
+			throw std::runtime_error("missing_switch_program");
+		for (size_t i = 0; i < groups.size(); ++i) {
+			if (allowed.test(i))
+				continue;
+			for (auto* name : groups[i].programs) {
+				if (!name)
+					break;
+				auto* p = bpf_object__find_program_by_name(candidate.get(), name);
+				if (!p || bpf_program__set_autoload(p, false))
+					throw std::runtime_error("missing_bpf_program");
+			}
+		}
+		if (bpf_object__load(candidate.get()))
+			return false;
+		object_ = std::move(candidate);
+		return true;
+	}
+
+	int map_fd(const char* name) const {
+		auto fd = bpf_object__find_map_fd_by_name(object_.get(), name);
+		if (fd < 0)
+			throw std::runtime_error(std::format("missing_map_{}", name));
+		return fd;
+	}
+
+	Links attach(size_t index) const {
+		Links links;
+		auto add = [&](bpf_link* raw, const char* name) {
+			if (!raw)
+				throw std::runtime_error(std::format("attach_{}_errno_{}", name, errno));
+			links.push_back(Link(raw, bpf_link__destroy));
+		};
+		for (auto* name : groups[index].programs) {
+			if (!name)
+				break;
+			if (extended_ && std::string_view(name) == "ls_switch")
+				name = "ls_switch_ext";
+			auto* program = bpf_object__find_program_by_name(object_.get(), name);
+			if (!program)
+				throw std::runtime_error("missing_bpf_program");
+			if (index != mutex) {
+				add(bpf_program__attach(program), name);
+				continue;
+			}
+			constexpr std::array<std::pair<const char*, unsigned>, 4> symbols{
+			        {{"pthread_mutex_init", LS_INIT},
+			         {"pthread_mutex_destroy", LS_DESTROY},
+			         {"pthread_mutex_lock", LS_LOCK},
+			         {"pthread_mutex_unlock", LS_UNLOCK}}};
+			for (auto [symbol, kind] : symbols) {
+				for (bool ret : {false, true}) {
+					bpf_uprobe_opts options{};
+					options.sz = sizeof(options);
+					options.func_name = symbol;
+					options.retprobe = ret;
+					options.bpf_cookie = kind + ret;
+					add(bpf_program__attach_uprobe_opts(program, pid_, library_.c_str(), 0,
+					                                    &options),
+					    symbol);
+				}
+			}
+		}
+		return links;
+	}
+
+	void publish(uint64_t revision) {
+		uint32_t key = 0;
+		linux_config config{pid_, pid_ ? 0U : static_cast<uint32_t>(getpid()), revision};
+		if (bpf_map_update_elem(control_, &key, &config, BPF_ANY))
+			throw std::runtime_error("bpf_control_failed");
+	}
+
+	uint32_t pid_;
+	int control_ = -1;
+	bool stat_only_ = false;
+	bool extended_ = false;
+	std::string library_;
+	Object object_{nullptr, bpf_object__close};
+	std::array<Links, names.size()> links_;
+};
+
+struct Policy {
+	Enabled enabled{1};
+	uint64_t revision = 1;
+	uint64_t epoch = 0;
+	uint32_t limit = 0;
+	Clock::time_point expires = Clock::time_point::max();
+};
+
+}  // namespace
+
+struct Source::Runtime {
+	Runtime(uint32_t pid, const causality::SourceConfig& cfg, causality::IEventSink& sink)
+	    : target(pid),
+	      baseline(cfg.max_events_per_second),
+	      probes(pid),
+	      decoder(cfg, sink),
+	      sampler(cfg.proc_root) {
+		probes.load(cfg.proc_root, caps);
+		ring.reset(ring_buffer__new(probes.records, sample, this, nullptr));
+		if (!ring)
+			throw std::runtime_error("linux_ring_buffer_create_failed");
+		policy.limit = baseline;
+	}
+
+	Status configure(const causality::ProbePolicy& change) {
+		std::lock_guard lock(mu);
+		if (closing)
+			return Status::Unavailable("linux source stopped");
+		if (!change.max_events_per_second ||
+		    (!change.enabled_sources.empty() && (!change.ttl_seconds || change.ttl_seconds > 300))) {
+			return Status::Invalid("invalid linux probe budget or TTL");
+		}
+		if (change.policy_epoch <= policy.epoch)
+			return Status::Conflict("stale linux policy");
+		if (change.enabled_sources.size() > names.size())
+			return Status::Invalid("too many linux probes");
+		Policy next;
+		next.revision = policy.revision + 1;
+		next.epoch = change.policy_epoch;
+		next.limit = std::min(change.max_events_per_second, baseline);
+		for (const auto& name : change.enabled_sources) {
+			auto it = std::ranges::find(names, name);
+			if (it == names.end())
+				return Status::Invalid("unknown linux probe");
+			size_t id = it - names.begin();
+			if (id != sched && !caps.sources[id].configurable())
+				return Status::Unavailable(caps.sources[id].unavailable_reason());
+			next.enabled.set(id);
+		}
+		if (next.enabled.count() > 1)
+			next.expires = Clock::now() + std::chrono::seconds(change.ttl_seconds);
+		try {
+			apply(next);
+			return Status::Ok();
+		} catch (const std::exception& e) {
+			return Status::Unavailable(e.what());
+		}
+	}
+
+	void apply(const Policy& next) {
+		probes.configure(next.enabled, next.revision);
+		policy = next;
+		for (size_t i = 0; i < names.size(); ++i)
+			caps.sources[i].set_active(next.enabled.test(i));
+	}
+
+	static int sample(void* context, void* ptr, size_t len) noexcept {
+		auto& self = *static_cast<Runtime*>(context);
+		if (len != sizeof(linux_record))
+			return -EPROTO;
+		try {
+			linux_record record;
+			std::memcpy(&record, ptr, len);
+			self.dispatch(record);
+			if (++self.chunk >= 512)
+				return -EAGAIN;
+			return 0;
+		} catch (...) {
+			return -EIO;
+		}
+	}
+
+	void adopt_policy() {
+		current = policy;
+		decoder.configure(current.epoch, current.limit);
+		pids.clear();
+		cgroups.clear();
+	}
+
+	void dispatch(const linux_record& r) {
+		if (r.drops > observed) {
+			decoder.lost(r.ts, r.drops - observed, "linux_ring_overflow");
+			observed = r.drops;
+		}
+		if (r.revision != current.revision) {
+			std::lock_guard lock(mu);
+			if (r.revision != policy.revision)
+				return;
+			adopt_policy();
+		}
+		if (r.kind < LS_IN || r.kind > LS_UNTHROTTLE || !current.enabled.test(source_id(r.kind)))
+			return;
+		if (current.enabled.test(quota_id)) {
+			if (r.tgid && pids.size() < 32)
+				pids.insert(r.tgid);
+			if (r.kind <= LS_EXIT && r.cgroup && cgroups.size() < 256)
+				cgroups.insert(r.cgroup);
+			if (r.kind >= LS_THROTTLE && target && !cgroups.contains(r.cgroup))
+				return;
+		}
+		decoder.consume(r);
+	}
+
+	void check_losses() {
+		uint32_t key = 0;
+		uint64_t losses = 0;
+		if (bpf_map_lookup_elem(probes.losses, &key, &losses))
+			throw std::runtime_error("linux_loss_read_failed");
+		if (losses > observed) {
+			decoder.lost(monotonic(), losses - observed, "linux_ring_overflow");
+			observed = losses;
+		}
+	}
+
+	void run(std::stop_token stop) noexcept {
+		try {
+			auto sample_at = Clock::now();
+			while (!stop.stop_requested()) {
+				chunk = 0;
+				int rc = ring_buffer__poll(ring.get(), 50);
+				if (rc < 0 && rc != -EINTR && rc != -EAGAIN)
+					throw std::runtime_error("linux_ring_poll_failed");
+				const auto now = Clock::now();
+				{
+					std::lock_guard lock(mu);
+					if (!closing && now >= policy.expires) {
+						Policy base;
+						base.revision = policy.revision + 1;
+						base.epoch = policy.epoch;
+						base.limit = baseline;
+						apply(base);
+					}
+					if (policy.revision != current.revision) {
+						if (rc != 0)
+							continue;
+						adopt_policy();
+					}
+				}
+				if (now < sample_at)
+					continue;
+				sample_at = now + 1s;
+				if (current.enabled.test(quota_id)) {
+					if (target)
+						pids.insert(target);
+					for (auto pid : pids) {
+						if (stop.stop_requested())
+							break;
+						for (const auto& sample : sampler.poll(pid, monotonic()))
+							decoder.quota(sample);
+					}
+					pids.clear();
+				}
+				if (rc == 0)
+					check_losses();
+				decoder.lost(monotonic(), 0, {});
+			}
+			for (unsigned i = 0; i < 128; ++i) {
+				chunk = 0;
+				int rc = ring_buffer__consume(ring.get());
+				if (rc == -EAGAIN)
+					continue;
+				if (rc < 0)
+					throw std::runtime_error("linux_ring_drain_failed");
+				break;
+			}
+			check_losses();
+			decoder.lost(monotonic(), 0, {});
+		} catch (...) {
+			{
+				std::lock_guard lock(mu);
+				closing = true;
+				probes.detach();
+				for (auto& cap : caps.sources) {
+					cap.set_active(false);
+					cap.set_configurable(false);
+					cap.set_unavailable_reason("linux_poll_failed");
+				}
+			}
+			try {
+				decoder.lost(monotonic(), 1, "linux_poll_failed");
+			} catch (...) {
+				std::lock_guard lock(mu);
+				for (auto& cap : caps.sources)
+					cap.set_unavailable_reason("linux_poll_and_sink_failed");
+			}
+		}
+	}
+
+	uint32_t target;
+	uint32_t baseline;
+	std::mutex mu;
+	CapabilitySet caps = capabilities_for("");
+	Probes probes;
+	Decoder decoder;
+	QuotaSampler sampler;
+	Ring ring{nullptr, ring_buffer__free};
+	Policy policy, current;
+	uint64_t observed = 0;
+	unsigned chunk = 0;
+	std::set<uint32_t> pids;
+	std::set<uint64_t> cgroups;
+	bool closing = false;
+	std::jthread worker;
+};
+
+Source::Source(uint32_t target_pid) : target_pid_(target_pid), inactive_(capabilities_for("not_started")) {}
+Source::~Source() {
+	stop();
+}
+
+causality::CapabilitySet Source::capabilities() const {
+	std::lock_guard lock(mutex_);
+	if (!runtime_)
+		return inactive_;
+	std::lock_guard guard(runtime_->mu);
+	return runtime_->caps;
+}
+
+Status Source::start(const causality::SourceConfig& cfg, causality::IEventSink& sink) {
+	if (cfg.host_id.empty() || cfg.host_id.size() > 256 || cfg.job_id.empty() || cfg.job_id.size() > 256 ||
+	    !cfg.max_events_per_second || target_pid_ > INT32_MAX) {
+		return Status::Invalid("invalid linux source configuration");
+	}
+	std::lock_guard lifecycle(lifecycle_);
+	{
+		std::lock_guard lock(mutex_);
+		if (runtime_)
+			return Status::Conflict("linux source already started");
+	}
+	try {
+		auto next = std::make_shared<Runtime>(target_pid_, cfg, sink);
+		next->worker = std::jthread([runtime = next.get()](std::stop_token stop) { runtime->run(stop); });
+		std::lock_guard lock(mutex_);
+		runtime_ = std::move(next);
+		return Status::Ok();
+	} catch (const std::exception& e) {
+		std::lock_guard lock(mutex_);
+		inactive_ = capabilities_for(e.what());
+		return Status::Unavailable(e.what());
+	}
+}
+
+Status Source::reconfigure(const causality::ProbePolicy& policy) {
+	std::shared_ptr<Runtime> runtime;
+	{
+		std::lock_guard lock(mutex_);
+		runtime = runtime_;
+	}
+	if (!runtime)
+		return Status::Unavailable("linux source not started");
+	return runtime->configure(policy);
+}
+
+void Source::stop() noexcept {
+	std::lock_guard lifecycle(lifecycle_);
+	std::shared_ptr<Runtime> runtime;
+	{
+		std::lock_guard lock(mutex_);
+		runtime = std::move(runtime_);
+	}
+	if (!runtime)
+		return;
+	{
+		std::lock_guard lock(runtime->mu);
+		runtime->closing = true;
+		runtime->probes.detach();
+	}
+	runtime->worker.request_stop();
+	runtime->worker.join();
+}
+
+}  // namespace etrace::agent::linux_source

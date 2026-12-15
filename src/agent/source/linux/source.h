@@ -1,0 +1,29 @@
+#pragma once
+
+#include <memory>
+#include <mutex>
+
+#include "core/causality/contracts.h"
+
+namespace etrace::agent::linux_source {
+
+// The sink must outlive stop() and must not call start or stop from its callback.
+class Source final : public causality::IEventSource {
+public:
+	explicit Source(uint32_t target_pid);
+	~Source() override;
+	causality::CapabilitySet capabilities() const override;
+	causality::Status start(const causality::SourceConfig& cfg, causality::IEventSink& sink) override;
+	causality::Status reconfigure(const causality::ProbePolicy& policy) override;
+	void stop() noexcept override;
+
+private:
+	struct Runtime;
+	const uint32_t target_pid_;
+	std::mutex lifecycle_;
+	mutable std::mutex mutex_;
+	std::shared_ptr<Runtime> runtime_;
+	causality::CapabilitySet inactive_;
+};
+
+}  // namespace etrace::agent::linux_source

@@ -776,8 +776,12 @@ static __always_inline __u64 uprobe_arg(void *ctx, int n)
 	__u64 *regs = ctx;
 	__u64 v = 0;
 
-	if (n < UPROBE_REG_ARGS)
-		return regs[UPROBE_ARG_REG(n)];
+	if (n < UPROBE_REG_ARGS) {
+		/* Keep the load at a constant context offset across cookie branches. */
+		v = regs[UPROBE_ARG_REG(n)];
+		barrier_var(v);
+		return v;
+	}
 	bpf_probe_read_user(&v, sizeof(v), (void *)(regs[UPROBE_SP] + UPROBE_STACK_ARGS + 8 * (n - UPROBE_REG_ARGS)));
 	return v;
 }
@@ -1428,6 +1432,7 @@ int on_gpu_launch(void *ctx)
 			bpf_probe_read_user(&kernel, sizeof(kernel), (void *)((__u64 *)ctx)[UPROBE_SP]);
 #else
 			kernel = ((__u64 *)ctx)[30]; /* x30, the link register */
+			barrier_var(kernel);
 #endif
 			kind = KERNEL_CALLER;
 		}

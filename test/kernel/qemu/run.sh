@@ -81,7 +81,7 @@ done
 [ -d "$scenarios" ] || die "scenario directory not found: $scenarios (run make scenarios)"
 # GitHub artifacts do not preserve the executable bit.
 chmod +x "$test_bin"
-for cmd in docker qemu-system-x86_64 cpio gzip timeout dpkg-deb; do
+for cmd in docker qemu-system-x86_64 cpio gzip timeout dpkg-deb truncate; do
 	command -v "$cmd" >/dev/null || die "missing required command: $cmd"
 done
 
@@ -130,6 +130,26 @@ if [ -n "$expect" ]; then
 	esac
 fi
 echo "==> kernel $(basename "$vmlinuz")"
+
+# Ubuntu 5.15 ships virtio_blk as a module. On 6.8 it is built in.
+release=${vmlinuz##*/vmlinuz-}
+modules=("$work"/debs/linux-modules-"${release}"_*.deb)
+[ "${#modules[@]}" -eq 1 ] && [ -f "${modules[0]}" ] || die "missing matching modules for $release"
+dpkg-deb -x "${modules[0]}" "$work/modules"
+config="$work/modules/boot/config-$release"
+grep -qx 'CONFIG_VIRTIO_PCI=y' "$config" || die "virtio PCI is unavailable"
+if grep -qx 'CONFIG_VIRTIO_BLK=m' "$config"; then
+	module=$(find "$work/modules" -name 'virtio_blk.ko*' -print -quit)
+	case "$module" in
+	*.ko) cp "$module" "$work/root/virtio_blk.ko" ;;
+	*.ko.zst) zstd -dc "$module" >"$work/root/virtio_blk.ko" ;;
+	*.ko.xz) xz -dc "$module" >"$work/root/virtio_blk.ko" ;;
+	*) die "missing virtio_blk module for $release" ;;
+	esac
+else
+	grep -qx 'CONFIG_VIRTIO_BLK=y' "$config" || die "virtio block is unavailable"
+fi
+truncate -s 8M "$work/io.raw"
 
 echo "==> assembling guest rootfs"
 cp "$test_bin" "$work/root/kt"
@@ -194,6 +214,12 @@ if ! $BB ip -4 addr show dev lo | $BB grep -q 'inet 127\.0\.0\.1/8 '; then
 	$BB ip addr add 127.0.0.1/8 dev lo || setup_fail "loopback address"
 fi
 $BB ip route get 127.0.0.1 | $BB grep -q 'dev lo' || setup_fail "loopback route"
+if [ -f /virtio_blk.ko ]; then
+	$BB insmod /virtio_blk.ko || setup_fail "load virtio_blk"
+fi
+[ -b /dev/vda ] || setup_fail "missing virtio test disk"
+[ "$($BB cat /sys/block/vda/ro)" = 1 ] || setup_fail "test disk must be read-only"
+export ETRACE_QEMU_KERNEL="$($BB uname -r)"
 
 export ETRACE_SCENARIO_LOCKCHAIN=/scen/lockchain-amd64
 export ETRACE_SCENARIO_NOFP=/scen/nofp-amd64
@@ -232,6 +258,7 @@ echo "==> booting qemu (${accel[*]}, smp ${smp}, timeout ${timeout_s}s)"
 set +e
 timeout "$timeout_s" qemu-system-x86_64 \
 	-machine q35 -m 2048 -smp "$smp" -nographic -no-reboot -nic none \
+	-drive "file=$work/io.raw,if=virtio,format=raw,readonly=on" \
 	-kernel "$vmlinuz" -initrd "$work/initramfs.cpio.gz" \
 	-append "console=ttyS0 rdinit=/init panic=1 loglevel=4" \
 	"${accel[@]}" 2>&1 | tee "$work/console.log"

@@ -618,6 +618,24 @@ TEST_F(LinuxSourceTest, ReclaimIsThreadScopedAndBlockIsDeviceOnly) {
 	EXPECT_FALSE(std::ranges::any_of(events, [](auto& e) { return e.execution().end().raw_ns() == 100; }));
 }
 
+TEST_F(LinuxSourceTest, RequestReissueCannotCompleteAnEarlierPartialTransfer) {
+	feed(LS_ISSUE, 10, 1001, 8192);
+	feed(LS_COMPLETE, 11, 1001, 4096);
+	feed(LS_REQUEUE, 12, 1001);
+	decoder.lost(13, 0, "");
+	ASSERT_EQ(events.size(), 1u);
+	EXPECT_EQ(events.front().id().source_instance(), "block_io");
+	EXPECT_EQ(events.front().gap().reason(), "request_requeued_or_incomplete:1");
+	feed(LS_ISSUE, 20, 1002, 4096);
+	feed(LS_COMPLETE, 21, 1001, 4096);
+	EXPECT_EQ(events.size(), 1u);
+	feed(LS_COMPLETE, 22, 1002, 4096);
+	feed(LS_COMPLETE, 23, 1002, 4096);
+	ASSERT_EQ(events.size(), 2u);
+	EXPECT_TRUE(has(events.back(), "block_request", "4:20"));
+	EXPECT_EQ(events.back().execution().end().raw_ns(), 22u);
+}
+
 TEST_F(LinuxSourceTest, RejectsInvalidBudgetBeforeAttaching) {
 	Source source(0);
 	config.max_events_per_second = 0;

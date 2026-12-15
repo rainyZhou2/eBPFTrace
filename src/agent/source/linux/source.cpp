@@ -211,19 +211,19 @@ public:
 		     !trace_arity(types.get(), "btf_trace_tcp_retransmit_skb", 3)) ||
 		    !trace_arity(types.get(), "btf_trace_tcp_destroy_sock", 1))
 			disable(tcp, "unverified_socket_abi");
-		if (!try_load(allowed)) {
+		if (!try_load(allowed).empty()) {
 			Enabled verified;
 			verified.set(sched);
-			if (!try_load(verified))
-				throw std::runtime_error(std::format("scheduler_bpf_load_errno_{}", errno));
+			if (auto error = try_load(verified, sched); !error.empty())
+				throw std::runtime_error("scheduler_" + error);
 			for (size_t i = 1; i < groups.size(); ++i) {
 				if (!allowed.test(i))
 					continue;
 				auto trial = verified;
-				if (try_load(trial.set(i))) {
+				if (auto error = try_load(trial.set(i), i); error.empty()) {
 					verified = trial;
 				} else {
-					caps.sources[i].set_unavailable_reason("bpf_verifier_rejected");
+					caps.sources[i].set_unavailable_reason(std::move(error));
 				}
 			}
 			allowed = verified;
@@ -373,7 +373,14 @@ private:
 		}
 	}
 
-	bool try_load(Enabled allowed) {
+	const char* program_name(const char* name) const {
+		return extended_ && std::string_view(name) == "ls_switch" ? "ls_switch_ext" : name;
+	}
+
+	using VerifierLog = std::array<char, 64 * 1024>;
+
+	std::string try_load(Enabled allowed, size_t focus = names.size()) {
+		std::vector<VerifierLog> logs;
 		const auto elf = objects::linux_core;
 		Object candidate(bpf_object__open_mem(elf.data(), elf.size(), nullptr), bpf_object__close);
 		if (!candidate)
@@ -393,10 +400,35 @@ private:
 					throw std::runtime_error("missing_bpf_program");
 			}
 		}
-		if (bpf_object__load(candidate.get()))
-			return false;
+		if (focus < groups.size()) {
+			logs.reserve(groups[focus].programs.size());
+			for (auto* name : groups[focus].programs) {
+				if (!name)
+					break;
+				name = program_name(name);
+				auto* program = bpf_object__find_program_by_name(candidate.get(), name);
+				auto& log = logs.emplace_back();
+				if (!program || bpf_program__set_log_buf(program, log.data(), log.size()))
+					throw std::runtime_error("invalid_bpf_verifier_log");
+			}
+		}
+		if (int rc = bpf_object__load(candidate.get())) {
+			for (size_t i = 0; i < logs.size(); ++i) {
+				if (!logs[i][0])
+					continue;
+				const std::string_view log(logs[i].data(), strnlen(logs[i].data(), logs[i].size()));
+				const auto* name = program_name(groups[focus].programs[i]);
+				const auto reason =
+				        log.find("invalid indirect read from stack") != std::string_view::npos
+				                ? "invalid_stack_read"
+				                : "rejected";
+				return std::format("bpf_verifier_{}_{}_errno_{}", name, reason, -rc);
+			}
+			return std::format("bpf_load_errno_{}", -rc);
+		}
 		object_ = std::move(candidate);
-		return true;
+		verifier_logs_ = std::move(logs);
+		return {};
 	}
 
 	int map_fd(const char* name) const {
@@ -416,8 +448,7 @@ private:
 		for (auto* name : groups[index].programs) {
 			if (!name)
 				break;
-			if (extended_ && std::string_view(name) == "ls_switch")
-				name = "ls_switch_ext";
+			name = program_name(name);
 			auto* program = bpf_object__find_program_by_name(object_.get(), name);
 			if (!program)
 				throw std::runtime_error("missing_bpf_program");
@@ -459,6 +490,7 @@ private:
 	bool extended_ = false;
 	std::string library_;
 	std::array<std::vector<Uprobe>, names.size()> uprobes_;
+	std::vector<VerifierLog> verifier_logs_;
 	Object object_{nullptr, bpf_object__close};
 	std::array<Links, names.size()> links_;
 };

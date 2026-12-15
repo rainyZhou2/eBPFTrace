@@ -1,3 +1,4 @@
+#include <fcntl.h>
 #include <gtest/gtest.h>
 #include <linux/futex.h>
 #include <netinet/in.h>
@@ -12,6 +13,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <sstream>
@@ -37,15 +39,15 @@ public:
 	causality::Status flush(std::stop_token) override { return causality::Status::Ok(); }
 };
 
-struct Socket {
-	int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP);
-	~Socket() {
+struct Descriptor {
+	int fd;
+	~Descriptor() {
 		if (fd >= 0)
 			close(fd);
 	}
-	Socket() = default;
-	Socket(const Socket&) = delete;
-	Socket& operator=(const Socket&) = delete;
+	explicit Descriptor(int value) : fd(value) {}
+	Descriptor(const Descriptor&) = delete;
+	Descriptor& operator=(const Descriptor&) = delete;
 };
 
 int loopback_error(const char* op, int error, int status) {
@@ -54,10 +56,10 @@ int loopback_error(const char* op, int error, int status) {
 }
 
 int exercise_loopback() {
-	Socket server;
+	Descriptor server(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP));
 	if (server.fd < 0)
 		return loopback_error("socket(server)", errno, 12);
-	Socket client;
+	Descriptor client(socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, IPPROTO_TCP));
 	if (client.fd < 0)
 		return loopback_error("socket(client)", errno, 12);
 	sockaddr_in address{.sin_family = AF_INET, .sin_addr = {htonl(INADDR_LOOPBACK)}};
@@ -91,6 +93,21 @@ TEST(LinuxKernel, LoopbackSupportsSocketCookieAndReceiveTimeout) {
 	ASSERT_EQ(exercise_loopback(), 0);
 }
 
+int exercise_disk() {
+	Descriptor disk(open("/dev/vda", O_RDONLY | O_CLOEXEC | O_DIRECT));
+	if (disk.fd < 0) {
+		std::fprintf(stderr, "block_io: open errno=%d\n", errno);
+		return 15;
+	}
+	alignas(4096) char page[4096];
+	const auto bytes = pread(disk.fd, page, sizeof(page), 0);
+	if (bytes != sizeof(page)) {
+		std::fprintf(stderr, "block_io: pread bytes=%zd errno=%d\n", bytes, bytes < 0 ? errno : 0);
+		return 16;
+	}
+	return 0;
+}
+
 int exercise_services() {
 	pthread_rwlock_t rw;
 	pthread_spinlock_t spin;
@@ -113,7 +130,9 @@ int exercise_services() {
 	*static_cast<volatile char*>(page) = 1;
 	if (munmap(page, 65536))
 		return 11;
-	return exercise_loopback();
+	if (const auto status = exercise_loopback())
+		return status;
+	return std::getenv("ETRACE_QEMU_KERNEL") ? exercise_disk() : 0;
 }
 
 int exercise_mutex() {
@@ -255,6 +274,9 @@ TEST(LinuxKernel, CollectsRealDispatchFutexAndMutexWithScopedProbes) {
 		});
 	};
 	EXPECT_TRUE(observed("sched_priority"));
+	if (std::getenv("ETRACE_QEMU_KERNEL")) {
+		EXPECT_TRUE(observed("block_request"));
+	}
 	if (std::ranges::find(selected, "pthread_spin") != selected.end()) {
 		EXPECT_TRUE(observed("lock_mode", "spin"));
 		for (const auto& cap : capabilities.sources) {

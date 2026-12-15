@@ -107,6 +107,8 @@ struct request_state {
 	__u64 revision;
 	__u64 token;
 	__u32 remaining;
+	/* Older verifiers require every byte passed to map_update_elem to be initialized. */
+	__u32 reserved;
 };
 
 struct {
@@ -423,7 +425,7 @@ static __always_inline int block_event(struct request *req, __u32 kind, __u32 by
 	__u64 key = (__u64)req;
 	if (kind == LS_ISSUE) {
 		struct request_state state = {
-			.revision = r.revision, .token = r.ts, .remaining = BPF_CORE_READ(req, __data_len),
+			.revision = r.revision, .token = r.ts, .remaining = BPF_CORE_READ(req, __data_len), .reserved = 0,
 		};
 		if (bpf_map_update_elem(&io_calls, &key, &state, BPF_ANY)) {
 			drop();

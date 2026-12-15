@@ -39,4 +39,6 @@ The ring is 4 MiB. The syscall, request, bio and socket BPF tables each hold 16,
 
 ## Validation
 
+The QEMU jobs read 4096 bytes with direct I/O from a disposable, read-only virtio disk. The Linux collector must observe a completed `block_request`. Decoder tests separately inject partial completion, requeue and delayed or duplicate completions. A failed load is retried by group. When the kernel supplies a verifier log, the capability reason identifies the rejected program and errno without copying the raw log into the event.
+
 The `LinuxKernel.*` tests use a child workload and loopback TCP under the host PID namespace. They check dispatch, futex timeout, available pthread operations, minor faults, socket waits, identity, probe expiry and concurrent shutdown. The [isolated pressure benchmark](../benchmark/linux/README.md) records independent cgroup counters, overhead and evidence coverage. Only exercise privileged probes on a controlled host. Validate kernel-specific fallback, reclaim, actual bio completion and network loss on the target deployment before relying on those paths.

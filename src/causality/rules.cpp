@@ -30,10 +30,21 @@ LinuxObservation linux_observation(const v1::Event& event) {
 			return LinuxObservation::block;
 		if (kind == "tcp_retransmit")
 			return LinuxObservation::retransmit;
-		if (kind == "direct_reclaim" || kind == "memcg_reclaim" || kind == "compaction" || kind == "numa_fault")
+		if (kind == "direct_reclaim" || kind == "memcg_reclaim" || kind == "compaction" ||
+		    kind == "numa_fault" || kind == "page_cache_wait" || kind == "writeback_throttle")
 			return LinuxObservation::memory;
 		if (kind == "irq" || kind == "softirq")
 			return LinuxObservation::interrupt;
+		if (kind == "futex_wake" && local_resource(event, "futex_word"))
+			return LinuxObservation::futex;
+		if (kind == "kernel_lock_wait")
+			return LinuxObservation::kernel_lock;
+		if (kind == "io_uring_req")
+			return LinuxObservation::io_uring;
+		if (kind == "nvidia_rm_ioctl" || kind == "gpu_uvm_ioctl")
+			return LinuxObservation::gpu_driver;
+		if (kind == "gpu_uvm_fault")
+			return LinuxObservation::gpu_uvm_fault;
 	}
 	return LinuxObservation::none;
 }
@@ -207,15 +218,53 @@ v1::DependencyEdge linux_overlap(const Window& window, const v1::Event& fact, co
 			return unknown("missing_io_wait");
 		return observed("R-BIO-01/1", "verified_bio_overlap");
 	}
-	if (type == LinuxObservation::retransmit && kind == "socket_cookie" && context.has_wait() &&
-	    local_resource(context, "tcp_wait_data") && begin == finish && left <= begin && begin < right) {
+	if (type == LinuxObservation::retransmit && kind == "socket_cookie" && context.has_wait() && begin == finish &&
+	    left <= begin && begin < right) {
 		const auto* marker = local_resource(fact, "tcp_retransmit");
-		if (marker && stable(*marker) && marker->opaque_id() == resource.opaque_id())
-			return observed("R-TCP-01/1", "socket_retransmit_overlap");
+		if (marker && stable(*marker) && marker->opaque_id() == resource.opaque_id()) {
+			if (local_resource(context, "tcp_wait_data") || local_resource(context, "epoll_ready_socket"))
+				return observed("R-TCP-01/1", "socket_retransmit_overlap");
+			if (local_resource(context, "tcp_send_wait"))
+				return observed("R-TCP-02/1", "tcp_send_retransmit_overlap");
+		}
 	}
 	if (type == LinuxObservation::memory && actor && context.execution().kind() == v1::RESOURCE_SERVICE &&
-	    local_resource(context, "page_fault") && left <= begin && begin < finish && finish <= right)
-		return observed("R-VM-01/1", "nested_memory_service");
+	    local_resource(context, "page_fault") && left <= begin && finish <= right) {
+		if (local_resource(fact, "page_cache_wait") || local_resource(fact, "writeback_throttle"))
+			return observed("R-VM-02/1", "nested_page_cache_or_writeback");
+		if (begin < finish)
+			return observed("R-VM-01/1", "nested_memory_service");
+	}
+	if (type == LinuxObservation::futex && kind == "futex_word" && context.has_wait() &&
+	    context.wait().outcome() == v1::SATISFIED && key(fact.actor()) != key(context.actor()) && begin <= finish &&
+	    left <= finish && begin <= right) {
+		return observed("R-FUTEX-01/1", "verified_futex_word_wake");
+	}
+	if (type == LinuxObservation::kernel_lock && begin < finish &&
+	    std::max(left, begin) < std::min(right, finish)) {
+		if (kind == "mmap_lock" && (local_resource(context, "page_fault") || context.has_wait()))
+			return observed("R-LOCK-KERN-01/1", "mmap_lock_contention_overlap");
+		if (actor && (local_resource(context, "page_fault") || context.has_wait()))
+			return observed("R-LOCK-KERN-01/1", "kernel_lock_contention_overlap");
+	}
+	if (type == LinuxObservation::io_uring && kind == "io_uring_ring" && context.has_wait() &&
+	    context.wait().outcome() == v1::SATISFIED && begin < finish && finish >= left && finish <= right) {
+		return observed("R-URING-01/1", "verified_io_uring_completion");
+	}
+	if (type == LinuxObservation::gpu_driver && actor && begin < finish &&
+	    std::max(left, begin) < std::min(right, finish) &&
+	    (context.has_wait() || context.activity().activity_kind().starts_with("cuda"))) {
+		if (local_resource(fact, "nvidia_rm_ioctl"))
+			return observed("R-GPU-RM-01/1", "nvidia_rm_ioctl_overlap");
+		if (local_resource(fact, "gpu_uvm_ioctl"))
+			return observed("R-GPU-UVM-01/1", "gpu_uvm_ioctl_overlap");
+	}
+	if (type == LinuxObservation::gpu_uvm_fault && kind == "gpu_uvm_domain" && begin < finish &&
+	    std::max(left, begin) < std::min(right, finish) &&
+	    (context.has_wait() || local_resource(context, "gpu_uvm_ioctl") ||
+	     context.activity().activity_kind().starts_with("cuda"))) {
+		return observed("R-GPU-UVM-01/1", "gpu_uvm_fault_overlap");
+	}
 	if (context.execution().kind() == v1::CPU_RUNNABLE && stable(context.actor()) &&
 	    context.actor().kind() == "thread" && context.actor().scope() == context.host_id() &&
 	    window.lifecycle_allows(context, context.actor())) {
@@ -527,8 +576,10 @@ v1::DependencyEdge evaluate(const Window& window, const v1::Event& dependent, co
 	*edge.add_evidence_refs() = prerequisite.id();
 	if (binding.relation() == v1::OBSERVED_ASSOCIATION) {
 		const auto type = linux_observation(prerequisite);
-		if (type != LinuxObservation::none || binding.resource().kind() == "bio" ||
-		    binding.resource().kind() == "socket_cookie")
+		const auto& rkind = binding.resource().kind();
+		if (type != LinuxObservation::none || rkind == "bio" || rkind == "socket_cookie" ||
+		    rkind == "futex_word" || rkind == "io_uring_ring" || rkind == "mmap_lock" ||
+		    rkind == "gpu_uvm_domain")
 			return linux_overlap(window, prerequisite, dependent, binding.resource(), type,
 			                     std::move(edge));
 	}

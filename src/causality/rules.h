@@ -9,7 +9,19 @@
 
 namespace etrace::causality {
 
-enum class LinuxObservation { none, block, retransmit, memory, interrupt, migration };
+enum class LinuxObservation {
+	none,
+	block,
+	retransmit,
+	memory,
+	interrupt,
+	migration,
+	futex,
+	kernel_lock,
+	io_uring,
+	gpu_driver,
+	gpu_uvm_fault,
+};
 
 LinuxObservation linux_observation(const v1::Event& event);
 const v1::Identity* local_resource(const v1::Event& event, std::string_view kind);

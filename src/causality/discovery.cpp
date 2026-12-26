@@ -86,17 +86,30 @@ DependencyIndex::DependencyIndex(const Window& window) : window_(window) {
 		const auto& e = *event;
 		const auto type = linux_observation(e);
 		if (type != LinuxObservation::none && start(e).domain() == "monotonic") {
-			const v1::Identity* id = &e.actor();
-			if (type == LinuxObservation::block)
-				id = local_resource(e, "bio");
-			else if (type == LinuxObservation::retransmit)
-				id = local_resource(e, "socket_cookie");
-			else if (type == LinuxObservation::interrupt)
-				id = local_resource(e, "cpu");
-			if (id && valid(*id)) {
-				auto& timeline =
-				        observations_[{type, {e.host_id(), key(*id)}, start(e).calibration_epoch()}];
-				timeline.push_back({&e, dependency_time(e, true).raw_ns()});
+			auto index_obs = [&](const v1::Identity* id) {
+				if (id && valid(*id)) {
+					auto& timeline = observations_[{
+					        type, {e.host_id(), key(*id)}, start(e).calibration_epoch()}];
+					timeline.push_back({&e, dependency_time(e, true).raw_ns()});
+				}
+			};
+			if (type == LinuxObservation::block) {
+				index_obs(local_resource(e, "bio"));
+			} else if (type == LinuxObservation::retransmit) {
+				index_obs(local_resource(e, "socket_cookie"));
+			} else if (type == LinuxObservation::interrupt) {
+				index_obs(local_resource(e, "cpu"));
+			} else if (type == LinuxObservation::futex) {
+				index_obs(local_resource(e, "futex_word"));
+			} else if (type == LinuxObservation::io_uring) {
+				index_obs(local_resource(e, "io_uring_ring"));
+			} else if (type == LinuxObservation::gpu_uvm_fault) {
+				index_obs(local_resource(e, "gpu_uvm_domain"));
+			} else if (type == LinuxObservation::kernel_lock) {
+				index_obs(&e.actor());
+				index_obs(local_resource(e, "mmap_lock"));
+			} else {
+				index_obs(&e.actor());
 			}
 		}
 		identities(e, [&](const v1::Identity& r) {
@@ -329,15 +342,26 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 			const auto& candidate = *item.event;
 			const auto begin = start(candidate).raw_ns();
 			if (begin < start(e).raw_ns() &&
-			    (type != LinuxObservation::interrupt || item.latest_end <= start(e).raw_ns()))
+			    ((type != LinuxObservation::interrupt && type != LinuxObservation::futex &&
+			      type != LinuxObservation::kernel_lock && type != LinuxObservation::io_uring &&
+			      type != LinuxObservation::gpu_driver && type != LinuxObservation::gpu_uvm_fault) ||
+			     item.latest_end <= start(e).raw_ns()))
 				break;
 			if (!remaining || window_.interrupted()) {
 				reasons.insert("discovery_budget_exhausted");
 				break;
 			}
 			--remaining;
-			if (type == LinuxObservation::interrupt &&
+			if ((type == LinuxObservation::interrupt || type == LinuxObservation::kernel_lock ||
+			     type == LinuxObservation::gpu_driver || type == LinuxObservation::gpu_uvm_fault) &&
 			    dependency_time(candidate, true).raw_ns() <= start(e).raw_ns())
+				continue;
+			if (type == LinuxObservation::futex &&
+			    dependency_time(candidate, true).raw_ns() < start(e).raw_ns())
+				continue;
+			if (type == LinuxObservation::io_uring &&
+			    (dependency_time(candidate, true).raw_ns() < start(e).raw_ns() ||
+			     dependency_time(candidate, true).raw_ns() > end(e)->raw_ns()))
 				continue;
 			if (type == LinuxObservation::memory &&
 			    dependency_time(candidate, true).raw_ns() > end(e)->raw_ns())
@@ -355,16 +379,48 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 			if (!request || !local_resource(e, "bio_completed"))
 				reasons.insert("missing_io_wait");
 		}
-		if (e.has_wait() && local_resource(e, "tcp_wait_data")) {
-			if (const auto* socket = local_resource(e, "socket_cookie"); socket && stable(*socket))
+		if (e.has_wait() && (local_resource(e, "tcp_wait_data") || local_resource(e, "tcp_send_wait") ||
+		                     local_resource(e, "epoll_wait"))) {
+			if (const auto* socket = local_resource(e, "socket_cookie"); socket && stable(*socket)) {
 				overlaps(LinuxObservation::retransmit, *socket);
-			else
+			} else if (local_resource(e, "tcp_wait_data")) {
 				reasons.insert("missing_socket_wait");
+			} else {
+				reasons.insert("missing_tcp_send_or_epoll");
+			}
+		}
+		if (e.has_wait() && e.wait().outcome() == v1::SATISFIED) {
+			if (const auto* fw = local_resource(e, "futex_word"); fw && stable(*fw))
+				overlaps(LinuxObservation::futex, *fw);
+			if (const auto* ring = local_resource(e, "io_uring_ring"); ring && stable(*ring))
+				overlaps(LinuxObservation::io_uring, *ring);
+		}
+		if (e.has_wait()) {
+			if (local_resource(e, "missing_io_uring") || local_resource(e, "io_uring_wait"))
+				reasons.insert("missing_io_uring_completion");
+			if (local_resource(e, "rdma_cq_wait") && !local_resource(e, "rdma_cq_channel"))
+				reasons.insert("missing_rdma_verbs");
+			if (stable(e.actor())) {
+				overlaps(LinuxObservation::kernel_lock, e.actor());
+				overlaps(LinuxObservation::gpu_driver, e.actor());
+			}
+			if (const auto* mm = local_resource(e, "mmap_lock"); mm && stable(*mm))
+				overlaps(LinuxObservation::kernel_lock, *mm);
+			if (const auto* dom = local_resource(e, "gpu_uvm_domain"); dom && stable(*dom))
+				overlaps(LinuxObservation::gpu_uvm_fault, *dom);
 		}
 		if (e.has_wait() && local_resource(e, "condvar_wait"))
 			reasons.insert("unverified_condvar_waker");
-		if (e.has_execution() && local_resource(e, "page_fault") && stable(e.actor()))
+		if (e.has_execution() && local_resource(e, "page_fault") && stable(e.actor())) {
 			overlaps(LinuxObservation::memory, e.actor());
+			overlaps(LinuxObservation::kernel_lock, e.actor());
+			if (const auto* mm = local_resource(e, "mmap_lock"); mm && stable(*mm))
+				overlaps(LinuxObservation::kernel_lock, *mm);
+		}
+		if (e.has_execution() && local_resource(e, "gpu_uvm_ioctl")) {
+			if (const auto* dom = local_resource(e, "gpu_uvm_domain"); dom && stable(*dom))
+				overlaps(LinuxObservation::gpu_uvm_fault, *dom);
+		}
 	}
 	if (e.has_wait()) {
 		if (e.wait().outcome() != v1::SATISFIED || e.wait().mode() == v1::OPAQUE) {

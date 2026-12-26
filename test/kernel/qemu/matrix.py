@@ -18,6 +18,7 @@ PARTIAL = {
     "pthread_spin": "core/2;spin-acquire-only",
     "cgroup_quota": "cpu.stat/2;no-cfs-hook",
 }
+TRAMPOLINE = {"cgroup_quota", "vm_fault", "vm_numa", "bio_wait", "tcp_socket"}
 
 DWARF = ("Kernel.UserStackWithoutFramePointers", "Kernel.GpuWaits")
 UNSUPPORTED = {"5.15": DWARF, "6.8": ()}
@@ -67,7 +68,12 @@ def verify(kernel, lines):
         if name in probes or name not in expected:
             raise ValueError(f"duplicate or unclassified capability: {name}")
         probes.add(name)
-        if version not in ("core/2", PARTIAL.get(name)):
+        allowed_versions = {"core/2"}
+        if name in PARTIAL:
+            allowed_versions.add(PARTIAL[name])
+        if name in TRAMPOLINE:
+            allowed_versions.add("core/2;fentry")
+        if version not in allowed_versions:
             raise ValueError(f"unexpected {name} version: {version}")
         if state == "active" and reason == "-":
             continue

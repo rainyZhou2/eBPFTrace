@@ -66,3 +66,13 @@ class KernelMatrixTest(unittest.TestCase):
             else:
                 with self.assertRaisesRegex(ValueError, name):
                     matrix.verify("6.8", changed)
+
+    def test_fentry_trampoline_mode_is_explicit_and_scoped(self):
+        lines = self.transcript()
+        for name in (*matrix.TRAMPOLINE, "pthread_cond", "sched_base"):
+            changed = [s.replace("core/2", "core/2;fentry") if name in s else s for s in lines]
+            if name in matrix.TRAMPOLINE:
+                matrix.verify("6.8", changed)
+            else:
+                with self.assertRaisesRegex(ValueError, name):
+                    matrix.verify("6.8", changed)

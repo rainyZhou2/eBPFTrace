@@ -310,7 +310,14 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 			if (event.execution().kind() == v1::CPU_RUNNABLE) {
 				if (!has("cpu"))
 					record("missing_runqueue_placement");
-				if (has("cgroup_cpu") && !has("cfs_rq_throttle"))
+				// A kernel with per-task throttling reports whether the task
+				// was in throttle limbo; outside it, quota cannot explain
+				// the wait and enabling quota probes would not resolve it.
+				const bool outside_limbo = std::ranges::any_of(event.resources(), [&](const auto& r) {
+					return r.kind() == "throttle_limbo" && r.opaque_id() == "no" &&
+					       r.scope() == event.host_id();
+				});
+				if (has("cgroup_cpu") && !has("cfs_rq_throttle") && !outside_limbo)
 					gaps.insert("missing_runqueue_quota");
 			}
 			if (event.wait().completion_relation() == v1::SCHED_WAKE)

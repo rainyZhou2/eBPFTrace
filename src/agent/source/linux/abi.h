@@ -88,6 +88,13 @@ enum linux_flags {
 	LS_FUTEX_WAITV = 16,
 	LS_DETAIL = 32,
 	LS_HIERARCHY = 64,
+	/* The kernel throttles CFS bandwidth per task (task_struct::throttled
+	 * exists): a throttled cfs_rq stays queued and its tasks are dequeued one
+	 * by one into limbo when they return to user mode, so overlapping a
+	 * throttle no longer proves that a runnable task waited for quota. */
+	LS_TASK_THROTTLE_MODEL = 128,
+	/* The task switched out into throttle limbo (task_struct::throttled). */
+	LS_TASK_THROTTLED = 256,
 };
 
 enum { LS_MAX_ANCESTORS = 6 };

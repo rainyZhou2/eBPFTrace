@@ -55,6 +55,7 @@ struct task_struct {
 	int prio;
 	unsigned int policy;
 	struct task_group *sched_task_group;
+	_Bool throttled;
 };
 struct task_struct___old { long state; };
 struct request_queue { int id; };
@@ -70,6 +71,9 @@ struct sock {
 	__u16 sk_protocol;
 };
 struct tcp_sock { __u32 srtt_us; };
+struct vm_area_struct;
+struct pt_regs;
+struct sk_buff;
 struct request {
 	struct bio *bio;
 	struct request_queue *q;
@@ -77,10 +81,19 @@ struct request {
 };
 #pragma clang attribute pop
 
-struct {
-	__uint(type, BPF_MAP_TYPE_RINGBUF);
-	__uint(max_entries, 1 << 22);
-} records SEC(".maps");
+/* Four 1 MiB ring buffer shards keep the 4 MiB memory budget while cutting
+ * global rb->spinlock contention across cores by 4x. Userspace registers all
+ * shards in one ring_buffer poller and sorts each poll batch by timestamp. */
+#define DEFINE_RING(_name)               \
+	struct {                         \
+		__uint(type, BPF_MAP_TYPE_RINGBUF); \
+		__uint(max_entries, 1 << 20);       \
+	} _name SEC(".maps")
+
+DEFINE_RING(records);
+DEFINE_RING(records_1);
+DEFINE_RING(records_2);
+DEFINE_RING(records_3);
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -169,7 +182,22 @@ static __always_inline void submit(struct linux_record *r)
 	__u64 *loss = loss_count();
 	if (loss)
 		r->drops = *loss;
-	if (bpf_ringbuf_output(&records, r, sizeof(*r), 0))
+	long rc;
+	switch (r->cpu & 3) {
+	case 0:
+		rc = bpf_ringbuf_output(&records, r, sizeof(*r), 0);
+		break;
+	case 1:
+		rc = bpf_ringbuf_output(&records_1, r, sizeof(*r), 0);
+		break;
+	case 2:
+		rc = bpf_ringbuf_output(&records_2, r, sizeof(*r), 0);
+		break;
+	default:
+		rc = bpf_ringbuf_output(&records_3, r, sizeof(*r), 0);
+		break;
+	}
+	if (rc)
 		drop();
 }
 
@@ -202,6 +230,8 @@ static __always_inline int initialize(struct linux_record *r, struct task_struct
 
 static __always_inline void placement(struct linux_record *r, struct task_struct *t)
 {
+	if (bpf_core_field_exists(t->throttled))
+		r->flags |= LS_TASK_THROTTLE_MODEL;
 	if (bpf_core_field_exists(t->thread_info.cpu) &&
 	    !BPF_CORE_READ_INTO(&r->queue_cpu, t, thread_info.cpu))
 		r->flags |= LS_PLACED;
@@ -274,6 +304,8 @@ static __always_inline int switched(struct bpf_raw_tracepoint_args *ctx, int has
 			r.kind = LS_PREEMPT;
 			if (ctx->args[0])
 				r.flags |= LS_SWITCH_PREEMPT;
+			if (bpf_core_field_exists(prev->throttled) && BPF_CORE_READ(prev, throttled))
+				r.flags |= LS_TASK_THROTTLED;
 			peer(&r, next, seq);
 			placement(&r, prev);
 		}
@@ -520,6 +552,96 @@ static __always_inline int current_event(__u32 kind, __u64 object, __s64 value)
 	return 0;
 }
 
+static __always_inline int bio_wait(__u64 key)
+{
+	struct linux_record r = {};
+	if (!initialize(&r, (void *)bpf_get_current_task(), LS_BIO_WAIT))
+		return 0;
+	r.object = r.ts;
+	struct call_slot slot = {.revision = r.revision, .address = r.object};
+	if (bpf_map_update_elem(&bio_calls, &key, &slot, BPF_ANY))
+		drop();
+	else
+		submit(&r);
+	return 0;
+}
+
+static __always_inline __u64 cookie(struct sock *sk)
+{
+	return BPF_CORE_READ(sk, __sk_common.skc_cookie.counter);
+}
+
+static __always_inline int tcp_wait(struct sock *sk)
+{
+	struct linux_record r = {};
+	if (!initialize(&r, (void *)bpf_get_current_task(), LS_TCP_WAIT) || BPF_CORE_READ(sk, sk_protocol) != 6)
+		return 0;
+	r.object = cookie(sk);
+	r.value = BPF_CORE_READ((struct tcp_sock *)sk, srtt_us) >> 3;
+	if (r.object && bpf_map_update_elem(&tcp_cookies, &r.object, &r.revision, BPF_ANY))
+		drop();
+	else
+		submit(&r);
+	return 0;
+}
+
+/* Trampoline variants of the kprobes in this file. fentry and fexit call the
+ * program directly instead of trapping, and fexit sees the arguments, so the
+ * quota pair needs no entry map. The loader prefers them and falls back to
+ * the kprobes when the kernel rejects or cannot attach them (arm64 before
+ * Linux 6.0 has no trampolines). */
+SEC("fexit/throttle_cfs_rq")
+int BPF_PROG(ls_throttle_exit, struct cfs_rq *cfs_rq)
+{
+	return throttle_event(cfs_rq, LS_THROTTLE, 0);
+}
+SEC("fentry/unthrottle_cfs_rq")
+int BPF_PROG(ls_unthrottle_entry, struct cfs_rq *cfs_rq)
+{
+	return throttle_event(cfs_rq, LS_UNTHROTTLE, 0);
+}
+SEC("fentry/handle_mm_fault")
+int BPF_PROG(ls_fault_entry)
+{
+	return current_event(LS_FAULT, 0, 0);
+}
+SEC("fexit/handle_mm_fault")
+int BPF_PROG(ls_fault_exit, struct vm_area_struct *vma, unsigned long address, unsigned int flags,
+	     struct pt_regs *regs, unsigned int ret)
+{
+	return current_event(LS_FAULT_END, 0, ret);
+}
+SEC("fentry/do_numa_page")
+int BPF_PROG(ls_numa_entry)
+{
+	return current_event(LS_NUMA, 0, bpf_get_numa_node_id());
+}
+SEC("fexit/do_numa_page")
+int BPF_PROG(ls_numa_exit)
+{
+	return current_event(LS_NUMA_END, 0, 0);
+}
+SEC("fentry/submit_bio_wait")
+int BPF_PROG(ls_bio_wait_entry, struct bio *bio)
+{
+	return bio_wait((__u64)bio);
+}
+SEC("fexit/submit_bio_wait")
+int BPF_PROG(ls_bio_wait_exit, struct bio *bio, int ret)
+{
+	return current_event(LS_BIO_WAIT_END, 0, ret);
+}
+SEC("fentry/sk_wait_data")
+int BPF_PROG(ls_tcp_wait_entry, struct sock *sk)
+{
+	return tcp_wait(sk);
+}
+SEC("fexit/sk_wait_data")
+int BPF_PROG(ls_tcp_wait_exit, struct sock *sk, long *timeo, const struct sk_buff *skb, int ret)
+{
+	return current_event(LS_TCP_WAIT_END, 0, ret);
+}
+
 SEC("kprobe/handle_mm_fault")
 int ls_fault(void *ctx) { return current_event(LS_FAULT, 0, 0); }
 SEC("kretprobe/handle_mm_fault")
@@ -540,17 +662,7 @@ int ls_memcg_end(void *ctx) { return current_event(LS_MEMCG_END, 0, 0); }
 SEC("kprobe/submit_bio_wait")
 int ls_bio_wait(__u64 *regs)
 {
-	struct linux_record r = {};
-	if (!initialize(&r, (void *)bpf_get_current_task(), LS_BIO_WAIT))
-		return 0;
-	__u64 key = regs[ARG0];
-	r.object = r.ts;
-	struct call_slot slot = {.revision = r.revision, .address = r.object};
-	if (bpf_map_update_elem(&bio_calls, &key, &slot, BPF_ANY))
-		drop();
-	else
-		submit(&r);
-	return 0;
+	return bio_wait(regs[ARG0]);
 }
 SEC("kretprobe/submit_bio_wait")
 int ls_bio_end(__u64 *regs) { return current_event(LS_BIO_WAIT_END, 0, (int)regs[RET]); }
@@ -586,25 +698,10 @@ int ls_softirq(struct bpf_raw_tracepoint_args *ctx) { return current_event(LS_SO
 SEC("raw_tp/softirq_exit")
 int ls_softirq_end(struct bpf_raw_tracepoint_args *ctx) { return current_event(LS_SOFTIRQ_END, ctx->args[0], 0); }
 
-static __always_inline __u64 cookie(struct sock *sk)
-{
-	return BPF_CORE_READ(sk, __sk_common.skc_cookie.counter);
-}
-
 SEC("kprobe/sk_wait_data")
 int ls_tcp_wait(__u64 *regs)
 {
-	struct sock *sk = (void *)regs[ARG0];
-	struct linux_record r = {};
-	if (!initialize(&r, (void *)bpf_get_current_task(), LS_TCP_WAIT) || BPF_CORE_READ(sk, sk_protocol) != 6)
-		return 0;
-	r.object = cookie(sk);
-	r.value = BPF_CORE_READ((struct tcp_sock *)sk, srtt_us) >> 3;
-	if (r.object && bpf_map_update_elem(&tcp_cookies, &r.object, &r.revision, BPF_ANY))
-		drop();
-	else
-		submit(&r);
-	return 0;
+	return tcp_wait((void *)regs[ARG0]);
 }
 SEC("kretprobe/sk_wait_data")
 int ls_tcp_end(__u64 *regs) { return current_event(LS_TCP_WAIT_END, 0, (int)regs[RET]); }

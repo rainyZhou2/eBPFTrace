@@ -71,6 +71,8 @@ struct ProbeGroup {
 	uint32_t cost;
 	const char* resolves;
 	std::span<const PthreadSymbol> symbols{};
+	// Trampoline (fentry/fexit) replacement for programs, tried first.
+	std::array<const char*, 7> trampoline{};
 };
 
 constexpr std::array<ProbeGroup, names.size()> groups{{
@@ -79,18 +81,30 @@ constexpr std::array<ProbeGroup, names.size()> groups{{
         {{"ls_mutex"}, 600, "missing_mutex_release", mutex_symbols},
         {{"ls_reclaim", "ls_reclaim_end"}, 300, nullptr},
         {{"ls_issue", "ls_complete", "ls_requeue"}, 300, "missing_block_service"},
-        {{"ls_throttle", "ls_throttled", "ls_unthrottle"}, 100, "missing_runqueue_quota"},
+        {{"ls_throttle", "ls_throttled", "ls_unthrottle"},
+         100,
+         "missing_runqueue_quota",
+         {},
+         {"ls_throttle_exit", "ls_unthrottle_entry"}},
         {{"ls_migrate", "ls_cgroup_move", "ls_pi_priority"}, 200, "missing_runqueue_placement"},
         {{"ls_pthread_rw"}, 200, "missing_rwlock_release", rwlock_symbols},
         {{"ls_pthread_spin"}, 200, "missing_spin_release", spin_symbols},
         {{"ls_pthread_cond"}, 200, nullptr, cond_symbols},
-        {{"ls_fault", "ls_fault_end"}, 1000, nullptr},
+        {{"ls_fault", "ls_fault_end"}, 1000, nullptr, {}, {"ls_fault_entry", "ls_fault_exit"}},
         {{"ls_compact", "ls_compact_end"}, 100, nullptr},
-        {{"ls_numa", "ls_numa_end"}, 300, nullptr},
+        {{"ls_numa", "ls_numa_end"}, 300, nullptr, {}, {"ls_numa_entry", "ls_numa_exit"}},
         {{"ls_memcg", "ls_memcg_end"}, 200, nullptr},
-        {{"ls_bio_wait", "ls_bio_end", "ls_bio_done", "ls_frontmerge", "ls_backmerge"}, 300, "missing_io_wait"},
+        {{"ls_bio_wait", "ls_bio_end", "ls_bio_done", "ls_frontmerge", "ls_backmerge"},
+         300,
+         "missing_io_wait",
+         {},
+         {"ls_bio_wait_entry", "ls_bio_wait_exit", "ls_bio_done", "ls_frontmerge", "ls_backmerge"}},
         {{"ls_irq", "ls_irq_end", "ls_softirq", "ls_softirq_end"}, 800, nullptr},
-        {{"ls_tcp_wait", "ls_tcp_end", "ls_retransmit", "ls_tcp_destroy"}, 300, "missing_socket_wait"},
+        {{"ls_tcp_wait", "ls_tcp_end", "ls_retransmit", "ls_tcp_destroy"},
+         300,
+         "missing_socket_wait",
+         {},
+         {"ls_tcp_wait_entry", "ls_tcp_wait_exit", "ls_retransmit", "ls_tcp_destroy"}},
 }};
 
 CapabilitySet capabilities_for(std::string_view error) {
@@ -172,6 +186,8 @@ public:
 			throw std::runtime_error("missing_kernel_btf");
 		extended_ = trace_arity(types.get(), "btf_trace_sched_switch", 4);
 		library_ = library_path(proc, pid_);
+		for (size_t i = 0; i < groups.size(); ++i)
+			trampoline_.set(i, groups[i].trampoline[0] != nullptr);
 		Enabled allowed;
 		allowed.set();
 		auto disable = [&](SourceId id, const char* reason) {
@@ -223,7 +239,12 @@ public:
 				if (!allowed.test(i))
 					continue;
 				auto trial = verified;
-				if (auto error = try_load(trial.set(i), i); error.empty()) {
+				auto error = try_load(trial.set(i), i);
+				if (!error.empty() && trampoline_.test(i)) {
+					trampoline_.reset(i);
+					error = try_load(trial, i);
+				}
+				if (error.empty()) {
 					verified = trial;
 				} else {
 					caps.sources[i].set_unavailable_reason(std::move(error));
@@ -231,8 +252,37 @@ public:
 			}
 			allowed = verified;
 		}
+		// A kernel can verify a trampoline program and still be unable to
+		// attach it; those groups are retried with their kprobes.
+		Enabled fallback;
+		for (size_t i = 1; i < groups.size(); ++i) {
+			if (!allowed.test(i) || !trampoline_.test(i))
+				continue;
+			try {
+				attach(i);
+			} catch (const std::runtime_error&) {
+				fallback.set(i);
+			}
+		}
+		if (fallback.any()) {
+			trampoline_ &= ~fallback;
+			if (auto error = try_load(allowed); !error.empty()) {
+				allowed &= ~fallback;
+				for (size_t i = 0; i < groups.size(); ++i)
+					if (fallback.test(i))
+						caps.sources[i].set_unavailable_reason(error);
+				if (auto again = try_load(allowed); !again.empty())
+					throw std::runtime_error("scheduler_" + again);
+			}
+		}
+		for (size_t i = 0; i < groups.size(); ++i)
+			if (allowed.test(i) && trampoline_.test(i))
+				caps.sources[i].set_version(caps.sources[i].version() + ";fentry");
 		control_ = map_fd("control");
-		records = map_fd("records");
+		records[0] = map_fd("records");
+		records[1] = map_fd("records_1");
+		records[2] = map_fd("records_2");
+		records[3] = map_fd("records_3");
 		losses = map_fd("losses");
 		bpf_map* map;
 		const auto cpus = std::max(libbpf_num_possible_cpus(), 1);
@@ -300,9 +350,13 @@ public:
 	Usage usage(ring_buffer* ring) const {
 		Usage out;
 		out.map_bytes = payload_bytes_;
-		if (auto* buffer = ring_buffer__ring(ring, 0); buffer && ring__size(buffer)) {
-			auto bytes = ring__avail_data_size(buffer);
-			out.ring_saturation = std::min(1.0, static_cast<double>(bytes) / ring__size(buffer));
+		for (size_t i = 0; i < records.size(); ++i) {
+			if (auto* buffer = ring_buffer__ring(ring, i); buffer && ring__size(buffer)) {
+				auto bytes = ring__avail_data_size(buffer);
+				out.ring_saturation =
+				        std::max(out.ring_saturation,
+				                 std::min(1.0, static_cast<double>(bytes) / ring__size(buffer)));
+			}
 		}
 		out.sample_ns = monotonic();
 		unsigned stats = 0;
@@ -327,7 +381,7 @@ public:
 		return out;
 	}
 
-	int records = -1;
+	std::array<int, 4> records{-1, -1, -1, -1};
 	int losses = -1;
 
 private:
@@ -389,6 +443,10 @@ private:
 		return extended_ && std::string_view(name) == "ls_switch" ? "ls_switch_ext" : name;
 	}
 
+	const std::array<const char*, 7>& programs_of(size_t group) const {
+		return trampoline_.test(group) ? groups[group].trampoline : groups[group].programs;
+	}
+
 	using VerifierLog = std::array<char, 64 * 1024>;
 
 	std::string try_load(Enabled allowed, size_t focus = names.size()) {
@@ -401,20 +459,32 @@ private:
 		        bpf_object__find_program_by_name(candidate.get(), extended_ ? "ls_switch" : "ls_switch_ext");
 		if (!unused || bpf_program__set_autoload(unused, false))
 			throw std::runtime_error("missing_switch_program");
+		std::set<std::string_view> selected;
 		for (size_t i = 0; i < groups.size(); ++i) {
-			if (allowed.test(i))
+			if (!allowed.test(i))
 				continue;
-			for (auto* name : groups[i].programs) {
+			for (auto* name : programs_of(i)) {
 				if (!name)
 					break;
-				auto* p = bpf_object__find_program_by_name(candidate.get(), name);
-				if (!p || bpf_program__set_autoload(p, false))
-					throw std::runtime_error("missing_bpf_program");
+				selected.insert(name);
+			}
+		}
+		for (const auto& group : groups) {
+			for (const auto* list : {&group.programs, &group.trampoline}) {
+				for (auto* name : *list) {
+					if (!name)
+						break;
+					if (selected.contains(name))
+						continue;
+					auto* p = bpf_object__find_program_by_name(candidate.get(), program_name(name));
+					if (!p || bpf_program__set_autoload(p, false))
+						throw std::runtime_error("missing_bpf_program");
+				}
 			}
 		}
 		if (focus < groups.size()) {
-			logs.reserve(groups[focus].programs.size());
-			for (auto* name : groups[focus].programs) {
+			logs.reserve(programs_of(focus).size());
+			for (auto* name : programs_of(focus)) {
 				if (!name)
 					break;
 				name = program_name(name);
@@ -429,7 +499,7 @@ private:
 				if (!logs[i][0])
 					continue;
 				const std::string_view log(logs[i].data(), strnlen(logs[i].data(), logs[i].size()));
-				const auto* name = program_name(groups[focus].programs[i]);
+				const auto* name = program_name(programs_of(focus)[i]);
 				const auto reason =
 				        log.find("invalid indirect read from stack") != std::string_view::npos
 				                ? "invalid_stack_read"
@@ -457,7 +527,7 @@ private:
 				throw std::runtime_error(std::format("attach_{}_errno_{}", name, errno));
 			links.push_back(Link(raw, bpf_link__destroy));
 		};
-		for (auto* name : groups[index].programs) {
+		for (auto* name : programs_of(index)) {
 			if (!name)
 				break;
 			name = program_name(name);
@@ -500,6 +570,8 @@ private:
 	int control_ = -1;
 	bool stat_only_ = false;
 	bool extended_ = false;
+	// Groups that use their trampoline programs instead of kprobes.
+	Enabled trampoline_;
 	std::string library_;
 	std::array<std::vector<Uprobe>, names.size()> uprobes_;
 	std::vector<VerifierLog> verifier_logs_;
@@ -525,9 +597,14 @@ struct Source::Runtime {
 	      decoder(cfg, sink),
 	      sampler(cfg.proc_root) {
 		probes.load(cfg.proc_root, caps);
-		ring.reset(ring_buffer__new(probes.records, sample, this, nullptr));
+		ring.reset(ring_buffer__new(probes.records[0], sample, this, nullptr));
 		if (!ring)
 			throw std::runtime_error("linux_ring_buffer_create_failed");
+		for (size_t i = 1; i < probes.records.size(); ++i) {
+			if (ring_buffer__add(ring.get(), probes.records[i], sample, this) != 0)
+				throw std::runtime_error("linux_ring_buffer_add_failed");
+		}
+		batch.reserve(512);
 		usage = probes.usage(ring.get());
 		policy.limit = baseline;
 		if (target)
@@ -589,13 +666,25 @@ struct Source::Runtime {
 		try {
 			linux_record record;
 			std::memcpy(&record, ptr, len);
-			self.dispatch(record);
+			self.batch.push_back(record);
 			if (++self.chunk >= 512)
 				return -EAGAIN;
 			return 0;
 		} catch (...) {
 			return -EIO;
 		}
+	}
+
+	void drain_batch() {
+		if (batch.empty())
+			return;
+		if (batch.size() > 1) {
+			std::ranges::stable_sort(
+			        batch, [](const linux_record& a, const linux_record& b) { return a.ts < b.ts; });
+		}
+		for (const auto& record : batch)
+			dispatch(record);
+		batch.clear();
 	}
 
 	void adopt_policy() {
@@ -660,6 +749,7 @@ struct Source::Runtime {
 				int rc = ring_buffer__poll(ring.get(), 50);
 				if (rc < 0 && rc != -EINTR && rc != -EAGAIN)
 					throw std::runtime_error("linux_ring_poll_failed");
+				drain_batch();
 				const auto now = Clock::now();
 				{
 					std::lock_guard lock(mu);
@@ -699,6 +789,7 @@ struct Source::Runtime {
 			for (unsigned i = 0; i < 128; ++i) {
 				chunk = 0;
 				int rc = ring_buffer__consume(ring.get());
+				drain_batch();
 				if (rc == -EAGAIN)
 					continue;
 				if (rc < 0)
@@ -740,6 +831,7 @@ struct Source::Runtime {
 	Policy policy, current;
 	uint64_t observed = 0;
 	unsigned chunk = 0;
+	std::vector<linux_record> batch;
 	std::set<uint32_t> pids;
 	std::set<uint64_t> cgroups;
 	bool closing = false;

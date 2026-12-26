@@ -231,6 +231,12 @@ bool Runqueues::unthrottle(const linux_record& end, v1::Event& e) {
 void Runqueues::describe(const linux_record& begin, const linux_record& end, v1::Event& e) const {
 	if (begin.flags & LS_PRIORITY)
 		resource(e, "sched_priority", std::to_string(begin.priority));
+	// Under per-task throttling only a switch into limbo is quota delay; any
+	// other runnable interval stayed queued and pickable during a throttle.
+	const bool task_model = begin.flags & LS_TASK_THROTTLE_MODEL;
+	const bool limbo = begin.kind == LS_PREEMPT && (begin.flags & LS_TASK_THROTTLED);
+	if (task_model)
+		resource(e, "throttle_limbo", limbo ? "yes" : "no");
 	constexpr uint32_t required = LS_PLACED | LS_DETAIL;
 	if ((begin.flags & end.flags & required) != required || begin.queue_cpu != end.cpu || end.queue_cpu != end.cpu)
 		return;
@@ -246,6 +252,8 @@ void Runqueues::describe(const linux_record& begin, const linux_record& end, v1:
 	    !begin.cgroup_generation || begin.cgroup_generation != end.cgroup_generation)
 		return;
 	auto include = [&](uint64_t cg, uint64_t generation) {
+		if (task_model && !limbo)
+			return;
 		auto it = queues_.find({end.cpu, cg});
 		if (it == queues_.end())
 			return;

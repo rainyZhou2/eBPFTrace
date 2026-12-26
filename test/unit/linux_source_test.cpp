@@ -323,6 +323,46 @@ TEST_F(LinuxSourceTest, VerifiedThrottleBindsOnlyRunnableOnOriginalRunqueueWithM
 	EXPECT_FALSE(events.back().execution().predecessors_complete());
 }
 
+// With per-task throttling a throttled cfs_rq stays queued, so a runnable
+// task overlapping the throttle may simply be waiting for the CPU. Only a
+// switch into throttle limbo binds the throttle, even when it began before
+// the task switched out.
+TEST_F(LinuxSourceTest, PerTaskThrottleBindsOnlyLimboSwitches) {
+	for (bool limbo : {false, true}) {
+		decoder.configure(limbo ? 2 : 1, 1000);
+		const uint64_t base = limbo ? 1000 : 0;
+		auto begin = placed(LS_PREEMPT, base + 100);
+		begin.flags |= LS_TASK_THROTTLE_MODEL | (limbo ? LS_TASK_THROTTLED : 0);
+		auto finish = placed(LS_IN, base + 150);
+		finish.flags |= LS_TASK_THROTTLE_MODEL;
+		auto throttle = linux_record{.ts = base + 90,
+		                             .cgroup = 12,
+		                             .cpu = 4,
+		                             .kind = LS_THROTTLE,
+		                             .flags = LS_THROTTLED,
+		                             .cgroup_generation = 30};
+		decoder.consume(throttle);
+		decoder.consume(begin);
+		throttle.ts = base + 140;
+		throttle.kind = LS_UNTHROTTLE;
+		decoder.consume(throttle);
+		decoder.consume(finish);
+		const auto& queued = events.back();
+		ASSERT_EQ(queued.execution().kind(), v1::CPU_RUNNABLE) << limbo;
+		EXPECT_TRUE(has(queued, "throttle_limbo", limbo ? "yes" : "no")) << limbo;
+		EXPECT_EQ(has(queued, "cfs_rq_throttle", "12:4"), limbo) << limbo;
+		EXPECT_TRUE(has(queued, "cgroup_ancestor", "12")) << limbo;
+	}
+}
+
+// Without the per-task model flag the overlap rule applies unchanged.
+TEST_F(LinuxSourceTest, LegacyThrottleModelReportsNoLimboState) {
+	auto wake = placed(LS_WAKE, 100);
+	decoder.consume(wake);
+	decoder.consume(placed(LS_IN, 150));
+	EXPECT_FALSE(has(events.back(), "throttle_limbo"));
+}
+
 TEST_F(LinuxSourceTest, IncompletePlacementOrMigrationCannotAttributeThrottleOrCompetition) {
 	for (int mode = 0; mode < 7; ++mode) {
 		decoder.configure(mode + 1, 1000);

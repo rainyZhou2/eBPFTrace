@@ -39,6 +39,7 @@ struct TraceContextOptions {
 // program and otherwise falls back to frame pointers.
 struct UnwindOptions {
 	std::string mode = kUnwindAuto;
+	bool python_stacks = true;
 	int max_rows = 1 << 20;
 	int max_processes = 4096;
 	Duration refresh_interval = 1s;

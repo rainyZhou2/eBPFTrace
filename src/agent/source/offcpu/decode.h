@@ -17,6 +17,7 @@ namespace etrace::agent::offcpu {
 
 inline constexpr int kCommLen = 16;
 inline constexpr int kMaxStackDepth = 64;
+inline constexpr int kMaxPyStackDepth = 32;
 inline constexpr uint8_t kBpfReasonPreempted = 1;
 inline constexpr uint8_t kBpfReasonGpu = 2;
 
@@ -61,8 +62,9 @@ struct RawKey {
 	uint8_t gpu_kernel_kind;
 	uint8_t pad[4];
 	uint64_t gpu_kernel;
+	uint64_t py_stack;
 };
-static_assert(sizeof(RawKey) == 64);
+static_assert(sizeof(RawKey) == 72);
 
 struct RawVal {
 	uint64_t total_ns;
@@ -78,6 +80,7 @@ struct RawEvent {
 	char comm[kCommLen];
 	uint64_t kstack;
 	uint64_t ustack;
+	uint64_t py_stack;
 	RawTrace trace;
 	uint8_t reason;
 	uint8_t gpu_api;
@@ -90,7 +93,7 @@ struct RawEvent {
 	uint32_t pad2;
 	RawChain chain;
 };
-static_assert(sizeof(RawEvent) == 504);
+static_assert(sizeof(RawEvent) == 512);
 
 struct RawStart {
 	uint64_t ts;
@@ -98,6 +101,7 @@ struct RawStart {
 	uint32_t pad0;
 	uint64_t ustack;
 	uint64_t kstack;
+	uint64_t py_stack;
 	RawTrace trace;
 	uint8_t reason;
 	uint8_t has_trace;
@@ -110,6 +114,24 @@ struct RawStack {
 	uint32_t len;
 	uint32_t pad;
 	uint64_t ips[kMaxStackDepth];
+};
+
+struct RawPyTStateCfg {
+	uint64_t tstate_addr;
+	uint64_t code_tag_mask;
+	uint16_t tstate_frame_off;
+	uint16_t cframe_frame_off;
+	uint16_t frame_prev_off;
+	uint16_t frame_code_off;
+	uint8_t frame_via_cframe;
+	uint8_t pad[7];
+};
+static_assert(sizeof(RawPyTStateCfg) == 32);
+
+struct RawPyStack {
+	uint32_t len;
+	uint32_t pad;
+	uint64_t codes[kMaxPyStackDepth];
 };
 
 // RawHandleKey and RawKernelName are the key and value of the kernel_names
@@ -129,6 +151,7 @@ struct RawGpuWait {
 	uint64_t ts;
 	uint64_t sp;
 	uint64_t ustack;
+	uint64_t py_stack;
 	uint64_t stream;
 	uint64_t kernel;
 	uint32_t launches;
@@ -151,12 +174,14 @@ struct RawGpuWait {
 using StackLookup = std::function<const std::vector<uint64_t>&(uint64_t id)>;
 // Resolve a driver handle or a CUDA 13 launch caller in the target process.
 using KernelLookup = std::function<std::string(uint32_t tgid, uint64_t handle, uint8_t kind)>;
+// Resolve an interned Python stack id for a process into leaf-first frames.
+using PythonLookup = std::function<std::vector<model::Frame>(uint32_t tgid, uint64_t py_stack_id)>;
 
 model::OffCPUReason reason(uint8_t r);
 std::string cstr(const char* b, size_t n);
 
 model::OffCPUSample to_sample(const RawKey& k, const RawVal& v, const RawChain* chain, const StackLookup& lookup,
-                              const KernelLookup& kernels = {});
+                              const KernelLookup& kernels = {}, const PythonLookup& python = {});
 std::vector<model::Hop> to_chain(const RawChain& c, const StackLookup& lookup);
 // decode_event copies an event out of a ring buffer record; short records
 // return nullopt.
@@ -164,15 +189,16 @@ std::optional<RawEvent> decode_event(std::span<const char> raw);
 // to_event converts monotonic kernel timestamps to wall clock using the
 // offset between CLOCK_REALTIME and CLOCK_MONOTONIC sampled by the caller.
 model::OffCPUEvent to_event(const RawEvent& e, int64_t mono_to_wall, const StackLookup& lookup,
-                            const KernelLookup& kernels = {});
+                            const KernelLookup& kernels = {}, const PythonLookup& python = {});
 // to_blocked describes a thread that is still off-CPU: its wait started at
 // the recorded time and has not ended, so end is the observation time and
 // there is no wakeup chain yet.
 model::OffCPUEvent to_blocked(const RawStart& st, uint32_t tid, const std::string& comm, uint64_t now_mono,
-                              int64_t mono_to_wall, const StackLookup& lookup);
+                              int64_t mono_to_wall, const StackLookup& lookup, const PythonLookup& python = {});
 // An in-flight wait uses the same attribution snapshot as its completion.
 model::OffCPUEvent to_gpu_blocked(const RawGpuWait& w, uint32_t tid, const std::string& comm, uint64_t now_mono,
-                                  int64_t mono_to_wall, const StackLookup& lookup, const KernelLookup& kernels);
+                                  int64_t mono_to_wall, const StackLookup& lookup, const KernelLookup& kernels,
+                                  const PythonLookup& python = {});
 model::Stack join_stacks(const StackLookup& lookup, uint64_t kernel_id, uint64_t user_id);
 std::vector<uint64_t> stack_ips(const RawStack& s);
 

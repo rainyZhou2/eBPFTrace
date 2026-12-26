@@ -8,6 +8,7 @@
 
 #define TASK_COMM_LEN 16
 #define MAX_STACK_DEPTH 64
+#define MAX_PY_STACK_DEPTH 32
 #define MAX_HOPS 4
 #define TASK_RUNNING 0
 #define TLS_MAGIC 0x45545243u
@@ -101,12 +102,32 @@ struct stack {
 	__u64 ips[MAX_STACK_DEPTH];
 };
 
+/* Per-thread CPython PyThreadState descriptor populated by user space. */
+struct py_tstate_cfg {
+	__u64 tstate_addr;
+	__u64 code_tag_mask;
+	__u16 tstate_frame_off;
+	__u16 cframe_frame_off;
+	__u16 frame_prev_off;
+	__u16 frame_code_off;
+	__u8 frame_via_cframe;
+	__u8 _pad[7];
+};
+_Static_assert(sizeof(struct py_tstate_cfg) == 32, "py_tstate_cfg ABI");
+
+struct py_stack {
+	__u32 len;
+	__u32 _pad;
+	__u64 codes[MAX_PY_STACK_DEPTH];
+};
+
 struct start_rec {
 	__u64 ts;
 	__u32 tgid;
 	__u32 _pad0;
 	__u64 ustack;
 	__u64 kstack;
+	__u64 py_stack;
 	struct trace_ctx trace;
 	__u8 reason;
 	__u8 has_trace;
@@ -123,6 +144,7 @@ struct gpu_wait {
 	__u64 ts;
 	__u64 sp;
 	__u64 ustack;
+	__u64 py_stack;
 	__u64 stream;
 	__u64 kernel;
 	__u32 launches;
@@ -249,6 +271,7 @@ struct offcpu_key {
 	__u8 gpu_kernel_kind;
 	__u8 _pad[4];
 	__u64 gpu_kernel;
+	__u64 py_stack;
 };
 
 struct offcpu_val {
@@ -265,6 +288,7 @@ struct event {
 	char comm[TASK_COMM_LEN];
 	__u64 kstack;
 	__u64 ustack;
+	__u64 py_stack;
 	struct trace_ctx trace;
 	__u8 reason;
 	__u8 gpu_api;
@@ -364,10 +388,13 @@ DEFINE_MAP(scratch_gpu, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, struct gpu_wait, 1);
 DEFINE_MAP(gpu_waits, BPF_MAP_TYPE_LRU_HASH, __u32, struct gpu_wait, 4096);
 #endif
 DEFINE_LRU_MAP(stacks, __u64, struct stack, 32768);
+DEFINE_LRU_MAP(py_stacks, __u64, struct py_stack, 16384);
+DEFINE_LRU_MAP(py_tstates, __u32, struct py_tstate_cfg, 16384);
 DEFINE_LRU_MAP(chains, __u64, struct chain, 16384);
 DEFINE_MAP(counts_0, BPF_MAP_TYPE_PERCPU_HASH, struct offcpu_key, struct offcpu_val, 65536);
 DEFINE_MAP(counts_1, BPF_MAP_TYPE_PERCPU_HASH, struct offcpu_key, struct offcpu_val, 65536);
 DEFINE_MAP(scratch_stack, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, struct stack, 1);
+DEFINE_MAP(scratch_py_stack, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, struct py_stack, 1);
 DEFINE_LRU_MAP(nccl_marks, struct handle_key, struct nccl_mark, 16384);
 DEFINE_MAP(stream_creates, BPF_MAP_TYPE_LRU_HASH, __u32, struct stream_create, 4096);
 DEFINE_LRU_MAP(blocking_streams, struct handle_key, __u8, 16384);
@@ -526,6 +553,100 @@ static __always_inline __u64 capture_stack(void *ctx, __u64 flags)
 		return 0;
 	s->len = n / sizeof(__u64);
 	return intern_stack(s, flags);
+}
+
+struct py_walk_state {
+	struct py_tstate_cfg *cfg;
+	struct py_stack *ps;
+	__u64 frame;
+	__u64 hash;
+	__u32 len;
+};
+
+static __always_inline long py_walk_one(struct py_walk_state *st)
+{
+	if (!st->frame)
+		return 1;
+	__u64 code = 0, prev = 0;
+	if (bpf_probe_read_user(&code, sizeof(code), (void *)(st->frame + st->cfg->frame_code_off)) ||
+	    bpf_probe_read_user(&prev, sizeof(prev), (void *)(st->frame + st->cfg->frame_prev_off)))
+		return 1;
+	code &= ~st->cfg->code_tag_mask;
+	if (code) {
+		st->ps->codes[st->len & (MAX_PY_STACK_DEPTH - 1)] = code;
+		st->hash = mix(st->hash, code);
+		st->len++;
+	}
+	if (prev == st->frame)
+		return 1;
+	st->frame = prev;
+	return 0;
+}
+
+#ifdef ETRACE_DWARF_UNWIND
+static long py_walk_step(__u32 i, void *arg)
+{
+	(void)i;
+	return py_walk_one(arg);
+}
+#endif
+
+/* Walks CPython _PyInterpreterFrame->previous pointers for registered Python
+ * threads and interns the PyCodeObject* list in py_stacks. Global __noinline
+ * keeps verifier state exploration independent of callers (on_block / on_gpu_enter). */
+__noinline __u64 capture_py_stack(__u32 tid)
+{
+	struct py_tstate_cfg *cfg = bpf_map_lookup_elem(&py_tstates, &tid);
+	if (!cfg || !cfg->tstate_addr)
+		return 0;
+
+	__u64 frame = 0;
+	if (cfg->frame_via_cframe) {
+		__u64 cframe = 0;
+		if (bpf_probe_read_user(&cframe, sizeof(cframe), (void *)(cfg->tstate_addr + cfg->tstate_frame_off)) ||
+		    !cframe)
+			return 0;
+		if (bpf_probe_read_user(&frame, sizeof(frame), (void *)(cframe + cfg->cframe_frame_off)) || !frame)
+			return 0;
+	} else {
+		if (bpf_probe_read_user(&frame, sizeof(frame), (void *)(cfg->tstate_addr + cfg->tstate_frame_off)) ||
+		    !frame)
+			return 0;
+	}
+
+	__u32 zero = 0;
+	struct py_stack *ps = bpf_map_lookup_elem(&scratch_py_stack, &zero);
+	if (!ps)
+		return 0;
+
+	struct py_walk_state st = {
+		.cfg = cfg,
+		.ps = ps,
+		.frame = frame,
+		.hash = 0xcbf29ce484222325ULL,
+		.len = 0,
+	};
+#ifdef ETRACE_DWARF_UNWIND
+	bpf_loop(MAX_PY_STACK_DEPTH, py_walk_step, &st, 0);
+#else
+	/* Older kernels without bpf_loop verify each iteration explicitly; 8
+	 * frames keeps verifier states bounded while covering the hot call path. */
+	for (int i = 0; i < 8; i++) {
+		if (py_walk_one(&st))
+			break;
+	}
+#endif
+	if (st.len == 0)
+		return 0;
+	ps->len = st.len;
+	__u64 h = st.hash ? st.hash : 1;
+	if (bpf_map_lookup_elem(&py_stacks, &h))
+		return h;
+	if (bpf_map_update_elem(&py_stacks, &h, ps, BPF_NOEXIST) && !bpf_map_lookup_elem(&py_stacks, &h)) {
+		record_drop(DROP_STACK);
+		return 0;
+	}
+	return h;
 }
 
 #ifdef ETRACE_DWARF_UNWIND
@@ -1122,6 +1243,7 @@ static __always_inline void emit_event(__u64 start_ns, struct trace_ctx *trace, 
 	__builtin_memcpy(e->comm, key->comm, sizeof(e->comm));
 	e->kstack = key->kstack;
 	e->ustack = key->ustack;
+	e->py_stack = key->py_stack;
 	e->reason = key->reason;
 	e->gpu_api = key->gpu_api;
 	e->gpu_op = key->gpu_op;
@@ -1191,8 +1313,10 @@ static __always_inline void on_block(void *ctx, struct task_struct *prev, __u64 
 		record_sample_drop();
 	if (rec.sampled) {
 		rec.kstack = capture_stack(ctx, 0);
-		if (capture_user_stacks)
+		if (capture_user_stacks) {
 			rec.ustack = capture_user_stack(ctx);
+			rec.py_stack = capture_py_stack(pid);
+		}
 	}
 #ifdef ETRACE_TASK_STORAGE
 	set_start(h, &rec);
@@ -1237,6 +1361,7 @@ static __always_inline void finish_wait(struct task_struct *next, __u64 now, str
 	key.tgid = start->tgid;
 	key.ustack = start->ustack;
 	key.kstack = start->kstack;
+	key.py_stack = start->py_stack;
 	key.reason = start->reason;
 	bpf_probe_read_kernel_str(key.comm, sizeof(key.comm), next->comm);
 
@@ -1493,6 +1618,7 @@ int on_gpu_enter(void *ctx)
 	if (!w->sampled)
 		record_sample_drop();
 	w->ustack = capture_user_stacks && w->sampled ? capture_user_stack(ctx) : 0;
+	w->py_stack = capture_user_stacks && w->sampled ? capture_py_stack(tid) : 0;
 #ifdef ETRACE_TASK_STORAGE
 	g->open = 1;
 #else
@@ -1536,6 +1662,7 @@ int on_gpu_exit(void *ctx)
 	key.pid = tid;
 	key.tgid = tgid;
 	key.ustack = w->ustack;
+	key.py_stack = w->py_stack;
 	key.reason = REASON_GPU;
 	key.gpu_api = w->api;
 	key.gpu_op = w->nccl_op;
@@ -1841,6 +1968,7 @@ int BPF_PROG(on_exit, struct task_struct *p)
 	bpf_map_delete_elem(&launch_scope, &tid);
 	bpf_map_delete_elem(&fn_lookups, &tid);
 	bpf_map_delete_elem(&stream_creates, &tid);
+	bpf_map_delete_elem(&py_tstates, &tid);
 	struct handle_key ptds = { .tgid = p->tgid, .owner = tid };
 	clear_stream(&ptds);
 	if (tid == p->tgid) {

@@ -49,6 +49,8 @@ TEST(Layout, MatchesBPF) {
 	                                    {"offcpu_key", sizeof(RawKey)},
 	                                    {"offcpu_val", sizeof(RawVal)},
 	                                    {"stack", sizeof(RawStack)},
+	                                    {"py_stack", sizeof(RawPyStack)},
+	                                    {"py_tstate_cfg", sizeof(RawPyTStateCfg)},
 	                                    {"start_rec", sizeof(RawStart)},
 	                                    {"handle_key", sizeof(RawHandleKey)},
 	                                    {"kernel_name", sizeof(RawKernelName)}};
@@ -57,7 +59,7 @@ TEST(Layout, MatchesBPF) {
 	}
 	// struct event only reaches BTF through a ring buffer reservation, so
 	// it is checked as its fixed header plus the chain.
-	EXPECT_EQ(sizeof(RawEvent), 112 + btf_size(b, "chain"));
+	EXPECT_EQ(sizeof(RawEvent), 120 + btf_size(b, "chain"));
 	check_gpu_wait(b);
 	btf__free(b);
 

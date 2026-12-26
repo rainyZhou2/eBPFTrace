@@ -32,10 +32,15 @@ model::TraceContext trace_of(const RawTrace& t) {
 }
 
 // wait_stack is the stack of a sample or event; GPU waits are named by
-// synthetic innermost frames.
-model::Stack wait_stack(const StackLookup& lookup, uint8_t r, uint64_t kstack, uint64_t ustack, const gpu::Wait& w,
-                        uint32_t tgid, const KernelLookup& kernels) {
+// synthetic innermost frames, and Python frames (if any) are appended for
+// later splicing at the interpreter eval frame during symbolization.
+model::Stack wait_stack(const StackLookup& lookup, uint8_t r, uint64_t kstack, uint64_t ustack, uint64_t py_stack,
+                        const gpu::Wait& w, uint32_t tgid, const KernelLookup& kernels, const PythonLookup& python) {
 	auto st = join_stacks(lookup, kstack, ustack);
+	if (py_stack != 0 && python) {
+		auto py = python(tgid, py_stack);
+		st.insert(st.end(), std::make_move_iterator(py.begin()), std::make_move_iterator(py.end()));
+	}
 	if (r == kBpfReasonGpu) {
 		std::string name;
 		if ((w.kernel_kind == gpu::kKernelFunc || w.kernel_kind == gpu::kKernelCaller) && kernels) {
@@ -88,11 +93,11 @@ std::vector<model::Hop> to_chain(const RawChain& c, const StackLookup& lookup) {
 }
 
 model::OffCPUSample to_sample(const RawKey& k, const RawVal& v, const RawChain* chain, const StackLookup& lookup,
-                              const KernelLookup& kernels) {
+                              const KernelLookup& kernels, const PythonLookup& python) {
 	model::OffCPUSample s;
 	s.task = model::Task{k.tgid, k.pid, cstr(k.comm, kCommLen), "", {}};
-	s.stack = wait_stack(lookup, k.reason, k.kstack, k.ustack,
-	                     gpu::Wait{k.gpu_api, k.gpu_op, k.gpu_kernel_kind, k.gpu_kernel}, k.tgid, kernels);
+	s.stack = wait_stack(lookup, k.reason, k.kstack, k.ustack, k.py_stack,
+	                     gpu::Wait{k.gpu_api, k.gpu_op, k.gpu_kernel_kind, k.gpu_kernel}, k.tgid, kernels, python);
 	s.blocked_ns = v.total_ns;
 	s.count = v.count;
 	s.reason = reason(k.reason);
@@ -117,11 +122,12 @@ std::optional<RawEvent> decode_event(std::span<const char> raw) {
 }
 
 model::OffCPUEvent to_event(const RawEvent& e, int64_t mono_to_wall, const StackLookup& lookup,
-                            const KernelLookup& kernels) {
+                            const KernelLookup& kernels, const PythonLookup& python) {
 	model::OffCPUEvent out;
 	out.task = model::Task{e.tgid, e.pid, cstr(e.comm, kCommLen), "", {}};
-	out.stack = wait_stack(lookup, e.reason, e.kstack, e.ustack,
-	                       gpu::Wait{e.gpu_api, e.gpu_op, e.gpu_kernel_kind, e.gpu_kernel}, e.tgid, kernels);
+	out.stack =
+	        wait_stack(lookup, e.reason, e.kstack, e.ustack, e.py_stack,
+	                   gpu::Wait{e.gpu_api, e.gpu_op, e.gpu_kernel_kind, e.gpu_kernel}, e.tgid, kernels, python);
 	out.chain = to_chain(e.chain, lookup);
 	out.start = from_unix_nano(static_cast<int64_t>(e.start_ns) + mono_to_wall);
 	out.end = from_unix_nano(static_cast<int64_t>(e.end_ns) + mono_to_wall);
@@ -134,10 +140,14 @@ model::OffCPUEvent to_event(const RawEvent& e, int64_t mono_to_wall, const Stack
 }
 
 model::OffCPUEvent to_blocked(const RawStart& st, uint32_t tid, const std::string& comm, uint64_t now_mono,
-                              int64_t mono_to_wall, const StackLookup& lookup) {
+                              int64_t mono_to_wall, const StackLookup& lookup, const PythonLookup& python) {
 	model::OffCPUEvent e;
 	e.task = model::Task{st.tgid, tid, comm, "", {}};
 	e.stack = join_stacks(lookup, st.kstack, st.ustack);
+	if (st.py_stack != 0 && python) {
+		auto py = python(st.tgid, st.py_stack);
+		e.stack.insert(e.stack.end(), std::make_move_iterator(py.begin()), std::make_move_iterator(py.end()));
+	}
 	e.start = from_unix_nano(static_cast<int64_t>(st.ts) + mono_to_wall);
 	e.end = from_unix_nano(static_cast<int64_t>(now_mono) + mono_to_wall);
 	e.reason = reason(st.reason);
@@ -148,11 +158,12 @@ model::OffCPUEvent to_blocked(const RawStart& st, uint32_t tid, const std::strin
 }
 
 model::OffCPUEvent to_gpu_blocked(const RawGpuWait& w, uint32_t tid, const std::string& comm, uint64_t now_mono,
-                                  int64_t mono_to_wall, const StackLookup& lookup, const KernelLookup& kernels) {
+                                  int64_t mono_to_wall, const StackLookup& lookup, const KernelLookup& kernels,
+                                  const PythonLookup& python) {
 	model::OffCPUEvent e;
 	e.task = model::Task{w.tgid, tid, comm, "", {}};
 	gpu::Wait g{w.api, w.nccl_op, w.kernel_kind, w.kernel};
-	e.stack = wait_stack(lookup, kBpfReasonGpu, 0, w.ustack, g, w.tgid, kernels);
+	e.stack = wait_stack(lookup, kBpfReasonGpu, 0, w.ustack, w.py_stack, g, w.tgid, kernels, python);
 	e.start = from_unix_nano(static_cast<int64_t>(w.ts) + mono_to_wall);
 	e.end = from_unix_nano(static_cast<int64_t>(now_mono) + mono_to_wall);
 	e.reason = model::OffCPUReason::gpu;

@@ -241,6 +241,9 @@ void Source::start() {
 		if (mode == kUnwindDwarf) {
 			start_unwinder();
 		}
+		if (opts_.user_stacks && opts_.unwind.python_stacks) {
+			start_python_unwinder();
+		}
 		if (opts_.trace_context.enabled) {
 			probes_ = std::make_unique<uprobes::Manager>(
 			        uprobes::Scanner{proc_root_, opts_.trace_context.library_patterns,
@@ -354,6 +357,20 @@ void Source::start_unwinder() {
 	});
 }
 
+void Source::start_python_unwinder() {
+	py_unwind_ = std::make_unique<PythonUnwinder>(proc_root_, opts_.target_pid, obj_->map_fd("py_tstates"),
+	                                              obj_->map_fd("py_stacks"), log_);
+	py_unwind_thread_ = std::jthread([this](std::stop_token st) {
+		do {
+			try {
+				py_unwind_->sync();
+			} catch (const std::exception& e) {
+				log_.warn("python unwind sync failed", {{"err", e}});
+			}
+		} while (sleep_for(st, opts_.unwind.refresh_interval));
+	});
+}
+
 int Source::on_event(void* ctx, void* data, size_t size) {
 	auto* s = static_cast<Source*>(ctx);
 	auto ev = decode_event(std::span(static_cast<const char*>(data), size));
@@ -445,6 +462,15 @@ KernelLookup Source::kernel_lookup() {
 	};
 }
 
+PythonLookup Source::python_lookup() {
+	if (!py_unwind_) {
+		return {};
+	}
+	return [this](uint32_t tgid, uint64_t py_stack_id) -> std::vector<model::Frame> {
+		return py_unwind_->resolve_stack(tgid, py_stack_id);
+	};
+}
+
 void Source::collect(model::Batch& b) {
 	std::lock_guard lock(mu_);
 	if (!obj_) {
@@ -464,6 +490,7 @@ void Source::collect(model::Batch& b) {
 	if (gpu_ && opts_.gpu.launches) {
 		kernels = kernel_lookup();
 	}
+	PythonLookup python = python_lookup();
 	int chains_fd = obj_->map_fd("chains");
 	std::unordered_map<uint64_t, std::optional<RawChain>> chains;
 	auto chain_of = [&](uint64_t id) -> const RawChain* {
@@ -501,7 +528,7 @@ void Source::collect(model::Batch& b) {
 			}
 		}
 		if (val.count > 0) {
-			b.offcpu.push_back(to_sample(key, val, chain_of(key.chain_id), lookup, kernels));
+			b.offcpu.push_back(to_sample(key, val, chain_of(key.chain_id), lookup, kernels, python));
 		}
 		keys.push_back(key);
 	}
@@ -521,7 +548,7 @@ void Source::collect(model::Batch& b) {
 	auto offset = mono_to_wall();
 	b.events.reserve(b.events.size() + pending.size());
 	for (const auto& e : pending) {
-		b.events.push_back(to_event(e, offset, lookup, kernels));
+		b.events.push_back(to_event(e, offset, lookup, kernels, python));
 	}
 	report_drops();
 }
@@ -538,6 +565,7 @@ std::vector<model::OffCPUEvent> Source::blocked() {
 	std::vector<std::pair<uint32_t, RawStart>> starts;
 	std::vector<std::pair<uint32_t, RawGpuWait>> waits;
 	open_waits(starts, waits);
+	PythonLookup python = python_lookup();
 	std::vector<model::OffCPUEvent> out;
 	std::set<uint32_t> in_gpu;
 	if (gpu_) {
@@ -551,7 +579,13 @@ std::vector<model::OffCPUEvent> Source::blocked() {
 		if (!comm) {
 			continue;
 		}
-		out.push_back(to_blocked(st, tid, *comm, now, offset, lookup));
+		auto ev = to_blocked(st, tid, *comm, now, offset, lookup, python);
+		if (st.py_stack == 0 && py_unwind_) {
+			auto live = py_unwind_->unwind_live(st.tgid, tid);
+			ev.stack.insert(ev.stack.end(), std::make_move_iterator(live.begin()),
+			                std::make_move_iterator(live.end()));
+		}
+		out.push_back(std::move(ev));
 	}
 	return out;
 }
@@ -628,6 +662,7 @@ void Source::gpu_blocked(uint64_t now, int64_t offset, const StackLookup& lookup
 	if (opts_.gpu.launches) {
 		kernels = kernel_lookup();
 	}
+	PythonLookup python = python_lookup();
 	for (const auto& [tid, w] : waits) {
 		if (w.depth == 0) {
 			continue;
@@ -640,7 +675,13 @@ void Source::gpu_blocked(uint64_t now, int64_t offset, const StackLookup& lookup
 		if (!comm) {
 			continue;
 		}
-		out.push_back(to_gpu_blocked(w, tid, *comm, now, offset, lookup, kernels));
+		auto ev = to_gpu_blocked(w, tid, *comm, now, offset, lookup, kernels, python);
+		if (w.py_stack == 0 && py_unwind_) {
+			auto live = py_unwind_->unwind_live(w.tgid, tid);
+			ev.stack.insert(ev.stack.end(), std::make_move_iterator(live.begin()),
+			                std::make_move_iterator(live.end()));
+		}
+		out.push_back(std::move(ev));
 	}
 }
 
@@ -832,6 +873,11 @@ void Source::close_locked() {
 		policy_thread_.join();
 	}
 	policy_.reset();
+	if (py_unwind_thread_.joinable()) {
+		py_unwind_thread_.request_stop();
+		py_unwind_thread_.join();
+	}
+	py_unwind_.reset();
 	if (unwind_thread_.joinable()) {
 		unwind_thread_.request_stop();
 		unwind_thread_.join();

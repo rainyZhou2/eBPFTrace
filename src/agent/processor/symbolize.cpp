@@ -3,6 +3,8 @@
 #include <array>
 #include <string_view>
 
+#include "unwind/cpython.h"
+
 namespace etrace::agent::symbolize {
 
 void decode_fields(config::Fields& f, Options& o) {
@@ -63,6 +65,39 @@ bool tracing_frame(const model::Frame& f) {
 	return false;
 }
 
+bool is_python_frame(const model::Frame& f) {
+	return f.kind == model::FrameKind::user && f.address == 0 && !f.function.empty() &&
+	       (f.module.ends_with(".py") || f.module == "[python]" ||
+	        (f.module.size() >= 2 && f.module.front() == '<' && f.module.back() == '>'));
+}
+
+// Splices trailing pre-resolved Python frames into the native stack at the
+// innermost CPython eval frame so flame graphs show Python -> C++ -> CUDA -> Kernel.
+void splice_python_frames(model::Stack& st) {
+	size_t py_start = st.size();
+	while (py_start > 0 && is_python_frame(st[py_start - 1])) {
+		--py_start;
+	}
+	if (py_start == st.size() || py_start == 0) {
+		return;
+	}
+	size_t eval_pos = py_start;
+	for (size_t i = 0; i < py_start; ++i) {
+		if (st[i].kind == model::FrameKind::user && unwind::cpython::is_eval_frame(st[i].function)) {
+			eval_pos = i;
+			break;
+		}
+	}
+	if (eval_pos == py_start) {
+		return;
+	}
+	model::Stack py(std::make_move_iterator(st.begin() + static_cast<std::ptrdiff_t>(py_start)),
+	                std::make_move_iterator(st.end()));
+	st.erase(st.begin() + static_cast<std::ptrdiff_t>(py_start), st.end());
+	st.insert(st.begin() + static_cast<std::ptrdiff_t>(eval_pos), std::make_move_iterator(py.begin()),
+	          std::make_move_iterator(py.end()));
+}
+
 }  // namespace
 
 // label_gpu_interrupt names a hard IRQ wakeup raised by the NVIDIA driver
@@ -106,6 +141,7 @@ void Processor::resolve(uint32_t pid, model::Stack& st) {
 		i++;
 	}
 	st.erase(st.begin(), st.begin() + static_cast<std::ptrdiff_t>(i));
+	splice_python_frames(st);
 }
 
 }  // namespace etrace::agent::symbolize

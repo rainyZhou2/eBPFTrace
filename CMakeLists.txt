@@ -197,7 +197,7 @@ etrace_library(etrace_agent
           src/agent/source/gpu/cuda_semantics.cpp
           src/agent/source/offcpu/options.cpp src/agent/source/offcpu/decode.cpp src/agent/source/offcpu/bpf_object.cpp
           src/agent/source/offcpu/uprobes.cpp src/agent/source/offcpu/gpu.cpp src/agent/source/offcpu/unwinder.cpp
-          src/agent/source/offcpu/source.cpp
+          src/agent/source/offcpu/python_unwinder.cpp src/agent/source/offcpu/source.cpp
           ${BPF_FP_SRC} ${BPF_DWARF_SRC} ${BPF_FP_TS_SRC} ${BPF_DWARF_TS_SRC}
   DEPS etrace_wire etrace_query etrace_symbol etrace_unwind etrace_libbpf)
 etrace_library(etrace_doctor

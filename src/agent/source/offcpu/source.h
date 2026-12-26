@@ -18,6 +18,7 @@
 #include "agent/source/offcpu/bpf_object.h"
 #include "agent/source/offcpu/decode.h"
 #include "agent/source/offcpu/options.h"
+#include "agent/source/offcpu/python_unwinder.h"
 #include "agent/source/offcpu/unwinder.h"
 #include "agent/source/offcpu/uprobes.h"
 #include "symbol/resolver.h"
@@ -76,11 +77,13 @@ private:
 	void configure(BpfObject& obj);
 	void read_events(std::stop_token st);
 	void start_unwinder();
+	void start_python_unwinder();
 	void start_gpu();
 	void sync_gpu();
 	uint64_t launch_hits();
 	StackLookup stack_lookup(std::unordered_map<uint64_t, std::vector<uint64_t>>& cache) const;
 	KernelLookup kernel_lookup();
+	PythonLookup python_lookup();
 	std::optional<std::string> task_comm(uint32_t tgid, uint32_t tid) const;
 	// open_waits lists the threads with an open off-CPU or GPU wait.
 	void open_waits(std::vector<std::pair<uint32_t, RawStart>>& starts,
@@ -128,6 +131,8 @@ private:
 	std::unique_ptr<unwinder::BpfStore> unwind_store_;
 	std::unique_ptr<unwinder::Manager> unwind_;
 	std::jthread unwind_thread_;
+	std::unique_ptr<PythonUnwinder> py_unwind_;
+	std::jthread py_unwind_thread_;
 
 	prometheus::Family<prometheus::Gauge>& drops_;
 	prometheus::Counter& entries_;

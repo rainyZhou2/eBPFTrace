@@ -16,7 +16,7 @@ CONFIGURE = cmake -S /src -B /build -G Ninja \
 	-DVCPKG_INSTALLED_DIR=/opt/vcpkg_installed -DVCPKG_MANIFEST_INSTALL=OFF \
 	-DETRACE_VERSION=$(VERSION) $(CMAKE_FLAGS)
 
-.PHONY: all builder build test test-clickhouse test-kernel kernel-bin scenarios e2e e2e-scenario overhead image image-push fmt fmt-check bpf-ide-headers ide clean
+.PHONY: all builder builder-compat build build-compat check-glibc test test-clickhouse test-kernel kernel-bin scenarios e2e e2e-scenario overhead image image-push fmt fmt-check bpf-ide-headers ide clean
 
 all: build
 
@@ -45,6 +45,26 @@ test-causality-e2e: build
 
 builder:
 	docker buildx build --load $(BUILDER_BUILD_ARGS) -f build/cpp-builder.Dockerfile -t $(BUILDER) .
+
+# Low-glibc compatibility builder (Debian 12 bookworm -> glibc 2.36) for
+# stock Ubuntu 22.04+ / Debian 12+ / RHEL 9+ GPU nodes.
+COMPAT_BUILDER ?= etrace-cpp-builder-bookworm
+COMPAT_BUILD_VOLUME ?= etrace-build-bookworm
+MAX_GLIBC ?= 2.36
+
+builder-compat:
+	docker buildx build --load --build-arg BASE_IMAGE=debian:bookworm $(BUILDER_BUILD_ARGS) \
+		-f build/cpp-builder.Dockerfile -t $(COMPAT_BUILDER) .
+
+build-compat:
+	@mkdir -p bin
+	docker run --rm -v $(CURDIR):/src -v $(COMPAT_BUILD_VOLUME):/build $(COMPAT_BUILDER) \
+		sh -c '$(CONFIGURE) >/dev/null && ninja -C /build etrace && cp /build/etrace /src/bin/etrace-linux-$(HOST_ARCH)-compat'
+	docker run --rm -v $(CURDIR):/src $(COMPAT_BUILDER) \
+		/src/scripts/check-glibc.sh /src/bin/etrace-linux-$(HOST_ARCH)-compat $(MAX_GLIBC)
+
+check-glibc:
+	$(IN_BUILDER) /src/scripts/check-glibc.sh /src/bin/etrace-linux-$(HOST_ARCH) $(MAX_GLIBC)
 
 build:
 	@mkdir -p bin

@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 
+#include "agent/processor/symbolize.h"
 #include "analysis/chakra.h"
 #include "causality/engine.h"
 #include "query/json.h"
@@ -306,6 +307,58 @@ TEST(WPerfCauses, CascadedImpactAggregatesAcrossPathsSharingRoot) {
 	// io_wait
 	EXPECT_EQ(causes[0].cascaded_impact_ns, 2500u);
 	EXPECT_EQ(causes[1].cascaded_impact_ns, 2500u);
+}
+
+class StubResolver final : public symbol::Resolver {
+public:
+	symbol::Resolved kernel(uint64_t addr) override {
+		if (addr == 0x1) {
+			return {"futex_wait_queue", "[kernel]"};
+		}
+		return {"", "[kernel]"};
+	}
+	symbol::Resolved user(uint32_t, uint64_t addr) override {
+		switch (addr) {
+			case 0x10:
+				return {"cudaStreamSynchronize", "libcudart.so.12"};
+			case 0x20:
+				return {"_PyEval_EvalFrameDefault", "libpython3.12.so"};
+			case 0x30:
+				return {"main", "python3"};
+			default:
+				return {"", ""};
+		}
+	}
+};
+
+TEST(SymbolizePython, SplicesPythonFramesAtEvalLoop) {
+	agent::symbolize::Processor proc(std::make_unique<StubResolver>());
+	model::Batch b;
+	model::OffCPUSample s;
+	s.task = {100, 100, "python3", "", {}};
+	// Innermost -> outermost: kernel -> cuda -> _PyEval_EvalFrameDefault -> main,
+	// with pre-resolved Python frames appended by offcpu::Source.
+	s.stack = {
+	        {0x1, "", "", model::FrameKind::kernel},
+	        {0x10, "", "", model::FrameKind::user},
+	        {0x20, "", "", model::FrameKind::user},
+	        {0x30, "", "", model::FrameKind::user},
+	        {0, "forward", "nn/model.py", model::FrameKind::user},
+	        {0, "train_step", "train.py", model::FrameKind::user},
+	};
+	b.offcpu.push_back(std::move(s));
+
+	proc.process(b);
+	const auto& st = b.offcpu.front().stack;
+	ASSERT_EQ(st.size(), 6u);
+	EXPECT_EQ(st[0].function, "futex_wait_queue");
+	EXPECT_EQ(st[1].function, "cudaStreamSynchronize");
+	EXPECT_EQ(st[2].function, "forward");
+	EXPECT_EQ(st[2].module, "nn/model.py");
+	EXPECT_EQ(st[3].function, "train_step");
+	EXPECT_EQ(st[3].module, "train.py");
+	EXPECT_EQ(st[4].function, "_PyEval_EvalFrameDefault");
+	EXPECT_EQ(st[5].function, "main");
 }
 
 }  // namespace

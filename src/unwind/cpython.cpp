@@ -4,8 +4,14 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdio>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
 #include <unordered_set>
+
+#include "symbol/elf.h"
 
 namespace etrace::unwind::cpython {
 
@@ -64,14 +70,14 @@ std::optional<Layout> layout_for(PythonVersion version) {
 	if (version.minor == 12) {
 		Layout l;
 		l.version = version;
-		l.runtime_interpreters_head = 632;
-		l.interp_tstate_head = 8;
+		l.runtime_interpreters_head = 40;
+		l.interp_tstate_head = 72;
 		l.tstate_next = 8;
-		l.tstate_native_tid = 152;
+		l.tstate_native_tid = 144;
 		l.frame_via_cframe = true;
 		l.tstate_frame_or_cframe = 56;
 		l.cframe_current_frame = 0;
-		l.frame_previous = 40;
+		l.frame_previous = 8;
 		l.frame_code = 0;
 		l.code_filename = 112;
 		l.code_name = 128;
@@ -149,7 +155,148 @@ std::string read_py_ascii(const MemoryReader& mem, uint64_t obj, const Layout& l
 	return out;
 }
 
+std::optional<uint64_t> find_py_runtime_vaddr(symbol::ElfFile& elf) {
+	for (uint32_t kind : {symbol::kShtDynsym, symbol::kShtSymtab}) {
+		for (const auto& sym : elf.symbols(kind)) {
+			if (sym.name == "_PyRuntime" && sym.value != 0) {
+				return sym.value;
+			}
+		}
+	}
+	return std::nullopt;
+}
+
+std::optional<uint64_t> compute_bias(symbol::ElfFile& elf, uint64_t map_start, uint64_t map_file_offset) {
+	for (const auto& p : elf.progs()) {
+		if (p.type != symbol::kPtLoad) {
+			continue;
+		}
+		if (map_file_offset >= p.offset && map_file_offset < p.offset + p.filesz) {
+			return map_start - (p.vaddr + (map_file_offset - p.offset));
+		}
+	}
+	return std::nullopt;
+}
+
 }  // namespace
+
+std::optional<RuntimeInfo> locate_runtime(const std::string& proc_root, uint32_t pid) {
+	if (pid == 0) {
+		return std::nullopt;
+	}
+	const auto base = std::filesystem::path(proc_root) / std::to_string(pid);
+	std::ifstream maps(base / "maps");
+	if (!maps) {
+		return std::nullopt;
+	}
+	std::unordered_set<std::string> tried;
+	std::string line;
+	for (size_t lines = 0; lines < 16384 && std::getline(maps, line); ++lines) {
+		auto slash = line.find('/');
+		if (slash == std::string::npos) {
+			continue;
+		}
+		std::string path = line.substr(slash);
+		if (path.ends_with(" (deleted)")) {
+			continue;
+		}
+		auto ver = detect_version_from_path(path);
+		if (!ver) {
+			continue;
+		}
+		auto layout = layout_for(*ver);
+		if (!layout) {
+			continue;
+		}
+		if (!tried.insert(path).second) {
+			continue;
+		}
+		uint64_t start = 0, end = 0, file_off = 0;
+		char perms[8] = {};
+		if (std::sscanf(line.c_str(), "%lx-%lx %7s %lx", &start, &end, perms, &file_off) != 4) {
+			continue;
+		}
+		std::filesystem::path rel(path);
+		if (std::ranges::find(rel, "..") != rel.end()) {
+			continue;
+		}
+		std::string open_path = (base / "root" / rel.relative_path()).string();
+		try {
+			auto elf = symbol::ElfFile::open(open_path);
+			auto sym_vaddr = find_py_runtime_vaddr(*elf);
+			auto bias = compute_bias(*elf, start, file_off);
+			if (sym_vaddr && bias) {
+				return RuntimeInfo{*bias + *sym_vaddr, *layout};
+			}
+		} catch (const Error&) {
+			// Try fallback host path if /proc/<pid>/root is unreadable.
+			try {
+				auto elf = symbol::ElfFile::open(path);
+				auto sym_vaddr = find_py_runtime_vaddr(*elf);
+				auto bias = compute_bias(*elf, start, file_off);
+				if (sym_vaddr && bias) {
+					return RuntimeInfo{*bias + *sym_vaddr, *layout};
+				}
+			} catch (const Error&) {
+				continue;
+			}
+		}
+	}
+	return std::nullopt;
+}
+
+std::vector<std::pair<uint32_t, uint64_t>> enumerate_thread_states(const MemoryReader& mem, uint64_t py_runtime_addr,
+                                                                   const Layout& layout) {
+	std::vector<std::pair<uint32_t, uint64_t>> out;
+	if (py_runtime_addr == 0) {
+		return out;
+	}
+	uint64_t interp = 0;
+	if (!read_u64(mem, py_runtime_addr + layout.runtime_interpreters_head, interp) || interp == 0) {
+		return out;
+	}
+	uint64_t tstate = 0;
+	if (!read_u64(mem, interp + layout.interp_tstate_head, tstate)) {
+		return out;
+	}
+	std::unordered_set<uint64_t> seen;
+	for (size_t i = 0; i < 4096 && tstate != 0; ++i) {
+		if (!seen.insert(tstate).second) {
+			break;
+		}
+		uint64_t native_tid = 0;
+		if (read_u64(mem, tstate + layout.tstate_native_tid, native_tid) && native_tid != 0 &&
+		    native_tid <= UINT32_MAX) {
+			out.emplace_back(static_cast<uint32_t>(native_tid), tstate);
+		}
+		if (!read_u64(mem, tstate + layout.tstate_next, tstate)) {
+			break;
+		}
+	}
+	return out;
+}
+
+std::optional<Frame> resolve_code_object(const MemoryReader& mem, uint64_t code_addr, const Layout& layout) {
+	if (code_addr == 0) {
+		return std::nullopt;
+	}
+	uint64_t name_obj = 0;
+	uint64_t file_obj = 0;
+	read_u64(mem, code_addr + layout.code_name, name_obj);
+	read_u64(mem, code_addr + layout.code_filename, file_obj);
+	std::string fn = read_py_ascii(mem, name_obj, layout);
+	if (fn.empty()) {
+		return std::nullopt;
+	}
+	std::string file = read_py_ascii(mem, file_obj, layout);
+	return Frame{std::move(fn), std::move(file)};
+}
+
+bool is_eval_frame(std::string_view function) {
+	return function.find("_PyEval_EvalFrameDefault") != std::string_view::npos ||
+	       function.find("PyEval_EvalFrameEx") != std::string_view::npos ||
+	       function.find("_PyEval_Vector") != std::string_view::npos;
+}
 
 std::vector<Frame> unwind_thread(const MemoryReader& mem, uint64_t py_runtime_addr, const Layout& layout, uint32_t tid,
                                  size_t max_frames) {

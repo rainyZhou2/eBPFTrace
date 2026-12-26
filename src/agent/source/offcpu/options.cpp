@@ -12,8 +12,8 @@ void decode_fields(config::Fields& f, TraceContextOptions& o) {
 }
 
 void decode_fields(config::Fields& f, UnwindOptions& o) {
-	f("mode", o.mode)("max_rows", o.max_rows)("max_processes", o.max_processes)("refresh_interval",
-	                                                                            o.refresh_interval);
+	f("mode", o.mode)("python_stacks", o.python_stacks)("max_rows", o.max_rows)("max_processes", o.max_processes)(
+	        "refresh_interval", o.refresh_interval);
 }
 
 void decode_fields(config::Fields& f, GPUOptions& o) {

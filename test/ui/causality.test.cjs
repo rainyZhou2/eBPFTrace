@@ -91,7 +91,7 @@ async function inspect(t, options = {}) {
     }
   });
   await page.goto("https://etrace.test/#tab=causality&diagnosis=a");
-  await page.getByText(/PARTIAL/, { exact: false }).first().waitFor();
+  await page.locator("#diag-report:not([hidden]), #diag-error:not(:empty)").first().waitFor();
   return { page, requests, click: name => page.getByRole("button", { name, exact: true }).first().click(),
     content: id => page.locator("#diag-" + id).innerText() };
 }

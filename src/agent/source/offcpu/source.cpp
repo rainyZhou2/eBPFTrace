@@ -128,7 +128,7 @@ void Source::configure(BpfObject& obj) {
 	obj.set_const<uint32_t>("chain_depth", static_cast<uint32_t>(opts_.chain_depth));
 	obj.set_const<uint64_t>("gpu_min_wait_ns", ns(opts_.gpu.min_wait));
 	for (const auto* p : {gpu::kEnterProg, gpu::kExitProg, gpu::kNcclProg, gpu::kCreateProg, gpu::kCreateRetProg,
-	                      gpu::kDestroyProg, gpu::kEventRecordProg}) {
+	                      gpu::kDestroyProg, gpu::kEventRecordProg, gpu::kStreamWaitProg}) {
 		obj.set_autoload(p, gpu_);
 	}
 	for (const auto* p : {gpu::kLaunchProg, gpu::kLaunchRetProg, gpu::kFnEnterProg, gpu::kFnExitProg}) {

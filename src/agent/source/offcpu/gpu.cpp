@@ -12,7 +12,7 @@ namespace {
 
 // kApis lists the CUDA driver and runtime calls that block the calling
 // thread until GPU work completes. Each index + 1 is a BPF attach cookie.
-constexpr std::array<std::string_view, 16> kApis = {
+constexpr std::array<std::string_view, 19> kApis = {
         "cuStreamSynchronize",
         "cuEventSynchronize",
         "cuCtxSynchronize",
@@ -29,6 +29,9 @@ constexpr std::array<std::string_view, 16> kApis = {
         "cudaFree",
         "cudaFreeHost",
         "cudaHostAlloc",
+        "ibv_get_cq_event",
+        "ibv_reg_mr",
+        "ibv_reg_dmabuf_mr",
 };
 
 // What argument 0 of a sync call is, as in the BPF program.
@@ -74,6 +77,7 @@ constexpr uint64_t kLayoutCudaHandle = 7;
 
 constexpr std::array<std::string_view, 4> kEventRecords = {"cuEventRecord", "cuEventRecordWithFlags", "cudaEventRecord",
                                                            "cudaEventRecordWithFlags"};
+constexpr std::array<std::string_view, 2> kStreamWaitEvents = {"cuStreamWaitEvent", "cudaStreamWaitEvent"};
 constexpr std::array<std::string_view, 2> kFnLookups = {"cuModuleGetFunction", "cuLibraryGetKernel"};
 
 // kVariants are the suffixes of versioned and per-thread default stream
@@ -167,6 +171,8 @@ std::vector<uprobes::Probe> probes(const std::string& path) {
 			out.push_back({kDestroyProg, name, false, 0});
 		} else if (index(kEventRecords, name, true)) {
 			out.push_back({kEventRecordProg, name, false, stream_mode(name)});
+		} else if (index(kStreamWaitEvents, name, true)) {
+			out.push_back({kStreamWaitProg, name, false, stream_mode(name)});
 		} else {
 			continue;
 		}
@@ -254,8 +260,8 @@ model::Stack frames(const Wait& w, const std::string& kernel_name) {
 			break;
 	}
 	auto name = api_name(w.api);
-	out.push_back(
-	        model::Frame{0, name.empty() ? "unknown" : std::string(name), kGpuModule, model::FrameKind::unknown});
+	const char* mod = name.starts_with("ibv_") ? kRdmaModule : kGpuModule;
+	out.push_back(model::Frame{0, name.empty() ? "unknown" : std::string(name), mod, model::FrameKind::unknown});
 	return out;
 }
 

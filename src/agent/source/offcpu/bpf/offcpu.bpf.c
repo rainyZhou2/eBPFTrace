@@ -1903,6 +1903,51 @@ int on_gpu_event_record(void *ctx)
 	return 0;
 }
 
+/* cuStreamWaitEvent(waiter_stream, event, flags) and cudaStreamWaitEvent:
+ * propagates the recorded producer stream's NCCL collective mark and kernel
+ * attribution across the event gate so a subsequent host sync on waiter_stream
+ * attributes waits queued behind cross-stream collectives or producer kernels. */
+SEC("uprobe")
+int on_gpu_stream_wait_event(void *ctx)
+{
+	struct task_struct *cur = (void *)bpf_get_current_task_btf();
+	if (!wanted(cur))
+		return 0;
+
+	__u32 tgid = cur->tgid, tid = cur->pid;
+	__u64 waiter_raw = uprobe_arg(ctx, 0);
+	struct handle_key ev_key = { .tgid = tgid, .handle = uprobe_arg(ctx, 1) };
+	struct event_binding *binding = bpf_map_lookup_elem(&event_streams, &ev_key);
+	if (!binding || !binding->ts)
+		return 0;
+
+	struct handle_key prod_key = stream_key(tgid, binding->stream, binding->owner);
+	struct handle_key wait_key =
+		stream_key(tgid, waiter_raw, stream_owner(waiter_raw, tid, bpf_get_attach_cookie(ctx)));
+	if (prod_key.handle == wait_key.handle && prod_key.owner == wait_key.owner)
+		return 0;
+
+	struct nccl_mark *pm = bpf_map_lookup_elem(&nccl_marks, &prod_key);
+	if (pm && pm->ts && pm->ts <= binding->ts && pm->op) {
+		struct nccl_mark propagated = *pm;
+		struct nccl_mark *wm = bpf_map_lookup_elem(&nccl_marks, &wait_key);
+		if (wm && wm->ts && (wm->comm != propagated.comm || wm->op != propagated.op))
+			propagated.op = 0;
+		if (bpf_map_update_elem(&nccl_marks, &wait_key, &propagated, BPF_ANY))
+			record_drop(DROP_GPU);
+	}
+
+	struct launch *pl = bpf_map_lookup_elem(&stream_launches, &prod_key);
+	if (pl && pl->ts && pl->ts <= binding->ts) {
+		struct launch *wl = bpf_map_lookup_elem(&stream_launches, &wait_key);
+		if (!wl || wl->ts < pl->ts) {
+			struct launch copy = *pl;
+			bpf_map_update_elem(&stream_launches, &wait_key, &copy, BPF_ANY);
+		}
+	}
+	return 0;
+}
+
 /* cuModuleGetFunction(CUfunction *out, CUmodule, const char *name) and
  * cuLibraryGetKernel(CUkernel *out, CUlibrary, const char *name): the
  * handle written to *out is named on return. */

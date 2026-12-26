@@ -21,6 +21,7 @@ inline constexpr const char* kDestroyProg = "on_stream_destroy";
 inline constexpr const char* kLaunchProg = "on_gpu_launch";
 inline constexpr const char* kLaunchRetProg = "on_gpu_launch_ret";
 inline constexpr const char* kEventRecordProg = "on_gpu_event_record";
+inline constexpr const char* kStreamWaitProg = "on_gpu_stream_wait_event";
 inline constexpr const char* kFnEnterProg = "on_gpu_fn_enter";
 inline constexpr const char* kFnExitProg = "on_gpu_fn_exit";
 
@@ -33,8 +34,9 @@ inline constexpr uint8_t kKernelCaller = 4;
 // Recover a cached CUDA 13 launch from its nvcc-generated host stub, if identifiable.
 std::string caller_kernel(std::string_view symbol);
 
-// kGpuModule is the module of synthetic GPU frames.
+// kGpuModule and kRdmaModule label synthetic GPU and RDMA wait frames.
 inline constexpr const char* kGpuModule = "[gpu]";
+inline constexpr const char* kRdmaModule = "[rdma]";
 
 // Wait is what the BPF program recorded about a GPU wait: the CUDA call,
 // the NCCL collective it was queued behind, and the last kernel queued

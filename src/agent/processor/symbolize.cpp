@@ -107,7 +107,9 @@ void Processor::label_gpu_interrupt(model::Hop& h) {
 		return;
 	}
 	for (const auto& f : h.wake_stack) {
-		if (f.kind == model::FrameKind::kernel && f.function.starts_with("nvidia_isr")) {
+		if (f.kind == model::FrameKind::kernel &&
+		    (f.function.starts_with("nvidia_isr") || f.function.starts_with("nv_post_event") ||
+		     f.function.ends_with(" [nvidia]"))) {
 			h.task.comm = "[gpu]";
 			return;
 		}

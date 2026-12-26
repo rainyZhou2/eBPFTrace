@@ -52,7 +52,7 @@ struct UnwindOptions {
 // the host-wide launch rate exceeds max_launch_rate per second.
 struct GPUOptions {
 	bool enabled = true;
-	std::vector<std::string> library_patterns = {"libcuda.so", "libcudart.so", "libnccl.so"};
+	std::vector<std::string> library_patterns = {"libcuda.so", "libcudart.so", "libnccl.so", "libibverbs.so"};
 	std::vector<std::string> paths;
 	Duration min_wait = 1ms;
 	Duration scan_interval = 10s;

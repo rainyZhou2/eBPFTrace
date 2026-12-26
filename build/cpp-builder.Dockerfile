@@ -1,4 +1,6 @@
 # The defaults use the upstream origins so the image builds anywhere. Pass
+# --build-arg BASE_IMAGE=debian:bookworm for a glibc 2.36 compatibility baseline
+# (covers Ubuntu 22.04+/Debian 12+/RHEL 9+ hosts), or
 # --build-arg BASE_IMAGE=docker.1ms.run/library/debian:trixie,
 # --build-arg APT_MIRROR=mirrors.huaweicloud.com and
 # --build-arg GITHUB_PROXY=https://gh-proxy.com when those are faster.
@@ -11,7 +13,11 @@ ARG GITHUB_PROXY=
 ARG VCPKG_TAG=2026.10.16
 ARG SOURCEWARE_MIRROR=
 ARG GNU_MIRROR=https://ftp.gnu.org/gnu
-RUN sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources \
+RUN if [ -f /etc/apt/sources.list.d/debian.sources ]; then \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g" /etc/apt/sources.list.d/debian.sources; \
+    elif [ -f /etc/apt/sources.list ]; then \
+      sed -i "s|deb.debian.org|${APT_MIRROR}|g; s|archive.ubuntu.com|${APT_MIRROR}|g" /etc/apt/sources.list; \
+    fi \
     && apt-get update && apt-get install -y --no-install-recommends \
        build-essential cmake ninja-build pkg-config git curl ca-certificates zip unzip tar \
        autoconf automake autoconf-archive autotools-dev libtool bison flex gettext autopoint python3 \

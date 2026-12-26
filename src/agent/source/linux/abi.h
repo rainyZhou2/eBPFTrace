@@ -77,6 +77,28 @@ enum linux_kind {
 	LS_TCP_WAIT,
 	LS_TCP_WAIT_END,
 	LS_TCP_RETRANSMIT,
+	LS_NV_IOCTL,
+	LS_NV_IOCTL_END,
+	LS_UVM_IOCTL,
+	LS_UVM_IOCTL_END,
+	LS_UVM_FAULT,
+	LS_UVM_FAULT_END,
+	LS_KLOCK_WAIT,
+	LS_KLOCK_END,
+	LS_PCACHE_WAIT,
+	LS_PCACHE_END,
+	LS_WRITEBACK_WAIT,
+	LS_URING_SUBMIT,
+	LS_URING_WAIT,
+	LS_URING_COMPLETE,
+	LS_TCP_SEND_WAIT,
+	LS_TCP_SEND_END,
+	LS_EPOLL_WAIT,
+	LS_EPOLL_END,
+	LS_RDMA_CQ_WAIT,
+	LS_RDMA_CQ_END,
+	LS_RDMA_REG_MR,
+	LS_RDMA_REG_MR_END,
 	LS_KIND_LIMIT,
 };
 
@@ -95,6 +117,12 @@ enum linux_flags {
 	LS_TASK_THROTTLE_MODEL = 128,
 	/* The task switched out into throttle limbo (task_struct::throttled). */
 	LS_TASK_THROTTLED = 256,
+	/* Kernel lock contention targets current->mm->mmap_lock. */
+	LS_MMAP_LOCK = 512,
+	/* TCP send buffer wait saw zero peer receive window (snd_wnd == 0). */
+	LS_TCP_ZERO_WND = 1024,
+	/* TCP send buffer wait was congestion-window constrained (snd_cwnd <= 2). */
+	LS_TCP_CWND_LIMITED = 2048,
 };
 
 enum { LS_MAX_ANCESTORS = 6 };

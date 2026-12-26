@@ -13,6 +13,7 @@
 #include "agent/source/linux/attribution.h"
 #include "agent/source/linux/cgroup.h"
 #include "agent/source/scheduler/state_machine.h"
+#include "platform/hex.h"
 
 namespace etrace::agent::linux_source {
 namespace {
@@ -70,6 +71,13 @@ struct Thread {
 	std::string runnable;
 	linux_record call{};
 	linux_record lock{};
+	linux_record driver_ioctl{};
+	linux_record klock{};
+	linux_record pcache{};
+	linux_record tcp_send{};
+	linux_record epoll_call{};
+	linux_record rdma_call{};
+	std::string uring_ring;
 	uint64_t generation = 0;
 	linux_record placement{};
 	std::vector<linux_record> services;
@@ -105,6 +113,8 @@ struct Observations {
 	std::unordered_map<ThreadKey, Thread, scheduler::ThreadKeyHash> threads;
 	std::map<std::pair<uint32_t, uint64_t>, Lock> locks;
 	std::map<std::pair<uint32_t, uint64_t>, Request> requests;
+	std::map<uint64_t, linux_record> uvm_faults;
+	std::map<std::pair<uint64_t, uint64_t>, linux_record> uring_requests;
 	Runqueues queues;
 	std::map<uint32_t, std::vector<linux_record>> interrupts;
 	std::map<uint64_t, Bio> bios;
@@ -117,6 +127,7 @@ struct Decoder::State {
 	causality::SourceConfig cfg;
 	causality::IEventSink& sink;
 	const uint64_t tick = 1000000000ULL / std::max(1L, sysconf(_SC_CLK_TCK));
+	const std::string salt = random_hex(16);
 	uint64_t epoch = 0;
 	Observations data;
 	Membership labels;
@@ -329,6 +340,10 @@ struct Decoder::State {
 			if (r.cgroup)
 				resource(interval, "cgroup_cpu", std::to_string(r.cgroup));
 			if (rec.previous == v1::BLOCKED && rec.next == v1::RUNNABLE) {
+				if (!state.uring_ring.empty()) {
+					resource(interval, "io_uring_ring", state.uring_ring, 1);
+					state.uring_ring.clear();
+				}
 				wait(interval, state.wait_id, r.ts, v1::SATISFIED, v1::SCHED_WAKE);
 				send(sched, std::move(interval));
 			} else if (rec.previous == v1::RUNNING ||
@@ -365,8 +380,89 @@ struct Decoder::State {
 		if (!begin.ts || begin.ts > r.ts)
 			return;
 		auto e = event(futex, begin.ts, &r);
-		futex_call(e, begin, r);
+		futex_call(e, begin, r, salt);
 		send(futex, std::move(e));
+	}
+
+	void paired_slot_event(const linux_record& r, linux_record& slot, SourceId source, unsigned enter_kind) {
+		if (r.kind == enter_kind) {
+			slot = r;
+			return;
+		}
+		auto begin = std::exchange(slot, {});
+		if (!begin.ts || begin.kind != enter_kind || begin.ts > r.ts)
+			return;
+		auto e = event(source, begin.ts, &begin);
+		switch (enter_kind) {
+			case LS_NV_IOCTL:
+			case LS_UVM_IOCTL:
+				driver_ioctl_interval(e, begin, r);
+				break;
+			case LS_KLOCK_WAIT:
+				kernel_lock_interval(e, begin, r, salt);
+				break;
+			case LS_PCACHE_WAIT:
+				page_cache_interval(e, begin, r, salt);
+				break;
+			case LS_TCP_SEND_WAIT:
+				tcp_send_interval(e, begin, r);
+				break;
+			case LS_EPOLL_WAIT:
+				epoll_interval(e, begin, r);
+				break;
+			case LS_RDMA_CQ_WAIT:
+			case LS_RDMA_REG_MR:
+				rdma_verbs_interval(e, begin, r, salt);
+				break;
+			default:
+				return;
+		}
+		send(source, std::move(e));
+	}
+
+	void uvm_fault_event(const linux_record& r) {
+		if (r.kind == LS_UVM_FAULT) {
+			if (data.uvm_faults.size() >= max_entries && !data.uvm_faults.contains(r.object)) {
+				miss(uvm, "uvm_fault_capacity");
+				return;
+			}
+			data.uvm_faults[r.object] = r;
+			return;
+		}
+		auto it = data.uvm_faults.find(r.object);
+		if (it == data.uvm_faults.end())
+			return;
+		auto begin = it->second;
+		data.uvm_faults.erase(it);
+		if (!begin.ts || begin.ts >= r.ts)
+			return;
+		auto e = event(uvm, begin.ts);
+		resource(e, "gpu_uvm_fault", std::format("uvm:{}:{}", r.cpu, begin.ts), begin.ts);
+		if (begin.object)
+			resource(e, "gpu_uvm_domain", opaque_token(salt, 2, begin.object), 1);
+		resource(e, "cpu", std::to_string(r.cpu));
+		execution(e, v1::RESOURCE_SERVICE, r.ts);
+		send(uvm, std::move(e));
+	}
+
+	void uring_complete_event(const linux_record& r) {
+		auto key = std::pair{uint64_t(r.object), uint64_t(r.sequence)};
+		auto it = data.uring_requests.find(key);
+		if (it == data.uring_requests.end())
+			return;
+		auto begin = it->second;
+		data.uring_requests.erase(it);
+		if (!begin.ts || begin.ts >= r.ts)
+			return;
+		auto e = event(uring, begin.ts, &begin);
+		const auto ring_id = opaque_token(salt, begin.tgid, begin.object);
+		const auto req_id = std::format("{}:{}:{}", ring_id, begin.sequence, begin.ts);
+		resource(e, "io_uring_req", req_id, begin.ts);
+		resource(e, "io_uring_ring", ring_id, 1);
+		resource(e, "io_uring_opcode", std::to_string(begin.value));
+		resource(e, "io_uring_result", r.value < 0 ? "error" : "ok");
+		execution(e, v1::RESOURCE_SERVICE, r.ts);
+		send(uring, std::move(e));
 	}
 
 	void acquire(const linux_record& begin, uint64_t end, Lock& lock) {
@@ -656,6 +752,10 @@ struct Decoder::State {
 			return block_event(r);
 		if (source == quota_id)
 			return throttle_event(r);
+		if (r.kind == LS_UVM_FAULT || r.kind == LS_UVM_FAULT_END)
+			return uvm_fault_event(r);
+		if (r.kind == LS_URING_COMPLETE)
+			return uring_complete_event(r);
 		ThreadKey key{r.tgid, r.tid, r.start};
 		if (!r.start || !r.tgid || !r.tid ||
 		    (!data.threads.contains(key) && data.threads.size() >= max_entries)) {
@@ -687,6 +787,41 @@ struct Decoder::State {
 			case bio:
 			case tcp:
 				return service(r, thread, source);
+			case nvidia_rm:
+				return paired_slot_event(r, thread.driver_ioctl, nvidia_rm, LS_NV_IOCTL);
+			case uvm:
+				return paired_slot_event(r, thread.driver_ioctl, uvm, LS_UVM_IOCTL);
+			case klock:
+				return paired_slot_event(r, thread.klock, klock, LS_KLOCK_WAIT);
+			case pcache:
+				if (r.kind == LS_WRITEBACK_WAIT) {
+					auto e = event(pcache, r.ts, &r);
+					writeback_event(e, r);
+					send(pcache, std::move(e));
+					return;
+				}
+				return paired_slot_event(r, thread.pcache, pcache, LS_PCACHE_WAIT);
+			case uring:
+				if (r.kind == LS_URING_SUBMIT) {
+					if (data.uring_requests.size() >= max_entries) {
+						miss(uring, "io_uring_request_capacity");
+						return;
+					}
+					data.uring_requests[{r.object, r.sequence}] = r;
+					return;
+				}
+				if (r.kind == LS_URING_WAIT && r.object) {
+					thread.uring_ring = opaque_token(salt, r.tgid, r.object);
+				}
+				return;
+			case net_io:
+				if (r.kind == LS_TCP_SEND_WAIT || r.kind == LS_TCP_SEND_END)
+					return paired_slot_event(r, thread.tcp_send, net_io, LS_TCP_SEND_WAIT);
+				return paired_slot_event(r, thread.epoll_call, net_io, LS_EPOLL_WAIT);
+			case rdma_id:
+				if (r.kind == LS_RDMA_CQ_WAIT || r.kind == LS_RDMA_CQ_END)
+					return paired_slot_event(r, thread.rdma_call, rdma_id, LS_RDMA_CQ_WAIT);
+				return paired_slot_event(r, thread.rdma_call, rdma_id, LS_RDMA_REG_MR);
 			default:
 				return;
 		}

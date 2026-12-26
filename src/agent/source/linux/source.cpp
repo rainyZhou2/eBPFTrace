@@ -65,6 +65,10 @@ constexpr PthreadSymbol cond_symbols[]{
         {"pthread_cond_signal", LS_COND_SIGNAL},
         {"pthread_cond_broadcast", LS_COND_BROADCAST},
 };
+constexpr PthreadSymbol rdma_symbols[]{
+        {"ibv_get_cq_event", LS_RDMA_CQ_WAIT},
+        {"ibv_reg_mr", LS_RDMA_REG_MR},
+};
 
 struct ProbeGroup {
 	std::array<const char*, 7> programs;
@@ -105,6 +109,21 @@ constexpr std::array<ProbeGroup, names.size()> groups{{
          "missing_socket_wait",
          {},
          {"ls_tcp_wait_entry", "ls_tcp_wait_exit", "ls_retransmit", "ls_tcp_destroy"}},
+        {{"ls_nv_ioctl", "ls_nv_ioctl_end"}, 100, "missing_nvidia_rm_ioctl"},
+        {{"ls_uvm_ioctl", "ls_uvm_ioctl_end", "ls_uvm_fault", "ls_uvm_fault_end"}, 300, "missing_gpu_uvm_fault"},
+        {{"ls_klock_begin", "ls_klock_end"}, 300, "missing_kernel_lock_contention"},
+        {{"ls_page_wait", "ls_page_wait_end", "ls_page_kill", "ls_page_kill_end", "ls_dirty_pages"},
+         300,
+         "missing_page_cache_wait",
+         {},
+         {"ls_folio_wait_entry", "ls_folio_wait_exit", "ls_folio_kill_entry", "ls_folio_kill_exit", "ls_dirty_pages"}},
+        {{"ls_uring_submit", "ls_uring_wait", "ls_uring_complete"}, 400, "missing_io_uring_completion"},
+        {{"ls_tcp_send", "ls_tcp_send_end", "ls_sock_ready", "ls_epoll_enter", "ls_epoll_exit"},
+         400,
+         "missing_tcp_send_or_epoll",
+         {},
+         {"ls_tcp_send_entry", "ls_tcp_send_exit", "ls_sock_ready_entry", "ls_epoll_enter", "ls_epoll_exit"}},
+        {{"ls_rdma_verbs"}, 300, "missing_rdma_verbs", rdma_symbols},
 }};
 
 CapabilitySet capabilities_for(std::string_view error) {
@@ -132,7 +151,8 @@ uint64_t monotonic() {
 	return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
 }
 
-std::string library_path(const std::string& proc, uint32_t pid) {
+std::string library_path(const std::string& proc, uint32_t pid, std::string_view prefix = "libc.so.6",
+                         bool exact = true) {
 	if (!pid)
 		return {};
 	auto base = std::filesystem::path(proc) / std::to_string(pid);
@@ -143,11 +163,34 @@ std::string library_path(const std::string& proc, uint32_t pid) {
 		if (start == std::string::npos || line.find("r-xp") == std::string::npos)
 			continue;
 		std::filesystem::path path(line.substr(start));
-		if (path.filename() == "libc.so.6" && std::ranges::find(path, "..") == path.end()) {
+		const auto fname = path.filename().string();
+		const bool matched = exact ? (fname == prefix) : fname.starts_with(prefix);
+		if (matched && std::ranges::find(path, "..") == path.end()) {
 			return (base / "root" / path.relative_path()).string();
 		}
 	}
 	return {};
+}
+
+bool kallsyms_contains(std::initializer_list<std::string_view> required) {
+	std::ifstream in("/proc/kallsyms");
+	if (!in)
+		return false;
+	std::set<std::string_view> missing(required.begin(), required.end());
+	std::string addr, type, sym, line;
+	while (!missing.empty() && std::getline(in, line)) {
+		auto sp1 = line.find(' ');
+		if (sp1 == std::string::npos || sp1 + 3 >= line.size())
+			continue;
+		auto sp2 = line.find(' ', sp1 + 1);
+		if (sp2 == std::string::npos)
+			continue;
+		auto end = line.find_first_of(" \t", sp2 + 1);
+		std::string_view name(line.data() + sp2 + 1,
+		                      (end == std::string::npos ? line.size() : end) - (sp2 + 1));
+		missing.erase(name);
+	}
+	return missing.empty();
 }
 
 bool trace_arity(const btf* types, const char* name, unsigned expected) {
@@ -185,7 +228,8 @@ public:
 		if (!types)
 			throw std::runtime_error("missing_kernel_btf");
 		extended_ = trace_arity(types.get(), "btf_trace_sched_switch", 4);
-		library_ = library_path(proc, pid_);
+		library_ = library_path(proc, pid_, "libc.so.6", true);
+		ibverbs_ = library_path(proc, pid_, "libibverbs.so", false);
 		for (size_t i = 0; i < groups.size(); ++i)
 			trampoline_.set(i, groups[i].trampoline[0] != nullptr);
 		Enabled allowed;
@@ -194,16 +238,22 @@ public:
 			allowed.reset(id);
 			caps.sources[id].set_unavailable_reason(reason);
 		};
-		if (library_.empty() ||
-		    libbpf_probe_bpf_helper(BPF_PROG_TYPE_KPROBE, BPF_FUNC_get_attach_cookie, nullptr) != 1) {
+		const bool has_cookie =
+		        libbpf_probe_bpf_helper(BPF_PROG_TYPE_KPROBE, BPF_FUNC_get_attach_cookie, nullptr) == 1;
+		if (library_.empty() || !has_cookie) {
 			for (size_t i = 0; i < groups.size(); ++i) {
-				if (!groups[i].symbols.empty())
+				if (!groups[i].symbols.empty() && i != rdma_id)
 					disable(static_cast<SourceId>(i),
 					        pid_ ? "missing_pthread_library_or_cookie" : "requires_target_pid");
 			}
 		}
 		if (allowed.test(mutex))
-			resolve_pthreads(allowed, caps);
+			resolve_uprobes(library_, false, allowed, caps);
+		if (ibverbs_.empty() || !has_cookie) {
+			disable(rdma_id, pid_ ? "missing_ibverbs_library" : "requires_target_pid");
+		} else {
+			resolve_uprobes(ibverbs_, true, allowed, caps);
+		}
 		if (!trace_arity(types.get(), "btf_trace_block_rq_issue", 1) ||
 		    !trace_arity(types.get(), "btf_trace_block_rq_requeue", 1) ||
 		    !trace_arity(types.get(), "btf_trace_block_rq_complete", 3)) {
@@ -230,6 +280,39 @@ public:
 		     !trace_arity(types.get(), "btf_trace_tcp_retransmit_skb", 3)) ||
 		    !trace_arity(types.get(), "btf_trace_tcp_destroy_sock", 1))
 			disable(tcp, "unverified_socket_abi");
+		if (!std::filesystem::exists("/sys/module/nvidia") || !kallsyms_contains({"nvidia_unlocked_ioctl"}))
+			disable(nvidia_rm, "missing_nvidia_module");
+		const bool has_uvm_bh = kallsyms_contains({"uvm_ioctl", "replayable_faults_isr_bottom_half_entry"});
+		const bool has_uvm_legacy =
+		        !has_uvm_bh && kallsyms_contains({"uvm_ioctl", "uvm_gpu_service_replayable_faults"});
+		uvm_fault_sym_ =
+		        has_uvm_bh ? "replayable_faults_isr_bottom_half_entry" : "uvm_gpu_service_replayable_faults";
+		if (!std::filesystem::exists("/sys/module/nvidia_uvm") || (!has_uvm_bh && !has_uvm_legacy))
+			disable(uvm, "missing_nvidia_uvm");
+		if (!trace_arity(types.get(), "btf_trace_contention_begin", 2) ||
+		    !trace_arity(types.get(), "btf_trace_contention_end", 2))
+			disable(klock, "missing_lock_contention_tracepoint");
+		const bool has_folio_wait = first_pointer(types.get(), "folio_wait_bit", "folio") &&
+		                            first_pointer(types.get(), "folio_wait_bit_killable", "folio");
+		const bool has_page_wait = first_pointer(types.get(), "wait_on_page_bit", "page") &&
+		                           first_pointer(types.get(), "wait_on_page_bit_killable", "page");
+		const bool has_dirty_tp =
+		        btf__find_by_name_kind(types.get(), "btf_trace_balance_dirty_pages", BTF_KIND_TYPEDEF) > 0;
+		if (!has_folio_wait)
+			trampoline_.reset(pcache);
+		folio_wait_sym_ = has_folio_wait ? "folio_wait_bit" : "wait_on_page_bit";
+		folio_kill_sym_ = has_folio_wait ? "folio_wait_bit_killable" : "wait_on_page_bit_killable";
+		if ((!has_folio_wait && !has_page_wait) || !has_dirty_tp)
+			disable(pcache, "unverified_page_cache_abi");
+		uring_v2_ = trace_arity(types.get(), "btf_trace_io_uring_submit_req", 1) &&
+		            trace_arity(types.get(), "btf_trace_io_uring_complete", 7);
+		const bool uring_v1 = trace_arity(types.get(), "btf_trace_io_uring_submit_sqe", 7) &&
+		                      trace_arity(types.get(), "btf_trace_io_uring_complete", 4);
+		if ((!uring_v2_ && !uring_v1) || !trace_arity(types.get(), "btf_trace_io_uring_cqring_wait", 2))
+			disable(uring, "unverified_io_uring_abi");
+		if (!first_pointer(types.get(), "sk_stream_wait_memory", "sock") ||
+		    !first_pointer(types.get(), "sock_def_readable", "sock"))
+			disable(net_io, "unverified_net_epoll_abi");
 		if (!try_load(allowed).empty()) {
 			Enabled verified;
 			verified.set(sched);
@@ -391,13 +474,18 @@ private:
 		uint64_t offset;
 	};
 
-	void resolve_pthreads(Enabled& allowed, CapabilitySet& caps) {
+	void resolve_uprobes(const std::string& lib_path, bool rdma_only, Enabled& allowed, CapabilitySet& caps) {
 		try {
-			const auto library = symbol::ElfFile::open(library_);
+			const auto library = symbol::ElfFile::open(lib_path);
 			for (size_t i = 0; i < groups.size(); ++i) {
+				if (groups[i].symbols.empty() || (i == rdma_id) != rdma_only)
+					continue;
 				auto& probes = uprobes_[i];
 				for (auto [name, kind] : groups[i].symbols) {
-					const auto offset = library->function_offset(name);
+					auto offset = library->function_offset(name);
+					if (!offset && i == rdma_id && std::string_view(name) == "ibv_reg_mr") {
+						offset = library->function_offset("ibv_reg_mr_iova2");
+					}
 					if (!offset) {
 						allowed.reset(i);
 						caps.sources[i].set_unavailable_reason(
@@ -431,16 +519,24 @@ private:
 			}
 		} catch (const Error&) {
 			for (size_t i = 0; i < groups.size(); ++i) {
-				if (!groups[i].symbols.empty()) {
+				if (!groups[i].symbols.empty() && (i == rdma_id) == rdma_only) {
 					allowed.reset(i);
-					caps.sources[i].set_unavailable_reason("invalid_pthread_elf");
+					caps.sources[i].set_unavailable_reason(rdma_only ? "invalid_ibverbs_elf"
+					                                                 : "invalid_pthread_elf");
 				}
 			}
 		}
 	}
 
 	const char* program_name(const char* name) const {
-		return extended_ && std::string_view(name) == "ls_switch" ? "ls_switch_ext" : name;
+		std::string_view sv(name);
+		if (sv == "ls_switch")
+			return extended_ ? "ls_switch_ext" : "ls_switch";
+		if (sv == "ls_uring_submit")
+			return uring_v2_ ? "ls_uring_submit_req" : "ls_uring_submit_sqe";
+		if (sv == "ls_uring_complete")
+			return uring_v2_ ? "ls_uring_complete_v2" : "ls_uring_complete_v1";
+		return name;
 	}
 
 	const std::array<const char*, 7>& programs_of(size_t group) const {
@@ -455,10 +551,13 @@ private:
 		Object candidate(bpf_object__open_mem(elf.data(), elf.size(), nullptr), bpf_object__close);
 		if (!candidate)
 			throw std::runtime_error("invalid_linux_core_object");
-		auto* unused =
-		        bpf_object__find_program_by_name(candidate.get(), extended_ ? "ls_switch" : "ls_switch_ext");
-		if (!unused || bpf_program__set_autoload(unused, false))
-			throw std::runtime_error("missing_switch_program");
+		for (const char* alt : {extended_ ? "ls_switch" : "ls_switch_ext",
+		                        uring_v2_ ? "ls_uring_submit_sqe" : "ls_uring_submit_req",
+		                        uring_v2_ ? "ls_uring_complete_v1" : "ls_uring_complete_v2"}) {
+			auto* unused = bpf_object__find_program_by_name(candidate.get(), alt);
+			if (!unused || bpf_program__set_autoload(unused, false))
+				throw std::runtime_error("missing_switch_program");
+		}
 		std::set<std::string_view> selected;
 		for (size_t i = 0; i < groups.size(); ++i) {
 			if (!allowed.test(i))
@@ -535,16 +634,32 @@ private:
 			if (!program)
 				throw std::runtime_error("missing_bpf_program");
 			if (groups[index].symbols.empty()) {
-				add(bpf_program__attach(program), name);
+				std::string_view pname(name);
+				if (pname == "ls_page_wait") {
+					add(bpf_program__attach_kprobe(program, false, folio_wait_sym_), name);
+				} else if (pname == "ls_page_wait_end") {
+					add(bpf_program__attach_kprobe(program, true, folio_wait_sym_), name);
+				} else if (pname == "ls_page_kill") {
+					add(bpf_program__attach_kprobe(program, false, folio_kill_sym_), name);
+				} else if (pname == "ls_page_kill_end") {
+					add(bpf_program__attach_kprobe(program, true, folio_kill_sym_), name);
+				} else if (pname == "ls_uvm_fault") {
+					add(bpf_program__attach_kprobe(program, false, uvm_fault_sym_), name);
+				} else if (pname == "ls_uvm_fault_end") {
+					add(bpf_program__attach_kprobe(program, true, uvm_fault_sym_), name);
+				} else {
+					add(bpf_program__attach(program), name);
+				}
 				continue;
 			}
+			const auto& target_lib = index == rdma_id ? ibverbs_ : library_;
 			for (auto [symbol, kind, offset] : uprobes_[index]) {
 				for (bool ret : {false, true}) {
 					bpf_uprobe_opts options{};
 					options.sz = sizeof(options);
 					options.retprobe = ret;
 					options.bpf_cookie = kind + ret;
-					add(bpf_program__attach_uprobe_opts(program, pid_, library_.c_str(), offset,
+					add(bpf_program__attach_uprobe_opts(program, pid_, target_lib.c_str(), offset,
 					                                    &options),
 					    symbol);
 				}
@@ -570,9 +685,14 @@ private:
 	int control_ = -1;
 	bool stat_only_ = false;
 	bool extended_ = false;
+	bool uring_v2_ = false;
+	const char* folio_wait_sym_ = "folio_wait_bit";
+	const char* folio_kill_sym_ = "folio_wait_bit_killable";
+	const char* uvm_fault_sym_ = "replayable_faults_isr_bottom_half_entry";
 	// Groups that use their trampoline programs instead of kprobes.
 	Enabled trampoline_;
 	std::string library_;
+	std::string ibverbs_;
 	std::array<std::vector<Uprobe>, names.size()> uprobes_;
 	std::vector<VerifierLog> verifier_logs_;
 	Object object_{nullptr, bpf_object__close};

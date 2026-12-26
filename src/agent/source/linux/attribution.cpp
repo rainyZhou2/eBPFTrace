@@ -6,6 +6,8 @@
 #include <cerrno>
 #include <format>
 
+#include "platform/digest.h"
+
 namespace etrace::agent::linux_source {
 namespace v1 = causality::v1;
 namespace {
@@ -75,14 +77,97 @@ std::string operation(const linux_record& r) {
 	return std::format("{}:{}:{}:{}", r.tgid, r.tid, r.start, r.ts);
 }
 
-void futex_call(v1::Event& e, const linux_record& begin, const linux_record& end) {
+std::string opaque_token(std::string_view salt, uint32_t domain, uint64_t raw_addr) {
+	return sha256_hex(std::format("{}:{}:{:016x}", salt, domain, raw_addr)).substr(0, 16);
+}
+
+namespace {
+
+std::string nvidia_rm_escape_name(uint64_t nr) {
+	switch (nr & 0xffULL) {
+		case 0x27:
+			return "rm_alloc_memory";
+		case 0x28:
+			return "rm_alloc_object";
+		case 0x29:
+			return "rm_free";
+		case 0x2a:
+			return "rm_control";
+		case 0x2b:
+			return "rm_alloc";
+		case 0x34:
+			return "rm_dup_object";
+		case 0x4a:
+			return "rm_vid_heap_control";
+		case 0x4b:
+			return "rm_share";
+		case 0x4e:
+			return "rm_map_memory";
+		case 0x4f:
+			return "rm_unmap_memory";
+		case 0x57:
+			return "rm_map_memory_dma";
+		case 0x58:
+			return "rm_unmap_memory_dma";
+		case 0x72:
+			return "wait_open_complete";
+		default:
+			return std::format("esc_0x{:02x}", nr & 0xffULL);
+	}
+}
+
+std::string uvm_op_name(uint64_t nr) {
+	switch (nr & 0xffffULL) {
+		case 0x01:
+			return "initialize";
+		case 0x21:
+			return "map_external_allocation";
+		case 0x22:
+			return "free";
+		case 0x25:
+			return "register_gpu";
+		case 0x26:
+			return "mem_map";
+		case 0x33:
+			return "migrate";
+		case 0x37:
+			return "prefetch";
+		case 0x41:
+			return "migrate_range_group";
+		default:
+			return std::format("uvm_0x{:x}", nr & 0xffffULL);
+	}
+}
+
+const char* kernel_lock_mode(uint32_t flags) {
+	// LCB_F_* bitflags from Linux include/trace/events/lock.h.
+	if (flags & 1U)
+		return "spin";
+	if (flags & 4U)
+		return "rwsem_write";
+	if (flags & 2U)
+		return "rwsem_read";
+	if (flags & 8U)
+		return "rtmutex";
+	if (flags & 32U)
+		return "mutex";
+	if (flags & 16U)
+		return "percpu_rwsem";
+	return "other";
+}
+
+}  // namespace
+
+void futex_call(v1::Event& e, const linux_record& begin, const linux_record& end, std::string_view salt) {
 	const int op = static_cast<int>(begin.value) & FUTEX_CMD_MASK;
 	const bool vector = begin.flags & LS_FUTEX_WAITV;
+	const bool is_private = (begin.value & FUTEX_PRIVATE_FLAG) != 0;
 	const auto id = operation(begin);
 	if (!vector)
-		resource(e, begin.value & FUTEX_PRIVATE_FLAG ? "private_futex" : "shared_futex", id);
+		resource(e, is_private ? "private_futex" : "shared_futex", id);
 	const char* name = "unknown";
 	bool blocking = false;
+	bool pairable_word = false;
 	if (vector) {
 		name = "waitv";
 		blocking = true;
@@ -91,10 +176,12 @@ void futex_call(v1::Event& e, const linux_record& begin, const linux_record& end
 			case FUTEX_WAIT:
 				name = "wait";
 				blocking = true;
+				pairable_word = is_private;
 				break;
 			case FUTEX_WAIT_BITSET:
 				name = "wait_bitset";
 				blocking = true;
+				pairable_word = is_private;
 				break;
 			case FUTEX_LOCK_PI:
 				name = "lock_pi";
@@ -116,9 +203,11 @@ void futex_call(v1::Event& e, const linux_record& begin, const linux_record& end
 				break;
 			case FUTEX_WAKE:
 				name = "wake";
+				pairable_word = is_private && end.value > 0;
 				break;
 			case FUTEX_WAKE_BITSET:
 				name = "wake_bitset";
+				pairable_word = is_private && end.value > 0;
 				break;
 			case FUTEX_WAKE_OP:
 				name = "wake_op";
@@ -135,6 +224,11 @@ void futex_call(v1::Event& e, const linux_record& begin, const linux_record& end
 		}
 	}
 	resource(e, "futex_operation", name);
+	if (pairable_word && begin.object != 0 && !salt.empty() && (!blocking || end.value == 0)) {
+		// Salted SHA-256 token binds waiters and wakers on the same aligned
+		// private futex word without exposing user ASLR virtual addresses.
+		resource(e, "futex_word", opaque_token(salt, begin.tgid, begin.object & ~3ULL), 1);
+	}
 	if (blocking) {
 		wait(e, id, end.ts, outcome(end.value));
 	} else {
@@ -195,6 +289,89 @@ void service_interval(v1::Event& e, const linux_record& begin, const linux_recor
 	if (begin.cgroup)
 		resource(e, "cgroup_memory", std::to_string(begin.cgroup));
 	execution(e, v1::RESOURCE_SERVICE, end.ts);
+}
+
+void driver_ioctl_interval(v1::Event& e, const linux_record& begin, const linux_record& end) {
+	const auto id = operation(begin);
+	if (begin.kind == LS_NV_IOCTL) {
+		resource(e, "nvidia_rm_ioctl", id, begin.ts);
+		resource(e, "rm_escape", nvidia_rm_escape_name(begin.object));
+	} else {
+		resource(e, "gpu_uvm_ioctl", id, begin.ts);
+		resource(e, "uvm_operation", uvm_op_name(begin.object));
+	}
+	resource(e, "ioctl_status", end.value == 0 ? "ok" : "error");
+	execution(e, v1::RESOURCE_SERVICE, end.ts);
+}
+
+void kernel_lock_interval(v1::Event& e, const linux_record& begin, const linux_record& end, std::string_view salt) {
+	const auto id = operation(begin);
+	resource(e, "kernel_lock_wait", id, begin.ts);
+	if (begin.object)
+		resource(e, "kernel_lock", opaque_token(salt, 0, begin.object), 1);
+	resource(e, "kernel_lock_mode", kernel_lock_mode(static_cast<uint32_t>(begin.value)));
+	if (begin.flags & LS_MMAP_LOCK)
+		resource(e, "mmap_lock", std::format("mm:{}", begin.tgid), 1);
+	resource(e, "kernel_lock_result", end.value == 0 ? "acquired" : "aborted");
+	execution(e, v1::RESOURCE_SERVICE, end.ts);
+}
+
+void page_cache_interval(v1::Event& e, const linux_record& begin, const linux_record& end, std::string_view salt) {
+	const auto id = operation(begin);
+	resource(e, "page_cache_wait", id, begin.ts);
+	if (begin.object)
+		resource(e, "folio_token", opaque_token(salt, 1, begin.object), 1);
+	resource(e, "folio_bit", begin.value == 0 ? "locked" : std::to_string(begin.value));
+	resource(e, "folio_wait_result", end.value == 0 ? "ok" : "interrupted");
+	execution(e, v1::RESOURCE_SERVICE, end.ts);
+}
+
+void writeback_event(v1::Event& e, const linux_record& r) {
+	const auto id = operation(r);
+	resource(e, "writeback_throttle", id, r.ts);
+	resource(e, "dirty_pages", std::to_string(r.object));
+	if (r.value > 0)
+		resource(e, "dirty_threshold", std::to_string(r.value));
+	execution(e, v1::RESOURCE_SERVICE, r.ts);
+}
+
+void tcp_send_interval(v1::Event& e, const linux_record& begin, const linux_record& end) {
+	const auto id = operation(begin);
+	socket_info(e, begin);
+	resource(e, "tcp_send_wait", id, begin.ts);
+	const char* stall = (begin.flags & LS_TCP_ZERO_WND)       ? "zero_window"
+	                    : (begin.flags & LS_TCP_CWND_LIMITED) ? "cwnd_limited"
+	                                                          : "sndbuf_full";
+	resource(e, "tcp_send_stall", stall);
+	wait(e, id, end.ts, end.value ? outcome(end.value) : v1::SATISFIED);
+}
+
+void epoll_interval(v1::Event& e, const linux_record& begin, const linux_record& end) {
+	const auto id = operation(begin);
+	resource(e, "epoll_wait", id, begin.ts);
+	resource(e, "epoll_fd", std::to_string(begin.object));
+	if (end.object != 0 && end.value > 0) {
+		resource(e, "socket_cookie", std::to_string(end.object), end.object);
+		resource(e, "epoll_ready_socket", std::to_string(end.object), end.object);
+	}
+	wait(e, id, end.ts, end.value > 0 ? v1::SATISFIED : (end.value == 0 ? v1::TIMED_OUT : outcome(end.value)));
+}
+
+void rdma_verbs_interval(v1::Event& e, const linux_record& begin, const linux_record& end, std::string_view salt) {
+	const auto id = operation(begin);
+	if (begin.kind == LS_RDMA_CQ_WAIT) {
+		resource(e, "rdma_cq_wait", id, begin.ts);
+		if (begin.object)
+			resource(e, "rdma_cq_channel", opaque_token(salt, begin.tgid, begin.object), 1);
+		wait(e, id, end.ts, end.value == 0 ? v1::SATISFIED : v1::ERROR);
+	} else {
+		resource(e, "rdma_reg_mr", id, begin.ts);
+		if (begin.object)
+			resource(e, "rdma_mr_region", opaque_token(salt, begin.tgid, begin.object), 1);
+		resource(e, "rdma_mr_bytes", std::to_string(begin.sequence));
+		resource(e, "rdma_status", end.value == 0 ? "ok" : "error");
+		execution(e, v1::RESOURCE_SERVICE, end.ts);
+	}
 }
 
 bool Runqueues::throttle(const linux_record& begin) {

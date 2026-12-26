@@ -13,12 +13,19 @@ DEGRADABLE = {
     "vm_numa": "missing_do_numa_page",
     "cgroup_quota": "missing_cfs_hooks",
     "bio_wait": "unverified_bio_abi",
+    "nvidia_driver": "missing_nvidia_module",
+    "gpu_uvm": "missing_nvidia_uvm",
+    "kernel_lock": "missing_lock_contention_tracepoint",
+    "page_cache": "unverified_page_cache_abi",
+    "io_uring": "unverified_io_uring_abi",
+    "net_epoll": "unverified_net_epoll_abi",
+    "rdma_verbs": "missing_ibverbs_library",
 }
 PARTIAL = {
     "pthread_spin": "core/2;spin-acquire-only",
     "cgroup_quota": "cpu.stat/2;no-cfs-hook",
 }
-TRAMPOLINE = {"cgroup_quota", "vm_fault", "vm_numa", "bio_wait", "tcp_socket"}
+TRAMPOLINE = {"cgroup_quota", "vm_fault", "vm_numa", "bio_wait", "tcp_socket", "page_cache", "net_epoll"}
 
 DWARF = ("Kernel.UserStackWithoutFramePointers", "Kernel.GpuWaits")
 UNSUPPORTED = {"5.15": DWARF, "6.8": ()}

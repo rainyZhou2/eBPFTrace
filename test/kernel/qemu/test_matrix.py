@@ -38,12 +38,19 @@ class KernelMatrixTest(unittest.TestCase):
                 matrix.verify("6.8", lines)
 
     def test_degraded_state_requires_an_approved_reason(self):
-        lines = [s for s in self.transcript() if "vm_numa" not in s]
-        prefix = "ETRACE_PROBE vm_numa unavailable core/2 "
-        matrix.verify("6.8", lines + [prefix + "missing_do_numa_page"])
-        for reason in ("-", "bpf_verifier_rejected", "attach_failed"):
-            with self.subTest(reason=reason), self.assertRaisesRegex(ValueError, "vm_numa"):
-                matrix.verify("6.8", lines + [prefix + reason])
+        for group, approved in (
+            ("vm_numa", "missing_do_numa_page"),
+            ("nvidia_driver", "missing_nvidia_module"),
+            ("gpu_uvm", "missing_nvidia_uvm"),
+            ("kernel_lock", "missing_lock_contention_tracepoint"),
+            ("rdma_verbs", "missing_ibverbs_library"),
+        ):
+            lines = [s for s in self.transcript() if f"ETRACE_PROBE {group} " not in s]
+            prefix = f"ETRACE_PROBE {group} unavailable core/2 "
+            matrix.verify("6.8", lines + [prefix + approved])
+            for reason in ("-", "bpf_verifier_rejected", "attach_failed"):
+                with self.subTest(group=group, reason=reason), self.assertRaisesRegex(ValueError, group):
+                    matrix.verify("6.8", lines + [prefix + reason])
 
     def test_rejects_duplicate_unknown_inactive_and_malformed_rows(self):
         for row in (

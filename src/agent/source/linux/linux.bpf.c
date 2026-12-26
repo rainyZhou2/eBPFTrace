@@ -9,13 +9,21 @@
 #if defined(__TARGET_ARCH_x86)
 #define ARG0 14
 #define ARG1 13
+#define ARG2 12
 #define RET 10
 #define FUTEX_NR 202
+#define EPOLL_WAIT_NR 232
+#define EPOLL_PWAIT_NR 281
+#define EPOLL_PWAIT2_NR 441
 #elif defined(__TARGET_ARCH_arm64)
 #define ARG0 0
 #define ARG1 1
+#define ARG2 2
 #define RET 0
 #define FUTEX_NR 98
+#define EPOLL_WAIT_NR 22
+#define EPOLL_PWAIT_NR 22
+#define EPOLL_PWAIT2_NR 441
 #else
 #error unsupported architecture
 #endif
@@ -44,6 +52,12 @@ struct cfs_rq {
 	unsigned int throttled : 1;
 };
 struct thread_info { unsigned int cpu; };
+struct rw_semaphore {
+	long count;
+};
+struct mm_struct {
+	struct rw_semaphore mmap_lock;
+};
 struct task_struct {
 	int pid;
 	int tgid;
@@ -55,6 +69,7 @@ struct task_struct {
 	int prio;
 	unsigned int policy;
 	struct task_group *sched_task_group;
+	struct mm_struct *mm;
 	_Bool throttled;
 };
 struct task_struct___old { long state; };
@@ -69,8 +84,25 @@ struct sock_common {
 struct sock {
 	struct sock_common __sk_common;
 	__u16 sk_protocol;
+	int sk_wmem_queued;
+	int sk_sndbuf;
 };
-struct tcp_sock { __u32 srtt_us; };
+struct tcp_sock {
+	__u32 srtt_us;
+	__u32 snd_wnd;
+	__u32 snd_cwnd;
+};
+struct folio;
+struct page;
+struct io_ring_ctx;
+struct io_cqe {
+	__u64 user_data;
+};
+struct io_kiocb {
+	__u8 opcode;
+	struct io_cqe cqe;
+	struct io_ring_ctx *ctx;
+};
 struct vm_area_struct;
 struct pt_regs;
 struct sk_buff;
@@ -163,6 +195,84 @@ struct {
 	__type(key, __u64);
 	__type(value, __u64);
 } tcp_cookies SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 8192);
+	__type(key, __u64);
+	__type(value, struct call_slot);
+} driver_calls SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 4096);
+	__type(key, __u64);
+	__type(value, struct call_slot);
+} uvm_bh_calls SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u64);
+	__type(value, struct call_slot);
+} klock_calls SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u64);
+	__type(value, struct call_slot);
+} pcache_calls SEC(".maps");
+
+struct uring_key {
+	__u64 ctx;
+	__u64 user_data;
+};
+
+struct uring_req {
+	__u64 revision;
+	__u64 start;
+	__u32 tgid;
+	__u32 tid;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 16384);
+	__type(key, struct uring_key);
+	__type(value, struct uring_req);
+} uring_reqs SEC(".maps");
+
+struct epoll_slot {
+	__u64 revision;
+	__u64 cookie;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u64);
+	__type(value, struct epoll_slot);
+} epoll_calls SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u64);
+	__type(value, struct call_slot);
+} tcp_send_calls SEC(".maps");
+
+struct ready_sock_slot {
+	__u64 cookie;
+	__u64 ts;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct ready_sock_slot);
+} ready_socks SEC(".maps");
 
 static __always_inline __u64 *loss_count(void)
 {
@@ -326,7 +436,22 @@ SEC("raw_tp/sched_switch")
 int ls_switch_ext(struct bpf_raw_tracepoint_args *ctx) { return switched(ctx, 1); }
 
 SEC("raw_tp/sched_waking")
-int ls_waking(struct bpf_raw_tracepoint_args *ctx) { return task_event((void *)ctx->args[0], LS_WAKING); }
+int ls_waking(struct bpf_raw_tracepoint_args *ctx)
+{
+	struct task_struct *t = (void *)ctx->args[0];
+	if (t) {
+		__u64 id = ((__u64)(__u32)BPF_CORE_READ(t, tgid) << 32) | (__u32)BPF_CORE_READ(t, pid);
+		struct epoll_slot *ep = bpf_map_lookup_elem(&epoll_calls, &id);
+		if (ep && !ep->cookie) {
+			__u32 zero = 0;
+			struct ready_sock_slot *rs = bpf_map_lookup_elem(&ready_socks, &zero);
+			__u64 now = bpf_ktime_get_ns();
+			if (rs && rs->cookie && now >= rs->ts && now - rs->ts < 50000ULL)
+				ep->cookie = rs->cookie;
+		}
+	}
+	return task_event(t, LS_WAKING);
+}
 SEC("raw_tp/sched_wakeup")
 int ls_wake(struct bpf_raw_tracepoint_args *ctx) { return task_event((void *)ctx->args[0], LS_WAKE); }
 SEC("raw_tp/sched_wakeup_new")
@@ -371,6 +496,11 @@ int ls_exit(struct bpf_raw_tracepoint_args *ctx)
 {
 	__u64 id = bpf_get_current_pid_tgid();
 	bpf_map_delete_elem(&futex_calls, &id);
+	bpf_map_delete_elem(&driver_calls, &id);
+	bpf_map_delete_elem(&klock_calls, &id);
+	bpf_map_delete_elem(&pcache_calls, &id);
+	bpf_map_delete_elem(&epoll_calls, &id);
+	bpf_map_delete_elem(&tcp_send_calls, &id);
 	return task_event((void *)ctx->args[0], LS_EXIT);
 }
 SEC("raw_tp/sched_process_exec")
@@ -385,11 +515,14 @@ int ls_futex(struct bpf_raw_tracepoint_args *ctx)
 	if (!initialize(&r, (void *)bpf_get_current_task(), LS_FUTEX))
 		return 0;
 	__u64 *regs = (void *)ctx->args[0];
-	if (ctx->args[1] == 449)
+	if (ctx->args[1] == 449) {
 		r.flags |= LS_FUTEX_WAITV;
-	else if (bpf_probe_read_kernel(&r.value, sizeof(r.value), &regs[ARG1])) {
-		drop();
-		return 0;
+	} else {
+		if (bpf_probe_read_kernel(&r.object, sizeof(r.object), &regs[ARG0]) ||
+		    bpf_probe_read_kernel(&r.value, sizeof(r.value), &regs[ARG1])) {
+			drop();
+			return 0;
+		}
 	}
 	__u64 id = bpf_get_current_pid_tgid();
 	if (bpf_map_update_elem(&futex_calls, &id, &r.revision, BPF_ANY))
@@ -727,6 +860,429 @@ int ls_tcp_destroy(struct bpf_raw_tracepoint_args *ctx)
 	__u64 key = cookie((void *)ctx->args[0]);
 	if (key)
 		bpf_map_delete_elem(&tcp_cookies, &key);
+	return 0;
+}
+
+static __always_inline int driver_ioctl_enter(__u64 *regs, __u32 kind, __u64 mask)
+{
+	struct linux_record r = {};
+	if (!initialize(&r, (void *)bpf_get_current_task(), kind))
+		return 0;
+	__u64 cmd = (__u32)regs[ARG1];
+	r.object = cmd & mask;
+	r.value = (__s64)cmd;
+	__u64 id = bpf_get_current_pid_tgid();
+	struct call_slot slot = { .revision = r.revision, .address = r.object };
+	if (bpf_map_update_elem(&driver_calls, &id, &slot, BPF_ANY))
+		drop();
+	else
+		submit(&r);
+	return 0;
+}
+
+static __always_inline int driver_ioctl_exit(__u64 *regs, __u32 kind)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct call_slot *slot = bpf_map_lookup_elem(&driver_calls, &id);
+	if (!slot)
+		return 0;
+	struct linux_record r = {};
+	if (initialize(&r, (void *)bpf_get_current_task(), kind) && slot->revision == r.revision) {
+		r.object = slot->address;
+		r.value = (long)regs[RET];
+		submit(&r);
+	}
+	bpf_map_delete_elem(&driver_calls, &id);
+	return 0;
+}
+
+SEC("kprobe/nvidia_unlocked_ioctl")
+int ls_nv_ioctl(__u64 *regs) { return driver_ioctl_enter(regs, LS_NV_IOCTL, 0xffULL); }
+SEC("kretprobe/nvidia_unlocked_ioctl")
+int ls_nv_ioctl_end(__u64 *regs) { return driver_ioctl_exit(regs, LS_NV_IOCTL_END); }
+
+SEC("kprobe/uvm_ioctl")
+int ls_uvm_ioctl(__u64 *regs) { return driver_ioctl_enter(regs, LS_UVM_IOCTL, 0xffffULL); }
+SEC("kretprobe/uvm_ioctl")
+int ls_uvm_ioctl_end(__u64 *regs) { return driver_ioctl_exit(regs, LS_UVM_IOCTL_END); }
+
+/* UVM replayable GPU page faults are serviced on kernel bottom-half worker
+ * threads (tgid == 0), so pass task = NULL to record host-wide GPU fault
+ * service windows during targeted diagnosis. Attached dynamically to
+ * replayable_faults_isr_bottom_half_entry (or uvm_gpu_service_replayable_faults). */
+SEC("kprobe")
+int ls_uvm_fault(__u64 *regs)
+{
+	struct linux_record r = {};
+	if (!initialize(&r, 0, LS_UVM_FAULT))
+		return 0;
+	__u64 id = bpf_get_current_pid_tgid();
+	r.object = regs[ARG0];
+	struct call_slot slot = { .revision = r.revision, .address = r.object };
+	if (bpf_map_update_elem(&uvm_bh_calls, &id, &slot, BPF_ANY))
+		drop();
+	else
+		submit(&r);
+	return 0;
+}
+
+SEC("kretprobe")
+int ls_uvm_fault_end(void *ctx)
+{
+	(void)ctx;
+	__u64 id = bpf_get_current_pid_tgid();
+	struct call_slot *slot = bpf_map_lookup_elem(&uvm_bh_calls, &id);
+	if (!slot)
+		return 0;
+	struct linux_record r = {};
+	if (initialize(&r, 0, LS_UVM_FAULT_END) && slot->revision == r.revision) {
+		r.object = slot->address;
+		submit(&r);
+	}
+	bpf_map_delete_elem(&uvm_bh_calls, &id);
+	return 0;
+}
+
+SEC("raw_tp/contention_begin")
+int ls_klock_begin(struct bpf_raw_tracepoint_args *ctx)
+{
+	struct task_struct *t = (void *)bpf_get_current_task();
+	struct linux_record r = {};
+	if (!initialize(&r, t, LS_KLOCK_WAIT))
+		return 0;
+	__u64 lock_addr = ctx->args[0];
+	r.object = lock_addr;
+	r.value = (__u32)ctx->args[1];
+	if (bpf_core_field_exists(t->mm)) {
+		struct mm_struct *mm = BPF_CORE_READ(t, mm);
+		if (mm && bpf_core_field_exists(struct mm_struct, mmap_lock) &&
+		    (__u64)mm + bpf_core_field_offset(struct mm_struct, mmap_lock) == lock_addr)
+			r.flags |= LS_MMAP_LOCK;
+	}
+	__u64 id = bpf_get_current_pid_tgid();
+	struct call_slot slot = { .revision = r.revision, .address = lock_addr };
+	if (bpf_map_update_elem(&klock_calls, &id, &slot, BPF_ANY))
+		drop();
+	else
+		submit(&r);
+	return 0;
+}
+
+SEC("raw_tp/contention_end")
+int ls_klock_end(struct bpf_raw_tracepoint_args *ctx)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct call_slot *slot = bpf_map_lookup_elem(&klock_calls, &id);
+	if (!slot)
+		return 0;
+	struct linux_record r = {};
+	if (initialize(&r, (void *)bpf_get_current_task(), LS_KLOCK_END) &&
+	    slot->revision == r.revision && slot->address == ctx->args[0]) {
+		r.object = slot->address;
+		r.value = (int)ctx->args[1];
+		submit(&r);
+	}
+	bpf_map_delete_elem(&klock_calls, &id);
+	return 0;
+}
+
+static __always_inline int pcache_enter(__u64 folio_addr, int bit_nr)
+{
+	struct linux_record r = {};
+	if (!initialize(&r, (void *)bpf_get_current_task(), LS_PCACHE_WAIT))
+		return 0;
+	r.object = folio_addr;
+	r.value = bit_nr;
+	__u64 id = bpf_get_current_pid_tgid();
+	struct call_slot slot = { .revision = r.revision, .address = folio_addr };
+	if (bpf_map_update_elem(&pcache_calls, &id, &slot, BPF_ANY))
+		drop();
+	else
+		submit(&r);
+	return 0;
+}
+
+static __always_inline int pcache_exit(int ret)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct call_slot *slot = bpf_map_lookup_elem(&pcache_calls, &id);
+	if (!slot)
+		return 0;
+	struct linux_record r = {};
+	if (initialize(&r, (void *)bpf_get_current_task(), LS_PCACHE_END) && slot->revision == r.revision) {
+		r.object = slot->address;
+		r.value = ret;
+		submit(&r);
+	}
+	bpf_map_delete_elem(&pcache_calls, &id);
+	return 0;
+}
+
+SEC("fentry/folio_wait_bit")
+int BPF_PROG(ls_folio_wait_entry, struct folio *folio, int bit_nr)
+{
+	return pcache_enter((__u64)folio, bit_nr);
+}
+SEC("fexit/folio_wait_bit")
+int BPF_PROG(ls_folio_wait_exit, struct folio *folio, int bit_nr)
+{
+	(void)folio;
+	(void)bit_nr;
+	return pcache_exit(0);
+}
+SEC("fentry/folio_wait_bit_killable")
+int BPF_PROG(ls_folio_kill_entry, struct folio *folio, int bit_nr)
+{
+	return pcache_enter((__u64)folio, bit_nr);
+}
+SEC("fexit/folio_wait_bit_killable")
+int BPF_PROG(ls_folio_kill_exit, struct folio *folio, int bit_nr, int ret)
+{
+	(void)folio;
+	(void)bit_nr;
+	return pcache_exit(ret);
+}
+
+SEC("kprobe")
+int ls_page_wait(__u64 *regs) { return pcache_enter(regs[ARG0], (int)regs[ARG1]); }
+SEC("kretprobe")
+int ls_page_wait_end(void *ctx)
+{
+	(void)ctx;
+	return pcache_exit(0);
+}
+SEC("kprobe")
+int ls_page_kill(__u64 *regs) { return pcache_enter(regs[ARG0], (int)regs[ARG1]); }
+SEC("kretprobe")
+int ls_page_kill_end(__u64 *regs) { return pcache_exit((int)regs[RET]); }
+
+SEC("raw_tp/balance_dirty_pages")
+int ls_dirty_pages(struct bpf_raw_tracepoint_args *ctx)
+{
+	return current_event(LS_WRITEBACK_WAIT, ctx->args[3], (__s64)ctx->args[1]);
+}
+
+static __always_inline int uring_submit(__u64 ring_ctx, __u64 user_data, __u8 opcode)
+{
+	if (!ring_ctx)
+		return 0;
+	struct linux_record r = {};
+	if (!initialize(&r, (void *)bpf_get_current_task(), LS_URING_SUBMIT))
+		return 0;
+	r.object = ring_ctx;
+	r.sequence = user_data;
+	r.value = opcode;
+	struct uring_key key = {};
+	key.ctx = ring_ctx;
+	key.user_data = user_data;
+	struct uring_req req = {};
+	req.revision = r.revision;
+	req.start = r.start;
+	req.tgid = r.tgid;
+	req.tid = r.tid;
+	if (bpf_map_update_elem(&uring_reqs, &key, &req, BPF_ANY))
+		drop();
+	else
+		submit(&r);
+	return 0;
+}
+
+static __always_inline int uring_complete(__u64 ring_ctx, __u64 user_data, int res)
+{
+	struct uring_key key = {};
+	key.ctx = ring_ctx;
+	key.user_data = user_data;
+	struct uring_req *req = bpf_map_lookup_elem(&uring_reqs, &key);
+	if (!req)
+		return 0;
+	struct linux_record r = {};
+	if (initialize(&r, 0, LS_URING_COMPLETE) && req->revision == r.revision) {
+		r.tgid = req->tgid;
+		r.tid = req->tid;
+		r.start = req->start;
+		r.object = ring_ctx;
+		r.sequence = user_data;
+		r.value = res;
+		submit(&r);
+	}
+	bpf_map_delete_elem(&uring_reqs, &key);
+	return 0;
+}
+
+SEC("raw_tp/io_uring_submit_req")
+int ls_uring_submit_req(struct bpf_raw_tracepoint_args *ctx)
+{
+	struct io_kiocb *req = (void *)ctx->args[0];
+	if (!req)
+		return 0;
+	return uring_submit((__u64)BPF_CORE_READ(req, ctx), BPF_CORE_READ(req, cqe.user_data),
+			    BPF_CORE_READ(req, opcode));
+}
+
+SEC("raw_tp/io_uring_submit_sqe")
+int ls_uring_submit_sqe(struct bpf_raw_tracepoint_args *ctx)
+{
+	return uring_submit(ctx->args[0], ctx->args[3], (__u8)ctx->args[2]);
+}
+
+SEC("raw_tp/io_uring_cqring_wait")
+int ls_uring_wait(struct bpf_raw_tracepoint_args *ctx)
+{
+	return current_event(LS_URING_WAIT, ctx->args[0], (int)ctx->args[1]);
+}
+
+SEC("raw_tp/io_uring_complete")
+int ls_uring_complete_v2(struct bpf_raw_tracepoint_args *ctx)
+{
+	return uring_complete(ctx->args[0], ctx->args[2], (int)ctx->args[3]);
+}
+
+SEC("raw_tp/io_uring_complete")
+int ls_uring_complete_v1(struct bpf_raw_tracepoint_args *ctx)
+{
+	return uring_complete(ctx->args[0], ctx->args[1], (int)ctx->args[2]);
+}
+
+static __always_inline int tcp_send_enter(struct sock *sk)
+{
+	struct linux_record r = {};
+	if (!initialize(&r, (void *)bpf_get_current_task(), LS_TCP_SEND_WAIT) ||
+	    BPF_CORE_READ(sk, sk_protocol) != 6)
+		return 0;
+	__u64 ck = cookie(sk);
+	r.object = ck;
+	r.value = BPF_CORE_READ((struct tcp_sock *)sk, srtt_us) >> 3;
+	__u32 snd_wnd = bpf_core_field_exists(((struct tcp_sock *)sk)->snd_wnd)
+				? BPF_CORE_READ((struct tcp_sock *)sk, snd_wnd)
+				: 1;
+	__u32 snd_cwnd = bpf_core_field_exists(((struct tcp_sock *)sk)->snd_cwnd)
+				 ? BPF_CORE_READ((struct tcp_sock *)sk, snd_cwnd)
+				 : 10;
+	if (snd_wnd == 0)
+		r.flags |= LS_TCP_ZERO_WND;
+	else if (snd_cwnd <= 2)
+		r.flags |= LS_TCP_CWND_LIMITED;
+	r.sequence = ((__u64)snd_wnd << 32) | snd_cwnd;
+	__u64 id = bpf_get_current_pid_tgid();
+	struct call_slot slot = { .revision = r.revision, .address = ck };
+	if ((ck && bpf_map_update_elem(&tcp_cookies, &ck, &r.revision, BPF_ANY)) ||
+	    bpf_map_update_elem(&tcp_send_calls, &id, &slot, BPF_ANY))
+		drop();
+	else
+		submit(&r);
+	return 0;
+}
+
+static __always_inline int tcp_send_exit(int ret)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct call_slot *slot = bpf_map_lookup_elem(&tcp_send_calls, &id);
+	if (!slot)
+		return 0;
+	struct linux_record r = {};
+	if (initialize(&r, (void *)bpf_get_current_task(), LS_TCP_SEND_END) && slot->revision == r.revision) {
+		r.object = slot->address;
+		r.value = ret;
+		submit(&r);
+	}
+	bpf_map_delete_elem(&tcp_send_calls, &id);
+	return 0;
+}
+
+static __always_inline int note_sock_ready(struct sock *sk)
+{
+	if (!sk || BPF_CORE_READ(sk, sk_protocol) != 6)
+		return 0;
+	__u64 ck = cookie(sk);
+	if (!ck)
+		return 0;
+	__u32 zero = 0;
+	struct ready_sock_slot *rs = bpf_map_lookup_elem(&ready_socks, &zero);
+	if (rs) {
+		rs->cookie = ck;
+		rs->ts = bpf_ktime_get_ns();
+	}
+	return 0;
+}
+
+SEC("fentry/sk_stream_wait_memory")
+int BPF_PROG(ls_tcp_send_entry, struct sock *sk) { return tcp_send_enter(sk); }
+SEC("fexit/sk_stream_wait_memory")
+int BPF_PROG(ls_tcp_send_exit, struct sock *sk, long *timeo_p, int ret)
+{
+	(void)sk;
+	(void)timeo_p;
+	return tcp_send_exit(ret);
+}
+SEC("fentry/sock_def_readable")
+int BPF_PROG(ls_sock_ready_entry, struct sock *sk) { return note_sock_ready(sk); }
+
+SEC("kprobe/sk_stream_wait_memory")
+int ls_tcp_send(__u64 *regs) { return tcp_send_enter((void *)regs[ARG0]); }
+SEC("kretprobe/sk_stream_wait_memory")
+int ls_tcp_send_end(__u64 *regs) { return tcp_send_exit((int)regs[RET]); }
+SEC("kprobe/sock_def_readable")
+int ls_sock_ready(__u64 *regs) { return note_sock_ready((void *)regs[ARG0]); }
+
+SEC("raw_tp/sys_enter")
+int ls_epoll_enter(struct bpf_raw_tracepoint_args *ctx)
+{
+	long nr = ctx->args[1];
+	if (nr != EPOLL_WAIT_NR && nr != EPOLL_PWAIT_NR && nr != EPOLL_PWAIT2_NR)
+		return 0;
+	struct linux_record r = {};
+	if (!initialize(&r, (void *)bpf_get_current_task(), LS_EPOLL_WAIT))
+		return 0;
+	__u64 *regs = (void *)ctx->args[0];
+	if (bpf_probe_read_kernel(&r.object, sizeof(r.object), &regs[ARG0])) {
+		drop();
+		return 0;
+	}
+	__u64 id = bpf_get_current_pid_tgid();
+	struct epoll_slot slot = {};
+	slot.revision = r.revision;
+	if (bpf_map_update_elem(&epoll_calls, &id, &slot, BPF_ANY))
+		drop();
+	else
+		submit(&r);
+	return 0;
+}
+
+SEC("raw_tp/sys_exit")
+int ls_epoll_exit(struct bpf_raw_tracepoint_args *ctx)
+{
+	__u64 id = bpf_get_current_pid_tgid();
+	struct epoll_slot *slot = bpf_map_lookup_elem(&epoll_calls, &id);
+	if (!slot)
+		return 0;
+	struct linux_record r = {};
+	if (initialize(&r, (void *)bpf_get_current_task(), LS_EPOLL_END) && slot->revision == r.revision) {
+		r.object = slot->cookie;
+		r.value = ctx->args[1];
+		submit(&r);
+	}
+	bpf_map_delete_elem(&epoll_calls, &id);
+	return 0;
+}
+
+SEC("uprobe")
+int ls_rdma_verbs(__u64 *regs)
+{
+	struct linux_record r = {};
+	__u32 kind = bpf_get_attach_cookie(regs);
+	if (!initialize(&r, (void *)bpf_get_current_task(), kind))
+		return 0;
+	if (kind == LS_RDMA_CQ_WAIT) {
+		r.object = regs[ARG0];
+	} else if (kind == LS_RDMA_REG_MR) {
+		r.object = regs[ARG1];
+		r.sequence = regs[ARG2];
+	} else if (kind == LS_RDMA_CQ_END) {
+		r.value = (int)regs[RET];
+	} else if (kind == LS_RDMA_REG_MR_END) {
+		r.value = regs[RET] ? 0 : -1;
+	}
+	submit(&r);
 	return 0;
 }
 

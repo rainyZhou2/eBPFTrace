@@ -1,7 +1,11 @@
 #include <gtest/gtest.h>
 #include <linux/futex.h>
+#include <signal.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include <algorithm>
+#include <filesystem>
 #include <string>
 #include <vector>
 
@@ -16,6 +20,7 @@
 #include "analysis/probe_plan.h"
 #include "causality/engine.h"
 #include "platform/config.h"
+#include "unwind/cpython.h"
 
 namespace etrace {
 namespace {
@@ -556,6 +561,297 @@ TEST(LinuxAndGpuCausality, SolverAutoFollowupEmitsScopedPlansForAllNewProbeGroup
 		EXPECT_TRUE(std::ranges::equal(diag.suggested_probe_plan().sources(),
 		                               std::vector<std::string>{"rdma_verbs"}));
 	}
+}
+
+class SparseMemory final : public unwind::cpython::MemoryReader {
+public:
+	void put(uint64_t addr, const void* src, size_t len) {
+		const auto* bytes = static_cast<const uint8_t*>(src);
+		for (size_t i = 0; i < len; ++i) {
+			mem_[addr + i] = bytes[i];
+		}
+	}
+	template <class T>
+	void put_val(uint64_t addr, T v) {
+		put(addr, &v, sizeof(v));
+	}
+	void put_ascii(uint64_t addr, const unwind::cpython::Layout& l, std::string_view s) {
+		put_val<uint64_t>(addr + l.unicode_length, s.size());
+		const uint32_t state = (1u << 2) | (1u << 5) | (1u << 6);
+		put_val<uint32_t>(addr + l.unicode_state, state);
+		put(addr + l.unicode_ascii_data, s.data(), s.size());
+	}
+	bool read(uint64_t addr, void* buf, size_t len) const override {
+		auto* dst = static_cast<uint8_t*>(buf);
+		for (size_t i = 0; i < len; ++i) {
+			auto it = mem_.find(addr + i);
+			if (it == mem_.end()) {
+				return false;
+			}
+			dst[i] = it->second;
+		}
+		return true;
+	}
+
+private:
+	std::map<uint64_t, uint8_t> mem_;
+};
+
+TEST(CPythonExtensions, DebugOffsetsSelfDescribingHeaderFreeThreadedAndCStackShimSkip) {
+	SparseMemory mem;
+	constexpr uint64_t kRuntime = 0x100000;
+
+	// Simulate a CPython 3.13t (free_threaded=1) runtime with custom offsets
+	// (e.g. pyobject.size=32, custom interp_tstate_head=9120) via _Py_DebugOffsets.
+	uint64_t dbg[71] = {};
+	std::memcpy(&dbg[0], "xdebugpy", 8);
+	dbg[1] = 0x030d05f0ULL;  // 3.13.5
+	dbg[2] = 1;              // free_threaded
+	dbg[5] = 664;            // runtime_state.interpreters_head
+	dbg[9] = 9120;           // interpreter_state.threads_head
+	dbg[21] = 8;             // thread_state.next
+	dbg[23] = 80;            // thread_state.current_frame
+	dbg[25] = 176;           // thread_state.native_thread_id
+	dbg[29] = 8;             // interpreter_frame.previous
+	dbg[30] = 0;             // interpreter_frame.executable
+	dbg[33] = 70;            // interpreter_frame.owner
+	dbg[35] = 128;           // code_object.filename
+	dbg[36] = 136;           // code_object.name
+	dbg[37] = 144;           // code_object.qualname
+	dbg[44] = 32;            // pyobject.size (free-threaded 32B header)
+	dbg[68] = 48;            // unicode_object.state
+	dbg[69] = 32;            // unicode_object.length
+	dbg[70] = 56;            // unicode_object.asciiobject_size
+	mem.put(kRuntime, dbg, sizeof(dbg));
+
+	auto layout = unwind::cpython::read_debug_offsets(mem, kRuntime);
+	ASSERT_TRUE(layout.has_value());
+	EXPECT_EQ(layout->version, (unwind::cpython::PythonVersion{3, 13}));
+	EXPECT_TRUE(layout->free_threaded);
+	EXPECT_TRUE(layout->from_debug_offsets);
+	EXPECT_EQ(layout->interp_tstate_head, 9120u);
+	EXPECT_EQ(layout->unicode_length, 32u);
+	EXPECT_EQ(layout->unicode_ascii_data, 56u);
+
+	// Chain: leaf_frame (owner=0) -> cstack_shim (owner=3, f_executable=Py_None) -> root_frame (owner=0).
+	constexpr uint64_t kInterp = 0x200000;
+	constexpr uint64_t kTState = 0x300000;
+	constexpr uint64_t kFrameLeaf = 0x400000;
+	constexpr uint64_t kFrameShim = 0x401000;
+	constexpr uint64_t kFrameRoot = 0x402000;
+	constexpr uint64_t kPyNone = 0x999000;  // deliberately unmapped / non-PyCodeObject
+	constexpr uint64_t kCodeLeaf = 0x500000;
+	constexpr uint64_t kCodeRoot = 0x501000;
+	constexpr uint64_t kStrLeafFn = 0x600000;
+	constexpr uint64_t kStrLeafFile = 0x601000;
+	constexpr uint64_t kStrRootFn = 0x602000;
+	constexpr uint64_t kStrRootFile = 0x603000;
+	constexpr uint64_t kUtf8Buf = 0x604000;
+
+	mem.put_val<uint64_t>(kRuntime + layout->runtime_interpreters_head, kInterp);
+	mem.put_val<uint64_t>(kInterp + layout->interp_tstate_head, kTState);
+	mem.put_val<uint64_t>(kTState + layout->tstate_native_tid, 4242);
+	mem.put_val<uint64_t>(kTState + layout->tstate_next, 0);
+	mem.put_val<uint64_t>(kTState + layout->tstate_frame_or_cframe, kFrameLeaf);
+
+	mem.put_val<uint64_t>(kFrameLeaf + layout->frame_code, kCodeLeaf | 1ULL);
+	mem.put_val<uint64_t>(kFrameLeaf + layout->frame_previous, kFrameShim);
+	mem.put_val<uint8_t>(kFrameLeaf + layout->frame_owner, 0);
+
+	mem.put_val<uint64_t>(kFrameShim + layout->frame_code, kPyNone);
+	mem.put_val<uint64_t>(kFrameShim + layout->frame_previous, kFrameRoot);
+	mem.put_val<uint8_t>(kFrameShim + layout->frame_owner, unwind::cpython::kFrameOwnedByCStack);
+
+	mem.put_val<uint64_t>(kFrameRoot + layout->frame_code, kCodeRoot | 1ULL);
+	mem.put_val<uint64_t>(kFrameRoot + layout->frame_previous, 0);
+	mem.put_val<uint8_t>(kFrameRoot + layout->frame_owner, 0);
+
+	mem.put_val<uint64_t>(kCodeLeaf + layout->code_name, kStrLeafFn);
+	mem.put_val<uint64_t>(kCodeLeaf + layout->code_filename, kStrLeafFile);
+	mem.put_val<uint64_t>(kCodeRoot + layout->code_name, kStrRootFn);
+	mem.put_val<uint64_t>(kCodeRoot + layout->code_filename, kStrRootFile);
+
+	mem.put_ascii(kStrLeafFn, *layout, "Attention.forward");
+	// Put non-ASCII cached UTF-8 filename on leaf to test PyCompactUnicodeObject UTF-8 path.
+	const std::string utf8_path = "/workspace/模型/attn.py";
+	mem.put_val<uint64_t>(kStrLeafFile + layout->unicode_length, 19);
+	mem.put_val<uint32_t>(kStrLeafFile + layout->unicode_state, (2u << 2) | (1u << 5));  // compact=1, ascii=0
+	mem.put_val<uint64_t>(kStrLeafFile + layout->unicode_ascii_data, utf8_path.size());
+	mem.put_val<uint64_t>(kStrLeafFile + layout->unicode_ascii_data + 8, kUtf8Buf);
+	mem.put(kUtf8Buf, utf8_path.data(), utf8_path.size());
+
+	mem.put_ascii(kStrRootFn, *layout, "train_loop");
+	mem.put_ascii(kStrRootFile, *layout, "trainer.py");
+
+	const auto frames = unwind::cpython::unwind_thread(mem, kRuntime, *layout, 4242);
+	ASSERT_EQ(frames.size(), 2u);
+	EXPECT_EQ(frames[0].function, "Attention.forward");
+	EXPECT_EQ(frames[0].filename, utf8_path);
+	EXPECT_EQ(frames[1].function, "train_loop");
+	EXPECT_EQ(frames[1].filename, "trainer.py");
+
+	// Corrupt cookie must be rejected cleanly.
+	mem.put(kRuntime, "badcooki", 8);
+	EXPECT_FALSE(unwind::cpython::read_debug_offsets(mem, kRuntime).has_value());
+}
+
+TEST(CPythonExtensions, TorchCompileDynamoInductorAndTritonFrameSplicing) {
+	using unwind::cpython::Frame;
+	using unwind::cpython::normalize_frame;
+
+	const auto dynamo = normalize_frame(Frame{"torch_dynamo_resume_in_train_step_at_142", "train.py"});
+	EXPECT_EQ(dynamo.function, "train_step [torch.compile:142]");
+	EXPECT_EQ(dynamo.filename, "train.py");
+
+	const auto fx = normalize_frame(Frame{"forward", "<eval_with_key>.17"});
+	EXPECT_EQ(fx.function, "forward");
+	EXPECT_EQ(fx.filename, "[torch.fx]");
+
+	const auto inductor = normalize_frame(Frame{"call", "/tmp/torchinductor_root/ab/cxyz987.py"});
+	EXPECT_EQ(inductor.function, "inductor_compiled_graph [torch.compile]");
+	EXPECT_EQ(inductor.filename, "[torchinductor]/cxyz987.py");
+
+	const auto triton = normalize_frame(Frame{"_attn_fwd", "/root/.triton/cache/4f8a1b/fused_attn.py"});
+	EXPECT_EQ(triton.function, "_attn_fwd");
+	EXPECT_EQ(triton.filename, "[triton]/fused_attn.py");
+
+	// Verify symbolize::Processor splices [torch.fx] / [torchinductor] / [triton] Python frames
+	// into vectorcall fallback when _PyEval_EvalFrameDefault is elided, and normalizes Triton
+	// native launcher + Triton GPU kernel frames.
+	struct AiStackResolver final : symbol::Resolver {
+		symbol::Resolved kernel(uint64_t) override { return {"", ""}; }
+		symbol::Resolved user(uint32_t, uint64_t addr) override {
+			if (addr == 0x1001)
+				return {"cuStreamSynchronize", "libcuda.so.1"};
+			if (addr == 0x1002)
+				return {"launch", "/root/.triton/cache/4f8a1b/cuda_utils.so"};
+			if (addr == 0x1003)
+				return {"_PyObject_VectorcallTstate", "/usr/lib/libpython3.13.so.1.0"};
+			if (addr == 0x1004)
+				return {"Py_BytesMain", "/usr/lib/libpython3.13.so.1.0"};
+			return {"", ""};
+		}
+	};
+	agent::symbolize::Processor proc(std::make_unique<AiStackResolver>(), nullptr);
+	model::Batch batch;
+	model::OffCPUSample sample;
+	sample.task = {500, 500, "python3", "", {}};
+	sample.stack = {
+	        model::Frame{0, "triton_poi_fused_add_gelu_0", model::kGpuKernelModule, model::FrameKind::gpu_kernel},
+	        model::Frame{0x1001, "", "", model::FrameKind::user},
+	        model::Frame{0x1002, "", "", model::FrameKind::user},
+	        model::Frame{0x1003, "", "", model::FrameKind::user},
+	        model::Frame{0x1004, "", "", model::FrameKind::user},
+	        // Trailing normalized Python frames (leaf-first) appended by wait_stack().
+	        model::Frame{0, triton.function, triton.filename, model::FrameKind::user},
+	        model::Frame{0, inductor.function, inductor.filename, model::FrameKind::user},
+	        model::Frame{0, fx.function, fx.filename, model::FrameKind::user},
+	        model::Frame{0, dynamo.function, "train.py", model::FrameKind::user},
+	};
+	batch.offcpu.push_back(std::move(sample));
+	proc.process(batch);
+
+	const auto& st = batch.offcpu[0].stack;
+	ASSERT_EQ(st.size(), 9u);
+	EXPECT_EQ(st[0].module, model::kGpuKernelModule);
+	EXPECT_EQ(st[0].function, "triton_poi_fused_add_gelu_0 [triton]");
+	EXPECT_EQ(st[1].function, "cuStreamSynchronize");
+	EXPECT_EQ(st[2].module, "[triton]");
+	EXPECT_EQ(st[2].function, "launch");
+	// Python frames spliced right at _PyObject_VectorcallTstate (index 3..6), before native outer frames (7..8).
+	EXPECT_EQ(st[3].module, "[triton]/fused_attn.py");
+	EXPECT_EQ(st[4].module, "[torchinductor]/cxyz987.py");
+	EXPECT_EQ(st[5].module, "[torch.fx]");
+	EXPECT_EQ(st[6].function, "train_step [torch.compile:142]");
+	EXPECT_EQ(st[7].function, "_PyObject_VectorcallTstate");
+	EXPECT_EQ(st[8].function, "Py_BytesMain");
+}
+
+TEST(CPythonExtensions, LiveProcessLocateRuntimeAndUnwindViaDebugOffsets) {
+	if (!std::filesystem::exists("/usr/bin/python3")) {
+		GTEST_SKIP() << "/usr/bin/python3 not present";
+	}
+	int pipefd[2] = {-1, -1};
+	ASSERT_EQ(::pipe(pipefd), 0);
+
+	const char* script = R"(
+import os, sys, threading, time
+
+ready_fd = int(sys.argv[1])
+
+def torch_dynamo_resume_in_train_step_at_88():
+    os.write(ready_fd, f"{threading.get_native_id()}\n".encode())
+    os.close(ready_fd)
+    time.sleep(30)
+
+code = compile("def forward(fn):\n    return fn()\n", "<eval_with_key>.5", "exec")
+ns = {}
+exec(code, ns)
+
+def worker_entry():
+    ns["forward"](torch_dynamo_resume_in_train_step_at_88)
+
+t = threading.Thread(target=worker_entry, daemon=True)
+t.start()
+t.join()
+)";
+
+	const pid_t child = ::fork();
+	ASSERT_GE(child, 0);
+	if (child == 0) {
+		::close(pipefd[0]);
+		std::string fd_arg = std::to_string(pipefd[1]);
+		::execl("/usr/bin/python3", "python3", "-c", script, fd_arg.c_str(), nullptr);
+		::_exit(127);
+	}
+	::close(pipefd[1]);
+
+	struct ChildGuard {
+		pid_t pid;
+		int rfd;
+		~ChildGuard() {
+			if (rfd >= 0)
+				::close(rfd);
+			if (pid > 0) {
+				::kill(pid, SIGKILL);
+				int status = 0;
+				(void)::waitpid(pid, &status, 0);
+			}
+		}
+	} guard{child, pipefd[0]};
+
+	char buf[64] = {};
+	ssize_t n = ::read(pipefd[0], buf, sizeof(buf) - 1);
+	ASSERT_GT(n, 0);
+	const auto worker_tid = static_cast<uint32_t>(std::stoul(std::string(buf, static_cast<size_t>(n))));
+	ASSERT_GT(worker_tid, 0u);
+
+	auto runtime = unwind::cpython::locate_runtime("/proc", static_cast<uint32_t>(child));
+	ASSERT_TRUE(runtime.has_value()) << "failed to locate _PyRuntime in live python3 child";
+	if (runtime->layout.version.minor >= 13) {
+		EXPECT_TRUE(runtime->layout.from_debug_offsets);
+	}
+
+	unwind::cpython::ProcessMemoryReader mem(static_cast<uint32_t>(child));
+	const auto tstates = unwind::cpython::enumerate_thread_states(mem, runtime->runtime_addr, runtime->layout);
+	EXPECT_GE(tstates.size(), 2u);
+	EXPECT_TRUE(std::ranges::any_of(tstates, [&](const auto& p) { return p.first == worker_tid; }));
+
+	const auto raw_frames = unwind::cpython::unwind_thread(mem, runtime->runtime_addr, runtime->layout, worker_tid);
+	ASSERT_GE(raw_frames.size(), 3u);
+
+	std::vector<unwind::cpython::Frame> frames;
+	for (const auto& rf : raw_frames) {
+		frames.push_back(unwind::cpython::normalize_frame(rf));
+	}
+	EXPECT_TRUE(std::ranges::any_of(frames, [](const auto& f) {
+		return f.function.find("train_step [torch.compile:88]") != std::string::npos;
+	}));
+	EXPECT_TRUE(std::ranges::any_of(frames, [](const auto& f) {
+		return f.filename == "[torch.fx]" && f.function.find("forward") != std::string::npos;
+	}));
+	EXPECT_TRUE(std::ranges::any_of(
+	        frames, [](const auto& f) { return f.function.find("worker_entry") != std::string::npos; }));
 }
 
 }  // namespace

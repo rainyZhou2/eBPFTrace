@@ -67,8 +67,24 @@ bool tracing_frame(const model::Frame& f) {
 
 bool is_python_frame(const model::Frame& f) {
 	return f.kind == model::FrameKind::user && f.address == 0 && !f.function.empty() &&
-	       (f.module.ends_with(".py") || f.module == "[python]" ||
-	        (f.module.size() >= 2 && f.module.front() == '<' && f.module.back() == '>'));
+	       (f.module.ends_with(".py") || f.module == "[python]" || f.module == "[torch.fx]" ||
+	        f.module.starts_with("[torchinductor]") || f.module.starts_with("[triton]") ||
+	        (f.module.size() >= 2 && f.module.front() == '<' && f.module.find('>') != std::string::npos));
+}
+
+void normalize_ai_runtime_frame(model::Frame& f) {
+	if (f.kind == model::FrameKind::user) {
+		if (f.module.find("/.triton/cache/") != std::string::npos ||
+		    f.module.find("/triton/cache/") != std::string::npos) {
+			f.module = "[triton]";
+		} else if (f.module.find("torchinductor") != std::string::npos && !f.module.starts_with("[")) {
+			f.module = "[torchinductor]";
+		}
+	} else if (f.kind == model::FrameKind::gpu_kernel) {
+		if (f.function.starts_with("triton_") && f.function.find("[triton]") == std::string::npos) {
+			f.function += " [triton]";
+		}
+	}
 }
 
 // Splices trailing pre-resolved Python frames into the native stack at the
@@ -86,6 +102,15 @@ void splice_python_frames(model::Stack& st) {
 		if (st[i].kind == model::FrameKind::user && unwind::cpython::is_eval_frame(st[i].function)) {
 			eval_pos = i;
 			break;
+		}
+	}
+	if (eval_pos == py_start) {
+		for (size_t i = 0; i < py_start; ++i) {
+			if (st[i].kind == model::FrameKind::user &&
+			    unwind::cpython::is_cpython_entry_frame(st[i].function, st[i].module)) {
+				eval_pos = i;
+				break;
+			}
 		}
 	}
 	if (eval_pos == py_start) {
@@ -119,6 +144,7 @@ void Processor::label_gpu_interrupt(model::Hop& h) {
 void Processor::resolve(uint32_t pid, model::Stack& st) {
 	for (auto& f : st) {
 		if (!f.function.empty()) {
+			normalize_ai_runtime_frame(f);
 			continue;
 		}
 		symbol::Resolved r;
@@ -135,6 +161,7 @@ void Processor::resolve(uint32_t pid, model::Stack& st) {
 		}
 		f.function = std::move(r.function);
 		f.module = std::move(r.module);
+		normalize_ai_runtime_frame(f);
 	}
 	// Drop the innermost kernel frames that belong to the tracing machinery
 	// that captured the stack rather than to the traced code.

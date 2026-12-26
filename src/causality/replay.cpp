@@ -12,6 +12,14 @@ namespace etrace::causality {
 std::string scenario_key(const std::vector<v1::Intervention>& changes, bool holdout) {
 	std::vector<std::string> steps;
 	for (const auto& change : changes) {
+		if (change.has_speedup_percent()) {
+			steps.push_back(std::format("class:{}:{}:{}:{}:{}:{}:{}", change.match_operation().size(),
+			                            change.match_operation(), change.match_resource_kind().size(),
+			                            change.match_resource_kind(), change.match_resource_id().size(),
+			                            change.match_resource_id(),
+			                            holdout ? 0 : change.speedup_percent()));
+			continue;
+		}
 		const auto& event = change.event();
 		steps.push_back(std::format(
 		        "{}:{}:{}:{}:{}:{}", event.source_instance().size(), event.source_instance(), event.sequence(),
@@ -114,10 +122,45 @@ bool matches(const CalibrationCheck& calibration, const v1::WindowInput& input,
 	       scope.scenario_key == scenario_key(changes, scope.holdout);
 }
 
+std::string_view event_operation_name(const v1::Event& event) {
+	if (event.has_activity() && !event.activity().activity_kind().empty()) {
+		return event.activity().activity_kind();
+	}
+	if (event.has_collective() && !event.collective().operation().name().empty()) {
+		return event.collective().operation().name();
+	}
+	if (event.has_execution()) {
+		return v1::WorkKind_Name(event.execution().kind());
+	}
+	return {};
+}
+
+bool matches_class(const v1::Event& event, const v1::Intervention& change) {
+	if (change.has_match_operation() && !change.match_operation().empty()) {
+		if (event_operation_name(event) != change.match_operation()) {
+			return false;
+		}
+	}
+	if (change.has_match_resource_kind() && !change.match_resource_kind().empty()) {
+		const bool ok = std::ranges::any_of(event.resources(), [&](const auto& r) {
+			if (r.kind() != change.match_resource_kind()) {
+				return false;
+			}
+			return !change.has_match_resource_id() || change.match_resource_id().empty() ||
+			       r.opaque_id() == change.match_resource_id();
+		});
+		if (!ok) {
+			return false;
+		}
+	}
+	return true;
+}
+
 struct Interventions {
 	Scenario joint;
 	Scenario minimum;
 	Scenario maximum;
+	std::vector<std::vector<std::pair<size_t, uint64_t>>> matched;
 	std::vector<size_t> indices;
 	std::set<std::string> assumptions;
 	bool sensitivity = false;
@@ -125,6 +168,47 @@ struct Interventions {
 	bool parse(const detail::Solved& result, const Model& model, const std::vector<v1::Intervention>& changes) {
 		std::set<size_t> seen;
 		for (const auto& change : changes) {
+			if (change.has_speedup_percent()) {
+				const uint32_t pct = change.speedup_percent();
+				const bool has_op = change.has_match_operation() && !change.match_operation().empty();
+				const bool has_res =
+				        change.has_match_resource_kind() && !change.match_resource_kind().empty();
+				if (pct == 0 || pct > 100 || (!has_op && !has_res) || change.has_event() ||
+				    change.has_capacity() || change.reduction_ns() ||
+				    change.has_minimum_reduction_ns() || change.has_maximum_reduction_ns()) {
+					return false;
+				}
+				std::vector<std::pair<size_t, uint64_t>> group;
+				for (size_t idx = 0; idx < result.events.size(); ++idx) {
+					const auto& event = *result.events[idx];
+					if (!matches_class(event, change)) {
+						continue;
+					}
+					const auto upper = event_duration_bounds(event).upper_ns;
+					if (!upper || *upper == 0) {
+						continue;
+					}
+					if (!seen.insert(idx).second) {
+						return false;
+					}
+					const uint64_t red = static_cast<uint64_t>(
+					        (static_cast<unsigned __int128>(*upper) * pct) / 100u);
+					if (red == 0) {
+						continue;
+					}
+					joint.reductions.emplace(idx, red);
+					minimum.reductions.emplace(idx, red);
+					maximum.reductions.emplace(idx, red);
+					group.emplace_back(idx, red);
+				}
+				if (group.empty()) {
+					return false;
+				}
+				indices.push_back(group.front().first);
+				matched.push_back(std::move(group));
+				assumptions.insert("class_level_virtual_speedup");
+				continue;
+			}
 			const auto found = result.positions.find(key(change.event()));
 			if (found == result.positions.end() || !seen.insert(found->second).second)
 				return false;
@@ -138,6 +222,7 @@ struct Interventions {
 				    change.capacity() == model.pools[pool->second].capacity ||
 				    !joint.capacities.emplace(pool->second, change.capacity()).second)
 					return false;
+				matched.emplace_back();
 				assumptions.insert("pool_capacity_applies_to_all_member_tasks");
 				continue;
 			}
@@ -151,6 +236,7 @@ struct Interventions {
 			joint.reductions.emplace(index, reduction);
 			minimum.reductions.emplace(index, low);
 			maximum.reductions.emplace(index, high);
+			matched.push_back({{index, reduction}});
 			for (const auto& resource : event.resources()) {
 				if (!stable(resource))
 					continue;
@@ -170,7 +256,9 @@ bool effects(Model& model, const Interventions& interventions, const std::vector
              uint64_t baseline, uint64_t joint, v1::Simulation& output, const SolveBudget& budget) {
 	for (size_t i = 0; i < changes.size(); ++i) {
 		auto& effect = *output.add_effects();
-		*effect.mutable_event() = changes[i].event();
+		if (changes[i].has_event()) {
+			*effect.mutable_event() = changes[i].event();
+		}
 		if (changes.size() == 1) {
 			effect.set_standalone_benefit_ns(baseline - joint);
 			effect.set_marginal_benefit_ns(baseline - joint);
@@ -184,8 +272,10 @@ bool effects(Model& model, const Interventions& interventions, const std::vector
 			standalone.capacities.emplace(pool, changes[i].capacity());
 			rest.capacities.erase(pool);
 		} else {
-			standalone.reductions.emplace(node, changes[i].reduction_ns());
-			rest.reductions.erase(node);
+			for (auto [idx, red] : interventions.matched[i]) {
+				standalone.reductions.emplace(idx, red);
+				rest.reductions.erase(idx);
+			}
 		}
 		const auto single = model.run(standalone, budget, output);
 		const auto others = model.run(rest, budget, output);

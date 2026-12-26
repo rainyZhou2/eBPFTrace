@@ -9,7 +9,7 @@ struct Solved {
 	v1::Diagnosis diagnosis;
 	std::vector<DagNode> graph;
 	std::vector<const v1::Event*> events;
-	std::map<EventKey, size_t> positions;
+	absl::flat_hash_map<EventKey, size_t> positions;
 	std::map<std::string, std::set<std::string>> probe_gaps;
 	bool replayable = true;
 };

@@ -121,6 +121,20 @@ public:
 	}
 
 	std::vector<CausePath> finish(int limit) && {
+		// wPerf-style cascaded re-distribution: aggregate downstream wait
+		// time attributed to each terminal root cause across all paths.
+		std::unordered_map<std::string, uint64_t> root_impact;
+		root_impact.reserve(paths_.size());
+		for (const auto& p : paths_) {
+			uint64_t weight_ns = p.total_ns;
+			if (!p.hops_wait.empty() && p.hops_wait.back() > 0 && p.hops_wait.back() < weight_ns) {
+				weight_ns = p.hops_wait.back();
+			}
+			root_impact[p.root] += weight_ns;
+		}
+		for (auto& p : paths_) {
+			p.cascaded_impact_ns = std::max(p.total_ns, root_impact[p.root]);
+		}
 		std::stable_sort(paths_.begin(), paths_.end(),
 		                 [](const auto& a, const auto& b) { return a.total_ns > b.total_ns; });
 		return storage::limit(std::move(paths_), limit);
@@ -274,6 +288,9 @@ Json to_json(const CausePath& c) {
 	j["total_ns"] = c.total_ns;
 	j["count"] = c.count;
 	j["hop_wait_ns"] = c.hops_wait;
+	if (c.cascaded_impact_ns > 0) {
+		j["cascaded_impact_ns"] = c.cascaded_impact_ns;
+	}
 	j["observed_hops"] = c.observed_hops;
 	j["inferred_hops"] = c.inferred_hops;
 	j["inferred_waits"] = c.inferred_waits;

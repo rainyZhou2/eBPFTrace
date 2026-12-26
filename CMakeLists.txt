@@ -161,8 +161,8 @@ etrace_library(etrace_causality
           src/causality/incremental.cpp src/causality/report.cpp src/causality/replay.cpp src/causality/window.cpp src/causality/rules.cpp src/causality/discovery.cpp src/causality/resource_graph.cpp
           src/causality/interval_bounds.cpp src/causality/engine.cpp
           src/analysis/collective.cpp src/analysis/critical_path.cpp src/analysis/stall.cpp
-          src/analysis/probe_plan.cpp src/analysis/counterfactual.cpp
-  DEPS etrace_causality_proto)
+          src/analysis/probe_plan.cpp src/analysis/counterfactual.cpp src/analysis/chakra.cpp
+  DEPS etrace_causality_proto absl::flat_hash_map absl::flat_hash_set)
 etrace_library(etrace_model SOURCES src/model/model.cpp DEPS etrace_platform)
 etrace_library(etrace_wire SOURCES src/wire/wire.cpp DEPS etrace_model etrace_proto)
 etrace_library(etrace_storage SOURCES src/storage/storage.cpp src/storage/memory/memory.cpp DEPS etrace_model)

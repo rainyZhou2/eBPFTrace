@@ -1,5 +1,8 @@
 #pragma once
 
+#include <absl/container/flat_hash_map.h>
+#include <absl/container/flat_hash_set.h>
+
 #include <map>
 #include <set>
 #include <vector>
@@ -23,7 +26,7 @@ struct Window : public ResourceView {
 	                      const v1::Identity& resource) const override;
 
 	std::map<EventKey, const v1::Event*> events;
-	std::set<std::string_view> gaps;
+	absl::flat_hash_set<std::string_view> gaps;
 	Collectives collectives;
 	bool incomplete_index = false;
 	bool externally_sliced = false;
@@ -38,7 +41,7 @@ private:
 	SolveBudget budget_;
 	int64_t begin_ns_;
 	int64_t end_ns_;
-	std::set<ResourceKey> omitted_bios_;
+	absl::flat_hash_set<ResourceKey> omitted_bios_;
 	bool lifecycle_incomplete_ = false;
 	void record_lifecycle(const v1::Event& event);
 	struct Lifetime {
@@ -46,8 +49,8 @@ private:
 		const v1::Event* destroy = nullptr;
 		bool conflict = false;
 	};
-	std::map<ResourceKey, Lifetime> lifetimes_;
-	std::map<ResourceKey, std::vector<const v1::Event*>> resource_index_;
+	absl::flat_hash_map<ResourceKey, Lifetime> lifetimes_;
+	absl::flat_hash_map<ResourceKey, std::vector<const v1::Event*>> resource_index_;
 };
 
 }  // namespace etrace::causality

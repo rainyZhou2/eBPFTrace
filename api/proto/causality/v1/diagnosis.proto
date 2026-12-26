@@ -152,6 +152,10 @@ message Intervention {
   optional uint64 minimum_reduction_ns = 3;
   optional uint64 maximum_reduction_ns = 4;
   optional uint32 capacity = 5;
+  optional string match_operation = 6;
+  optional string match_resource_kind = 7;
+  optional string match_resource_id = 8;
+  optional uint32 speedup_percent = 9;
 }
 
 message InterventionEffect {

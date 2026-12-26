@@ -35,6 +35,8 @@ struct CausePath {
 	uint32_t observed_hops = 0;
 	uint32_t inferred_hops = 0;
 	uint32_t inferred_waits = 0;
+	// wPerf-style cascaded wait impact attributed to this cause's root.
+	uint64_t cascaded_impact_ns = 0;
 };
 
 Json to_json(const CausePath& c);

@@ -1,5 +1,7 @@
 #include "query/diagnosis.h"
 
+#include "analysis/chakra.h"
+
 #include <google/protobuf/json/json.h>
 #include <nlohmann/json.hpp>
 
@@ -350,6 +352,11 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		           report.clear_critical_path();
 		           http::write_json(res, 200, encode(report));
 	           }));
+	server.Get(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/chakra)", guarded([read](const auto& req, auto& res) {
+		           auto revision = number<uint64_t>(req, "revision", 0);
+		           auto report = read(req, revision ? std::optional(revision) : std::nullopt);
+		           http::write_json(res, 200, causality::export_chakra_et_json(report));
+	           }));
 	server.Post(
 	        R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/simulate)",
 	        guarded([this, read](const auto& req, auto& res) {
@@ -361,6 +368,20 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 			        throw ClientError{400, "invalid simulation request"};
 		        }
 		        for (const auto& intervention : scenario.interventions()) {
+			        if (intervention.has_speedup_percent()) {
+				        const bool has_match = (intervention.has_match_operation() &&
+				                                !intervention.match_operation().empty()) ||
+				                               (intervention.has_match_resource_kind() &&
+				                                !intervention.match_resource_kind().empty());
+				        if (intervention.speedup_percent() == 0 ||
+				            intervention.speedup_percent() > 100 || !has_match ||
+				            intervention.has_event() || intervention.has_capacity() ||
+				            intervention.reduction_ns() || intervention.has_minimum_reduction_ns() ||
+				            intervention.has_maximum_reduction_ns()) {
+					        throw ClientError{400, "invalid intervention"};
+				        }
+				        continue;
+			        }
 			        if (!valid(intervention.event()) ||
 			            (intervention.has_capacity()
 			                     ? (!intervention.capacity() || intervention.reduction_ns() ||

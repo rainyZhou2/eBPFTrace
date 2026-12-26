@@ -230,11 +230,20 @@ std::vector<std::string> schema_statements(const Options& o) {
 			const auto extension =
 			        facts ? " ADD COLUMN IF NOT EXISTS links String, ADD COLUMN IF NOT EXISTS trace_key "
 			                "String, ADD COLUMN IF NOT EXISTS context_kind UInt8, ADD COLUMN IF NOT EXISTS "
-			                "gap_start Int64, ADD COLUMN IF NOT EXISTS gap_end Int64"
+			                "gap_start Int64, ADD COLUMN IF NOT EXISTS gap_end Int64, ADD COLUMN IF NOT "
+			                "EXISTS "
+			                "provider LowCardinality(String) DEFAULT '', ADD COLUMN IF NOT EXISTS "
+			                "payload_kind "
+			                "LowCardinality(String) DEFAULT ''"
 			              : (t.name == "causality_diagnoses_v1" ? " ADD COLUMN IF NOT EXISTS parent String"
 			                                                    : "");
 			if (*extension)
 				stmts.push_back("ALTER TABLE " + local + on_cluster + extension);
+			if (facts) {
+				stmts.push_back("ALTER TABLE " + local + on_cluster +
+				                " ADD INDEX IF NOT EXISTS idx_trace_key trace_key TYPE "
+				                "bloom_filter(0.01) GRANULARITY 4");
+			}
 			if (o.update_causal_ttl)
 				stmts.push_back("ALTER TABLE " + local + on_cluster + " MODIFY " + t.extra +
 				                " SETTINGS materialize_ttl_after_modify=0");

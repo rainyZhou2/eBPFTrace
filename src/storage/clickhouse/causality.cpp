@@ -61,6 +61,8 @@ void Store::write_facts(std::string_view tenant, const causality::v1::FactBatch&
 	auto kinds = std::make_shared<ch::ColumnUInt8>();
 	auto gap_start = std::make_shared<ch::ColumnInt64>();
 	auto gap_end = std::make_shared<ch::ColumnInt64>();
+	auto providers = std::make_shared<ch::ColumnString>();
+	auto payload_kinds = std::make_shared<ch::ColumnString>();
 	auto data = std::make_shared<ch::ColumnString>();
 	for (const auto& event : batch.events()) {
 		tenants->Append(std::string(tenant));
@@ -77,6 +79,11 @@ void Store::write_facts(std::string_view tenant, const causality::v1::FactBatch&
 		gap_start->Append(event.gap().first_time_ns());
 		gap_end->Append(event.gap().last_time_ns());
 		kinds->Append(event.has_lifecycle() ? 1 : event.has_gap() ? 2 : 0);
+		providers->Append(event.provider());
+		const auto* field = event.payload_case() != causality::v1::Event::PAYLOAD_NOT_SET
+		                            ? event.GetDescriptor()->FindFieldByNumber(event.payload_case())
+		                            : nullptr;
+		payload_kinds->Append(field ? std::string(field->name()) : std::string{});
 		data->Append(event.SerializeAsString());
 	}
 	ch::Block block;
@@ -93,11 +100,13 @@ void Store::write_facts(std::string_view tenant, const causality::v1::FactBatch&
 	block.AppendColumn("context_kind", kinds);
 	block.AppendColumn("gap_start", gap_start);
 	block.AppendColumn("gap_end", gap_end);
+	block.AppendColumn("provider", providers);
+	block.AppendColumn("payload_kind", payload_kinds);
 	block.AppendColumn("data", data);
 	auto c = acquire();
 	std::string sql = "INSERT INTO " + table +
 	                  " (tenant, job, host, source, sequence, event_time, normalized, capability, links, "
-	                  "trace_key, context_kind, gap_start, gap_end, data)"
+	                  "trace_key, context_kind, gap_start, gap_end, provider, payload_kind, data)"
 	                  " SETTINGS insert_deduplicate = 1, insert_deduplication_token = " +
 	                  sql_string(sha256_hex(std::to_string(tenant.size()) + ":" + std::string(tenant) +
 	                                        batch.SerializeAsString()));

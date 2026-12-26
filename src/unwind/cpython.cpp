@@ -133,6 +133,30 @@ bool read_u64(const MemoryReader& mem, uint64_t addr, uint64_t& out) {
 	return mem.read(addr, &out, sizeof(out));
 }
 
+uint32_t read_tstate_tid(const MemoryReader& mem, uint64_t tstate, const Layout& layout) {
+	uint64_t raw = 0;
+	if (!read_u64(mem, tstate + layout.tstate_native_tid, raw) || raw == 0) {
+		return 0;
+	}
+	if (raw <= UINT32_MAX) {
+		return static_cast<uint32_t>(raw);
+	}
+	// CPython 3.10 stores pthread_t (glibc struct pthread*) at thread_id;
+	// native_thread_id was added to PyThreadState in 3.11. Dereference
+	// glibc struct pthread::tid (offset 720 on x86_64, 208 on aarch64).
+#if defined(__aarch64__)
+	constexpr uint64_t kGlibcPthreadTidOff = 208;
+#else
+	constexpr uint64_t kGlibcPthreadTidOff = 720;
+#endif
+	uint32_t pt_tid = 0;
+	if (mem.read(raw + kGlibcPthreadTidOff, &pt_tid, sizeof(pt_tid)) && pt_tid > 0 &&
+	    pt_tid <= static_cast<uint32_t>(INT32_MAX)) {
+		return pt_tid;
+	}
+	return 0;
+}
+
 std::string read_py_ascii(const MemoryReader& mem, uint64_t obj, const Layout& l) {
 	if (obj == 0) {
 		return {};
@@ -264,10 +288,8 @@ std::vector<std::pair<uint32_t, uint64_t>> enumerate_thread_states(const MemoryR
 		if (!seen.insert(tstate).second) {
 			break;
 		}
-		uint64_t native_tid = 0;
-		if (read_u64(mem, tstate + layout.tstate_native_tid, native_tid) && native_tid != 0 &&
-		    native_tid <= UINT32_MAX) {
-			out.emplace_back(static_cast<uint32_t>(native_tid), tstate);
+		if (uint32_t native_tid = read_tstate_tid(mem, tstate, layout); native_tid != 0) {
+			out.emplace_back(native_tid, tstate);
 		}
 		if (!read_u64(mem, tstate + layout.tstate_next, tstate)) {
 			break;
@@ -319,9 +341,7 @@ std::vector<Frame> unwind_thread(const MemoryReader& mem, uint64_t py_runtime_ad
 		if (!seen_tstates.insert(tstate).second) {
 			break;
 		}
-		uint64_t native_tid = 0;
-		if (read_u64(mem, tstate + layout.tstate_native_tid, native_tid) &&
-		    static_cast<uint32_t>(native_tid) == tid) {
+		if (read_tstate_tid(mem, tstate, layout) == tid) {
 			matched_tstate = tstate;
 			break;
 		}

@@ -14,6 +14,7 @@
 namespace etrace::agent {
 
 struct FactOptions {
+	std::string cluster_tier;
 	std::string job_id;
 	std::string sdk_socket;
 	std::string trusted_stall_socket;
@@ -22,6 +23,9 @@ struct FactOptions {
 	std::string clock_file;
 	bool auto_followups = false;
 	Duration probe_cooldown = 5s;
+	Duration max_probe_jitter{0};
+	uint32_t max_active_sources = 8;
+	size_t history_capacity = 256;
 	policy::SloThresholds slo;
 	uint64_t trigger_wait_ns = 0, trigger_p99_ns = 0;
 	uint64_t max_rss_bytes = 0, max_map_bytes = 0, max_export_bytes_per_second = 0;

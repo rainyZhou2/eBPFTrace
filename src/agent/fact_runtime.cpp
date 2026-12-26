@@ -9,6 +9,7 @@
 #include <fstream>
 #include <set>
 
+#include "agent/policy/cluster_profile.h"
 #include "agent/source/linux/catalog.h"
 #include "analysis/probe_plan.h"
 #include "core/causality/ingest.h"
@@ -53,19 +54,30 @@ v1::Event catalog(causality::CapabilitySet caps, const FactOptions& options) {
 }  // namespace
 
 void decode_fields(config::Fields& f, FactOptions& o) {
+	f("cluster_tier", o.cluster_tier);
+	if (!o.cluster_tier.empty()) {
+		policy::apply_cluster_tier(o.cluster_tier, o);
+	}
 	f("job_id", o.job_id)("sdk_socket", o.sdk_socket)("linux_events", o.linux_events)("target_pid", o.target_pid)(
 	        "events_per_second", o.events_per_second)("clock_error_ns", o.clock_error_ns)("adaptive", o.adaptive)(
 	        "allowed_probes", o.allowed_probes)("startup_probes", o.startup_probes)("kill_file", o.kill_file)(
 	        "trusted_stall_socket", o.trusted_stall_socket)("trusted_stall_pid", o.trusted_stall_pid)(
 	        "clock_mode", o.clock_mode)("clock_file", o.clock_file)("auto_followups", o.auto_followups)(
-	        "probe_cooldown", o.probe_cooldown)("trigger_wait_ns", o.trigger_wait_ns)(
-	        "trigger_p99_ns", o.trigger_p99_ns)("trigger_step_ns", o.slo.step_ns)("trigger_ttft_ns", o.slo.ttft_ns)(
-	        "trigger_tpot_ns", o.slo.tpot_ns)("max_rss_bytes", o.max_rss_bytes)("max_map_bytes", o.max_map_bytes)(
+	        "probe_cooldown", o.probe_cooldown)("max_probe_jitter", o.max_probe_jitter)(
+	        "max_active_sources", o.max_active_sources)("history_capacity", o.history_capacity)(
+	        "trigger_wait_ns", o.trigger_wait_ns)("trigger_p99_ns", o.trigger_p99_ns)(
+	        "trigger_step_ns", o.slo.step_ns)("trigger_ttft_ns", o.slo.ttft_ns)("trigger_tpot_ns", o.slo.tpot_ns)(
+	        "max_rss_bytes", o.max_rss_bytes)("max_map_bytes", o.max_map_bytes)(
 	        "max_export_bytes_per_second", o.max_export_bytes_per_second)("max_cpu_ratio", o.max_cpu_ratio)(
 	        "max_bpf_cpu_ratio", o.max_bpf_cpu_ratio)("require_bpf_measurement", o.require_bpf_measurement);
 }
 
 void FactOptions::validate() const {
+	if (!policy::parse_cluster_tier(cluster_tier))
+		throw Error("cluster_tier must be small, medium or large");
+	if (!max_active_sources || max_active_sources > 32 || history_capacity > 65536 ||
+	    max_probe_jitter < Duration(0) || max_probe_jitter > 60s)
+		throw Error("invalid probe source cap, history capacity or jitter");
 	if (job_id.empty() || job_id.size() > 128 ||
 	    job_id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") !=
 	            std::string::npos)
@@ -121,7 +133,12 @@ FactRuntime::FactRuntime(FactOptions options, const grpcexp::Options& transport,
                          std::min(causality::kFactBatchBytes, static_cast<size_t>(transport.max_send_msg_bytes)) -
                          (options_.triggers() ? 1024u : 0u),
                  .clock_error_ns = options_.clock_error_ns}),
-      controller_({.max_events_per_second = options_.events_per_second, .cooldown = options_.probe_cooldown}, 256),
+      controller_(
+              {.max_events_per_second = options_.events_per_second,
+               .max_active_sources = options_.max_active_sources,
+               .cooldown = std::min<Duration>(
+                       300s, options_.probe_cooldown + policy::host_probe_jitter(host_, options_.max_probe_jitter))},
+              options_.history_capacity),
       capture_(options_.trigger_wait_ns, options_.trigger_p99_ns, options_.auto_followups, options_.slo),
       synced_(deps.registry.gauge("etrace_agent_clock_synced")),
       clock_error_(deps.registry.gauge("etrace_agent_clock_error_ns")),

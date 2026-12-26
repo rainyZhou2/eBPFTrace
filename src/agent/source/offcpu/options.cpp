@@ -2,6 +2,7 @@
 
 #include <format>
 
+#include "agent/policy/cluster_profile.h"
 #include "platform/error.h"
 
 namespace etrace::agent::offcpu {
@@ -22,6 +23,10 @@ void decode_fields(config::Fields& f, GPUOptions& o) {
 }
 
 void decode_fields(config::Fields& f, Options& o) {
+	f("cluster_tier", o.cluster_tier);
+	if (!o.cluster_tier.empty()) {
+		policy::apply_offcpu_cluster_tier(o.cluster_tier, o);
+	}
 	f("target_pid", o.target_pid)("min_block", o.min_block)("max_block", o.max_block)(
 	        "include_preempted", o.include_preempted)("user_stacks", o.user_stacks)(
 	        "sample_percent", o.sample_percent)("chain_depth", o.chain_depth)("slow_event", o.slow_event)(
@@ -31,6 +36,9 @@ void decode_fields(config::Fields& f, Options& o) {
 }
 
 void Options::validate() const {
+	if (!policy::parse_cluster_tier(cluster_tier)) {
+		throw Error("cluster_tier must be small, medium or large");
+	}
 	if (min_block < Duration(0)) {
 		throw Error("min_block must not be negative");
 	}

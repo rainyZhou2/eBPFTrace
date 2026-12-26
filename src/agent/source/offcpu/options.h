@@ -61,6 +61,7 @@ struct GPUOptions {
 };
 
 struct Options {
+	std::string cluster_tier;
 	uint32_t target_pid = 0;
 	Duration min_block = 1ms;
 	Duration max_block{0};

@@ -102,7 +102,10 @@ struct stack {
 	__u64 ips[MAX_STACK_DEPTH];
 };
 
-/* Per-thread CPython PyThreadState descriptor populated by user space. */
+#define PY_FRAME_OWNED_BY_CSTACK 3
+
+/* Per-thread CPython PyThreadState descriptor populated by user space or
+ * discovered dynamically in BPF from py_procs for newly spawned threads. */
 struct py_tstate_cfg {
 	__u64 tstate_addr;
 	__u64 code_tag_mask;
@@ -110,10 +113,31 @@ struct py_tstate_cfg {
 	__u16 cframe_frame_off;
 	__u16 frame_prev_off;
 	__u16 frame_code_off;
+	__u16 frame_owner_off;
 	__u8 frame_via_cframe;
-	__u8 _pad[7];
+	__u8 _pad[5];
 };
 _Static_assert(sizeof(struct py_tstate_cfg) == 32, "py_tstate_cfg ABI");
+
+/* Per-process CPython _PyRuntime descriptor allowing BPF to resolve newly
+ * spawned worker threads before the next userspace /proc scan. */
+struct py_proc_cfg {
+	__u64 runtime_addr;
+	__u64 code_tag_mask;
+	__u16 interp_head_off;
+	__u16 tstate_head_off;
+	__u16 tstate_next_off;
+	__u16 tstate_tid_off;
+	__u16 pthread_tid_off;
+	__u16 tstate_frame_off;
+	__u16 cframe_frame_off;
+	__u16 frame_prev_off;
+	__u16 frame_code_off;
+	__u16 frame_owner_off;
+	__u8 frame_via_cframe;
+	__u8 _pad[3];
+};
+_Static_assert(sizeof(struct py_proc_cfg) == 40, "py_proc_cfg ABI");
 
 struct py_stack {
 	__u32 len;
@@ -390,6 +414,7 @@ DEFINE_MAP(gpu_waits, BPF_MAP_TYPE_LRU_HASH, __u32, struct gpu_wait, 4096);
 DEFINE_LRU_MAP(stacks, __u64, struct stack, 32768);
 DEFINE_LRU_MAP(py_stacks, __u64, struct py_stack, 16384);
 DEFINE_LRU_MAP(py_tstates, __u32, struct py_tstate_cfg, 16384);
+DEFINE_LRU_MAP(py_procs, __u32, struct py_proc_cfg, 1024);
 DEFINE_LRU_MAP(chains, __u64, struct chain, 16384);
 DEFINE_MAP(counts_0, BPF_MAP_TYPE_PERCPU_HASH, struct offcpu_key, struct offcpu_val, 65536);
 DEFINE_MAP(counts_1, BPF_MAP_TYPE_PERCPU_HASH, struct offcpu_key, struct offcpu_val, 65536);
@@ -571,6 +596,12 @@ static __always_inline long py_walk_one(struct py_walk_state *st)
 	if (bpf_probe_read_user(&code, sizeof(code), (void *)(st->frame + st->cfg->frame_code_off)) ||
 	    bpf_probe_read_user(&prev, sizeof(prev), (void *)(st->frame + st->cfg->frame_prev_off)))
 		return 1;
+	if (st->cfg->frame_owner_off) {
+		__u8 owner = 0;
+		if (!bpf_probe_read_user(&owner, sizeof(owner), (void *)(st->frame + st->cfg->frame_owner_off)) &&
+		    owner == PY_FRAME_OWNED_BY_CSTACK)
+			code = 0;
+	}
 	code &= ~st->cfg->code_tag_mask;
 	if (code) {
 		st->ps->codes[st->len & (MAX_PY_STACK_DEPTH - 1)] = code;
@@ -591,12 +622,72 @@ static long py_walk_step(__u32 i, void *arg)
 }
 #endif
 
+/* Discovers PyThreadState* for newly spawned threads directly from _PyRuntime
+ * (CPython prepends new thread states at threads.head) and caches it in py_tstates. */
+__noinline int resolve_py_tstate(__u32 tid)
+{
+	__u32 tgid = (__u32)(bpf_get_current_pid_tgid() >> 32);
+	struct py_proc_cfg *proc = bpf_map_lookup_elem(&py_procs, &tgid);
+	if (!proc || !proc->runtime_addr)
+		return 0;
+
+	__u64 interp = 0;
+	if (bpf_probe_read_user(&interp, sizeof(interp), (void *)(proc->runtime_addr + proc->interp_head_off)) ||
+	    !interp)
+		return 0;
+
+	__u64 ts = 0;
+	if (bpf_probe_read_user(&ts, sizeof(ts), (void *)(interp + proc->tstate_head_off)) || !ts)
+		return 0;
+
+	for (int i = 0; i < 8; i++) {
+		if (!ts)
+			break;
+		__u64 raw_tid = 0;
+		if (bpf_probe_read_user(&raw_tid, sizeof(raw_tid), (void *)(ts + proc->tstate_tid_off)))
+			break;
+		__u32 candidate = 0;
+		if (raw_tid > 0 && raw_tid <= 0xffffffffULL) {
+			candidate = (__u32)raw_tid;
+		} else if (raw_tid > 0xffffffffULL && proc->pthread_tid_off) {
+			__u32 pt_tid = 0;
+			if (!bpf_probe_read_user(&pt_tid, sizeof(pt_tid), (void *)(raw_tid + proc->pthread_tid_off)) &&
+			    pt_tid > 0 && pt_tid <= 0x7fffffffU)
+				candidate = pt_tid;
+		}
+		if (candidate == tid) {
+			struct py_tstate_cfg cfg = {
+				.tstate_addr = ts,
+				.code_tag_mask = proc->code_tag_mask,
+				.tstate_frame_off = proc->tstate_frame_off,
+				.cframe_frame_off = proc->cframe_frame_off,
+				.frame_prev_off = proc->frame_prev_off,
+				.frame_code_off = proc->frame_code_off,
+				.frame_owner_off = proc->frame_owner_off,
+				.frame_via_cframe = proc->frame_via_cframe,
+			};
+			bpf_map_update_elem(&py_tstates, &tid, &cfg, BPF_ANY);
+			return 1;
+		}
+		__u64 next = 0;
+		if (bpf_probe_read_user(&next, sizeof(next), (void *)(ts + proc->tstate_next_off)) || next == ts)
+			break;
+		ts = next;
+	}
+	return 0;
+}
+
 /* Walks CPython _PyInterpreterFrame->previous pointers for registered Python
  * threads and interns the PyCodeObject* list in py_stacks. Global __noinline
  * keeps verifier state exploration independent of callers (on_block / on_gpu_enter). */
 __noinline __u64 capture_py_stack(__u32 tid)
 {
 	struct py_tstate_cfg *cfg = bpf_map_lookup_elem(&py_tstates, &tid);
+	if (!cfg) {
+		if (!resolve_py_tstate(tid))
+			return 0;
+		cfg = bpf_map_lookup_elem(&py_tstates, &tid);
+	}
 	if (!cfg || !cfg->tstate_addr)
 		return 0;
 
@@ -2020,6 +2111,7 @@ int BPF_PROG(on_exit, struct task_struct *p)
 		struct handle_key legacy = { .tgid = tid };
 		clear_stream(&legacy);
 		bpf_map_delete_elem(&proc_launches, &tid);
+		bpf_map_delete_elem(&py_procs, &tid);
 	}
 	return 0;
 }

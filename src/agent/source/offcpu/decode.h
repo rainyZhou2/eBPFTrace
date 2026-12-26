@@ -123,10 +123,29 @@ struct RawPyTStateCfg {
 	uint16_t cframe_frame_off;
 	uint16_t frame_prev_off;
 	uint16_t frame_code_off;
+	uint16_t frame_owner_off;
 	uint8_t frame_via_cframe;
-	uint8_t pad[7];
+	uint8_t pad[5];
 };
 static_assert(sizeof(RawPyTStateCfg) == 32);
+
+struct RawPyProcCfg {
+	uint64_t runtime_addr;
+	uint64_t code_tag_mask;
+	uint16_t interp_head_off;
+	uint16_t tstate_head_off;
+	uint16_t tstate_next_off;
+	uint16_t tstate_tid_off;
+	uint16_t pthread_tid_off;
+	uint16_t tstate_frame_off;
+	uint16_t cframe_frame_off;
+	uint16_t frame_prev_off;
+	uint16_t frame_code_off;
+	uint16_t frame_owner_off;
+	uint8_t frame_via_cframe;
+	uint8_t pad[3];
+};
+static_assert(sizeof(RawPyProcCfg) == 40);
 
 struct RawPyStack {
 	uint32_t len;

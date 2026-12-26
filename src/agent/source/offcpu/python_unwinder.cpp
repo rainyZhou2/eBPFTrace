@@ -42,17 +42,26 @@ std::string short_filename(std::string_view path) {
 }  // namespace
 
 PythonUnwinder::PythonUnwinder(std::string proc_root, uint32_t target_pid, int py_tstates_fd, int py_stacks_fd,
-                               log::Logger log)
+                               int py_procs_fd, log::Logger log)
     : proc_root_(std::move(proc_root)),
       target_pid_(target_pid),
       py_tstates_fd_(py_tstates_fd),
       py_stacks_fd_(py_stacks_fd),
+      py_procs_fd_(py_procs_fd),
       log_(std::move(log)),
       code_cache_(kCodeCacheCapacity, Duration(0)) {}
 
-model::Frame PythonUnwinder::to_model_frame(const unwind::cpython::Frame& f) {
-	std::string mod = f.filename.empty() ? "[python]" : short_filename(f.filename);
-	return model::Frame{0, f.function, std::move(mod), model::FrameKind::user};
+model::Frame PythonUnwinder::to_model_frame(const unwind::cpython::Frame& raw) {
+	auto f = unwind::cpython::normalize_frame(raw);
+	std::string mod;
+	if (f.filename.empty()) {
+		mod = "[python]";
+	} else if (f.filename.front() == '[') {
+		mod = std::move(f.filename);
+	} else {
+		mod = short_filename(f.filename);
+	}
+	return model::Frame{0, std::move(f.function), std::move(mod), model::FrameKind::user};
 }
 
 void PythonUnwinder::refresh_process(uint32_t pid) {
@@ -79,6 +88,26 @@ void PythonUnwinder::refresh_process(uint32_t pid) {
 		runtimes_.emplace(pid, info);
 	}
 
+	if (py_procs_fd_ >= 0 && info.layout.runtime_interpreters_head <= UINT16_MAX &&
+	    info.layout.interp_tstate_head <= UINT16_MAX) {
+		RawPyProcCfg proc_cfg{};
+		proc_cfg.runtime_addr = info.runtime_addr;
+		proc_cfg.code_tag_mask = info.layout.frame_code_tag_mask;
+		proc_cfg.interp_head_off = static_cast<uint16_t>(info.layout.runtime_interpreters_head);
+		proc_cfg.tstate_head_off = static_cast<uint16_t>(info.layout.interp_tstate_head);
+		proc_cfg.tstate_next_off = static_cast<uint16_t>(info.layout.tstate_next);
+		proc_cfg.tstate_tid_off = static_cast<uint16_t>(info.layout.tstate_native_tid);
+		proc_cfg.pthread_tid_off =
+		        info.layout.version.minor == 10 ? unwind::cpython::kGlibcPthreadTidOffset : 0;
+		proc_cfg.tstate_frame_off = static_cast<uint16_t>(info.layout.tstate_frame_or_cframe);
+		proc_cfg.cframe_frame_off = static_cast<uint16_t>(info.layout.cframe_current_frame);
+		proc_cfg.frame_prev_off = static_cast<uint16_t>(info.layout.frame_previous);
+		proc_cfg.frame_code_off = static_cast<uint16_t>(info.layout.frame_code);
+		proc_cfg.frame_owner_off = static_cast<uint16_t>(info.layout.frame_owner);
+		proc_cfg.frame_via_cframe = info.layout.frame_via_cframe ? 1 : 0;
+		bpf_map_update_elem(py_procs_fd_, &pid, &proc_cfg, BPF_ANY);
+	}
+
 	unwind::cpython::ProcessMemoryReader mem(pid);
 	auto tstates = unwind::cpython::enumerate_thread_states(mem, info.runtime_addr, info.layout);
 	for (auto [tid, addr] : tstates) {
@@ -89,14 +118,18 @@ void PythonUnwinder::refresh_process(uint32_t pid) {
 		cfg.cframe_frame_off = static_cast<uint16_t>(info.layout.cframe_current_frame);
 		cfg.frame_prev_off = static_cast<uint16_t>(info.layout.frame_previous);
 		cfg.frame_code_off = static_cast<uint16_t>(info.layout.frame_code);
+		cfg.frame_owner_off = static_cast<uint16_t>(info.layout.frame_owner);
 		cfg.frame_via_cframe = info.layout.frame_via_cframe ? 1 : 0;
 		bpf_map_update_elem(py_tstates_fd_, &tid, &cfg, BPF_ANY);
 	}
 	if (newly_attached) {
-		log_.info("python runtime attached", {{"pid", std::to_string(pid)},
-		                                      {"version", std::to_string(info.layout.version.major) + "." +
-		                                                          std::to_string(info.layout.version.minor)},
-		                                      {"threads", std::to_string(tstates.size())}});
+		log_.info("python runtime attached",
+		          {{"pid", std::to_string(pid)},
+		           {"version", std::to_string(info.layout.version.major) + "." +
+		                               std::to_string(info.layout.version.minor) +
+		                               (info.layout.free_threaded ? "t" : "")},
+		           {"debug_offsets", info.layout.from_debug_offsets ? "true" : "false"},
+		           {"threads", std::to_string(tstates.size())}});
 	}
 }
 

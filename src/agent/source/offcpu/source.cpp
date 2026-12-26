@@ -359,15 +359,20 @@ void Source::start_unwinder() {
 
 void Source::start_python_unwinder() {
 	py_unwind_ = std::make_unique<PythonUnwinder>(proc_root_, opts_.target_pid, obj_->map_fd("py_tstates"),
-	                                              obj_->map_fd("py_stacks"), log_);
+	                                              obj_->map_fd("py_stacks"), obj_->map_fd("py_procs"), log_);
+	try {
+		py_unwind_->sync();
+	} catch (const std::exception& e) {
+		log_.warn("initial python unwind sync failed", {{"err", e}});
+	}
 	py_unwind_thread_ = std::jthread([this](std::stop_token st) {
-		do {
+		while (sleep_for(st, opts_.unwind.refresh_interval)) {
 			try {
 				py_unwind_->sync();
 			} catch (const std::exception& e) {
 				log_.warn("python unwind sync failed", {{"err", e}});
 			}
-		} while (sleep_for(st, opts_.unwind.refresh_interval));
+		}
 	});
 }
 

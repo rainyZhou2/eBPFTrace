@@ -18,10 +18,10 @@ namespace etrace::agent::offcpu {
 // interned PyCodeObject* stacks into model::Frame entries with an LRU cache.
 class PythonUnwinder {
 public:
-	PythonUnwinder(std::string proc_root, uint32_t target_pid, int py_tstates_fd, int py_stacks_fd,
+	PythonUnwinder(std::string proc_root, uint32_t target_pid, int py_tstates_fd, int py_stacks_fd, int py_procs_fd,
 	               log::Logger log);
 
-	// Scans target or host Python processes and refreshes py_tstates in BPF.
+	// Scans target or host Python processes and refreshes py_procs and py_tstates in BPF.
 	void sync();
 
 	// Resolves an interned py_stack_id from py_stacks into leaf-first frames.
@@ -49,6 +49,7 @@ private:
 	uint32_t target_pid_ = 0;
 	int py_tstates_fd_ = -1;
 	int py_stacks_fd_ = -1;
+	int py_procs_fd_ = -1;
 	log::Logger log_;
 
 	std::mutex mu_;

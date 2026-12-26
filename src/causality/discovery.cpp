@@ -389,25 +389,40 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 				reasons.insert("missing_tcp_send_or_epoll");
 			}
 		}
+		bool io_uring_matched = false;
 		if (e.has_wait() && e.wait().outcome() == v1::SATISFIED) {
 			if (const auto* fw = local_resource(e, "futex_word"); fw && stable(*fw))
 				overlaps(LinuxObservation::futex, *fw);
 			if (const auto* ring = local_resource(e, "io_uring_ring"); ring && stable(*ring))
-				overlaps(LinuxObservation::io_uring, *ring);
+				io_uring_matched = overlaps(LinuxObservation::io_uring, *ring);
 		}
 		if (e.has_wait()) {
-			if (local_resource(e, "missing_io_uring") || local_resource(e, "io_uring_wait"))
+			if (local_resource(e, "missing_io_uring") || local_resource(e, "io_uring_wait") ||
+			    (local_resource(e, "io_uring_ring") && e.wait().outcome() == v1::SATISFIED &&
+			     !io_uring_matched))
 				reasons.insert("missing_io_uring_completion");
 			if (local_resource(e, "rdma_cq_wait") && !local_resource(e, "rdma_cq_channel"))
 				reasons.insert("missing_rdma_verbs");
-			if (stable(e.actor())) {
-				overlaps(LinuxObservation::kernel_lock, e.actor());
-				overlaps(LinuxObservation::gpu_driver, e.actor());
+			const bool actor_klock =
+			        stable(e.actor()) && overlaps(LinuxObservation::kernel_lock, e.actor());
+			const bool actor_gpu_rm =
+			        stable(e.actor()) && overlaps(LinuxObservation::gpu_driver, e.actor());
+			if ((local_resource(e, "nvidia_device") || local_resource(e, "rm_escape")) && !actor_gpu_rm)
+				reasons.insert("missing_nvidia_rm_ioctl");
+			if (const auto* mm = local_resource(e, "mmap_lock"); mm && stable(*mm)) {
+				if (!overlaps(LinuxObservation::kernel_lock, *mm) && !actor_klock)
+					reasons.insert("missing_kernel_lock_contention");
+			} else if (local_resource(e, "kernel_lock_expected") && !actor_klock) {
+				reasons.insert("missing_kernel_lock_contention");
 			}
-			if (const auto* mm = local_resource(e, "mmap_lock"); mm && stable(*mm))
-				overlaps(LinuxObservation::kernel_lock, *mm);
-			if (const auto* dom = local_resource(e, "gpu_uvm_domain"); dom && stable(*dom))
-				overlaps(LinuxObservation::gpu_uvm_fault, *dom);
+			if (const auto* dom = local_resource(e, "gpu_uvm_domain"); dom && stable(*dom)) {
+				if (!overlaps(LinuxObservation::gpu_uvm_fault, *dom))
+					reasons.insert("missing_gpu_uvm_fault");
+			}
+			if (local_resource(e, "folio_token") || local_resource(e, "page_cache")) {
+				if (!stable(e.actor()) || !overlaps(LinuxObservation::memory, e.actor()))
+					reasons.insert("missing_page_cache_wait");
+			}
 		}
 		if (e.has_wait() && local_resource(e, "condvar_wait"))
 			reasons.insert("unverified_condvar_waker");

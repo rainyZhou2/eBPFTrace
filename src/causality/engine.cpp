@@ -296,6 +296,14 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 			if (reason != "incomplete_wait_predicate" && reason != "unsupported_dependency_binding")
 				gaps.insert(reason);
 		}
+		if (event.activity().activity_kind() == "cuda_sync") {
+			gaps.insert("missing_nvidia_rm_ioctl");
+			gaps.insert("missing_gpu_uvm_fault");
+		}
+		if (event.wait().completion_relation() == v1::RDMA_COMPLETION &&
+		    cached->reasons.contains("incomplete_wait_predicate")) {
+			gaps.insert("missing_rdma_verbs");
+		}
 		if (event.provider() == "etrace-linux") {
 			auto has = [&](std::string_view kind) {
 				return std::ranges::any_of(event.resources(), [&](const auto& r) {
@@ -303,6 +311,20 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 					       !r.opaque_id().empty();
 				});
 			};
+			auto has_value = [&](std::string_view kind, std::string_view val) {
+				return std::ranges::any_of(event.resources(), [&](const auto& r) {
+					return r.kind() == kind && r.scope() == event.host_id() && r.opaque_id() == val;
+				});
+			};
+			if (has("page_fault")) {
+				if (has_value("fault_result", "major"))
+					gaps.insert("missing_page_cache_wait");
+				else if (has_value("fault_result", "retry"))
+					gaps.insert("missing_kernel_lock_contention");
+			}
+			if (has("gpu_uvm_ioctl") && has("gpu_uvm_domain") && cached->edges.empty()) {
+				gaps.insert("missing_gpu_uvm_fault");
+			}
 			auto record = [&](std::string_view gap) {
 				gaps.emplace(gap);
 				reasons.emplace(gap);

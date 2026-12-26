@@ -58,6 +58,12 @@ void normalize_window(v1::WindowInput& win) {
 			e.mutable_execution()->mutable_end()->set_calibration_epoch(1);
 			e.mutable_execution()->mutable_end()->set_uncertainty_ns(0);
 		}
+		if (e.has_activity() && e.activity().has_end()) {
+			e.mutable_activity()->mutable_end()->set_normalized_ns(
+			        static_cast<int64_t>(e.activity().end().raw_ns()));
+			e.mutable_activity()->mutable_end()->set_calibration_epoch(1);
+			e.mutable_activity()->mutable_end()->set_uncertainty_ns(0);
+		}
 	}
 }
 
@@ -412,6 +418,143 @@ TEST(LinuxAndGpuCausality, ProbePlannerSelectsScopedNewCapabilities) {
 		const auto plan = causality::plan_probes(snap, {gap}, 2000, 8, 30);
 		ASSERT_EQ(plan.sources_size(), 1) << gap;
 		EXPECT_EQ(plan.sources(0), expected);
+	}
+}
+
+TEST(LinuxAndGpuCausality, SolverAutoFollowupEmitsScopedPlansForAllNewProbeGroups) {
+	agent::linux_source::Source source(0);
+	const auto caps = source.capabilities();
+
+	auto make_base_window = [&]() {
+		v1::WindowInput win;
+		win.set_tenant("t");
+		win.set_job_id("j-auto");
+		win.set_begin_ns(1);
+		win.set_end_ns(1000);
+		win.set_revision(1);
+
+		auto* cap = win.add_events();
+		cap->set_host_id("node-gpu");
+		cap->set_job_id("j-auto");
+		cap->set_provider(caps.provider);
+		cap->set_schema_version(1);
+		cap->mutable_id()->set_source_instance("cap");
+		cap->mutable_stamp()->set_domain("monotonic");
+		cap->mutable_stamp()->set_raw_ns(10);
+		for (auto c : caps.sources) {
+			c.clear_unavailable_reason();
+			c.set_active(c.name() == "sched_base");
+			c.set_configurable(!c.active());
+			*cap->mutable_capabilities()->add_sources() = std::move(c);
+		}
+		return win;
+	};
+
+	auto solve_opaque_wait_with_resource = [&](std::string_view res_kind) {
+		auto win = make_base_window();
+		auto* w = win.add_events();
+		w->set_host_id("node-gpu");
+		w->set_job_id("j-auto");
+		w->set_provider("etrace-linux");
+		w->set_schema_version(1);
+		w->mutable_id()->set_source_instance("wait");
+		w->mutable_stamp()->set_domain("monotonic");
+		w->mutable_stamp()->set_raw_ns(100);
+		w->mutable_actor()->set_kind("thread");
+		w->mutable_actor()->set_scope("node-gpu");
+		w->mutable_actor()->set_opaque_id("100:100");
+		w->mutable_actor()->set_generation(1);
+		auto* wc = w->mutable_wait();
+		wc->set_wait_id("w1");
+		wc->set_mode(v1::OPAQUE);
+		wc->set_outcome(v1::SATISFIED);
+		wc->mutable_end()->set_domain("monotonic");
+		wc->mutable_end()->set_raw_ns(200);
+		if (!res_kind.empty()) {
+			auto* r = w->add_resources();
+			r->set_kind(std::string(res_kind));
+			r->set_scope("node-gpu");
+			r->set_opaque_id("tok1");
+			r->set_generation(1);
+		}
+		normalize_window(win);
+		*win.mutable_target() = win.events(1).id();
+		return causality::solve(win);
+	};
+
+	// Bare opaque wait without domain evidence must not trigger spurious probes.
+	EXPECT_FALSE(solve_opaque_wait_with_resource("").has_suggested_probe_plan());
+
+	for (auto [res_kind, expected_probe] : {
+	             std::pair{"nvidia_device", "nvidia_driver"},
+	             {"gpu_uvm_domain", "gpu_uvm"},
+	             {"mmap_lock", "kernel_lock"},
+	             {"folio_token", "page_cache"},
+	             {"io_uring_ring", "io_uring"},
+	             {"tcp_send_wait", "net_epoll"},
+	             {"epoll_wait", "net_epoll"},
+	             {"rdma_cq_wait", "rdma_verbs"},
+	     }) {
+		const auto diag = solve_opaque_wait_with_resource(res_kind);
+		ASSERT_TRUE(diag.has_suggested_probe_plan()) << res_kind << ": " << diag.DebugString();
+		EXPECT_TRUE(std::ranges::equal(diag.suggested_probe_plan().sources(),
+		                               std::vector<std::string>{expected_probe}))
+		        << res_kind << " got: " << diag.suggested_probe_plan().DebugString();
+	}
+
+	// Host-side cuda_sync without device prefix schedules nvidia_driver + gpu_uvm on that host.
+	{
+		auto win = make_base_window();
+		auto* sync = win.add_events();
+		sync->set_host_id("node-gpu");
+		sync->set_job_id("j-auto");
+		sync->set_provider("etrace-cupti");
+		sync->set_schema_version(1);
+		sync->mutable_id()->set_source_instance("cupti");
+		sync->mutable_stamp()->set_domain("monotonic");
+		sync->mutable_stamp()->set_raw_ns(100);
+		sync->mutable_activity()->set_activity_kind("cuda_sync");
+		sync->mutable_activity()->mutable_end()->set_domain("monotonic");
+		sync->mutable_activity()->mutable_end()->set_raw_ns(250);
+		normalize_window(win);
+		*win.mutable_target() = win.events(1).id();
+		const auto diag = causality::solve(win);
+		ASSERT_TRUE(diag.has_suggested_probe_plan()) << diag.DebugString();
+		std::vector<std::string> got(diag.suggested_probe_plan().sources().begin(),
+		                             diag.suggested_probe_plan().sources().end());
+		std::ranges::sort(got);
+		EXPECT_EQ(got, (std::vector<std::string>{"gpu_uvm", "nvidia_driver"}));
+	}
+
+	// Unmatched RDMA_COMPLETION wait schedules rdma_verbs on that host.
+	{
+		auto win = make_base_window();
+		auto* rw = win.add_events();
+		rw->set_host_id("node-gpu");
+		rw->set_job_id("j-auto");
+		rw->set_provider("etrace-verbs");
+		rw->set_schema_version(1);
+		rw->mutable_id()->set_source_instance("verbs");
+		rw->mutable_stamp()->set_domain("monotonic");
+		rw->mutable_stamp()->set_raw_ns(100);
+		auto* wc = rw->mutable_wait();
+		wc->set_wait_id("wr-42");
+		wc->set_mode(v1::ALL);
+		wc->set_outcome(v1::SATISFIED);
+		wc->set_completion_relation(v1::RDMA_COMPLETION);
+		wc->mutable_end()->set_domain("monotonic");
+		wc->mutable_end()->set_raw_ns(220);
+		auto* pr = wc->add_prerequisites();
+		pr->set_kind("rdma_wr");
+		pr->set_scope("node-gpu");
+		pr->set_opaque_id("wr-42");
+		pr->set_generation(1);
+		normalize_window(win);
+		*win.mutable_target() = win.events(1).id();
+		const auto diag = causality::solve(win);
+		ASSERT_TRUE(diag.has_suggested_probe_plan()) << diag.DebugString();
+		EXPECT_TRUE(std::ranges::equal(diag.suggested_probe_plan().sources(),
+		                               std::vector<std::string>{"rdma_verbs"}));
 	}
 }
 

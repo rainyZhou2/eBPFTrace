@@ -19,6 +19,9 @@ retry:
 sources:
   - driver: offcpu
     options:
+      # Optional fleet budget preset: small (<=32 nodes) | medium (32..512) | large (512..10000+).
+      # Explicit fields below override preset defaults when specified.
+      cluster_tier: medium
       min_block: 1ms
       user_stacks: true
       sample_percent: 10
@@ -56,7 +59,7 @@ sources:
         refresh_interval: 1s
       gpu:
         enabled: true
-        library_patterns: ["libcuda.so", "libcudart.so", "libnccl.so"]
+        library_patterns: ["libcuda.so", "libcudart.so", "libnccl.so", "libibverbs.so"]
         min_wait: 1ms
         scan_interval: 10s
         launches: true

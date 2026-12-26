@@ -7,9 +7,11 @@ exporter:
     token: "${ETRACE_INGEST_TOKEN:?token required}"
     tls: {enabled: true, ca_file: /keys/ca.pem}
 causality:
+  # Optional fleet budget preset: small | medium | large (applies rate, memory, CPU & jitter caps).
+  # cluster_tier: medium
   job_id: "${ETRACE_JOB_ID:?job attempt required}"
   sdk_socket: "${ETRACE_FACT_SOCKET:?local SDK socket required}"
   linux_events: true
   target_pid: ${ETRACE_PID:?host PID required}
   adaptive: true
-  allowed_probes: [sched_detail, cgroup_quota, futex_sync, block_io, vm_reclaim, pthread_lock]
+  allowed_probes: [sched_detail, cgroup_quota, futex_sync, block_io, vm_reclaim, pthread_lock, nvidia_driver, gpu_uvm, kernel_lock, page_cache, io_uring, net_epoll, rdma_verbs]

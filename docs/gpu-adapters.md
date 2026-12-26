@@ -2,6 +2,10 @@
 
 These optional Linux adapters run in the application. The agent receives one UTF-8 protobuf JSON `etrace.causality.v1.Event` per local UNIX datagram, up to 65,536 bytes. The standalone C SDK callback helpers remain available. They do not install CUDA or NCCL hooks.
 
+When application-side adapters are not loaded, the agent's zero-intrusion host eBPF collectors still provide:
+- **Off-CPU GPU/RDMA attribution**: `libcuda.so`, `libcudart.so`, `libnccl.so` and `libibverbs.so` uprobes track kernel launches, cross-stream `cuEventRecord -> cuStreamWaitEvent` propagation, `ibv_get_cq_event` / `ibv_reg_mr` `[rdma]` wait frames, NVIDIA hard-IRQ wakeups (`nv_post_event [nvidia]`) and CPython 3.10–3.13 mixed stacks (including `torch.compile` and Triton JIT frame normalization).
+- **Linux kernel driver & fabric probes**: `nvidia_driver` (`nvidia_unlocked_ioctl`), `gpu_uvm` (UVM ioctl and replayable fault bottom-half) and `rdma_verbs` supply `OBSERVED` host-driver and fabric evidence without CUPTI or preload injection.
+
 ## Build
 
 Use the existing C++20 toolchain with nlohmann/json 3.x and the matching NVIDIA headers and libraries. Use an independent output directory for each toolkit. The agent binary has no new CUDA dependency.

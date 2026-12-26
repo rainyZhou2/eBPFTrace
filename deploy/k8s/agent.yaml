@@ -16,7 +16,11 @@ data:
     sources:
       - driver: offcpu
         options:
+          cluster_tier: medium
           min_block: 1ms
+          gpu:
+            enabled: true
+            library_patterns: ["libcuda.so", "libcudart.so", "libnccl.so", "libibverbs.so"]
     processors:
       - driver: container
       - driver: symbolize

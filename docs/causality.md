@@ -24,7 +24,7 @@
 
 ## 自适应探针与多副本
 
-显式诊断或[可选的等待与应用时延触发](reliability.md)都可以产生探针建议。Linux Agent 每两秒拉取与主机、作业匹配的计划，按本地能力、白名单、依赖及事件预算重新计算。历史环仅保存最近 256 条已采集的 Linux 证据。未来启用的探针无法补录历史。计划失效、取消、控制通道失败、过载或 `kill_file` 出现时回到基线。深度探针最长 300 秒。静态 `startup_probes` 与自适应模式互斥。关注 `etrace_agent_fact_*`、`etrace_agent_sdk_rejected_total` 和 `etrace_agent_probe_state`。出现持续丢失、重试、应用 p99 回退或存储压力时停止扩量。
+显式诊断或[可选的等待与应用时延触发](reliability.md)都可以产生探针建议。Linux Agent 每两秒拉取与主机、作业匹配的计划，按本地能力、白名单、依赖及事件预算重新计算。可通过 `cluster_tier: small | medium | large` 一键配置集群级预算基线（`small` 面向 ≤32 节点交互式调优，`medium` 面向 32–512 节点生产训练/推理，`large` 面向 512–10,000+ 节点常态哨兵，限制单机 2,500 events/s、最多 4 个并发深度探针、BPF CPU ≤1.5% 并强制开启 `require_bpf_measurement`），并基于主机 ID 施加确定性 FNV-1a 冷却抖动（`max_probe_jitter`）防止多节点同时触发重配惊群。历史环默认保存已采集的 Linux 证据（容量随 `cluster_tier` 在 256–1,024 之间调整，亦可由 `history_capacity` 覆盖）。未来启用的探针无法补录历史。计划失效、取消、控制通道失败、过载或 `kill_file` 出现时回到基线。深度探针最长 300 秒。静态 `startup_probes` 与自适应模式互斥。关注 `etrace_agent_fact_*`、`etrace_agent_sdk_rejected_total` 和 `etrace_agent_probe_state`。出现持续丢失、重试、应用 p99 回退或存储压力时停止扩量。
 
 在已应用标准 [Worker 清单](../deploy/k8s/graph-worker.yaml) 的专用命名空间内，先开启现有单副本的 Lease 模式，确认滚动更新结束后再扩容。工作账号仅获该命名空间内 Lease 的 get、create、update 权限。Kubernetes 保存输入截止时间及结果摘要，接管者必须复用已提交的快照。定期检查已结束作业的 Lease 数量，归档清理必须在相关任务和补算窗口都结束以后进行。
 

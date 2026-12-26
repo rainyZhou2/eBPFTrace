@@ -181,7 +181,7 @@ etrace_library(etrace_collector
 etrace_library(etrace_symbol
   SOURCES src/symbol/elf.cpp src/symbol/table.cpp src/symbol/resolver.cpp src/symbol/debuginfod.cpp
   DEPS etrace_platform)
-etrace_library(etrace_unwind SOURCES src/unwind/unwind.cpp DEPS etrace_symbol)
+etrace_library(etrace_unwind SOURCES src/unwind/unwind.cpp src/unwind/sframe.cpp src/unwind/cpython.cpp DEPS etrace_symbol)
 etrace_library(etrace_agent
   SOURCES src/agent/pipeline.cpp src/agent/plugins.cpp src/agent/policy.cpp
           src/agent/policy/capture.cpp src/agent/source/time_sync.cpp src/agent/policy/cai.cpp src/agent/policy/control_loop.cpp

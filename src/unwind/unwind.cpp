@@ -1,4 +1,5 @@
 #include "unwind/unwind.h"
+#include "unwind/sframe.h"
 
 #include <algorithm>
 #include <cstring>
@@ -583,17 +584,28 @@ std::vector<Row> normalize(std::vector<Row> rows) {
 
 std::vector<Row> build_table(symbol::ElfFile& f) {
 	auto arch = arch_of(f.machine());
-	const auto* sec = f.section(".eh_frame");
-	if (!sec || sec->type == symbol::kShtNobits) {
-		throw NoUnwindInfo();
+	if (const auto* sec = f.section(".eh_frame"); sec && sec->type != symbol::kShtNobits) {
+		std::string_view data;
+		try {
+			data = f.data(*sec);
+		} catch (const Error& e) {
+			throw Error(std::format("read .eh_frame: {}", e.what()));
+		}
+		return normalize(parse_eh_frame(data, sec->addr, arch));
 	}
-	std::string_view data;
-	try {
-		data = f.data(*sec);
-	} catch (const Error& e) {
-		throw Error(std::format("read .eh_frame: {}", e.what()));
+	if (const auto* sframe = f.section(".sframe"); sframe && sframe->type != symbol::kShtNobits) {
+		std::string_view data;
+		try {
+			data = f.data(*sframe);
+		} catch (const Error& e) {
+			throw Error(std::format("read .sframe: {}", e.what()));
+		}
+		auto rows = parse_sframe(data, sframe->addr, arch);
+		if (!rows.empty()) {
+			return rows;
+		}
 	}
-	return normalize(parse_eh_frame(data, sec->addr, arch));
+	throw NoUnwindInfo();
 }
 
 std::optional<Row> lookup(const std::vector<Row>& rows, uint64_t pc) {

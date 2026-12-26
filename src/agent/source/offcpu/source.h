@@ -57,13 +57,22 @@ public:
 	size_t gpu_libraries_probed();
 	size_t gpu_launch_libraries_probed();
 	std::string unwind_mode() const;
+	// state_store names the per-thread state store in use, kStateTaskStorage
+	// or kStateHash.
+	std::string state_store() const;
 	void sync_gpu_probes();
 	// unwind_loaded reports whether the walker has mappings for tgid.
 	bool unwind_loaded(uint32_t tgid);
 
 private:
-	std::unique_ptr<BpfObject> load_object(bool dwarf);
-	std::pair<std::unique_ptr<BpfObject>, std::string> load();
+	struct Loaded {
+		std::unique_ptr<BpfObject> obj;
+		std::string unwind_mode;
+		bool task_storage = false;
+	};
+	std::unique_ptr<BpfObject> load_object(bool dwarf, bool task_storage);
+	Loaded load();
+	std::vector<bool> state_stores() const;
 	void configure(BpfObject& obj);
 	void read_events(std::stop_token st);
 	void start_unwinder();
@@ -73,8 +82,12 @@ private:
 	StackLookup stack_lookup(std::unordered_map<uint64_t, std::vector<uint64_t>>& cache) const;
 	KernelLookup kernel_lookup();
 	std::optional<std::string> task_comm(uint32_t tgid, uint32_t tid) const;
-	void gpu_blocked(uint64_t now, int64_t offset, const StackLookup& lookup, std::vector<model::OffCPUEvent>& out,
-	                 std::set<uint32_t>& tids);
+	// open_waits lists the threads with an open off-CPU or GPU wait.
+	void open_waits(std::vector<std::pair<uint32_t, RawStart>>& starts,
+	                std::vector<std::pair<uint32_t, RawGpuWait>>& gpu) const;
+	void gpu_blocked(uint64_t now, int64_t offset, const StackLookup& lookup,
+	                 const std::vector<std::pair<uint32_t, RawGpuWait>>& waits,
+	                 std::vector<model::OffCPUEvent>& out, std::set<uint32_t>& tids);
 	void report_drops();
 	void close_locked();
 	policy::Signals policy_signals();
@@ -131,6 +144,8 @@ private:
 	std::atomic<uint32_t> unwind_depth_{64};
 	std::atomic<int> active_unwind_mode_{0};
 	bool dwarf_loaded_ = false;
+	bool task_storage_ = false;
+	prometheus::Family<prometheus::Gauge>& state_store_;
 	std::atomic<uint64_t> policy_accepted_events_{0};
 	std::atomic<uint64_t> policy_capacity_drops_{0};
 	std::atomic<uint64_t> policy_decode_drops_{0};

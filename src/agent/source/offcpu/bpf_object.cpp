@@ -2,6 +2,7 @@
 
 #include <bpf/btf.h>
 #include <sys/resource.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <cstdarg>
@@ -107,6 +108,39 @@ bpf_program* BpfObject::program(const std::string& name) const {
 	return p;
 }
 
+bool BpfObject::has_program(const std::string& name) const {
+	return bpf_object__find_program_by_name(obj_, name.c_str()) != nullptr;
+}
+
+std::string BpfObject::read_iter(const std::string& prog) const {
+	std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)> link(bpf_program__attach_iter(program(prog), nullptr),
+	                                                             bpf_link__destroy);
+	if (!link) {
+		throw Error(std::format("attach iterator {}: {}", prog, errstr(errno)));
+	}
+	int fd = bpf_iter_create(bpf_link__fd(link.get()));
+	if (fd < 0) {
+		throw Error(std::format("create iterator {}: {}", prog, errstr(errno)));
+	}
+	std::string out;
+	char buf[16 << 10];
+	for (;;) {
+		ssize_t n = ::read(fd, buf, sizeof buf);
+		if (n < 0 && errno == EINTR) {
+			continue;
+		}
+		if (n <= 0) {
+			int err = n < 0 ? errno : 0;
+			::close(fd);
+			if (err != 0) {
+				throw Error(std::format("read iterator {}: {}", prog, errstr(err)));
+			}
+			return out;
+		}
+		out.append(buf, static_cast<size_t>(n));
+	}
+}
+
 void BpfObject::set_max_entries(const std::string& name, uint32_t n) {
 	if (int err = bpf_map__set_max_entries(map(name), n); err != 0) {
 		throw Error(std::format("size map {}: {}", name, errstr(err)));
@@ -183,6 +217,29 @@ void BpfObject::set_autoload(const std::string& prog, bool on) {
 
 bool attach_cookies_supported() {
 	return libbpf_probe_bpf_helper(BPF_PROG_TYPE_KPROBE, BPF_FUNC_get_attach_cookie, nullptr) == 1;
+}
+
+bool task_storage_supported() {
+	if (libbpf_probe_bpf_map_type(BPF_MAP_TYPE_TASK_STORAGE, nullptr) != 1) {
+		return false;
+	}
+	std::unique_ptr<btf, decltype(&btf__free)> types(btf__load_vmlinux_btf(), btf__free);
+	if (!types) {
+		return false;
+	}
+	int id = btf__find_by_name_kind(types.get(), "bpf_local_storage_map", BTF_KIND_STRUCT);
+	if (id < 0) {
+		return false;
+	}
+	const btf_type* t = btf__type_by_id(types.get(), static_cast<__u32>(id));
+	const btf_member* m = btf_members(t);
+	for (int i = 0; i < btf_vlen(t); ++i) {
+		std::string_view name = btf__name_by_offset(types.get(), m[i].name_off);
+		if (name == "bpf_ma" || name == "use_kmalloc_nolock") {
+			return true;
+		}
+	}
+	return false;
 }
 
 }  // namespace etrace::agent::offcpu

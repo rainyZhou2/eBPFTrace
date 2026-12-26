@@ -13,6 +13,7 @@
 #include <sstream>
 #include <thread>
 #include <tuple>
+#include <type_traits>
 
 #include "agent/source/offcpu/gpu.h"
 #include "platform/sync.h"
@@ -20,6 +21,8 @@
 namespace etrace::agent::offcpu::objects {
 extern const std::string_view offcpu_fp;
 extern const std::string_view offcpu_dwarf;
+extern const std::string_view offcpu_fp_ts;
+extern const std::string_view offcpu_dwarf_ts;
 }  // namespace etrace::agent::offcpu::objects
 
 namespace etrace::agent::offcpu {
@@ -28,6 +31,14 @@ namespace {
 
 constexpr const char* kDropReasons[] = {"stack", "counts", "start", "wake", "event", "chain", "gpu"};
 constexpr uint32_t kEventDropIndex = 4;
+
+// Record kinds written by the dump_waits iterator, see offcpu.bpf.c.
+constexpr uint32_t kDumpStart = 1;
+constexpr uint32_t kDumpGpu = 2;
+struct DumpHeader {
+	uint32_t tid;
+	uint32_t kind;
+};
 
 // kMinUnwindRefresh bounds how often one process's mappings are re-read
 // when the walker keeps meeting unknown addresses, e.g. in JIT code.
@@ -50,6 +61,23 @@ uint64_t ns(Duration d) {
 	return static_cast<uint64_t>(d.count());
 }
 
+size_t possible_cpus() {
+	static const size_t cpus = static_cast<size_t>(std::max(libbpf_num_possible_cpus(), 1));
+	return cpus;
+}
+
+std::optional<uint64_t> percpu_u64(int fd, uint32_t index) {
+	std::vector<uint64_t> per_cpu(possible_cpus());
+	if (bpf_map_lookup_elem(fd, &index, per_cpu.data()) != 0) {
+		return std::nullopt;
+	}
+	uint64_t sum = 0;
+	for (auto v : per_cpu) {
+		sum += v;
+	}
+	return sum;
+}
+
 }  // namespace
 
 Source::Source(Options o, Deps deps)
@@ -69,6 +97,8 @@ Source::Source(Options o, Deps deps)
       gpu_launch_tracking_(deps.registry.gauge("etrace_offcpu_gpu_launch_tracking",
                                                "Set to 1 while kernel launches are probed to name GPU waits.")),
       unwind_metrics_(deps.registry),
+      state_store_(deps.registry.gauge_family("etrace_offcpu_state_store",
+                                              "Set to 1 for the per-thread state store in use.")),
       event_limit_(deps.registry.gauge("etrace_offcpu_event_limit",
                                        "Maximum buffered off-CPU events per collection interval.")),
       event_sample_(deps.registry.gauge("etrace_offcpu_event_sample_percent",
@@ -106,9 +136,11 @@ void Source::configure(BpfObject& obj) {
 	}
 }
 
-std::unique_ptr<BpfObject> Source::load_object(bool dwarf) {
-	auto obj = std::make_unique<BpfObject>(dwarf ? objects::offcpu_dwarf : objects::offcpu_fp,
-	                                       dwarf ? "offcpu_dwarf" : "offcpu");
+std::unique_ptr<BpfObject> Source::load_object(bool dwarf, bool task_storage) {
+	std::string_view elf = dwarf ? (task_storage ? objects::offcpu_dwarf_ts : objects::offcpu_dwarf)
+	                             : (task_storage ? objects::offcpu_fp_ts : objects::offcpu_fp);
+	auto obj = std::make_unique<BpfObject>(
+	        elf, std::format("offcpu{}{}", dwarf ? "_dwarf" : "", task_storage ? "_ts" : ""));
 	configure(*obj);
 	if (dwarf) {
 		obj->set_max_entries("unwind_rows", static_cast<uint32_t>(opts_.unwind.max_rows));
@@ -118,23 +150,56 @@ std::unique_ptr<BpfObject> Source::load_object(bool dwarf) {
 	return obj;
 }
 
-// load picks the BPF object for the configured unwinder. In auto mode a
-// kernel that rejects the DWARF walker (older than 5.17, or a verifier
-// limit) gets the frame pointer object; the choice is logged and exported
-// as etrace_offcpu_user_unwinder.
-std::pair<std::unique_ptr<BpfObject>, std::string> Source::load() {
+// state_stores lists the per-thread state stores to try, preferred first.
+std::vector<bool> Source::state_stores() const {
+	if (opts_.state_store == kStateHash) {
+		return {false};
+	}
+	bool supported = task_storage_supported();
+	if (opts_.state_store == kStateTaskStorage) {
+		if (!supported) {
+			throw Error(
+			        "state_store task_storage needs task storage that the kernel allocates in any context "
+			        "(Linux 6.4)");
+		}
+		return {true};
+	}
+	return supported ? std::vector<bool>{true, false} : std::vector<bool>{false};
+}
+
+// load picks the BPF object for the configured unwinder and state store. In
+// auto mode a kernel that rejects the DWARF walker (older than 5.17, or a
+// verifier limit) gets the frame pointer object, and a rejected task storage
+// object falls back to the hash map one; both choices are logged and
+// exported as etrace_offcpu_user_unwinder and etrace_offcpu_state_store.
+Source::Loaded Source::load() {
+	auto stores = state_stores();
+	auto with_store = [&](bool dwarf) {
+		for (size_t i = 0;; ++i) {
+			try {
+				return Loaded{load_object(dwarf, stores[i]), dwarf ? kUnwindDwarf : kUnwindFramePointer,
+				              stores[i]};
+			} catch (const Error& e) {
+				if (i + 1 == stores.size()) {
+					throw;
+				}
+				log_.warn("task storage state unavailable, falling back to hash maps",
+				          {{"err", e}, {"dwarf", dwarf}});
+			}
+		}
+	};
 	if (!opts_.user_stacks || opts_.unwind.mode == kUnwindFramePointer) {
-		return {load_object(false), kUnwindFramePointer};
+		return with_store(false);
 	}
 	try {
-		return {load_object(true), kUnwindDwarf};
+		return with_store(true);
 	} catch (const Error& e) {
 		if (opts_.unwind.mode == kUnwindDwarf) {
 			throw;
 		}
 		log_.warn("dwarf user stack unwinder unavailable, falling back to frame pointers", {{"err", e}});
 	}
-	return {load_object(false), kUnwindFramePointer};
+	return with_store(false);
 }
 
 void Source::start() {
@@ -145,11 +210,14 @@ void Source::start() {
 		log_.warn("GPU waits disabled: the kernel does not pass attach cookies to uprobes (needs Linux 5.15)");
 		gpu_unsupported_.Set(1);
 	}
-	auto [obj, mode] = load();
-	obj_ = std::move(obj);
+	auto loaded = load();
+	obj_ = std::move(loaded.obj);
+	const auto& mode = loaded.unwind_mode;
 	dwarf_loaded_ = mode == kUnwindDwarf;
+	task_storage_ = loaded.task_storage;
 	active_unwind_mode_.store(dwarf_loaded_ ? 1 : 2);
 	unwinder_mode_.Add({{"mode", mode}}).Set(1);
+	state_store_.Add({{"store", task_storage_ ? kStateTaskStorage : kStateHash}}).Set(1);
 	uint32_t zero = 0;
 	uint32_t sample = sample_percent_.load();
 	if (bpf_map_update_elem(obj_->map_fd("sample_percent"), &zero, &sample, BPF_ANY) != 0) {
@@ -413,17 +481,28 @@ void Source::collect(model::Batch& b) {
 	};
 
 	int counts = obj_->map_fd(std::format("counts_{}", idle));
+	static_assert(sizeof(RawVal) % 8 == 0, "BPF per-CPU map values are 8-byte aligned");
+	std::vector<RawVal> per_cpu(possible_cpus());
 	std::vector<RawKey> keys;
 	RawKey key{}, next{};
-	RawVal val{};
 	const void* prev = nullptr;
 	while (bpf_map_get_next_key(counts, prev, &next) == 0) {
 		key = next;
 		prev = &key;
-		if (bpf_map_lookup_elem(counts, &key, &val) != 0) {
+		if (bpf_map_lookup_elem(counts, &key, per_cpu.data()) != 0) {
 			continue;
 		}
-		b.offcpu.push_back(to_sample(key, val, chain_of(key.chain_id), lookup, kernels));
+		RawVal val{};
+		for (const auto& cpu_val : per_cpu) {
+			val.total_ns += cpu_val.total_ns;
+			val.count += cpu_val.count;
+			for (int i = 0; i < kMaxHops; ++i) {
+				val.hop_wait_ns[i] += cpu_val.hop_wait_ns[i];
+			}
+		}
+		if (val.count > 0) {
+			b.offcpu.push_back(to_sample(key, val, chain_of(key.chain_id), lookup, kernels));
+		}
 		keys.push_back(key);
 	}
 	if (errno != ENOENT) {
@@ -456,21 +535,15 @@ std::vector<model::OffCPUEvent> Source::blocked() {
 	auto offset = mono_to_wall();
 	std::unordered_map<uint64_t, std::vector<uint64_t>> stacks;
 	auto lookup = stack_lookup(stacks);
+	std::vector<std::pair<uint32_t, RawStart>> starts;
+	std::vector<std::pair<uint32_t, RawGpuWait>> waits;
+	open_waits(starts, waits);
 	std::vector<model::OffCPUEvent> out;
 	std::set<uint32_t> in_gpu;
 	if (gpu_) {
-		gpu_blocked(now, offset, lookup, out, in_gpu);
+		gpu_blocked(now, offset, lookup, waits, out, in_gpu);
 	}
-	int starts = obj_->map_fd("starts");
-	uint32_t tid = 0, next = 0;
-	const void* prev = nullptr;
-	while (bpf_map_get_next_key(starts, prev, &next) == 0) {
-		tid = next;
-		prev = &tid;
-		RawStart st{};
-		if (bpf_map_lookup_elem(starts, &tid, &st) != 0) {
-			continue;
-		}
+	for (const auto& [tid, st] : starts) {
 		if (st.ts > now || now - st.ts < ns(opts_.min_block) || (st.in_gpu && in_gpu.contains(tid))) {
 			continue;
 		}
@@ -480,10 +553,59 @@ std::vector<model::OffCPUEvent> Source::blocked() {
 		}
 		out.push_back(to_blocked(st, tid, *comm, now, offset, lookup));
 	}
-	if (errno != ENOENT) {
-		throw Error(std::format("iterate blocked threads: {}", std::strerror(errno)));
-	}
 	return out;
+}
+
+void Source::open_waits(std::vector<std::pair<uint32_t, RawStart>>& starts,
+                        std::vector<std::pair<uint32_t, RawGpuWait>>& gpu) const {
+	if (task_storage_) {
+		auto raw = obj_->read_iter("dump_waits");
+		size_t at = 0;
+		while (raw.size() - at >= sizeof(DumpHeader)) {
+			DumpHeader hdr{};
+			std::memcpy(&hdr, raw.data() + at, sizeof hdr);
+			at += sizeof hdr;
+			size_t need = hdr.kind == kDumpStart ? sizeof(RawStart)
+			              : hdr.kind == kDumpGpu ? sizeof(RawGpuWait)
+			                                     : 0;
+			if (need == 0 || raw.size() - at < need) {
+				throw Error(std::format("malformed wait dump record kind {} at {}", hdr.kind, at));
+			}
+			if (hdr.kind == kDumpStart) {
+				RawStart st{};
+				std::memcpy(&st, raw.data() + at, sizeof st);
+				starts.emplace_back(hdr.tid, st);
+			} else {
+				RawGpuWait w{};
+				std::memcpy(&w, raw.data() + at, sizeof w);
+				gpu.emplace_back(hdr.tid, w);
+			}
+			at += need;
+		}
+		if (at != raw.size()) {
+			throw Error("truncated wait dump");
+		}
+		return;
+	}
+	auto walk = [](int fd, auto& out, const char* what) {
+		uint32_t tid = 0, next = 0;
+		const void* prev = nullptr;
+		while (bpf_map_get_next_key(fd, prev, &next) == 0) {
+			tid = next;
+			prev = &tid;
+			typename std::decay_t<decltype(out)>::value_type::second_type value{};
+			if (bpf_map_lookup_elem(fd, &tid, &value) == 0) {
+				out.emplace_back(tid, value);
+			}
+		}
+		if (errno != ENOENT) {
+			throw Error(std::format("iterate {}: {}", what, std::strerror(errno)));
+		}
+	};
+	walk(obj_->map_fd("starts"), starts, "blocked threads");
+	if (gpu_) {
+		walk(obj_->map_fd("gpu_waits"), gpu, "GPU waits");
+	}
 }
 
 std::optional<std::string> Source::task_comm(uint32_t tgid, uint32_t tid) const {
@@ -499,20 +621,15 @@ std::optional<std::string> Source::task_comm(uint32_t tgid, uint32_t tid) const 
 	return comm;
 }
 
-void Source::gpu_blocked(uint64_t now, int64_t offset, const StackLookup& lookup, std::vector<model::OffCPUEvent>& out,
-                         std::set<uint32_t>& tids) {
+void Source::gpu_blocked(uint64_t now, int64_t offset, const StackLookup& lookup,
+                         const std::vector<std::pair<uint32_t, RawGpuWait>>& waits,
+                         std::vector<model::OffCPUEvent>& out, std::set<uint32_t>& tids) {
 	KernelLookup kernels;
 	if (opts_.gpu.launches) {
 		kernels = kernel_lookup();
 	}
-	int waits = obj_->map_fd("gpu_waits");
-	uint32_t tid = 0, next = 0;
-	const void* prev = nullptr;
-	while (bpf_map_get_next_key(waits, prev, &next) == 0) {
-		tid = next;
-		prev = &tid;
-		RawGpuWait w{};
-		if (bpf_map_lookup_elem(waits, &tid, &w) != 0 || w.depth == 0) {
+	for (const auto& [tid, w] : waits) {
+		if (w.depth == 0) {
 			continue;
 		}
 		tids.insert(tid);
@@ -524,9 +641,6 @@ void Source::gpu_blocked(uint64_t now, int64_t offset, const StackLookup& lookup
 			continue;
 		}
 		out.push_back(to_gpu_blocked(w, tid, *comm, now, offset, lookup, kernels));
-	}
-	if (errno != ENOENT) {
-		throw Error(std::format("iterate GPU waits: {}", std::strerror(errno)));
 	}
 }
 
@@ -546,6 +660,10 @@ size_t Source::gpu_libraries_probed() {
 
 std::string Source::unwind_mode() const {
 	return active_unwind_mode_.load() == 1 ? kUnwindDwarf : kUnwindFramePointer;
+}
+
+std::string Source::state_store() const {
+	return task_storage_ ? kStateTaskStorage : kStateHash;
 }
 
 size_t Source::gpu_launch_libraries_probed() {
@@ -571,9 +689,8 @@ bool Source::unwind_loaded(uint32_t tgid) {
 void Source::report_drops() {
 	int fd = obj_->map_fd("drops");
 	for (uint32_t i = 0; i < std::size(kDropReasons); i++) {
-		uint64_t v = 0;
-		if (bpf_map_lookup_elem(fd, &i, &v) == 0) {
-			drops_.Add({{"reason", kDropReasons[i]}}).Set(static_cast<double>(v));
+		if (auto v = percpu_u64(fd, i)) {
+			drops_.Add({{"reason", kDropReasons[i]}}).Set(static_cast<double>(*v));
 		}
 	}
 }
@@ -588,9 +705,8 @@ uint64_t Source::bpf_drop_count() const {
 		if (i == kEventDropIndex) {
 			continue;
 		}
-		uint64_t value = 0;
-		if (bpf_map_lookup_elem(fd, &i, &value) == 0) {
-			total += value;
+		if (auto value = percpu_u64(fd, i)) {
+			total += *value;
 		}
 	}
 	return total;
@@ -626,10 +742,7 @@ policy::Signals Source::policy_signals() {
 	signals.dwarf_available = dwarf_loaded_;
 
 	if (obj_) {
-		auto counter = [](int fd, uint32_t index) {
-			uint64_t value = 0;
-			return bpf_map_lookup_elem(fd, &index, &value) == 0 ? value : 0;
-		};
+		auto counter = [](int fd, uint32_t index) { return percpu_u64(fd, index).value_or(0); };
 		int traffic = obj_->map_fd("traffic");
 		int sampled = obj_->map_fd("sample_drops");
 		signals.raw_waits = counter(traffic, 0);

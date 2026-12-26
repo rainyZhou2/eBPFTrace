@@ -63,7 +63,10 @@ public:
 	bpf_map* map(const std::string& name) const;
 	int map_fd(const std::string& name) const { return bpf_map__fd(map(name)); }
 	bpf_program* program(const std::string& name) const;
+	bool has_program(const std::string& name) const;
 	std::unique_ptr<Link> attach(const std::string& prog);
+	// read_iter runs the iterator program prog once and returns its output.
+	std::string read_iter(const std::string& prog) const;
 	// attach_uprobe attaches prog to symbol in the file at path for every
 	// process that maps it.
 	std::unique_ptr<Link> attach_uprobe(const std::string& prog, const std::string& path, const std::string& symbol,
@@ -82,5 +85,13 @@ void raise_memlock();
 // attach_cookies_supported reports whether the kernel passes attach cookies
 // to uprobe programs (Linux 5.15).
 bool attach_cookies_supported();
+
+// task_storage_supported reports whether tracing programs can create task
+// local storage from the context switch path. The kernel must offer the map
+// type and allocate its elements without locks that can be held around the
+// scheduler: bpf_mem_alloc (Linux 6.4) or kmalloc_nolock (later kernels).
+// Earlier kernels allocate with GFP_ATOMIC, which can wake kswapd while the
+// runqueue lock is held.
+bool task_storage_supported();
 
 }  // namespace etrace::agent::offcpu

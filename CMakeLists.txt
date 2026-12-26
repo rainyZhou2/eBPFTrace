@@ -116,12 +116,25 @@ execute_process(COMMAND uname -m OUTPUT_VARIABLE HOST_MACHINE OUTPUT_STRIP_TRAIL
 set(BPF_CFLAGS -g -O2 -Wall -Werror -target bpfel -D__TARGET_ARCH_${BPF_ARCH} -I/usr/include/${HOST_MACHINE}-linux-gnu)
 set(BPF_FP ${CMAKE_BINARY_DIR}/bpf/offcpu_${BPF_ARCH}.bpf.o)
 set(BPF_DWARF ${CMAKE_BINARY_DIR}/bpf/offcpu_dwarf_${BPF_ARCH}.bpf.o)
+# Task storage variants keep per-thread state in task local storage and use
+# fetching atomics, so they need -mcpu=v3 (Linux 5.12); the agent only loads
+# them where the kernel allocates that storage safely in any context.
+set(BPF_FP_TS ${CMAKE_BINARY_DIR}/bpf/offcpu_ts_${BPF_ARCH}.bpf.o)
+set(BPF_DWARF_TS ${CMAKE_BINARY_DIR}/bpf/offcpu_dwarf_ts_${BPF_ARCH}.bpf.o)
+set(BPF_TS_FLAGS -mcpu=v3 -DETRACE_TASK_STORAGE)
 file(MAKE_DIRECTORY ${CMAKE_BINARY_DIR}/bpf)
 add_custom_command(OUTPUT ${BPF_FP} COMMAND ${BPF_CLANG} ${BPF_CFLAGS} -c ${BPF_SRC} -o ${BPF_FP} DEPENDS ${BPF_SRC} VERBATIM)
 add_custom_command(OUTPUT ${BPF_DWARF} COMMAND ${BPF_CLANG} ${BPF_CFLAGS} -DETRACE_DWARF_UNWIND -c ${BPF_SRC} -o ${BPF_DWARF}
                    DEPENDS ${BPF_SRC} VERBATIM)
+add_custom_command(OUTPUT ${BPF_FP_TS} COMMAND ${BPF_CLANG} ${BPF_CFLAGS} ${BPF_TS_FLAGS} -c ${BPF_SRC} -o ${BPF_FP_TS}
+                   DEPENDS ${BPF_SRC} VERBATIM)
+add_custom_command(OUTPUT ${BPF_DWARF_TS}
+                   COMMAND ${BPF_CLANG} ${BPF_CFLAGS} ${BPF_TS_FLAGS} -DETRACE_DWARF_UNWIND -c ${BPF_SRC} -o ${BPF_DWARF_TS}
+                   DEPENDS ${BPF_SRC} VERBATIM)
 etrace_embed(BPF_FP_SRC etrace::agent::offcpu::objects offcpu_fp ${BPF_FP})
 etrace_embed(BPF_DWARF_SRC etrace::agent::offcpu::objects offcpu_dwarf ${BPF_DWARF})
+etrace_embed(BPF_FP_TS_SRC etrace::agent::offcpu::objects offcpu_fp_ts ${BPF_FP_TS})
+etrace_embed(BPF_DWARF_TS_SRC etrace::agent::offcpu::objects offcpu_dwarf_ts ${BPF_DWARF_TS})
 
 set(LINUX_SOURCE ${CMAKE_SOURCE_DIR}/src/agent/source/linux)
 set(LINUX_BPF ${CMAKE_BINARY_DIR}/bpf/linux_${BPF_ARCH}.bpf.o)
@@ -185,7 +198,7 @@ etrace_library(etrace_agent
           src/agent/source/offcpu/options.cpp src/agent/source/offcpu/decode.cpp src/agent/source/offcpu/bpf_object.cpp
           src/agent/source/offcpu/uprobes.cpp src/agent/source/offcpu/gpu.cpp src/agent/source/offcpu/unwinder.cpp
           src/agent/source/offcpu/source.cpp
-          ${BPF_FP_SRC} ${BPF_DWARF_SRC}
+          ${BPF_FP_SRC} ${BPF_DWARF_SRC} ${BPF_FP_TS_SRC} ${BPF_DWARF_TS_SRC}
   DEPS etrace_wire etrace_query etrace_symbol etrace_unwind etrace_libbpf)
 etrace_library(etrace_doctor
   SOURCES src/doctor/checks.cpp src/doctor/session.cpp src/doctor/report.cpp src/doctor/render.cpp
@@ -209,7 +222,8 @@ if(ETRACE_BUILD_TESTS)
   add_executable(etrace_tests ${TEST_SRCS})
   target_compile_options(etrace_tests PRIVATE ${ETRACE_WARNINGS})
   target_compile_definitions(etrace_tests PRIVATE ETRACE_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
-                             ETRACE_BPF_FP_OBJECT="${BPF_FP}" ETRACE_BPF_DWARF_OBJECT="${BPF_DWARF}")
+                             ETRACE_BPF_FP_OBJECT="${BPF_FP}" ETRACE_BPF_DWARF_OBJECT="${BPF_DWARF}"
+                             ETRACE_BPF_FP_TS_OBJECT="${BPF_FP_TS}" ETRACE_BPF_DWARF_TS_OBJECT="${BPF_DWARF_TS}")
   target_link_libraries(etrace_tests PRIVATE etrace_app GTest::gtest GTest::gtest_main)
   include(GoogleTest)
   gtest_discover_tests(etrace_tests DISCOVERY_MODE PRE_TEST)

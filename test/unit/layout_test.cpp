@@ -68,6 +68,20 @@ TEST(Layout, MatchesBPF) {
 	EXPECT_EQ(btf_size(b, "unwind_mapping"), sizeof(unwinder::Mapping));
 	EXPECT_EQ(btf_size(b, "proc_unwind"), sizeof(unwinder::Proc));
 	btf__free(b);
+
+	// The task storage objects share the raw structs and add the records
+	// of the dump_waits iterator, which reuse start_rec and gpu_wait.
+	for (const char* path : {ETRACE_BPF_FP_TS_OBJECT, ETRACE_BPF_DWARF_TS_OBJECT}) {
+		b = btf__parse(path, nullptr);
+		ASSERT_NE(b, nullptr) << path;
+		EXPECT_EQ(btf_size(b, "start_rec"), sizeof(RawStart)) << path;
+		EXPECT_EQ(btf_size(b, "chain"), sizeof(RawChain)) << path;
+		EXPECT_EQ(btf_size(b, "offcpu_key"), sizeof(RawKey)) << path;
+		EXPECT_GT(btf_size(b, "task_hot"), 0u) << path;
+		EXPECT_GT(btf_size(b, "task_gpu"), 0u) << path;
+		check_gpu_wait(b);
+		btf__free(b);
+	}
 }
 
 }  // namespace

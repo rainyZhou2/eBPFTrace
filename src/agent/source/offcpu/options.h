@@ -15,6 +15,14 @@ inline constexpr const char* kUnwindAuto = "auto";
 inline constexpr const char* kUnwindDwarf = "dwarf";
 inline constexpr const char* kUnwindFramePointer = "frame_pointer";
 
+// Where the BPF program keeps per-thread wait state. task_storage hangs it
+// off the task (no hashing, freed with the task) and is used by auto where
+// the kernel can allocate task storage from the scheduler path; hash keeps
+// the preallocated LRU maps and is the rollback setting.
+inline constexpr const char* kStateAuto = "auto";
+inline constexpr const char* kStateTaskStorage = "task_storage";
+inline constexpr const char* kStateHash = "hash";
+
 // kMaxUnwindRows is the largest table the BPF row search can cover.
 inline constexpr int kMaxUnwindRows = 1 << 24;
 
@@ -62,6 +70,7 @@ struct Options {
 	Duration slow_event{0};
 	int max_events_per_interval = 20000;
 	Duration drain_grace = 5ms;
+	std::string state_store = kStateAuto;
 	TraceContextOptions trace_context;
 	UnwindOptions unwind;
 	GPUOptions gpu;

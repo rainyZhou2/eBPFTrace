@@ -98,7 +98,12 @@ struct Harness {
 	telemetry::Registry reg{false};
 	std::unique_ptr<Source> src;
 
+	// ETRACE_STATE_STORE runs the whole suite against one per-thread state
+	// store, so both BPF variants are exercised on the same kernel.
 	explicit Harness(Options o) {
+		if (const char* store = std::getenv("ETRACE_STATE_STORE"); store && *store) {
+			o.state_store = store;
+		}
 		o.validate();
 		src = std::make_unique<Source>(o, agent::Deps{log::Logger::discard(), reg, "/proc"});
 		src->start();
@@ -239,6 +244,30 @@ TEST(Kernel, BlockedListsWaitsInProgress) {
 		found = found || (e.task.pid == static_cast<uint32_t>(getpid()) && e.duration() >= 50ms);
 	}
 	EXPECT_TRUE(found) << blocked.size() << " blocked threads";
+}
+
+// auto must pick task storage exactly where the kernel allocates it safely
+// from the scheduler, and an explicit hash store must still work there.
+TEST(Kernel, StateStoreSelection) {
+	REQUIRE_BPF();
+	if (std::getenv("ETRACE_STATE_STORE")) {
+		GTEST_SKIP() << "ETRACE_STATE_STORE overrides the selection";
+	}
+	for (const char* store : {kStateAuto, kStateHash}) {
+		Options o;
+		o.target_pid = static_cast<uint32_t>(getpid());
+		o.trace_context.enabled = false;
+		o.state_store = store;
+		Harness h(o);
+		std::string want =
+		        std::string(store) == kStateHash || !task_storage_supported() ? kStateHash : kStateTaskStorage;
+		EXPECT_EQ(h.src->state_store(), want) << store;
+		std::thread sleeper([] { std::this_thread::sleep_for(200ms); });
+		std::this_thread::sleep_for(100ms);
+		auto blocked = h.src->blocked();
+		sleeper.join();
+		EXPECT_FALSE(blocked.empty()) << store;
+	}
 }
 
 bool is_subsequence(const std::vector<std::string>& want, const std::vector<std::string>& got) {

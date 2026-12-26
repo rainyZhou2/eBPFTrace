@@ -298,33 +298,90 @@ const volatile __u64 gpu_min_wait_ns = 1000000;
 		__type(value, _value);			\
 	} _name SEC(".maps")
 
-DEFINE_MAP(starts, BPF_MAP_TYPE_LRU_HASH, __u32, struct start_rec, 65536);
-DEFINE_MAP(wakes, BPF_MAP_TYPE_LRU_HASH, __u32, struct chain, 16384);
-DEFINE_MAP(last_waits, BPF_MAP_TYPE_LRU_HASH, __u32, struct last_wait, 16384);
-DEFINE_MAP(tls_reg, BPF_MAP_TYPE_LRU_HASH, __u32, struct tls_ref, 65536);
-DEFINE_MAP(stacks, BPF_MAP_TYPE_LRU_HASH, __u64, struct stack, 32768);
-DEFINE_MAP(chains, BPF_MAP_TYPE_LRU_HASH, __u64, struct chain, 16384);
-DEFINE_MAP(counts_0, BPF_MAP_TYPE_HASH, struct offcpu_key, struct offcpu_val, 65536);
-DEFINE_MAP(counts_1, BPF_MAP_TYPE_HASH, struct offcpu_key, struct offcpu_val, 65536);
-DEFINE_MAP(scratch_stack, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, struct stack, 1);
-DEFINE_MAP(scratch_chain, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, struct chain, 2);
+/* Per-CPU LRU freelists avoid the global LRU spinlock under multi-core load. */
+#define DEFINE_LRU_MAP(_name, _key, _value, _max)	\
+	struct {					\
+		__uint(type, BPF_MAP_TYPE_LRU_HASH);	\
+		__uint(map_flags, BPF_F_NO_COMMON_LRU);	\
+		__uint(max_entries, _max);		\
+		__type(key, _key);			\
+		__type(value, _value);			\
+	} _name SEC(".maps")
+
+#ifdef ETRACE_TASK_STORAGE
+/* Per-thread wait state in task local storage (Linux 5.15 for uprobes): one
+ * pointer walk from the task instead of a hashed lookup and global LRU
+ * bookkeeping per context switch, and the kernel frees it with the task.
+ *
+ * start is written by the thread switching out and read by sched_waking on
+ * the waker's CPU, which can run while the wakee is still on its way into
+ * schedule(). start_seq is a sequence count around every change of start or
+ * has_start; readers retry nothing and treat an odd or changed count as no
+ * start, as the hash map did when the entry was absent. The fetching atomics
+ * are fully ordered on every JIT, which is what the protocol relies on. wake
+ * is only written by sched_waking under the wakee's pi_lock and consumed
+ * after the wakee is enqueued; last and tls are touched by their own thread. */
+struct task_hot {
+	struct start_rec start;
+	struct last_wait last;
+	struct chain wake;
+	struct tls_ref tls;
+	__u32 start_seq;
+	__u8 has_start;
+	__u8 has_last;
+	__u8 has_wake;
+	__u8 has_tls;
+};
+
+/* An open host-blocking CUDA call of the thread. */
+struct task_gpu {
+	struct gpu_wait wait;
+	__u8 open;
+	__u8 _pad[7];
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct task_hot);
+} task_hot SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_TASK_STORAGE);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, int);
+	__type(value, struct task_gpu);
+} task_gpu SEC(".maps");
+#else
+DEFINE_LRU_MAP(starts, __u32, struct start_rec, 65536);
+DEFINE_LRU_MAP(wakes, __u32, struct chain, 16384);
+DEFINE_LRU_MAP(last_waits, __u32, struct last_wait, 16384);
+DEFINE_LRU_MAP(tls_reg, __u32, struct tls_ref, 65536);
+DEFINE_MAP(scratch_chain, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, struct chain, 1);
 DEFINE_MAP(scratch_wait, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, struct last_wait, 1);
 DEFINE_MAP(scratch_gpu, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, struct gpu_wait, 1);
 DEFINE_MAP(gpu_waits, BPF_MAP_TYPE_LRU_HASH, __u32, struct gpu_wait, 4096);
-DEFINE_MAP(nccl_marks, BPF_MAP_TYPE_LRU_HASH, struct handle_key, struct nccl_mark, 16384);
+#endif
+DEFINE_LRU_MAP(stacks, __u64, struct stack, 32768);
+DEFINE_LRU_MAP(chains, __u64, struct chain, 16384);
+DEFINE_MAP(counts_0, BPF_MAP_TYPE_PERCPU_HASH, struct offcpu_key, struct offcpu_val, 65536);
+DEFINE_MAP(counts_1, BPF_MAP_TYPE_PERCPU_HASH, struct offcpu_key, struct offcpu_val, 65536);
+DEFINE_MAP(scratch_stack, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, struct stack, 1);
+DEFINE_LRU_MAP(nccl_marks, struct handle_key, struct nccl_mark, 16384);
 DEFINE_MAP(stream_creates, BPF_MAP_TYPE_LRU_HASH, __u32, struct stream_create, 4096);
-DEFINE_MAP(blocking_streams, BPF_MAP_TYPE_LRU_HASH, struct handle_key, __u8, 16384);
-DEFINE_MAP(runtime_stubs, BPF_MAP_TYPE_LRU_HASH, struct handle_key, __u64, 16384);
-DEFINE_MAP(stream_launches, BPF_MAP_TYPE_LRU_HASH, struct handle_key, struct launch, 16384);
+DEFINE_LRU_MAP(blocking_streams, struct handle_key, __u8, 16384);
+DEFINE_LRU_MAP(runtime_stubs, struct handle_key, __u64, 16384);
+DEFINE_LRU_MAP(stream_launches, struct handle_key, struct launch, 16384);
 DEFINE_MAP(proc_launches, BPF_MAP_TYPE_LRU_HASH, __u32, struct launch, 4096);
-DEFINE_MAP(event_streams, BPF_MAP_TYPE_LRU_HASH, struct handle_key, struct event_binding, 16384);
+DEFINE_LRU_MAP(event_streams, struct handle_key, struct event_binding, 16384);
 DEFINE_MAP(fn_lookups, BPF_MAP_TYPE_LRU_HASH, __u32, struct fn_lookup, 4096);
-DEFINE_MAP(kernel_names, BPF_MAP_TYPE_LRU_HASH, struct handle_key, struct kernel_name, 16384);
+DEFINE_LRU_MAP(kernel_names, struct handle_key, struct kernel_name, 16384);
 DEFINE_MAP(launch_hits, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, __u64, 1);
-DEFINE_MAP(launch_scope, BPF_MAP_TYPE_LRU_HASH, __u32, struct launch_scope, 65536);
-DEFINE_MAP(drops, BPF_MAP_TYPE_ARRAY, __u32, __u64, 8);
-DEFINE_MAP(sample_drops, BPF_MAP_TYPE_ARRAY, __u32, __u64, 1);
-DEFINE_MAP(traffic, BPF_MAP_TYPE_ARRAY, __u32, __u64, 3);
+DEFINE_LRU_MAP(launch_scope, __u32, struct launch_scope, 65536);
+DEFINE_MAP(drops, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, __u64, 8);
+DEFINE_MAP(sample_drops, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, __u64, 1);
+DEFINE_MAP(traffic, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, __u64, 3);
 DEFINE_MAP(sample_percent, BPF_MAP_TYPE_ARRAY, __u32, __u32, 1);
 DEFINE_MAP(generation, BPF_MAP_TYPE_ARRAY, __u32, __u32, 1);
 
@@ -347,7 +404,7 @@ static __always_inline void record_drop(__u32 reason)
 {
 	__u64 *v = bpf_map_lookup_elem(&drops, &reason);
 	if (v)
-		__sync_fetch_and_add(v, 1);
+		(*v)++;
 }
 
 #if defined(__TARGET_ARCH_x86)
@@ -413,7 +470,7 @@ static __always_inline void count_traffic(__u32 slot)
 {
 	__u64 *v = bpf_map_lookup_elem(&traffic, &slot);
 	if (v)
-		__sync_fetch_and_add(v, 1);
+		(*v)++;
 }
 
 static __always_inline bool sample_now(__u32 pid, __u64 now)
@@ -430,7 +487,7 @@ static __always_inline void record_sample_drop(void)
 	__u32 zero = 0;
 	__u64 *v = bpf_map_lookup_elem(&sample_drops, &zero);
 	if (v)
-		__sync_fetch_and_add(v, 1);
+		(*v)++;
 }
 
 /* Stores the stack held in the per-CPU scratch slot under its content hash. */
@@ -446,6 +503,10 @@ static __always_inline __u64 intern_stack(struct stack *s, __u64 flags)
 	if (h == 0)
 		h = 1;
 
+	/* Most stacks repeat. An insert over an existing LRU key still pops and
+	 * returns a free node and copies the whole stack, so look first. */
+	if (bpf_map_lookup_elem(&stacks, &h))
+		return h;
 	if (bpf_map_update_elem(&stacks, &h, s, BPF_NOEXIST) && !bpf_map_lookup_elem(&stacks, &h)) {
 		record_drop(DROP_STACK);
 		return 0;
@@ -788,9 +849,8 @@ static __always_inline __u64 uprobe_arg(void *ctx, int n)
 
 /* Reads the per-thread trace context the instrumented application published.
  * The writer makes seq odd while updating; a torn or stale record is ignored. */
-static __always_inline bool read_trace(__u32 tid, __u32 tgid, struct trace_ctx *out)
+static __always_inline bool read_trace_ref(const struct tls_ref *ref, __u32 tgid, struct trace_ctx *out)
 {
-	struct tls_ref *ref = bpf_map_lookup_elem(&tls_reg, &tid);
 	if (!ref || ref->tgid != tgid)
 		return false;
 
@@ -817,19 +877,82 @@ SEC("uprobe")
 int on_tls_register(void *ctx)
 {
 	__u64 id = bpf_get_current_pid_tgid();
-	__u32 tid = (__u32)id;
 	struct tls_ref ref = {
 		.addr = uprobe_arg(ctx, 0),
 		.tgid = id >> 32,
 	};
-
+#ifdef ETRACE_TASK_STORAGE
+	struct task_struct *cur = (void *)bpf_get_current_task_btf();
+	struct task_hot *h = bpf_task_storage_get(&task_hot, cur, 0, ref.addr ? BPF_LOCAL_STORAGE_GET_F_CREATE : 0);
+	if (!h)
+		return 0;
+	h->has_tls = 0;
+	if (ref.addr) {
+		h->tls = ref;
+		h->has_tls = 1;
+	}
+#else
+	__u32 tid = (__u32)id;
 	if (ref.addr == 0) {
 		bpf_map_delete_elem(&tls_reg, &tid);
 		return 0;
 	}
 	bpf_map_update_elem(&tls_reg, &tid, &ref, BPF_ANY);
+#endif
 	return 0;
 }
+
+#ifdef ETRACE_TASK_STORAGE
+/* Ordered read of the sequence count; see struct task_hot. */
+static __always_inline __u32 start_seq_load(struct task_hot *h)
+{
+	return __sync_fetch_and_add(&h->start_seq, 0);
+}
+
+static __always_inline void start_seq_bump(struct task_hot *h)
+{
+	/* Using the result keeps the fetching, fully ordered form. */
+	__u32 seq = __sync_fetch_and_add(&h->start_seq, 1);
+	barrier_var(seq);
+}
+
+static __always_inline void set_start(struct task_hot *h, const struct start_rec *rec)
+{
+	start_seq_bump(h);
+	h->start = *rec;
+	h->has_start = 1;
+	start_seq_bump(h);
+}
+
+static __always_inline void clear_start(struct task_hot *h)
+{
+	start_seq_bump(h);
+	h->has_start = 0;
+	start_seq_bump(h);
+}
+#endif
+
+/* The fields of a wakee's open wait that sched_waking needs. */
+struct wait_start {
+	__u64 ts;
+	__u32 tgid;
+	__u8 reason;
+	__u8 sampled;
+};
+
+#ifdef ETRACE_TASK_STORAGE
+static __always_inline bool wakee_start(struct task_hot *h, struct wait_start *out)
+{
+	__u32 seq = start_seq_load(h);
+	if ((seq & 1) || !h->has_start)
+		return false;
+	out->ts = h->start.ts;
+	out->tgid = h->start.tgid;
+	out->reason = h->start.reason;
+	out->sampled = h->start.sampled;
+	return start_seq_load(h) == seq;
+}
+#endif
 
 static __always_inline __u64 chain_hash(struct chain *c)
 {
@@ -851,32 +974,17 @@ static __always_inline __u64 chain_hash(struct chain *c)
 	return h ? h : 1;
 }
 
-/* Runs in the waker's context. Hop 0 is the waker; if the waker had itself
- * just finished a wait overlapping the wakee's wait, the chain that ended
- * that wait is appended so blocking propagates transitively. */
-SEC("tp_btf/sched_waking")
-int BPF_PROG(on_waking, struct task_struct *p)
+/* Fills c with the waker hop. If the waker had itself just finished a wait
+ * overlapping the wakee's wait, the chain that ended that wait is appended
+ * so blocking propagates transitively. */
+static __always_inline void fill_chain(void *ctx, struct chain *c, __u64 wakee_start)
 {
-	if (chain_depth == 0 || !wanted(p))
-		return 0;
-
-	__u32 wakee = p->pid;
-	struct start_rec *start = bpf_map_lookup_elem(&starts, &wakee);
-	if (!start || start->reason != REASON_BLOCKED || start->tgid != p->tgid || !start->sampled)
-		return 0;
-	__u64 wakee_start = start->ts;
-
-	__u32 zero = 0;
-	struct chain *c = bpf_map_lookup_elem(&scratch_chain, &zero);
-	if (!c)
-		return 0;
 	__builtin_memset(c, 0, sizeof(*c));
 
 	struct task_struct *cur = (void *)bpf_get_current_task_btf();
 	struct hop *h0 = &c->hops[0];
 	__u32 pc = preempt_count();
 
-	__builtin_memset(h0, 0, sizeof(*h0));
 	c->n = 1;
 	h0->wake_kstack = capture_stack(ctx, 0);
 
@@ -884,11 +992,11 @@ int BPF_PROG(on_waking, struct task_struct *p)
 	 * waker is the interrupt itself and the chain stops here. */
 	if (pc & (NMI_MASK | HARDIRQ_MASK)) {
 		__builtin_memcpy(h0->comm, "[hardirq]", 10);
-		goto store;
+		return;
 	}
 	if (pc & SOFTIRQ_OFFSET) {
 		__builtin_memcpy(h0->comm, "[softirq]", 10);
-		goto store;
+		return;
 	}
 
 	__u32 waker = cur->pid;
@@ -896,14 +1004,21 @@ int BPF_PROG(on_waking, struct task_struct *p)
 	h0->tgid = cur->tgid;
 	if (waker == 0) {
 		__builtin_memcpy(h0->comm, "[idle]", 7);
-		goto store;
+		return;
 	}
 	bpf_get_current_comm(h0->comm, sizeof(h0->comm));
 	if (capture_user_stacks)
 		h0->wake_ustack = capture_user_stack(ctx);
-	h0->has_trace = read_trace(waker, cur->tgid, &h0->trace);
-
+#ifdef ETRACE_TASK_STORAGE
+	struct task_hot *wh = bpf_task_storage_get(&task_hot, cur, 0, 0);
+	if (!wh)
+		return;
+	h0->has_trace = wh->has_tls && read_trace_ref(&wh->tls, cur->tgid, &h0->trace);
+	struct last_wait *lw = wh->has_last ? &wh->last : NULL;
+#else
+	h0->has_trace = read_trace_ref(bpf_map_lookup_elem(&tls_reg, &waker), cur->tgid, &h0->trace);
 	struct last_wait *lw = bpf_map_lookup_elem(&last_waits, &waker);
+#endif
 	if (lw && lw->end > wakee_start) {
 		__u64 from = lw->start > wakee_start ? lw->start : wakee_start;
 		h0->has_wait = 1;
@@ -918,10 +1033,39 @@ int BPF_PROG(on_waking, struct task_struct *p)
 			c->n = i + 2;
 		}
 	}
+}
 
-store:
+/* Runs in the waker's context; hop 0 of the chain is the waker. */
+SEC("tp_btf/sched_waking")
+int BPF_PROG(on_waking, struct task_struct *p)
+{
+	if (chain_depth == 0 || !wanted(p))
+		return 0;
+
+#ifdef ETRACE_TASK_STORAGE
+	struct task_hot *h = bpf_task_storage_get(&task_hot, p, 0, 0);
+	struct wait_start start;
+	if (!h || !wakee_start(h, &start) || start.reason != REASON_BLOCKED || start.tgid != p->tgid ||
+	    !start.sampled)
+		return 0;
+	h->has_wake = 0;
+	fill_chain(ctx, &h->wake, start.ts);
+	h->has_wake = 1;
+#else
+	__u32 wakee = p->pid;
+	struct start_rec *start = bpf_map_lookup_elem(&starts, &wakee);
+	if (!start || start->reason != REASON_BLOCKED || start->tgid != p->tgid || !start->sampled)
+		return 0;
+	__u64 wakee_start = start->ts;
+
+	__u32 zero = 0;
+	struct chain *c = bpf_map_lookup_elem(&scratch_chain, &zero);
+	if (!c)
+		return 0;
+	fill_chain(ctx, c, wakee_start);
 	if (bpf_map_update_elem(&wakes, &wakee, c, BPF_ANY))
 		record_drop(DROP_WAKE);
+#endif
 	return 0;
 }
 
@@ -937,14 +1081,15 @@ static __always_inline void accumulate_into(void *map, struct offcpu_key *key, _
 			return;
 		}
 	}
-	__sync_fetch_and_add(&v->total_ns, delta);
-	__sync_fetch_and_add(&v->count, 1);
+	/* counts_0/counts_1 are PERCPU_HASH, so each CPU updates its own slot. */
+	v->total_ns += delta;
+	v->count += 1;
 	if (!c)
 		return;
 	for (int i = 0; i < MAX_HOPS; i++) {
 		if (i >= c->n)
 			break;
-		__sync_fetch_and_add(&v->hop_wait_ns[i], c->hops[i].wait_ns);
+		v->hop_wait_ns[i] += c->hops[i].wait_ns;
 	}
 }
 
@@ -1002,10 +1147,17 @@ static __always_inline void intern_chain(struct offcpu_key *key, struct chain *c
 	if (!c || c->n == 0)
 		return;
 	key->chain_id = chain_hash(c);
+	if (bpf_map_lookup_elem(&chains, &key->chain_id))
+		return;
 	if (bpf_map_update_elem(&chains, &key->chain_id, c, BPF_NOEXIST) && !bpf_map_lookup_elem(&chains, &key->chain_id)) {
 		record_drop(DROP_CHAIN);
 		key->chain_id = 0;
 	}
+}
+
+static __always_inline bool gpu_open(const struct gpu_wait *w, __u32 tgid, __u64 now)
+{
+	return w && w->tgid == tgid && now >= w->ts && now - w->ts < GPU_WAIT_TIMEOUT_NS;
 }
 
 static __always_inline void on_block(void *ctx, struct task_struct *prev, __u64 now)
@@ -1021,9 +1173,19 @@ static __always_inline void on_block(void *ctx, struct task_struct *prev, __u64 
 		.tgid = prev->tgid,
 		.reason = reason,
 	};
-	struct gpu_wait *w = bpf_map_lookup_elem(&gpu_waits, &pid);
-	rec.in_gpu = w && w->tgid == rec.tgid && now >= w->ts && now - w->ts < GPU_WAIT_TIMEOUT_NS;
-	rec.has_trace = read_trace(pid, rec.tgid, &rec.trace);
+#ifdef ETRACE_TASK_STORAGE
+	struct task_hot *h = bpf_task_storage_get(&task_hot, prev, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!h) {
+		record_drop(DROP_START);
+		return;
+	}
+	struct task_gpu *g = bpf_task_storage_get(&task_gpu, prev, 0, 0);
+	rec.in_gpu = g && g->open && gpu_open(&g->wait, rec.tgid, now);
+	rec.has_trace = h->has_tls && read_trace_ref(&h->tls, rec.tgid, &rec.trace);
+#else
+	rec.in_gpu = gpu_open(bpf_map_lookup_elem(&gpu_waits, &pid), rec.tgid, now);
+	rec.has_trace = read_trace_ref(bpf_map_lookup_elem(&tls_reg, &pid), rec.tgid, &rec.trace);
+#endif
 	rec.sampled = rec.has_trace || sample_now(pid, now);
 	if (!rec.sampled)
 		record_sample_drop();
@@ -1032,58 +1194,46 @@ static __always_inline void on_block(void *ctx, struct task_struct *prev, __u64 
 		if (capture_user_stacks)
 			rec.ustack = capture_user_stack(ctx);
 	}
+#ifdef ETRACE_TASK_STORAGE
+	set_start(h, &rec);
+#else
 	if (bpf_map_update_elem(&starts, &pid, &rec, BPF_ANY))
 		record_drop(DROP_START);
+#endif
 }
 
-static __always_inline void on_resume(struct task_struct *next, __u64 now)
+/* Ends the wait in start. A blocked wait becomes the thread's last wait for
+ * later wakeup chains; a wait inside a CUDA call only lends its wakeup chain
+ * to the GPU wait; any other wait in range is counted. */
+static __always_inline void finish_wait(struct task_struct *next, __u64 now, struct start_rec *start,
+					struct chain *c, struct last_wait *lw, struct gpu_wait *gpu)
 {
-	__u32 pid = next->pid;
-	struct start_rec *start = bpf_map_lookup_elem(&starts, &pid);
-	if (!start)
-		return;
-	if (start->tgid != next->tgid) {
-		bpf_map_delete_elem(&starts, &pid);
-		return;
-	}
-
 	__u64 delta = now - start->ts;
-	struct chain *c = NULL;
-	if (start->reason == REASON_BLOCKED)
-		c = bpf_map_lookup_elem(&wakes, &pid);
-
-	if (start->reason == REASON_BLOCKED) {
-		__u32 zero = 0;
-		struct last_wait *lw = bpf_map_lookup_elem(&scratch_wait, &zero);
-		if (lw) {
-			__builtin_memset(lw, 0, sizeof(*lw));
-			lw->start = start->ts;
-			lw->end = now;
-			lw->kstack = start->kstack;
-			lw->ustack = start->ustack;
-			if (c)
-				bpf_probe_read_kernel(&lw->chain, sizeof(lw->chain), c);
-			else
-				lw->chain.n = 0;
-			bpf_map_update_elem(&last_waits, &pid, lw, BPF_ANY);
-		}
+	if (lw) {
+		lw->start = start->ts;
+		lw->end = now;
+		lw->kstack = start->kstack;
+		lw->ustack = start->ustack;
+		if (c)
+			bpf_probe_read_kernel(&lw->chain, sizeof(lw->chain), c);
+		else
+			lw->chain.n = 0;
 	}
 
 	if (start->in_gpu) {
-		struct gpu_wait *w = bpf_map_lookup_elem(&gpu_waits, &pid);
-		if (w && c) {
-			bpf_probe_read_kernel(&w->chain, sizeof(w->chain), c);
-			w->has_chain = 1;
+		if (gpu && c) {
+			bpf_probe_read_kernel(&gpu->chain, sizeof(gpu->chain), c);
+			gpu->has_chain = 1;
 		}
-		goto out;
+		return;
 	}
 
 	if (delta < min_block_ns || delta > max_block_ns)
-		goto out;
+		return;
 
 	struct offcpu_key key;
 	__builtin_memset(&key, 0, sizeof(key));
-	key.pid = pid;
+	key.pid = next->pid;
 	key.tgid = start->tgid;
 	key.ustack = start->ustack;
 	key.kstack = start->kstack;
@@ -1095,12 +1245,59 @@ static __always_inline void on_resume(struct task_struct *next, __u64 now)
 
 	if (start->sampled && ((emit_traced_events && start->has_trace) || (slow_event_ns && delta >= slow_event_ns)))
 		emit_event(start->ts, start->has_trace ? &start->trace : NULL, &key, now, c, 0, 0);
+}
 
-out:
+#ifdef ETRACE_TASK_STORAGE
+static __always_inline void on_resume(struct task_struct *next, __u64 now)
+{
+	struct task_hot *h = bpf_task_storage_get(&task_hot, next, 0, 0);
+	if (!h || !h->has_start)
+		return;
+	struct start_rec *start = &h->start;
+	if (start->tgid == next->tgid) {
+		bool blocked = start->reason == REASON_BLOCKED;
+		struct chain *c = blocked && h->has_wake ? &h->wake : NULL;
+		struct gpu_wait *gpu = NULL;
+		if (start->in_gpu) {
+			struct task_gpu *g = bpf_task_storage_get(&task_gpu, next, 0, 0);
+			if (g && g->open)
+				gpu = &g->wait;
+		}
+		finish_wait(next, now, start, c, blocked ? &h->last : NULL, gpu);
+		if (blocked)
+			h->has_last = 1;
+	}
+	h->has_wake = 0;
+	clear_start(h);
+}
+#else
+static __always_inline void on_resume(struct task_struct *next, __u64 now)
+{
+	__u32 pid = next->pid;
+	struct start_rec *start = bpf_map_lookup_elem(&starts, &pid);
+	if (!start)
+		return;
+	if (start->tgid != next->tgid) {
+		bpf_map_delete_elem(&starts, &pid);
+		return;
+	}
+
+	struct chain *c = NULL;
+	struct last_wait *lw = NULL;
+	__u32 zero = 0;
+	if (start->reason == REASON_BLOCKED) {
+		c = bpf_map_lookup_elem(&wakes, &pid);
+		lw = bpf_map_lookup_elem(&scratch_wait, &zero);
+	}
+	finish_wait(next, now, start, c, lw,
+		    start->in_gpu ? bpf_map_lookup_elem(&gpu_waits, &pid) : NULL);
+	if (lw)
+		bpf_map_update_elem(&last_waits, &pid, lw, BPF_ANY);
 	if (c)
 		bpf_map_delete_elem(&wakes, &pid);
 	bpf_map_delete_elem(&starts, &pid);
 }
+#endif
 
 SEC("tp_btf/sched_switch")
 int BPF_PROG(on_switch, bool preempt, struct task_struct *prev, struct task_struct *next)
@@ -1252,7 +1449,16 @@ int on_gpu_enter(void *ctx)
 	__u32 tid = cur->pid;
 	__u64 now = bpf_ktime_get_ns();
 	__u64 sp = ((__u64 *)ctx)[UPROBE_SP];
+#ifdef ETRACE_TASK_STORAGE
+	struct task_gpu *g = bpf_task_storage_get(&task_gpu, cur, 0, BPF_LOCAL_STORAGE_GET_F_CREATE);
+	if (!g) {
+		record_drop(DROP_GPU);
+		return 0;
+	}
+	struct gpu_wait *open = g->open ? &g->wait : NULL;
+#else
 	struct gpu_wait *open = bpf_map_lookup_elem(&gpu_waits, &tid);
+#endif
 	if (open && open->tgid == (__u32)cur->tgid && open->depth > 0 && now >= open->ts &&
 	    now - open->ts < GPU_WAIT_TIMEOUT_NS && sp < open->sp) {
 		if (open->depth < 255)
@@ -1260,10 +1466,19 @@ int on_gpu_enter(void *ctx)
 		return 0;
 	}
 
+#ifdef ETRACE_TASK_STORAGE
+	/* Whatever is left is a call whose return was never seen. */
+	g->open = 0;
+	struct gpu_wait *w = &g->wait;
+	struct task_hot *h = bpf_task_storage_get(&task_hot, cur, 0, 0);
+	struct tls_ref *tls = h && h->has_tls ? &h->tls : NULL;
+#else
 	__u32 zero = 0;
 	struct gpu_wait *w = bpf_map_lookup_elem(&scratch_gpu, &zero);
 	if (!w)
 		return 0;
+	struct tls_ref *tls = bpf_map_lookup_elem(&tls_reg, &tid);
+#endif
 	__u64 cookie = bpf_get_attach_cookie(ctx);
 	__builtin_memset(w, 0, sizeof(*w));
 	count_traffic(0);
@@ -1273,13 +1488,17 @@ int on_gpu_enter(void *ctx)
 	w->api = (__u8)cookie;
 	snapshot_gpu(w, tid, uprobe_arg(ctx, 0), cookie);
 	w->depth = 1;
-	w->has_trace = read_trace(tid, w->tgid, &w->trace);
+	w->has_trace = read_trace_ref(tls, w->tgid, &w->trace);
 	w->sampled = w->has_trace || sample_now(tid, now);
 	if (!w->sampled)
 		record_sample_drop();
 	w->ustack = capture_user_stacks && w->sampled ? capture_user_stack(ctx) : 0;
+#ifdef ETRACE_TASK_STORAGE
+	g->open = 1;
+#else
 	if (bpf_map_update_elem(&gpu_waits, &tid, w, BPF_ANY))
 		record_drop(DROP_GPU);
+#endif
 	return 0;
 }
 
@@ -1288,7 +1507,14 @@ int on_gpu_exit(void *ctx)
 {
 	__u64 id = bpf_get_current_pid_tgid();
 	__u32 tid = (__u32)id, tgid = id >> 32;
+#ifdef ETRACE_TASK_STORAGE
+	struct task_gpu *g = bpf_task_storage_get(&task_gpu, (void *)bpf_get_current_task_btf(), 0, 0);
+	if (!g || !g->open)
+		return 0;
+	struct gpu_wait *w = &g->wait;
+#else
 	struct gpu_wait *w = bpf_map_lookup_elem(&gpu_waits, &tid);
+#endif
 	if (!w || w->tgid != tgid || w->depth == 0)
 		return 0;
 	if (w->depth > 1) {
@@ -1322,7 +1548,11 @@ int on_gpu_exit(void *ctx)
 	    ((emit_traced_events && w->has_trace) || (slow_event_ns && delta >= slow_event_ns)))
 		emit_event(w->ts, w->has_trace ? &w->trace : NULL, &key, now, c, w->stream, w->launches);
 out:
+#ifdef ETRACE_TASK_STORAGE
+	g->open = 0;
+#else
 	bpf_map_delete_elem(&gpu_waits, &tid);
+#endif
 	return 0;
 }
 
@@ -1601,11 +1831,13 @@ SEC("tp_btf/sched_process_exit")
 int BPF_PROG(on_exit, struct task_struct *p)
 {
 	__u32 tid = p->pid;
+#ifndef ETRACE_TASK_STORAGE
 	bpf_map_delete_elem(&starts, &tid);
 	bpf_map_delete_elem(&wakes, &tid);
 	bpf_map_delete_elem(&last_waits, &tid);
 	bpf_map_delete_elem(&tls_reg, &tid);
 	bpf_map_delete_elem(&gpu_waits, &tid);
+#endif
 	bpf_map_delete_elem(&launch_scope, &tid);
 	bpf_map_delete_elem(&fn_lookups, &tid);
 	bpf_map_delete_elem(&stream_creates, &tid);
@@ -1618,5 +1850,60 @@ int BPF_PROG(on_exit, struct task_struct *p)
 	}
 	return 0;
 }
+
+#ifdef ETRACE_TASK_STORAGE
+struct seq_file;
+
+struct bpf_iter_meta {
+	struct seq_file *seq;
+} __attribute__((preserve_access_index));
+
+struct bpf_iter__task {
+	struct bpf_iter_meta *meta;
+	struct task_struct *task;
+} __attribute__((preserve_access_index));
+
+/* Record kinds of dump_waits; each header is followed by the value. */
+#define DUMP_START 1
+#define DUMP_GPU 2
+
+struct dump_header {
+	__u32 tid;
+	__u32 kind;
+};
+_Static_assert(sizeof(struct dump_header) == 8, "dump_header ABI");
+
+/* Lists the open waits of every wanted thread. User space cannot walk task
+ * storage, so the agent reads this iterator where it used to walk starts and
+ * gpu_waits. A record is written whole or not at all: the iterator replays an
+ * object whose output did not fit the read buffer. */
+SEC("iter/task")
+int dump_waits(struct bpf_iter__task *ctx)
+{
+	struct seq_file *seq = ctx->meta->seq;
+	struct task_struct *task = ctx->task;
+	if (!task || !wanted(task))
+		return 0;
+	struct dump_header hdr = { .tid = task->pid };
+	struct task_hot *h = bpf_task_storage_get(&task_hot, task, 0, 0);
+	if (h) {
+		__u32 seq_before = start_seq_load(h);
+		struct start_rec rec = h->start;
+		bool open = h->has_start;
+		if (open && !(seq_before & 1) && start_seq_load(h) == seq_before) {
+			hdr.kind = DUMP_START;
+			bpf_seq_write(seq, &hdr, sizeof(hdr));
+			bpf_seq_write(seq, &rec, sizeof(rec));
+		}
+	}
+	struct task_gpu *g = bpf_task_storage_get(&task_gpu, task, 0, 0);
+	if (g && g->open && g->wait.depth) {
+		hdr.kind = DUMP_GPU;
+		bpf_seq_write(seq, &hdr, sizeof(hdr));
+		bpf_seq_write(seq, &g->wait, sizeof(g->wait));
+	}
+	return 0;
+}
+#endif
 
 char LICENSE[] SEC("license") = "Dual BSD/GPL";

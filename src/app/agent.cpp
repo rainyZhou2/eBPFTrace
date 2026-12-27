@@ -3,6 +3,7 @@
 #include <openssl/evp.h>
 #include <unistd.h>
 
+#include <filesystem>
 #include <format>
 
 #include "agent/pipeline.h"
@@ -35,7 +36,7 @@ void decode_fields(config::Fields& f, Config& c) {
 	decode_common(f, c.common);
 	f("node", c.node)("labels", c.labels)("proc_root", c.proc_root)("interval", c.interval)("spool", c.spool)(
 	        "retry", c.retry)("sources", c.sources)("processors", c.processors)("exporter", c.exporter)(
-	        "causality", c.causality);
+	        "causality", c.causality)("control", c.control);
 }
 
 void Config::validate() {
@@ -75,6 +76,7 @@ void Config::validate() {
 	if (spool.dir.empty()) {
 		throw Error("spool.dir is required");
 	}
+	control.validate();
 }
 
 void run(std::stop_token st, const Config& cfg) {
@@ -99,14 +101,39 @@ void run(std::stop_token st, const Config& cfg) {
 	pc.log = log;
 	std::unique_ptr<etrace::agent::FactRuntime> facts;
 	if (!cfg.causality.job_id.empty()) {
+		auto causal_cfg = cfg.causality;
+		if (causal_cfg.kill_file.empty() && cfg.control.enabled()) {
+			causal_cfg.kill_file = (std::filesystem::path(cfg.spool.dir) / "cai-freeze.sentinel")
+			                               .lexically_normal()
+			                               .string();
+		}
 		facts = std::make_unique<etrace::agent::FactRuntime>(
-		        cfg.causality, cfg.exporter.options_as<etrace::agent::grpcexp::Options>(), cfg.node,
-		        cfg.spool.dir, cfg.spool.max_bytes, cfg.retry, deps);
+		        causal_cfg, cfg.exporter.options_as<etrace::agent::grpcexp::Options>(), cfg.node, cfg.spool.dir,
+		        cfg.spool.max_bytes, cfg.retry, deps);
 		pc.observe = [&facts](const auto& batch) { facts->observe(batch); };
 		admin.add_readiness_check("fact-spool", [&facts](Duration) {
 			if (facts->saturated())
 				throw Error("fact spool full");
 		});
+	}
+	std::unique_ptr<etrace::agent::ControlServer> control_srv;
+	if (cfg.control.enabled()) {
+		etrace::agent::SessionFactory factory;
+		if (cfg.exporter.driver == "grpc") {
+			factory = etrace::agent::ControlServer::make_runtime_factory(
+			        cfg.exporter.options_as<etrace::agent::grpcexp::Options>(), cfg.node, cfg.spool.dir,
+			        cfg.spool.max_bytes, cfg.retry, deps);
+		}
+		control_srv = std::make_unique<etrace::agent::ControlServer>(
+		        cfg.control, cfg.node, cfg.spool.dir,
+		        [&queue, &facts] {
+			        uint64_t total = static_cast<uint64_t>(std::max<int64_t>(0, queue.bytes()));
+			        if (facts) {
+				        total += facts->spool_bytes();
+			        }
+			        return total;
+		        },
+		        std::move(factory), log);
 	}
 	etrace::agent::Pipeline pipe(std::move(pc), reg);
 
@@ -125,7 +152,11 @@ void run(std::stop_token st, const Config& cfg) {
 	lifecycle::FuncComponent sdk("fact-sdk", [&](std::stop_token s) { facts->receive(s); });
 	lifecycle::FuncComponent stalls("fact-coverage", [&](std::stop_token s) { facts->receive_stalls(s); });
 	lifecycle::FuncComponent control("fact-control", [&](std::stop_token s) { facts->control(s); });
+	lifecycle::FuncComponent control_http_c("control-http", [&](std::stop_token s) { control_srv->run(s); });
 	std::vector<lifecycle::Component*> services{&admin_c, &pipe_c};
+	if (control_srv) {
+		services.push_back(&control_http_c);
+	}
 	if (facts) {
 		services.push_back(&collect);
 		services.push_back(&ship);
@@ -138,6 +169,10 @@ void run(std::stop_token st, const Config& cfg) {
 	}
 	lifecycle::run(st, cfg.common.shutdown_timeout, services,
 	               {[&] {
+		                if (control_srv)
+			                control_srv->close();
+	                },
+	                [&] {
 		                if (facts)
 			                facts->finish();
 	                },

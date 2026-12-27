@@ -1,0 +1,161 @@
+#include <gtest/gtest.h>
+#include <httplib.h>
+
+#include <atomic>
+#include <filesystem>
+#include <nlohmann/json.hpp>
+#include <thread>
+
+#include "agent/control_server.h"
+#include "testutil.h"
+
+namespace etrace {
+namespace {
+
+class FakeDynamicSession final : public agent::DynamicSession {
+public:
+	explicit FakeDynamicSession(agent::FactOptions opts, std::atomic<int>& stops, uint64_t backlog = 4096)
+	    : opts_(std::move(opts)), stops_(stops), backlog_(backlog) {}
+
+	uint64_t backlog_bytes() const override { return backlog_; }
+	void stop() noexcept override {
+		if (!stopped_.exchange(true)) {
+			stops_.fetch_add(1);
+		}
+	}
+
+	agent::FactOptions opts_;
+
+private:
+	std::atomic<int>& stops_;
+	uint64_t backlog_;
+	std::atomic<bool> stopped_{false};
+};
+
+TEST(AgentControl, EnforcesAuthAndManagesDynamicJobSessions) {
+	testing::TempDir tmp;
+	const std::string sock_dir = tmp / "jobs";
+	std::filesystem::create_directories(sock_dir);
+
+	agent::ControlConfig cfg;
+	cfg.http.listen = "127.0.0.1:0";
+	cfg.http.tls.allow_insecure = true;
+	cfg.tokens = {"operator-secret"};
+	cfg.max_sessions = 2;
+	cfg.socket_dir = sock_dir;
+	cfg.validate();
+
+	std::atomic<int> stops{0};
+	std::atomic<uint64_t> base_spool{1024};
+	agent::FactOptions last_opts;
+	agent::ControlServer ctrl(
+	        cfg, "gpu-node-1", tmp.path(), [&] { return base_spool.load(); },
+	        [&](const agent::FactOptions& fo) -> std::unique_ptr<agent::DynamicSession> {
+		        last_opts = fo;
+		        return std::make_unique<FakeDynamicSession>(fo, stops, 2048);
+	        },
+	        log::Logger::discard());
+
+	httplib::Server srv;
+	ctrl.routes(srv);
+	int port = srv.bind_to_any_port("127.0.0.1");
+	std::thread t([&] { srv.listen_after_bind(); });
+	struct Guard {
+		httplib::Server& s;
+		std::thread& t;
+		~Guard() {
+			s.stop();
+			if (t.joinable())
+				t.join();
+		}
+	} guard{srv, t};
+	srv.wait_until_ready();
+
+	httplib::Client cli("http://127.0.0.1:" + std::to_string(port));
+	const httplib::Headers auth{{"Authorization", "Bearer operator-secret"}};
+
+	// 1. Unauthenticated access must fail with 401.
+	auto unauth = cli.Get("/api/v1/control/status");
+	ASSERT_TRUE(unauth);
+	EXPECT_EQ(unauth->status, 401);
+
+	// 2. Bind job session via PUT /api/v1/control/sessions/pytorch-job-1.
+	nlohmann::json body = {
+	        {"target_pid", 4242},
+	        {"cluster_tier", "medium"},
+	        {"linux_events", true},
+	        {"adaptive", true},
+	        {"auto_followups", true},
+	        {"allowed_probes", {"sched_detail", "cgroup_quota", "nvidia_driver", "gpu_uvm"}},
+	        {"sdk_socket", sock_dir + "/pytorch-job-1/events.sock"},
+	        {"trigger_step_ns", 200'000'000ULL},
+	        {"trigger_ttft_ns", 100'000'000ULL},
+	};
+	auto put1 = cli.Put("/api/v1/control/sessions/pytorch-job-1", auth, body.dump(), "application/json");
+	ASSERT_TRUE(put1);
+	ASSERT_EQ(put1->status, 200) << put1->body;
+	EXPECT_EQ(last_opts.job_id, "pytorch-job-1");
+	EXPECT_EQ(last_opts.target_pid, 4242u);
+	EXPECT_EQ(last_opts.slo.step_ns, 200'000'000ULL);
+	EXPECT_EQ(last_opts.kill_file, ctrl.kill_file_path());
+
+	// 3. Status reflects active session and aggregated spool bytes (1024 + 2048 = 3072).
+	auto st = cli.Get("/api/v1/control/status", auth);
+	ASSERT_TRUE(st);
+	ASSERT_EQ(st->status, 200);
+	auto st_json = nlohmann::json::parse(st->body);
+	EXPECT_EQ(st_json["node"], "gpu-node-1");
+	EXPECT_EQ(st_json["spool_bytes"], 3072u);
+	ASSERT_EQ(st_json["active_sessions"].size(), 1u);
+	EXPECT_EQ(st_json["active_sessions"][0]["job_id"], "pytorch-job-1");
+
+	// 4. Reject path traversal in sdk_socket!
+	auto bad_sock = body;
+	bad_sock["sdk_socket"] = sock_dir + "/../../etc/passwd";
+	auto res_bad = cli.Put("/api/v1/control/sessions/bad-job", auth, bad_sock.dump(), "application/json");
+	ASSERT_TRUE(res_bad);
+	EXPECT_EQ(res_bad->status, 400);
+
+	// 5. Enforce max_sessions = 2 capacity bound.
+	auto body2 = body;
+	body2["sdk_socket"] = sock_dir + "/pytorch-job-2/events.sock";
+	ASSERT_EQ(cli.Put("/api/v1/control/sessions/pytorch-job-2", auth, body2.dump(), "application/json")->status,
+	          200);
+	auto body3 = body;
+	body3["sdk_socket"] = sock_dir + "/pytorch-job-3/events.sock";
+	EXPECT_EQ(cli.Put("/api/v1/control/sessions/pytorch-job-3", auth, body3.dump(), "application/json")->status,
+	          429);
+
+	// 6. Freeze CAI via POST /api/v1/control/cai -> creates kill_file sentinel on disk!
+	auto freeze = cli.Post("/api/v1/control/cai", auth, R"({"adaptive_frozen":true})", "application/json");
+	ASSERT_TRUE(freeze);
+	ASSERT_EQ(freeze->status, 200);
+	EXPECT_TRUE(ctrl.adaptive_frozen());
+	EXPECT_TRUE(std::filesystem::exists(ctrl.kill_file_path()));
+
+	auto unfreeze = cli.Post("/api/v1/control/cai", auth, R"({"adaptive_frozen":false})", "application/json");
+	ASSERT_TRUE(unfreeze);
+	ASSERT_EQ(unfreeze->status, 200);
+	EXPECT_FALSE(ctrl.adaptive_frozen());
+	EXPECT_FALSE(std::filesystem::exists(ctrl.kill_file_path()));
+
+	// 7. Unbind session on Job completion -> stops session cleanly.
+	auto del1 = cli.Delete("/api/v1/control/sessions/pytorch-job-1", auth);
+	ASSERT_TRUE(del1);
+	EXPECT_EQ(del1->status, 200);
+	EXPECT_EQ(stops.load(), 1);
+	EXPECT_EQ(ctrl.active_session_count(), 1u);
+
+	ctrl.close();
+	EXPECT_EQ(stops.load(), 2);
+}
+
+TEST(AgentControl, ConfigFailsClosedWithoutAuth) {
+	agent::ControlConfig cfg;
+	cfg.http.listen = ":9435";
+	cfg.http.tls.allow_insecure = true;
+	EXPECT_THROW(cfg.validate(), Error) << "enabled control plane without tokens or mTLS must fail closed";
+}
+
+}  // namespace
+}  // namespace etrace

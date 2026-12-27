@@ -146,6 +146,7 @@ causality::v1::Simulation validated_simulation(const v1::WindowInput& input, con
 		sim.set_status(reason == "indistinguishable_from_noise" ? reason : "model_unvalidated");
 		sim.add_rejection_reasons(reason);
 		sim.clear_signed_delta_ns();
+		sim.clear_gpu_busy_delta_ns();
 		sim.clear_benefit_ns();
 		sim.clear_benefit_bounds();
 		sim.clear_interaction_ns();

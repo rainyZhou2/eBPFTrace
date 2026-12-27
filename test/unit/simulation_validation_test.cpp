@@ -33,6 +33,35 @@ v1::WindowInput service() {
 	return input;
 }
 
+TEST(ReplayDeviceTime, UsesRealDeviceIdentityAndClearsUnvalidatedDeltas) {
+	auto input = service();
+	auto& e = *input.mutable_events(0);
+	e.set_provider("etrace-cupti");
+	auto end = e.execution().end();
+	auto& a = *e.mutable_activity();
+	a.set_activity_kind("cuda_kernel");
+	a.set_predecessors_complete(true);
+	*a.mutable_end() = end;
+	auto& gpu = *e.add_resources();
+	gpu.set_kind("gpu");
+	gpu.set_scope("host");
+	gpu.set_generation(3);
+	gpu.set_opaque_id("gpu0");
+	auto record = testing::approved(input, {.source_instance = "svc", .sequence = 1, .reduction_ns = 20}, 100, 80);
+	auto run = [&]() {
+		return validated_simulation(input, record.diagnosis_id, record.changes(), &record,
+		                            testing::publication(), 100);
+	};
+	auto sim = run();
+	ASSERT_TRUE(sim.has_gpu_busy_delta_ns()) << sim.DebugString();
+	EXPECT_EQ(sim.gpu_busy_delta_ns(), 20);
+	for (auto& row : record.validation.holdout)
+		row.scenario_ns = 110;
+	EXPECT_FALSE(run().has_gpu_busy_delta_ns());
+	gpu.clear_generation();
+	EXPECT_FALSE(causality::simulate(input, record.changes(), true).has_gpu_busy_delta_ns());
+}
+
 class SimulationValidation : public ::testing::Test {
 protected:
 	v1::WindowInput input = service();

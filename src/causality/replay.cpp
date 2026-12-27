@@ -1,4 +1,5 @@
 #include "causality/replay.h"
+#include "causality/replay_evidence.h"
 
 #include <algorithm>
 #include <format>
@@ -78,7 +79,8 @@ struct Model {
 	std::optional<IncrementalDag> dag;
 	int64_t earliest = INT64_MAX;
 
-	std::string prepare(detail::Solved& result, const v1::WindowInput& input, bool strict) {
+	std::string prepare(detail::Solved& result, const v1::WindowInput& input, bool strict,
+	                    std::map<size_t, size_t> thresholds) {
 		node_durations.reserve(result.graph.size());
 		node_has_duration.reserve(result.graph.size());
 		for (const auto& n : result.graph) {
@@ -111,7 +113,7 @@ struct Model {
 			pool_of.emplace(i, it->second);
 		}
 		if (pools.empty()) {
-			dag.emplace(std::move(result.graph), 0);
+			dag.emplace(std::move(result.graph), 0, std::move(thresholds));
 		} else {
 			if (result.graph.size() != result.events.size())
 				return "incomplete_resource_pool";
@@ -145,11 +147,12 @@ struct Model {
 		return {};
 	}
 
-	std::optional<uint64_t> run(const Scenario& scenario, const SolveBudget& budget, v1::Simulation& output) {
+	std::optional<uint64_t> run(const Scenario& scenario, const SolveBudget& budget, v1::Simulation& output,
+	                            std::vector<uint64_t>* finishes = nullptr) {
 		if (budget.interrupted())
 			return {};
 		if (dag) {
-			auto duration = dag->replay(scenario.reductions, budget);
+			auto duration = dag->replay(scenario.reductions, budget, finishes);
 			if (!duration)
 				output.set_status("invalid_graph");
 			return duration;
@@ -157,11 +160,13 @@ struct Model {
 		auto resources = pools;
 		for (auto [pool, capacity] : scenario.capacities)
 			resources[pool].capacity = capacity;
-		const auto result = simulate_discrete_events(tasks, resources, 0, scenario.reductions);
+		auto result = simulate_discrete_events(tasks, resources, 0, scenario.reductions);
 		if (!result.valid) {
 			output.set_status(result.status);
 			return {};
 		}
+		if (finishes)
+			*finishes = std::move(result.finish_ns);
 		return result.makespan_ns;
 	}
 };
@@ -398,11 +403,13 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 	auto result = detail::build(input, budget);
 	const bool externally_calibrated = !use_window_measurement && calibration.scope.has_value();
 	const bool strict = externally_calibrated && calibration.scope->require_complete_model;
-	for (const auto* event : result.events) {
-		if (event->activity().activity_kind() == "cuda_nccl_kernel" ||
-		    (strict && event->has_collective() &&
-		     (event->collective().phase() == v1::DEVICE_COMPLETE ||
-		      event->collective().phase() == v1::TRANSFER))) {
+	for (size_t index = 0; index < result.events.size(); ++index) {
+		const auto* event = result.events[index];
+		if ((event->activity().activity_kind() == "cuda_nccl_kernel" ||
+		     (strict && event->has_collective() &&
+		      (event->collective().phase() == v1::DEVICE_COMPLETE ||
+		       event->collective().phase() == v1::TRANSFER))) &&
+		    !detail::progress_modeled(result, index)) {
 			simulation.set_status("unmodeled_service");
 			return simulation;
 		}
@@ -420,8 +427,15 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 		simulation.set_status("incomplete_execution_model");
 		return simulation;
 	}
+	std::map<size_t, size_t> thresholds;
+	if (!detail::bind_replica_races(result, input, budget, thresholds)) {
+		simulation.set_status("unsupported_winner_change");
+		return simulation;
+	}
+	if (!thresholds.empty())
+		simulation.add_assumptions("non_cancelling_equivalent_replicas_equal_release");
 	Model model;
-	if (auto error = model.prepare(result, input, strict); !error.empty()) {
+	if (auto error = model.prepare(result, input, strict, std::move(thresholds)); !error.empty()) {
 		simulation.set_status(error);
 		return simulation;
 	}
@@ -443,7 +457,8 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 		calibration.observed_baseline_ns = distance(model.earliest, finish);
 	}
 	simulation.set_observed_baseline_ns(*calibration.observed_baseline_ns);
-	const auto baseline = model.run({}, budget, simulation);
+	std::vector<uint64_t> finishes;
+	const auto baseline = model.run({}, budget, simulation, &finishes);
 	if (!baseline)
 		return simulation;
 	simulation.set_predicted_baseline_ns(*baseline);
@@ -451,7 +466,8 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 		simulation.add_rejection_reasons("baseline_error");
 		return simulation;
 	}
-	const auto scenario = model.run(interventions.joint, budget, simulation);
+	const auto before = detail::gpu_busy_time(result, model.node_durations, finishes, {});
+	const auto scenario = model.run(interventions.joint, budget, simulation, &finishes);
 	if (!scenario)
 		return simulation;
 	simulation.set_scenario_ns(*scenario);
@@ -461,6 +477,17 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 		simulation.clear_effects();
 		simulation.clear_scenario_ns();
 		return simulation;
+	}
+	if (before) {
+		const auto after =
+		        detail::gpu_busy_time(result, model.node_durations, finishes, interventions.joint.reductions);
+		if (after) {
+			const __int128 delta = static_cast<__int128>(*before) - *after;
+			if (delta >= INT64_MIN && delta <= INT64_MAX) {
+				simulation.set_gpu_busy_delta_ns(static_cast<int64_t>(delta));
+				simulation.add_assumptions("modeled_device_service_union_not_allocation_or_billing");
+			}
+		}
 	}
 	simulation.set_status(model.dag ? "fixed_dag_prediction" : "resource_constrained_prediction");
 	if (*scenario > *baseline)

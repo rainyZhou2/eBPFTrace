@@ -30,14 +30,16 @@ private:
 // Fixed topology. Each replay starts at the immutable baseline, invalidating only changed descendants.
 class IncrementalDag {
 public:
-	IncrementalDag(std::vector<DagNode> graph, size_t target);
+	IncrementalDag(std::vector<DagNode> graph, size_t target, std::map<size_t, size_t> thresholds = {});
 	[[nodiscard]] std::optional<uint64_t> duration() const noexcept { return duration_; }
-	std::optional<uint64_t> replay(const std::map<size_t, uint64_t>& reductions, const SolveBudget& budget = {});
+	std::optional<uint64_t> replay(const std::map<size_t, uint64_t>& reductions, const SolveBudget& budget = {},
+	                               std::vector<uint64_t>* finishes = nullptr);
 	[[nodiscard]] size_t recomputed_nodes() const noexcept { return recomputed_; }
 
 private:
 	std::vector<DagNode> graph_;
 	size_t target_;
+	std::map<size_t, size_t> thresholds_;
 	std::vector<size_t> order_;
 	std::vector<std::vector<size_t>> children_;
 	std::vector<uint64_t> baseline_;

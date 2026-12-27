@@ -7,14 +7,33 @@
 
 namespace etrace::causality {
 
-IncrementalDag::IncrementalDag(std::vector<DagNode> graph, size_t target)
+namespace {
+template <typename Get>
+uint64_t gate_start(const DagNode& node, size_t k, Get finish) {
+	std::vector<uint64_t> times;
+	times.reserve(node.prerequisites.size());
+	for (auto i : node.prerequisites)
+		times.push_back(finish(i));
+	std::nth_element(times.begin(), times.begin() + k - 1, times.end());
+	return std::max(node.release_ns, times[k - 1]);
+}
+}  // namespace
+IncrementalDag::IncrementalDag(std::vector<DagNode> graph, size_t target, std::map<size_t, size_t> thresholds)
     : graph_(std::move(graph)),
       target_(target),
+      thresholds_(std::move(thresholds)),
       order_(graph_.size()),
       children_(graph_.size()),
       baseline_(graph_.size()) {
 	if (target_ >= graph_.size())
 		return;
+	for (auto [node, k] : thresholds_) {
+		if (node >= graph_.size() || !k || k > graph_[node].prerequisites.size())
+			return;
+		const auto& parents = graph_[node].prerequisites;
+		if (std::set<size_t>(parents.begin(), parents.end()).size() != parents.size())
+			return;
+	}
 	std::vector<size_t> ready, pending(graph_.size());
 	for (size_t node = 0; node < graph_.size(); ++node) {
 		if (!graph_[node].duration)
@@ -32,6 +51,8 @@ IncrementalDag::IncrementalDag(std::vector<DagNode> graph, size_t target)
 	for (size_t index = 0; index < ready.size(); ++index) {
 		const auto node = ready[index];
 		order_[node] = index;
+		if (auto it = thresholds_.find(node); it != thresholds_.end())
+			baseline_[node] = gate_start(graph_[node], it->second, [&](size_t i) { return baseline_[i]; });
 		if (!add_duration(baseline_[node], *graph_[node].duration, baseline_[node]))
 			return;
 		for (auto child : children_[node]) {
@@ -44,8 +65,8 @@ IncrementalDag::IncrementalDag(std::vector<DagNode> graph, size_t target)
 		duration_ = baseline_[target_];
 }
 
-std::optional<uint64_t> IncrementalDag::replay(const std::map<size_t, uint64_t>& reductions,
-                                               const SolveBudget& budget) {
+std::optional<uint64_t> IncrementalDag::replay(const std::map<size_t, uint64_t>& reductions, const SolveBudget& budget,
+                                               std::vector<uint64_t>* finishes) {
 	recomputed_ = 0;
 	if (!duration_ || budget.interrupted())
 		return {};
@@ -63,10 +84,15 @@ std::optional<uint64_t> IncrementalDag::replay(const std::map<size_t, uint64_t>&
 		pending.erase(pending.begin());
 		++recomputed_;
 		uint64_t start = graph_[node].release_ns;
-		for (size_t parent : graph_[node].prerequisites) {
+		auto finish_of = [&](size_t parent) {
 			const auto found = changed.find(parent);
-			start = std::max(start, found == changed.end() ? baseline_[parent] : found->second);
-		}
+			return found == changed.end() ? baseline_[parent] : found->second;
+		};
+		if (auto it = thresholds_.find(node); it != thresholds_.end())
+			start = gate_start(graph_[node], it->second, finish_of);
+		else
+			for (size_t parent : graph_[node].prerequisites)
+				start = std::max(start, finish_of(parent));
 		const auto adjustment = reductions.find(node);
 		const auto reduction = adjustment == reductions.end() ? 0 : adjustment->second;
 		const uint64_t finish = start + (*graph_[node].duration - reduction);
@@ -75,6 +101,11 @@ std::optional<uint64_t> IncrementalDag::replay(const std::map<size_t, uint64_t>&
 			for (auto child : children_[node])
 				pending.emplace(order_[child], child);
 		}
+	}
+	if (finishes) {
+		*finishes = baseline_;
+		for (auto [node, t] : changed)
+			(*finishes)[node] = t;
 	}
 	auto target = changed.find(target_);
 	return target == changed.end() ? duration_ : std::optional(target->second);

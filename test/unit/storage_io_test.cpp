@@ -186,6 +186,85 @@ TEST(StorageIO, FollowsOnlySuccessfulAcceptedAttemptAndGeneration) {
 	}
 }
 
+TEST(StorageIO, ReplayReevaluatesOnlyCompleteNonCancellingReplicaRaces) {
+	StorageTrace trace;
+	const auto& other = trace.replica("other", 100);
+	const auto& first = trace.replica("first", 60);
+	trace.join(first);
+	auto& commit = *trace.input.mutable_events(4)->mutable_storage_io();
+	commit.set_acknowledgement(v1::ANY);
+	v1::Intervention change;
+	*change.mutable_event() = trace.input.events(0).id();
+	change.set_reduction_ns(80);
+	CalibrationCheck check{true, .01, 60,
+	                       CalibrationScope{"tenant", "job", "io6", 1, 1, scenario_key({change}), false, true}};
+	EXPECT_EQ(simulate(trace.input, {change}, check).status(), "unsupported_winner_change");
+	auto& gate = *commit.mutable_replay_gate();
+	gate.set_complete(true);
+	gate.set_no_cancellation(true);
+	gate.set_equivalent(true);
+	*gate.add_candidates() = first.id();
+	*gate.add_candidates() = other.id();
+	auto sim = simulate(trace.input, {change}, check);
+	ASSERT_TRUE(sim.has_signed_delta_ns()) << sim.DebugString();
+	EXPECT_EQ(sim.signed_delta_ns(), 40);
+	commit.set_acknowledgement(v1::QUORUM);
+	commit.set_required(2);
+	*commit.add_accepted() = other.id();
+	check.observed_baseline_ns = 100;
+	EXPECT_EQ(simulate(trace.input, {change}, check).signed_delta_ns(), 40);
+	gate.set_no_cancellation(false);
+	EXPECT_FALSE(simulate(trace.input, {change}, check).has_signed_delta_ns());
+}
+TEST(StorageIO, UsesIndependentControlsAndDoesNotChargeParallelSlack) {
+	StorageTrace t;
+	auto& winner = t.replica("A", 100);
+	auto& parallel = t.replica("B", 80);
+	t.join(winner);
+	auto& commit = *t.input.mutable_events(4)->mutable_storage_io();
+	commit.set_required(2);
+	*commit.add_accepted() = parallel.id();
+	auto& seed = *t.input.mutable_events(0);
+	seed.mutable_stamp()->set_normalized_ns(10);
+	seed.mutable_stamp()->set_raw_ns(10);
+	auto& c = *seed.mutable_storage_io()->mutable_controls();
+	c.set_context_digest(std::string(64, 'a'));
+	c.set_independent(true);
+	auto add = [&](const char* name, int finish, v1::EventId* ref) -> v1::Event& {
+		auto& e = t.add(IO::DEVICE_SERVICE, finish, name);
+		e.mutable_storage_io()->set_request_id(e.id().source_instance());
+		e.mutable_storage_io()->mutable_controls()->set_context_digest(c.context_digest());
+		*ref = e.id();
+		return e;
+	};
+	add("A", 8, c.mutable_before());
+	add("C", 30, c.mutable_peer());
+	auto& local = add("D", 42, c.mutable_local());
+	local.set_host_id(seed.host_id());
+	for (auto& r : *local.mutable_resources())
+		r.set_scope(seed.host_id());
+	local.mutable_storage_io()->mutable_device()->set_scope(seed.host_id());
+	local.mutable_storage_io()->mutable_target()->set_scope(seed.host_id());
+	add("E", 20, c.mutable_healthy_device());
+	for (auto& e : *t.input.mutable_events())
+		e.mutable_storage_io()->set_operation("WRITE");
+	v1::ImpactFilter filter;
+	*filter.mutable_resource() = seed.storage_io().device();
+	filter.set_input_cutoff_ns(1100);
+	auto report = solve_impact(t.input, filter, {});
+	ASSERT_EQ(report.impact_summary().targets_size(), 1) << report.DebugString();
+	auto& target = report.impact_summary().targets(0);
+	EXPECT_EQ(target.strongest_claim(), "L2") << target.DebugString();
+	EXPECT_EQ(target.control_refs_size(), 4);
+	EXPECT_EQ(target.delay_ns().lower_ns(), 20u);
+	EXPECT_EQ(target.delay_ns().upper_ns(), 20u);
+	EXPECT_FALSE(target.has_benefit_ns());
+	c.set_independent(false);
+	auto confounded = solve_impact(t.input, filter, {});
+	EXPECT_EQ(confounded.impact_summary().targets(0).strongest_claim(), "L1");
+	EXPECT_EQ(confounded.impact_summary().targets(0).missing_evidence(0), "shared_confounder");
+}
+
 TEST(StorageIO, AsyncDoesNotCreateAnUnobservedJoinAndAnyExcludesLoser) {
 	StorageTrace trace;
 	trace.replica("slow", 100);

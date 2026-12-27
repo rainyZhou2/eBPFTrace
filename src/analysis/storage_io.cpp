@@ -119,6 +119,17 @@ v1::Relation relation(IO::Phase phase) {
 
 }  // namespace
 
+bool equivalent_ack(const Window& window, const v1::Event& ack, const v1::Event& commit) {
+	const auto& a = ack.storage_io();
+	const auto& b = commit.storage_io();
+	const auto* resource = binding_resource(commit);
+	return resource && a.phase() == IO::REPLICA_ACK && b.phase() == IO::COMMIT && a.outcome() == v1::SATISFIED &&
+	       ack.job_id() == commit.job_id() && same_request(a, b) && !multipart(b) && versioned(b) &&
+	       accepted_count(a) && hit(window, ack) && has_resource(ack, *resource) &&
+	       window.lifecycle_allows(ack, *resource) && window.contains_interval(ack) &&
+	       !window.gaps.contains(ack.id().source_instance());
+}
+
 bool storage_binding(const ResourceView& view, const v1::Event& prerequisite, const v1::Event& dependent,
                      const v1::Identity& resource) {
 	const auto& a = prerequisite.storage_io();

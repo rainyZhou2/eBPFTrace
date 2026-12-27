@@ -1,0 +1,43 @@
+# Read-only storage bridge
+
+`etrace_storage.py` accepts a bounded JSON capture from an authorized, immutable export on stdin. It never contacts a storage server, changes placement, reads object data or accepts a tenant name. It emits one protobuf-JSON `FactBatch` for the host, job and cluster selected by the operator. The Collector assigns the tenant and checks its `etrace-storage` grant for every storage or topology fact. Use a separate protected TLS push configuration and credential for each authorized host and job. A capture containing multiple hosts must pass through the bridge once per host.
+
+```sh
+set -o pipefail
+python3 sdk/storage/etrace_storage.py --cluster cluster --job job --host server \
+  --manifest < capture.json > server.manifest.json
+python3 sdk/storage/etrace_storage.py --cluster cluster --job job --host server \
+  < capture.json | etrace causality-push -config /run/etrace/server-push.yaml
+```
+
+Set `input: "-"`, `input_format: json`, and the approved Collector target, token reference and TLS CA in the push configuration. Run the executable from the repository or install the three Python files together. Python 3.9+ and the standard library suffice. Restrict access to stdin captures, manifests, credentials and temporary files. Check the pipeline exit status and compare the manifest's `batchId` when retrying. The bridge leaves the original capture unchanged. Delivery is idempotent for identical input. Retain the export until each host is acknowledged. A partial export can leave an unresolved dependency.
+
+## Capture v1
+
+The executable fixtures in [test_storage.py](../../test/sdk/test_storage.py) show the full envelope, pagination, failures, retries, replicas and multipart fields. Only provide tokens assigned by the installation's authorized mapping service. File IDs, device IDs, object and bucket tokens must be opaque. Do not substitute paths, serial numbers, customer identifiers or object keys. A device path in a Sentinel target is used only for local cross-checking. The bridge cannot authenticate a fabricated input file. Verify the upstream snapshot hash, provenance, policy and host-to-device registry in the trusted exporter before invoking it. Reusing a capture ID for a different execution is invalid.
+
+- Supply `version=1`, `capture_id`, `job`, `cluster`, `backend`, `snapshot_ref`, `policy_hash`, `generation`, `observed_ns`, `valid_from_ns`, `valid_until_ns`, `clock_error_ns` and `targets`. Times are integer Unix nanoseconds. The validity interval is half-open and must cover the I/O and ACK including clock uncertainty. The supplied validity interval must come from placement history. A single observation cannot establish it.
+- Each target contains `id`, `host`, `host_boot`, `device`, `device_generation`, `target_generation` and optionally `kind` from `nvme`, `ssd`, `block_device`. Device and target generation changes create distinct identities.
+- For `backend=3fs`, supply a verified `snapshot.storage.3fsrf.io/v1alpha1` snapshot as `snapshot`, and the immutable Sentinel report pages as `history_pages`. Select one snapshot hash per invocation. The bridge tracks that frame's own `nextOffset` until the declared workload total is reached. It pins policy, cluster, observation and configuration, then follows the trusted workload table through chains and ordered target IDs. Registry `nodeId`, `physicalDevice` and `diskIndex` must agree with the snapshot. Only include registry entries for this job's table. Use the original upstream workload ID or an authorized stable mapping of it throughout the export.
+- For `backend=object`, supply `complete`, `missing_reasons`, `endpoint_scope` and independent `routes`. A route names the endpoint, bucket token, object token, version, optional upload and part, request ID, attempt and target. A missing version cannot support a physical hit. A topology-only export can retain known target mappings with no object routes.
+- `--topology-only` emits just the mappings. `--manifest` returns the batch ID, event count, emitted types, validity, snapshot metadata, pagination status, gaps and original Sentinel exposure, co-occurrence and unknown causality. Neither mode promotes a topology association into an execution dependency.
+
+## Execution records
+
+One envelope describes one checkpoint shard and future generation. Omit all execution fields for topology-only input. The bridge rejects malformed records before printing a batch. Separate asynchronous submission from its actual join.
+
+| Record | Required evidence |
+| --- | --- |
+| `checkpoint` | ID, shard, future ID, common commit/future generation, job attempt, rank and step |
+| `requests[]` | Client request ID, attempt, READ or WRITE, issue time and byte range. For 3FS include file ID/generation, chunk ID, table and chain IDs and versions. For object storage include the versioned route keys. |
+| `services[]` | Matching client key, actual hit, target, host boot, device and generation, I/O ID, byte range, issue, completion, status, replica role and fragment ID. Include an ACK time and status only if observed. A sequential retry references a preceding failed, timed out or cancelled I/O ID in `retry_of` and supplies `backoff_ns`. |
+| `commit` | Host, request ID, attempt, timestamp, status, predicate, required count and the exact accepted I/O IDs. ANY names one observed winner. QUORUM requires independent fragments and targets, and decoded reads name the decode timestamp. Multipart ALL names the completed upload, exact object identity, total range, Complete status and metadata status. |
+| `join` | Observed host wait interval and status for the same future ID and generation. A successful join emits a consumption point and a training CHECKPOINT_WAIT phase with its boundary reference. Without a join the bridge emits no consumer. |
+
+Use separate records for independent resource operations. One service must cover the client's complete extent. The bridge rejects disjoint or partial extents, unverified split/merge relationships, missing ACKs, duplicate winners and unsupported commit combinations. It does not infer flushes from cache hits. For unavailable request evidence, use topology-only mode and keep the upstream gap reason. The exporter allows 32 MiB of input, 256 history pages, 16,384 events per capture across hosts, and at most 4,096 facts or 8 MiB of JSON per output batch.
+
+## Operations and replay
+
+Apply the additive ClickHouse migration before enabling new producers. The materialized view writes resource fingerprints, validity, receipt time and source IDs into `causality_resource_index_v1` with the raw-fact TTL. The fingerprint includes scope and generation. The query re-reads original events within the requested tenant, explicitly authorized jobs and receipt cutoff. It uses candidates to order the bounded job scans. Older facts without index rows remain eligible for a bounded scan. The immutable input includes relevant placement records and their highest observed timestamp. Replaying a revision does not consult live Sentinel or object storage.
+
+Conflicting device generations for one target at the operation time produce `ambiguous_topology`. Missing routes, gaps, partial frames or uncertain boundaries block verified attribution. Inspect `incomplete_topology`, `unverified_storage_retry`, `missing_storage_evidence` and `checkpoint_not_joined` before expanding the window. Roll out one cluster and job first. Compare raw counts, accepted batches, partial results, query time, index amplification and last successful snapshot. To roll back, stop the bridge, wait for in-flight uploads, and restore compatible readers before the previous writer. Leave the additive tables and versioned evidence in place until retention expires.

@@ -225,6 +225,7 @@ TEST(StorageIO, UsesIndependentControlsAndDoesNotChargeParallelSlack) {
 	commit.set_required(2);
 	*commit.add_accepted() = parallel.id();
 	auto& seed = *t.input.mutable_events(0);
+	*t.input.mutable_events(5)->mutable_storage_io()->mutable_join_begin() = seed.stamp();
 	seed.mutable_stamp()->set_normalized_ns(10);
 	seed.mutable_stamp()->set_raw_ns(10);
 	auto& c = *seed.mutable_storage_io()->mutable_controls();

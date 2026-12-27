@@ -42,12 +42,19 @@ void assess_delay(const Solved& result, const Window& window, const std::vector<
 	    io.has_retry_after() || io.attempt() != 1 || io.operation().empty() || !exact(seed.stamp()) ||
 	    !exact(io.end()) || result.graph[path[0]].prerequisites.size() != 1)
 		return missing("unverified_delay_path");
+	const auto& consume = result.events[path[0]]->storage_io();
+	const auto& joined = consume.join_begin();
+	const auto& committed = result.events[path[1]]->stamp();
+	if (!consume.has_join_begin() || !exact(joined) || !exact(committed) ||
+	    joined.normalized_ns() >= committed.normalized_ns())
+		return missing("checkpoint_not_blocking");
 	const auto& commit = result.events[path[1]]->storage_io();
 	const auto& ack = *result.events[path[2]];
 	if (commit.acknowledgement() != v1::ALL || !exact(ack.stamp()) ||
 	    commit.required() != result.graph[path[1]].prerequisites.size())
 		return missing("unverified_alternatives");
-	uint64_t cap = distance(seed.stamp().normalized_ns(), io.end().normalized_ns());
+	uint64_t cap = std::min(distance(joined.normalized_ns(), committed.normalized_ns()),
+	                        distance(seed.stamp().normalized_ns(), io.end().normalized_ns()));
 	for (auto other : result.graph[path[1]].prerequisites) {
 		if (other == path[2])
 			continue;

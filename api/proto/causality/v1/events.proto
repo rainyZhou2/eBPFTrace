@@ -522,6 +522,7 @@ message StorageIO {
   uint64 backoff_ns = 33;
   ReplayGate replay_gate = 34;
   ControlGroup controls = 35;
+  ClockStamp join_begin = 36;
 }
 
 message TransferSegment {

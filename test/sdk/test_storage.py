@@ -121,6 +121,28 @@ class StorageExporter(unittest.TestCase):
             with self.subTest(change=change):
                 self.run_export(c, "trainer", invalid=True)
 
+    def test_proven_race_and_control_refs(self):
+        c = objects()
+        c["commit"].update(predicate="ANY", required=1, accepted=["io"], replay_gate=dict(
+            complete=True, no_cancellation=True, equivalent=True, candidates=["io", "io2"]))
+        trainer = self.run_export(c, "trainer")
+        gate = trainer[0]["storage_io"]["replay_gate"]
+        self.assertEqual(len(gate["candidates"]), 2)
+        self.assertEqual(trainer[1]["storage_io"]["join_begin"]["raw_ns"], str(c["join"]["begin_ns"]))
+        c["commit"]["replay_gate"]["candidates"].pop()
+        self.run_export(c, "trainer", invalid=True)
+        c = capture()
+        server = c["services"][0]
+        server["context_digest"] = "a" * 64
+        server["controls"] = dict(independent=True)
+        for key in ("before", "local", "peer", "healthy_device"):
+            c["services"].append({**{k: v for k, v in server.items() if k != "controls"}, "io_id": key})
+            server["controls"][key] = key
+        records = [row for row in self.run_export(c, "server") if "storage_io" in row]
+        self.assertEqual(records[0]["storage_io"]["controls"]["before"], records[2]["id"])
+        server["controls"]["local"] = "before"
+        self.run_export(c, "server", invalid=True)
+
     def test_quorum_requires_versioned_independent_fragments_and_decode(self):
         c = objects()
         io = self.run_export(c, "trainer")[0]["storage_io"]

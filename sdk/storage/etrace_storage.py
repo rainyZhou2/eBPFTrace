@@ -3,6 +3,7 @@
 
 import argparse
 import json
+import re
 import sys
 
 from _placement import Placement
@@ -30,6 +31,8 @@ class Trace:
             key = request_key(request)
             require(key not in self.requests, "duplicate client attempt")
             self.requests[key] = request
+        self.observations = {token(s["io_id"]): s for s in capture["services"]}
+        require(len(self.observations) == len(capture["services"]) <= 16384, "duplicate or excessive service list")
         for service in capture["services"]:
             self.service(service)
         if "commit" in capture:
@@ -57,6 +60,27 @@ class Trace:
                 require("part_no" not in request, "missing upload")
         return result
 
+    def controls(self, service):
+        signature = token(service["context_digest"])
+        require(re.fullmatch("[a-f0-9]{64}", signature), "invalid control context")
+        result = dict(context_digest=signature)
+        if "controls" not in service:
+            return result
+        controls = service["controls"]
+        require(type(controls["independent"]) is bool, "missing independence assessment")
+        result["independent"] = controls["independent"]
+        seen = {service["io_id"]}
+        for role in ("before", "local", "peer", "healthy_device"):
+            name = token(controls[role])
+            other = self.observations[name]
+            require(name not in seen and other["context_digest"] == signature, "invalid control identity")
+            seen.add(name)
+            host, _, _ = self.placement.endpoints(other["target"])
+            source = digest("storage-v1", self.batch.cluster, self.batch.job, host, self.batch.capture,
+                            ("service", name))
+            result[role] = dict(source_instance="storage-" + source, sequence="1")
+        return result
+
     def service(self, s):
         b = self.batch
         request = self.requests[request_key(s)]
@@ -80,6 +104,8 @@ class Trace:
         fields = dict(self.fields(request), actual_hit=True, device=disk, target=endpoint,
                       fragment_id=token(s["fragment"]))
         body = dict(fields, phase="DEVICE_SERVICE", outcome=outcome(s["status"]), end=b.stamp(finish))
+        if "controls" in s or "context_digest" in s:
+            body["controls"] = self.controls(s)
         if "retry_of" in s:
             previous, failed_ref = self.services[token(s["retry_of"])]
             backoff = number(s["backoff_ns"], 0)
@@ -123,6 +149,18 @@ class Trace:
             del fields["part_no"]
         body = dict(fields, phase="COMMIT", outcome=outcome(commit["status"]), acknowledgement=mode,
                     required=required, accepted=[self.acks[k] for k in selected])
+        if "replay_gate" in commit:
+            proof = commit["replay_gate"]
+            names = [token(name) for name in proof["candidates"]]
+            observed = {name for name, (s, _) in self.services.items() if request_key(s) == request_key(request)}
+            require(mode in ("ANY", "QUORUM") and not multipart and len(names) <= 64
+                    and len(set(names)) == len(names) and set(names) == observed and set(selected) <= observed
+                    and all(proof[k] is True for k in ("complete", "no_cancellation", "equivalent")),
+                    "unproven replica race")
+            require(all(self.services[name][0]["status"] == self.services[name][0]["ack_status"] == "SATISFIED"
+                        for name in names), "unsuccessful replica")
+            body["replay_gate"] = dict(complete=True, no_cancellation=True, equivalent=True,
+                                       candidates=[self.acks[name] for name in names])
         ref = b.emit(commit["host"], "commit", at, resources=[self.shard, self.future], storage_io=body)
         if join is not None:
             self.join(commit, join, fields, ref)
@@ -151,7 +189,7 @@ class Trace:
                 and (join["status"] != "SATISFIED" or
                      (commit["status"] == "SATISFIED" and commit["at_ns"] <= end)), "future mismatch")
         body = dict(fields, phase="CONSUME", outcome=outcome(join["status"]), accepted=[ref],
-                    joined=join["status"] == "SATISFIED")
+                    joined=join["status"] == "SATISFIED", join_begin=b.stamp(begin))
         consumed = b.emit(join["host"], "consume", end, resources=[self.future], storage_io=body)
         phase = dict(workload_kind="training", run_key=b.job, unit_key=digest(c["id"], c["shard"], self.generation),
                      phase="CHECKPOINT_WAIT", attempt=str(number(c["job_attempt"])), end=b.stamp(end),

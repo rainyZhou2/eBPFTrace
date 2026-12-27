@@ -67,6 +67,9 @@ bool valid_storage_io(const v1::Event& event) {
 	    (io.has_retry_after() && (io.phase() != IO::DEVICE_SERVICE || !valid(io.retry_after()) ||
 	                              key(io.retry_after()) == key(event.id()) || io.attempt() < 2)))
 		return false;
+	if (io.has_join_begin() &&
+	    (io.phase() != IO::CONSUME || !time_range(io.join_begin()) || !elapsed(io.join_begin(), event.stamp())))
+		return false;
 	if (io.has_controls()) {
 		const auto& c = io.controls();
 		if (io.phase() != IO::DEVICE_SERVICE || c.context_digest().size() != 64)

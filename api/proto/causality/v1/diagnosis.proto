@@ -161,6 +161,8 @@ message ProbePlan {
   uint32 utility = 10;
   string inputs_digest = 11;
   repeated string decision_reasons = 12;
+  ProbeCost incremental_cost = 13;
+  string cost_version = 14;
 }
 
 message Claim {

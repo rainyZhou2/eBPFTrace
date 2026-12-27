@@ -163,6 +163,7 @@ message DeviceActivity {
   optional uint64 stream_sequence = 4;
   optional uint64 launch_instance = 5;
   bool predecessors_complete = 6;
+  EventId progress_service = 7;
 }
 
 enum Phase {
@@ -248,6 +249,7 @@ message CollectiveActivity {
   uint32 attempt = 22;
   ExchangePlan exchange = 23;
   optional uint32 quorum = 24;
+  EventId progress_service = 25;
 }
 
 message CoverageGap {
@@ -343,6 +345,7 @@ message CaptureTelemetry {
 message CapabilitySnapshot {
   repeated SourceCapability sources = 1;
   CaptureTelemetry telemetry = 2;
+  ProbeProfile profile = 3;
 }
 
 message ObservedInterval {
@@ -517,6 +520,8 @@ message StorageIO {
   string operation = 31;
   EventId retry_after = 32;
   uint64 backoff_ns = 33;
+  ReplayGate replay_gate = 34;
+  ControlGroup controls = 35;
 }
 
 message TransferSegment {
@@ -586,4 +591,52 @@ message SolverPolicy {
   string reference_model = 9;
   repeated DeviceRegistration devices = 10;
   string algorithm_version = 11;
+  repeated string previous_gaps = 12;
+  uint32 previous_unproductive_rounds = 13;
+  bool feedback_available = 14;
+  uint32 previous_semantic_edges = 15;
+}
+
+message ProbeCost {
+  optional uint64 user_cpu_ppm = 1;
+  optional uint64 bpf_cpu_ppm = 2;
+  optional uint64 rss_bytes = 3;
+  optional uint64 map_bytes = 4;
+  optional uint64 export_bytes_per_second = 5;
+  optional uint64 queue_ppm = 6;
+  optional uint64 latency_ns = 7;
+}
+
+message SourceEstimate {
+  string name = 1;
+  string version = 2;
+  ProbeCost cost = 3;
+  uint32 attempts = 4;
+  uint32 resolved = 5;
+  string gap = 6;
+}
+
+message ProbeProfile {
+  string kernel = 1;
+  string workload = 2;
+  string version = 3;
+  ProbeCost allowance = 4;
+  repeated SourceEstimate sources = 5;
+  string job_id = 6;
+}
+
+message ReplayGate {
+  repeated EventId candidates = 1;
+  bool complete = 2;
+  bool no_cancellation = 3;
+  bool equivalent = 4;
+}
+
+message ControlGroup {
+  string context_digest = 1;
+  EventId before = 2;
+  EventId peer = 3;
+  EventId local = 4;
+  EventId healthy_device = 5;
+  bool independent = 6;
 }

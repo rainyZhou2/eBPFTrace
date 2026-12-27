@@ -3,6 +3,7 @@
 #include <stop_token>
 #include <string>
 
+#include "causality/v1/service.pb.h"
 #include "core/causality/contracts.h"
 #include "platform/telemetry.h"
 
@@ -17,11 +18,13 @@ public:
 	SdkSocket(const SdkSocket&) = delete;
 	SdkSocket& operator=(const SdkSocket&) = delete;
 	void run(std::stop_token stop);
+	void advertise(const causality::v1::ContractCapabilities& remote);
 
 private:
 	bool process(std::string_view bytes);
 	std::string path_;
 	std::string host_;
+	std::string advertised_;
 	causality::IEventSink& sink_;
 	prometheus::Counter& rejected_;
 	int fd_ = -1;

@@ -9,6 +9,8 @@
 #include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <algorithm>
+#include <nlohmann/json.hpp>
 
 #include <array>
 #include <cerrno>
@@ -79,6 +81,7 @@ SdkSocket::SdkSocket(std::string path, std::string host, causality::IEventSink& 
 		bound = true;
 		if (::chmod(path_.c_str(), 0600))
 			fail("restrict");
+		advertise({});
 	} catch (...) {
 		if (pid_fd_ >= 0)
 			::close(pid_fd_);
@@ -91,7 +94,39 @@ SdkSocket::SdkSocket(std::string path, std::string host, causality::IEventSink& 
 	}
 }
 
+void SdkSocket::advertise(const causality::v1::ContractCapabilities& remote) {
+	using Event = causality::v1::Event;
+	std::vector<int> tags;
+	for (auto tag :
+	     {Event::kCoverageManifest, Event::kGroupMembership, Event::kWorkloadPhase, Event::kBatchMembership}) {
+		if ((tag == Event::kCoverageManifest) == (coverage_pid_ != 0) && remote.contract_revision() &&
+		    std::ranges::find(remote.payload_tags(), static_cast<uint32_t>(tag)) != remote.payload_tags().end())
+			tags.push_back(tag);
+	}
+	auto data = nlohmann::json{{"contract_revision", tags.empty() ? 0 : 1}, {"payload_tags", tags}}.dump();
+	if (data == advertised_)
+		return;
+	auto dest = path_ + ".capabilities";
+	auto tmp = dest + ".XXXXXX";
+	int fd = ::mkostemp(tmp.data(), O_CLOEXEC);
+	if (fd < 0)
+		fail("create capabilities");
+	struct Temporary {
+		int fd;
+		const char* path;
+		~Temporary() {
+			::close(fd);
+			::unlink(path);
+		}
+	} file{fd, tmp.c_str()};
+	if (::write(fd, data.data(), data.size()) != static_cast<ssize_t>(data.size()) || ::fchmod(fd, 0400) ||
+	    ::rename(tmp.c_str(), dest.c_str()))
+		fail("publish capabilities");
+	advertised_ = std::move(data);
+}
+
 SdkSocket::~SdkSocket() {
+	::unlink((path_ + ".capabilities").c_str());
 	if (pid_fd_ >= 0)
 		::close(pid_fd_);
 	::close(fd_);

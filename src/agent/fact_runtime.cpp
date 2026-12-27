@@ -390,8 +390,26 @@ void FactRuntime::finish() {
 void FactRuntime::ship(std::stop_token stop) {
 	int attempt = 0;
 	uint64_t corrupt = 0;
+	auto refresh = Clock::time_point::min();
 	while (!stop.stop_requested()) {
 		try {
+			if ((socket_ || coverage_) && Clock::now() >= refresh) {
+				v1::ContractCapabilities capabilities;
+				try {
+					capabilities = transport_.capabilities(stop);
+				} catch (const std::exception& e) {
+					log_.warn("collector capability discovery failed", {{"err", e}});
+				}
+				refresh = Clock::now() + 30s;
+				try {
+					if (socket_)
+						socket_->advertise(capabilities);
+					if (coverage_)
+						coverage_->advertise(capabilities);
+				} catch (const std::exception& e) {
+					log_.warn("SDK capability publication failed", {{"err", e}});
+				}
+			}
 			auto record = queue_.peek();
 			if (auto count = queue_.corrupted(); count > corrupt) {
 				report_loss("corrupt_fact_record", count - corrupt);

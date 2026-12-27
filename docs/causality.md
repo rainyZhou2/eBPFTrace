@@ -6,6 +6,8 @@
 
 每个作业尝试使用唯一的 `ETRACE_JOB_ID`。共用同一个作业 ID 的参与者必须属于同一个信任域。每个租户使用独立的 Collector、Query 凭证及 Worker 配置。采集端仍按租户划分信任域。Query 的普通令牌可访问整个租户，可使用[作业级令牌](ui.md)单独限制查询范围。SDK 进程与 Agent 使用同一有效 UID，套接字目录由 Agent 所有且禁止组和其他用户写入。每次重启或切换作业使用独立的来源实例。旧业务路径可以继续只使用 off-CPU 批次。
 
+扩展事件的权限、证据要求和回退步骤见[跨层证据接入与排障](evidence.md)。
+
 ### 部署顺序
 
 1. 参考 [配置目录](../configs/causality/)。准备 `CLICKHOUSE_ADDR`、`CLICKHOUSE_USER`、`CLICKHOUSE_PASSWORD`、`ETRACE_CAUSALITY_TENANT`、独立的 `ETRACE_INGEST_TOKEN` / `ETRACE_QUERY_TOKEN`。使用 Secret 挂载服务器证书、私钥及客户端信任根。各服务的证书 SAN 应与实际主机名匹配。ClickHouse 原生连接应部署在受限网络中。
@@ -39,7 +41,7 @@ kubectl -n etrace scale statefulset/etrace-graph-worker --replicas=2
 
 ## 模拟与验收
 
-Query 通过 `simulation_calibrations` 接收管理员提供的独立实验记录。每项包含 `diagnosis_id`、`revision`、`source_instance`、`sequence`、`reduction_ns`、`observed_baseline_ns`、`observed_scenario_ns`。模型基线与已知干预的收益均须在实测值 10% 以内。对同一版本调用 `POST /api/v1/diagnoses/{id}/simulate`，提交 `graph_revision` 和 `interventions` 数组，每项包含 `event`、`reduction_ns`。多项联合干预、容量调整及可选的校准存储见[模型校准](reliability.md#模拟与可信度)。客户端参数不能开启校准。存在未闭合依赖、未知资源调度或缺少独立测量时不发布收益。显式资源池支持 FIFO 和同就绪时间的优先级。局部控制实验不能迁移为 GPU 或用户作业的校准记录。
+操作员可对已发布修订调用 `POST /api/v1/diagnoses/{id}/simulate`，提交 `graph_revision` 和 1–128 个 `interventions`。支持单事件时长减量、资源池容量和按类别减少服务时长。Query 默认关闭预测发布。只有管理员提供与快照、版本和干预范围匹配的独立实验记录并开启发布后才会返回通过验证的预测。旧版校准仅供离线复现。HTTP 200 仍可能表示拒绝，须检查 `status`、`rejection_reasons` 和可空的 `signed_delta_ns`。使用 `GET /api/v1/diagnoses/{id}/simulations/{scenario_key}?revision=R` 读取已保存的预测及其失效状态。详见[模型校准](reliability.md#模拟与可信度)。
 
 ```sh
 make test build

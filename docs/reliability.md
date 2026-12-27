@@ -72,7 +72,7 @@ Agent 每五秒上报能力和开销。控制循环发现策略状态变化时�
 
 普通窗口按事件身份和内容确定顺序。过大时优先读取目标、显式依赖，再沿资源和通信组查找邻近事件。显式依赖最多回溯八轮，资源关联最多四轮。关联键只用于缩小读取范围，求解器仍核对完整身份。超预算的结果标记为 `PARTIAL` 或截断，禁止把缺失前置条件当作零时延。
 
-区间按开始时刻入窗，序号按发出顺序分配。对于窗口内的序号空洞，最多读取 512 条窗口外记录验证连续性。它们不能进入因果图。确认的投递损失按原区间影响对应窗口。生命周期最多回查前一天，能力受保留期及读取预算限制。历史版本缺少新增索引的行可参与普通窗口求解，旧数据的追溯和选择性查询可能不完整。
+有归一化时间的区间按半开窗口相交读取，点事件按开始时刻入窗，序号按发出顺序分配。迁移前的行缺失实际结束时间，跨窗口查询可能漏掉早于窗口开始的旧区间。缺失不可变输入时不再从实时表重建已发布修订。参见[扩展证据的发布与回滚](evidence.md)。对于窗口内的序号空洞，最多读取 512 条窗口外记录验证连续性。它们不能进入因果图。确认的投递损失按原区间影响对应窗口。生命周期最多回查前一天，能力受保留期及读取预算限制。历史版本缺少新增索引的行可参与普通窗口求解，旧数据的追溯和选择性查询可能不完整。
 
 Worker 默认每批 8 个任务、每次预算 60 秒、最多尝试 5 次。存储调用仍受各自的连接与查询超时约束。租约按 TTL 的三分之一续约，提交前再次确认所有权。Worker 先保存输入，随后通过 Kubernetes Lease CAS 固定版本、截止时间和输入与结果的组合摘要。尚未提交时可以重新选取输入。提交后只接受相同截止时间、请求身份和摘要的快照。接管者按原始截止时间计算恢复窗口，默认上限为 60 秒 × 5 次，包含等待和退避。节点时钟偏差、积压和停机可能缩短可用窗口。单进程协调器在进程内保留未确认提交的截止时间和摘要，结果可见或任务终止后释放。上限为 4,096 个分区，满载时可清理过期超过 4 小时的记录，仍无空间会拒绝新分区。此记录无法跨进程重启保存。Worker 取得租约后重新读取发布状态，跳过已失败或仍在退避的旧任务。
 
@@ -84,9 +84,17 @@ Worker 在写入前识别已经可见的相同结果，计入 `etrace_worker_pub
 
 ## 模拟与可信度
 
-Worker 的 `references` 按 `diagnosis_id`、`revision`、`model` 和 `baseline_ns` 提供独立参考值。缺少可信基线时不计算相对延迟。Query 的 `simulation_calibrations` 支持旧的单事件格式和 `interventions` 列表，列表项使用 `source_instance`、`sequence` 和 `reduction_ns` 或 `capacity`。管理员提供 `observed_baseline_ns` 与 `observed_scenario_ns`，当前 `model_version` 为 1。HTTP 模拟只匹配同一租户、图版本和干预组合。固定 DAG 可请求上下界，可能改变调度次序的资源模型拒绝此类区间。
+Worker 的 `references` 按诊断、修订和模型提供独立基线。Query 只接受服务端配置文件中的校准。旧版 `simulation_calibrations` 单事件格式和 `model_version: 1` 可继续加载，仅用于离线复现。请求中的 `calibrated` 字段会被拒绝。
 
-`persist_calibrations` 默认关闭。启用后，匹配的管理员配置会在首次模拟时写入独立记录，后续重启可按原作用域取回。缺失、歧义或验证未通过时不发布收益。关闭该开关并删除相应配置可停止使用存储校准。应用请求不能提交校准值。
+1. 在隔离实验中固定设备、拓扑、工作量与调度。分别进行未监测、仅监测、监测加干预的成对测量，交替或随机化顺序。独立运行按时间块拆分，禁止把同一运行的多个 Step 拆到两组。审批方负责核对运行标识、采集成本、时间误差、域信息和数据来源。
+2. 每条 `simulation_calibrations` 项指定 `diagnosis_id`、`revision`、`model_version: 2`、`interventions` 和 `validation`。单事件干预提供 `source_instance`、`sequence` 和 `reduction_ns`，可选 `minimum_reduction_ns` 与 `maximum_reduction_ns`。调整容量时将减量替换为 `capacity`。类别干预提供 `speedup_percent` 和 `match_operation` 或 `match_resource_kind`，后者可附带 `match_resource_id`。百分比代表减少的服务时长比例。场景键覆盖所有输入边界并忽略干预顺序。
+3. `validation` 绑定 `tenant`、`job_id`、`target_source`、`target_sequence`、`snapshot_digest`、`expanded_targets_digest`、`rule_version: execution-v2`、`model`、`domain`。快照摘要沿用 Worker 清除修订后的二进制快照 SHA-256。模型名和展开集合摘要可从同一快照、同一干预的离线 C++ 回放读取。支持 `fixed_dag` 与 `resource_constrained`。受限回放要求主机本地池，所有工作片的 `replay_release_ns` 明确，池成员齐全、初始空闲、无外部占用、非抢占且服务量已扣除排队。强制 FIFO，就绪时间相同时依次按优先级、事件键排序。
+4. `validation` 还需 `experiment_id`、`approved_by`、`expires_at_ns`（Unix 纳秒）、`resolution_ns`、`clock_error_ns`、`noise_ns`，以及 `training` 和 `holdout` 两组独立运行。每次运行填写 `run_id`、`time_block`、`unmonitored_ns`、`control_ns` 与 `scenario_ns`。标记 `warmup: true` 或填写 `discard_reason` 的运行不参与统计。两组各最多 128 条，每组至少 5 个有效样本，单条校准编码不超过 64 KiB。训练组与留出组的运行 ID 和时间块均不得交叉。
+5. 将 Query 的 `simulation.domain` 与验证记录中的 `domain` 按真实适用域分别配置，字段包含 `device`、`topology`、`driver`、`runtime`、`algorithm`、`parallelism`、`input`、`concurrency`、`scheduler`、`cache`、`workload`、`rank_layout`、`batch`。Query 逐键比对，环境变动时须同步更新当前域。经过外部实测验收再设置 `simulation.publish_predictions: true`。独立留出验证始终启用。基线和有显著方向的收益相对误差上限 `simulation.max_relative_error` 默认 0.10，只能收紧。
+
+留出组以每次运行的 `control_ns - scenario_ns` 为配对差，按运行单位重采样 2,000 次，报告均值的 95% Bootstrap 区间。真实收益落在计时分辨率、两倍时钟误差界、预登记噪声阈值三者的最大值内，返回 `indistinguishable_from_noise`。区间跨零、方向不一致及超过误差门槛时均不发布预测。回退保留负的 `signed_delta_ns`，旧 `benefit_ns` 返回空。固定 DAG 的输入敏感性区间与留出置信区间分开报告。单项、边际和交互效应只解释模型，未经逐项验证时不作单项上线承诺。
+
+已发布预测写入 `causality_artifacts_v1` 的独立类别，按租户、诊断、图修订和场景键隔离。每个场景最多保留 32 份不同预测，沿用诊断保留期。读取历史必须检查 `invalidated` 和 `invalidation_reason`。只有启用 `persist_calibrations` 才会另外保存原始校准。重启后若未携带原记录，只有将已审批的 `validation_ref` 显式加入 `simulation.active_digests` 才能恢复使用。撤销时将原记录的 `validation.revoked` 置为真，并从所有 Query 副本移除相应摘要。回滚先关闭预测发布，保留历史引用。监控 `etrace_simulation_decisions_total` 的模型和拒绝原因。
 
 设备空闲证据另用 `trusted_stall_socket` 和 `trusted_stall_pid`，要求同 UID、匹配的存活进程和独立套接字。Collector 还要求将对应的专用采集凭证加入 `fact_policy.coverage_tokens`。该令牌必须同时出现在已有 `tokens` 中。普通 SDK 套接字禁止提交 `DeviceStall`。求解器需要完整覆盖、关联两端的协议阶段、稳定设备及物理归属。缺失证据时返回未知。
 
@@ -99,7 +107,7 @@ ETRACE_KERNEL=1 test/e2e/causality/run.sh
 test/e2e/causality/ha.sh
 ```
 
-第一条包括普通构建、回放和标注案例、定时干预、Python SDK、断连恢复和双副本测试。第二条使用独立 ClickHouse 运行存储契约测试。原有 Make 目标会先移除名为 `etrace-ch` 的容器，只能在没有同名业务容器的测试环境运行。内核场景要求允许在隔离 Linux 环境加载 BPF。最后一条需要 Kind 与 kubectl。双副本场景只有一个 Keeper 和一个分片，验证复制及读取，未覆盖 Keeper 多数派丢失。Kind 验证原 Worker 暂停、接管者恢复连接及旧进程恢复。控制阶段由 SDK 发送，GPU、NCCL、RDMA 和生产负载仍需另外验收。
+第一条包括普通构建、回放和标注案例、定时干预、Python SDK、扩展证据、断连恢复和双副本测试。第二条使用独立 ClickHouse 运行存储契约测试。原有 Make 目标会先移除名为 `etrace-ch` 的容器，只能在没有同名业务容器的测试环境运行。内核场景要求允许在隔离 Linux 环境加载 BPF。最后一条需要 Kind 与 kubectl。双副本场景只有一个 Keeper 和一个分片，验证复制及读取，未覆盖 Keeper 多数派丢失。Kind 验证原 Worker 暂停、接管者恢复连接及旧进程恢复。控制阶段由 SDK 发送，GPU、NCCL、RDMA 和生产负载仍需另外验收。
 
 `WorkerRenewal.*` 通过可控存储和租约边界重放保存快照后丢失租约、CAS 后退出、响应丢失、取消、摘要冲突和重试耗尽。Kind 脚本在首版可见后暂停原 Worker，隔离接管者的控制网络，恢复连接后核对迟到修订，再强杀接管者并恢复原进程，检查取消后的迟到事实和子任务。脚本输出轮询批次积压采样峰值、请求恢复连接到 Query 可见的时间，以及按版本统计的输入和结果摘要、重试次数。双副本脚本同步并比较两个本地表的版本和摘要。进程内故障注入无法证明对应网络故障已在真实集群复现。脚本需在独立测试环境运行，历史结果不覆盖新增场景。
 

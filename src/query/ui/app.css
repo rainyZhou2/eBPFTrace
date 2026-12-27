@@ -128,6 +128,13 @@ body.tab-causality #filters, #causality [hidden] { display: none; }
 #causality .axis { background: #fff; position: sticky; top: 0; z-index: 1; }
 #causality .ticks { display: flex; align-items: center; justify-content: space-between; font: 11px ui-monospace, Menlo, monospace; }
 #causality .track { position: relative; background: linear-gradient(to right, #e1e9f1 1px, transparent 1px) 0 0 / 25% 100%; }
+#causality .device-coverage { flex-basis: 100%; min-width: 0; }
+#causality .device-coverage details { margin-top: 6px; overflow-wrap: anywhere; }
+#causality .coverage-slice { position: absolute; inset-block: 8px; min-width: 1px; background: #627e9c; border-radius: 2px; }
+#causality .coverage-slice[data-kind="COVERED"] { background: #247669; }
+#causality .coverage-slice[data-kind="MASKED"] { background: #8264b1; }
+#causality .coverage-slice[data-kind="EXPOSED"] { background: #bc5423; }
+#causality .coverage-slice[data-kind="UNVERIFIED"] { background: repeating-linear-gradient(135deg,#8795a6 0 2px,transparent 2px 6px); }
 #causality .interval { position: absolute; height: 27px; min-height: 0; overflow: hidden; font-size: 11px;
   padding: 0 2px; white-space: nowrap; text-overflow: ellipsis; background: #dcecfb; border: 1px solid #8cb7de; color: #123963; border-radius: 4px; }
 #causality .interval.critical { background: #c6eee7; color: #004f48; border-color: #419a90; }

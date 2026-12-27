@@ -22,7 +22,7 @@ const bounds = interval => {
 };
 const measures = [
   ["Thread blocked", "thread_blocked_ns"], ["Critical delay", "critical_path_delay_ns"],
-  ["Peer GPU impact", "peer_gpu_impact_ns"], ["Reference baseline", "reference_baseline_ns"]
+  ["Exposed peer wait · lower bound", "peer_gpu_impact_ns"], ["Reference baseline", "reference_baseline_ns"]
 ];
 
 function element(tag, text, cls) {
@@ -152,6 +152,44 @@ function laneNames(node, group, ranks) {
   return [host];
 }
 
+function coverageTimeline(assessment) {
+  const panel = element("div", null, "device-coverage");
+  const intervals = assessment.intervals || [];
+  const candidate = intervals.find(part => part.kind === "CANDIDATE");
+  if (!candidate) return panel;
+  const origin = BigInt(candidate.begin_ns), width = BigInt(candidate.end_ns) - origin;
+  if (width <= 0n) return panel;
+  const percent = delta => Number(delta * 1000000n / width) / 10000 + "%";
+  panel.append(element("p", "Candidate starts at " + ns(origin) + " · normalized time", "meta"));
+  for (const [kind, label] of [["CANDIDATE", "Candidate"], ["COVERED", "Covered"], ["BLOCKED", "Blocked"],
+    ["MASKED", "Masked"], ["EXPOSED", "Exposed"], ["UNVERIFIED", "Unverified"]]) {
+    const slices = intervals.filter(part => part.kind === kind);
+    if (!slices.length) continue;
+    const row = element("div", null, "lane"), track = element("div", null, "track");
+    let total = 0n;
+    for (const slice of slices) {
+      const start = BigInt(slice.begin_ns), end = BigInt(slice.end_ns);
+      if (start < origin || end <= start || end > origin + width) continue;
+      const bar = element("span", null, "coverage-slice");
+      bar.dataset.kind = kind;
+      bar.style.left = percent(start - origin);
+      bar.style.width = percent(end - start);
+      bar.title = label + " [" + start + ", " + end + ") ns";
+      total += end - start;
+      track.append(bar);
+    }
+    row.append(element("strong", label + (assessment.intervals_truncated ? "" : " · " + ns(total))), track);
+    panel.append(row);
+  }
+  if (assessment.intervals_truncated)
+    panel.append(element("p", "Interval display truncated. See the measured bounds above.", "warning"));
+  const details = element("details");
+  details.append(element("summary", "Interval boundaries"), limited(intervals,
+    part => element("div", part.kind + " [" + part.begin_ns + ", " + part.end_ns + ") ns", "mono"), "", 12));
+  panel.append(details);
+  return panel;
+}
+
 function timeline(state, select) {
   const lanes = new Map(), unaligned = [], view = state.time;
   for (const node of state.nodes) {
@@ -251,7 +289,10 @@ function prediction(result) {
   box.append(facts([["Predicted benefit", ns(result.benefit_ns)], ["Benefit bounds", bounds(result.benefit_bounds)],
     ["Predicted baseline", ns(result.predicted_baseline_ns)], ["Observed baseline", ns(result.observed_baseline_ns)],
     ["Scenario", ns(result.scenario_ns)], ["Calibration scope", result.calibration_scope || unknown]]));
-  if (result.benefit_ns == null) box.append(element("p", "No quantified benefit was published.", "warning"));
+  if (result.signed_delta_ns != null) box.append(facts([["Signed change", ns(result.signed_delta_ns)],
+    ["Validation", result.validation_ref], ["Model", result.model_digest]]));
+  for (const reason of result.rejection_reasons || []) box.append(element("p", reason, "warning"));
+  if (result.benefit_ns == null && result.signed_delta_ns == null) box.append(element("p", "No quantified benefit was published.", "warning"));
   for (const text of result.assumptions || []) box.append(element("p", text, "meta"));
   if (result.effects?.length) box.append(table(["Event", "Standalone", "Marginal"],
     result.effects.map(e => [eventName(e.event), ns(e.standalone_benefit_ns), ns(e.marginal_benefit_ns)])));
@@ -267,7 +308,8 @@ function compare(report, base) {
     field("Status", r => r.status), field("Clock", r => r.clock_quality), field("Critical path", r => bounds(r.critical_path?.duration))];
   for (const [label, key] of measures) {
     const a = base[key], b = report[key];
-    const delta = a == null || b == null ? null : BigInt(b) - BigInt(a);
+    const comparable = key !== "peer_gpu_impact_ns" || (base.metric_semantics_version === 2 && report.metric_semantics_version === 2);
+    const delta = !comparable || a == null || b == null ? null : BigInt(b) - BigInt(a);
     rows.push([label, ns(a), ns(b), delta > 0n ? "+" + ns(delta) : ns(delta)]);
   }
   rows.push(field("First cause", r => eventName(r.ranked_causes?.[0]?.event ?? r.root_candidates?.[0])),
@@ -382,13 +424,14 @@ export function installCausality({ refresh, saveState }) {
     const controller = new AbortController();
     pending.set(name, controller);
     const timeout = setTimeout(() => controller.abort(new Error("Request timed out. Try again.")), 30000);
-    diag(destination).replaceChildren();
+    const sink = typeof destination === "string" ? diag(destination) : destination;
+    sink.replaceChildren();
     controls();
     try {
       await work(controller.signal);
     } catch (error) {
       if (pending.get(name) === controller) {
-        diag(destination).textContent = controller.signal.aborted ? controller.signal.reason.message : error.message;
+        sink.textContent = controller.signal.aborted ? controller.signal.reason.message : error.message;
       }
     } finally {
       clearTimeout(timeout);
@@ -435,6 +478,61 @@ export function installCausality({ refresh, saveState }) {
     return row;
   }
 
+  function resourceLookup(node) {
+    const resources = (node.resources || []).filter(r => !r.partial && r.opaque_id && r.scope && r.generation !== "0");
+    const panel = element("div", null, "boundary");
+    if (readOnly || !resources.length || node.begin?.normalized_ns == null) return panel;
+    const picker = element("select"), output = element("div");
+    picker.setAttribute("aria-label", "Stable resource");
+    picker.replaceChildren(...resources.map((r, i) => new Option(identity(r), i)));
+    output.setAttribute("role", "status");
+    const time = BigInt(node.begin.normalized_ns);
+    const windowStart = time > 1000000000n ? time - 1000000000n : 1n;
+    const now = BigInt(Date.now()) * 1000000n;
+    const windowEnd = time + 60000000000n < now ? time + 60000000000n : now;
+    const job = state.report.job_id;
+    let id, cutoff;
+    const find = button("Find downstream targets", () => { id = cutoff = null; read(); });
+    function read(cursor) {
+      find.disabled = picker.disabled = true;
+      task("downstream", async signal => {
+        output.textContent = "Looking up downstream targets…";
+        if (!id) {
+          const result = await request(signal, "/api/v1/impacts", {}, {
+            job_ids: [job], resource: resources[picker.selectedIndex], direction: "downstream",
+            include_exposures: true, max_targets: 20, begin_ns: String(windowStart), end_ns: String(windowEnd)
+          });
+          if (!/^[0-9a-f]{64}$/.test(result.impact_id)) throw new Error("Invalid impact ID.");
+          id = result.impact_id;
+        }
+        const page = await request(signal, "/api/v1/impacts/" + id, cursor ? { cursor } : {});
+        if (page.impact_id !== id || (cutoff && cutoff !== page.input_cutoff_ns))
+          throw new Error("Impact snapshot changed. Start a new lookup.");
+        cutoff = page.input_cutoff_ns;
+        output.replaceChildren(facts([["Status", page.status], ["Cutoff", ns(cutoff)]]));
+        if (["ACCEPTED", "RUNNING", "RETRYING"].includes(page.status)) {
+          output.append(button("Check progress", () => read()));
+          return;
+        }
+        output.append(limited(page.targets, row => {
+          const item = element("div", null, "boundary");
+          item.append(element("strong", row.strongest_claim + " · " + row.job_id),
+            element("p", eventName(row.target)), element("p", (row.witness_refs || []).map(
+              ref => ref.event ? eventName(ref.event) : "Gate " + ref.aggregate_id).join(" → "), "mono"));
+          if (row.missing_evidence?.length) item.append(element("p", row.missing_evidence.join(", "), "meta"));
+          return item;
+        }, "No verified targets in this window.", 5));
+        if (page.boundaries?.length) output.append(element("p", page.boundaries.join(", "), "warning"));
+        if (page.next_cursor) output.append(button("Next targets", () => read(page.next_cursor)));
+      }, output).finally(() => { find.disabled = picker.disabled = false; });
+    }
+    picker.onchange = () => { output.replaceChildren(); };
+    panel.append(element("h3", "Resource exposure"), picker,
+      element("p", "Same job, from 1 s before this event to 60 s after it or now. L0 marks exposure. L1 requires a dependency.", "meta"),
+      find, output);
+    return panel;
+  }
+
   function inspectNode(node) {
     const box = diag("inspector");
     box.replaceChildren(element("h2", "Event detail"), element("strong", eventName(state.selected), "mono"));
@@ -457,10 +555,11 @@ export function installCausality({ refresh, saveState }) {
     if (!readOnly) controls.append(button("Model change", () => show("scenario")));
     const details = element("details");
     details.append(element("summary", "Clock stamps & resources"), element("pre", JSON.stringify(node, null, 2)));
-    box.append(controls, details);
+    box.append(controls, details, resourceLookup(node));
   }
 
   function inspectEdge(edge) {
+    stop("downstream");
     stop("detail");
     const box = diag("inspector");
     box.replaceChildren(element("h2", "Edge detail"), gradeBadge(edge.grade),
@@ -487,6 +586,7 @@ export function installCausality({ refresh, saveState }) {
   }
 
   function select(id, focus = true) {
+    stop("downstream");
     stop("detail");
     state.selected = id;
     const key = eventName(id);
@@ -516,6 +616,15 @@ export function installCausality({ refresh, saveState }) {
     entries.unshift(["Critical path", bounds(report.critical_path?.duration)]);
     entries.push(["Amplification", report.amplification == null ? unknown : report.amplification + "×"]);
     diag("impact").replaceChildren(facts(entries, "metrics"));
+    if (report.legacy_candidate != null)
+      diag("impact").append(element("p", "Legacy candidate · " + ns(report.legacy_candidate) + " · excluded from comparisons", "warning"));
+    if (report.claims?.length) diag("impact").append(limited(report.claims, claim => {
+      const item = element("div", null, "boundary");
+      const label = claim.state === "UNKNOWN" ? "Unknown" : claim.level || claim.state || unknown;
+      item.append(reference(claim.target), " · " + label + " · " + claim.kind + " · " + bounds(claim.bounds));
+      if (claim.reason_codes?.length) item.append(" · " + claim.reason_codes.join(", "));
+      return item;
+    }, "", 10));
     const ranked = report.ranked_causes?.length ? report.ranked_causes :
       (report.root_candidates || []).map(event => ({ event, reason: "Unranked candidate" }));
     diag("roots").replaceChildren(limited(ranked, (cause, i) => {
@@ -536,6 +645,15 @@ export function installCausality({ refresh, saveState }) {
     diag("coverage").replaceChildren(facts([["Accepted", coverage.accepted_events], ["Duplicates", coverage.duplicate_events],
       ["Conflicts", coverage.conflicting_ids], ["Rejected", coverage.rejected_events], ["Sources with gaps", coverage.sources_with_gaps],
       ["Reference model", report.reference_model || unknown]]));
+    if (report.coverage_assessments?.length)
+      diag("coverage").append(limited(report.coverage_assessments, item => {
+        const row = element("div", null, "boundary");
+        row.append(reference(item.target), " · " + item.state, element("p", identity(item.scope), "mono"));
+        if (item.reason_codes?.length) row.append(element("p", item.reason_codes.join(", "), "warning"));
+        if (item.intervals?.length) row.append(coverageTimeline(item));
+        if (item.evidence_refs?.length) row.append(path(item.evidence_refs, false));
+        return row;
+      }, "", 8));
     const critical = report.critical_path;
     const paths = diag("paths");
     paths.replaceChildren(element("strong", bounds(critical?.duration)));
@@ -591,6 +709,28 @@ export function installCausality({ refresh, saveState }) {
     diag("graph").replaceChildren(graph);
   }
 
+  function memberLookup(id) {
+    const box = element("div"), output = element("div", null, "scroll");
+    const revision = state.report.graph_revision, base = state.base;
+    const limit = 100;
+    function load(offset) {
+      task("members-" + id, async signal => {
+        const data = pinned(await request(signal, base + "/aggregates/" + id, { revision, offset, limit }), revision);
+        const members = data.members || [], next = offset + members.length;
+        if (data.aggregate_id !== id || !Number.isSafeInteger(data.member_count) || next > data.member_count ||
+            members.length > limit || (next < data.member_count ? data.next_offset !== next || !members.length
+              : data.next_offset != null)) throw new Error("Invalid membership page.");
+        output.append(element("p", data.member_count + " recorded members", "meta"),
+          table(["Rank", "Earliest ready", "Latest ready", "Evidence"], members.map(member =>
+            [member.rank ?? 0, ns(member.earliest_ns), ns(member.latest_ns), reference(member.evidence)])));
+        if (offset) output.append(button("Previous members", () => load(Math.max(0, offset - limit))));
+        if (next < data.member_count) output.append(button("Next members", () => load(next)));
+      }, output);
+    }
+    box.append(button("View members", () => load(0)), output);
+    return box;
+  }
+
   function matrix() {
     const box = diag("collectives"), group = state.collectives[diag("group-id").selectedIndex];
     box.replaceChildren();
@@ -624,17 +764,39 @@ export function installCausality({ refresh, saveState }) {
       if (offset + 100 < ordered.length) grid.append(button("Next ranks", () => grid.replaceWith(render(offset + 100))));
       return grid;
     }
+    const ids = new Set(group.aggregate_ids || []);
+    const gates = (state.report.aggregate_nodes || []).filter(node => ids.has(node.aggregate_id));
+    if (gates.length) box.append(limited(gates, gate => {
+      const item = element("div");
+      item.append(facts([["Predicate", gate.predicate], ["State", gate.complete ? "Complete" : gate.reason || "Partial"],
+        ["Potential latest ranks", gate.latest_ranks?.join(", ") || unknown], ["Missing ranks", gate.missing_ranks?.join(", ") || "—"]]));
+      if (/^[0-9a-f]{64}$/.test(gate.aggregate_id)) item.append(memberLookup(gate.aggregate_id));
+      return item;
+    }));
     box.append(render(0), element("h3", "Propagation"), limited(group.propagation, edgeRow, "No propagation evidence."));
   }
 
   function renderPlans() {
     const report = state.report;
     const plans = report.probe_plans?.length ? report.probe_plans : [report.suggested_probe_plan].filter(Boolean);
+    diag("outcomes").replaceChildren();
+    diag("receipts").hidden = !plans.length;
+    diag("receipts").onclick = () => task("receipts", async signal => {
+      const revision = report.graph_revision;
+      const data = pinned(await request(signal, state.base + "/plans", { revision }), revision);
+      const box = diag("outcomes");
+      box.append(limited(data.outcomes, entry => facts([["Host", entry.host], ["State", entry.state],
+        ["Reason", entry.reason], ["Probes", entry.active_probes?.join(", ") || "—"],
+        ["Observed", ns(entry.observed_ns)], ["Losses", entry.losses], ["Plan ID", entry.plan_id]]),
+        "No confirmed outcomes for this revision.", 5));
+      if (data.outcomes_truncated) box.append(element("p", "Outcome list truncated.", "warning"));
+    }, "outcomes");
     diag("plans").replaceChildren(limited(plans, plan => {
       const row = element("div");
       row.append(facts([["Host", plan.host], ["Provider", plan.provider], ["Sources", plan.sources?.join(", ")],
         ["Covered gaps", plan.covered_gaps?.join(", ")], ["Events / s", plan.estimated_events_per_second],
-        ["TTL", plan.ttl_seconds + " s"]]));
+        ["TTL", plan.ttl_seconds + " s"], ["Planner", plan.planner_version || "v1"],
+        ["Decision", plan.decision_reasons?.join(", ") || unknown]]));
       if (plan.capability_evidence) row.append(reference(plan.capability_evidence));
       return row;
     }, "No additional probes suggested."));

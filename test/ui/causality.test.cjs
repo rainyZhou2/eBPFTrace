@@ -405,3 +405,92 @@ test("focused graph pivots from a fan-in to the selected prerequisite and back t
   await page.getByLabel("Evidence grade").selectOption("SEMANTIC");
   assert.equal(await parents.getByRole("button", { name: /^node-/ }).count(), 1);
 });
+
+test("shows separate exposure and skew evidence with the reason for missing coverage", async t => {
+  const { page } = await inspect(t, { report: { metric_semantics_version: 2, claims: [
+    { level: "L1", kind: "peer_arrival_delay_ns", target, state: "VERIFIED", bounds: { lower_ns: "80", upper_ns: "80" } },
+    { level: "L1", kind: "exposed_wait_ns", target, state: "UNKNOWN", reason_codes: ["missing_end_manifest"] }
+  ] } });
+  const text = await page.locator("#diag-impact").innerText();
+  assert.match(text, /peer_arrival_delay_ns/);
+  assert.match(text, /80 ns/);
+  assert.match(text, /missing_end_manifest/);
+});
+
+test("shows coverage gaps and pins the probe receipt to the loaded revision", async t => {
+  const { page, click, requests } = await inspect(t, {
+    report: { coverage_assessments: [{ target, state: "PARTIAL", reason_codes: ["missing_activity_tail"] }] },
+    respond: req => req.endpoint === "plans" ? { json: { graph_revision: revision, outcomes: [
+      { host: "a", state: "APPLIED", reason: "activation_verified", active_probes: ["wakeup"], losses: "0" }
+    ] } } : null
+  });
+  await page.locator("#diag-coverage").getByText(/missing_activity_tail/).waitFor();
+  await click("Collection");
+  await click("Check plan outcomes");
+  await page.locator("#diag-outcomes").getByText("APPLIED").waitFor();
+  assert.equal(requests.find(r => r.endpoint === "plans").params.revision, revision);
+});
+
+test("downstream lookup preserves resource generation, job scope and the frozen cursor", async t => {
+  const id = "a".repeat(64), cursor = "b".repeat(64);
+  const { page, click, requests } = await inspect(t, { respond: req => {
+    if (req.endpoint === "impacts") return { status: 202, json: { impact_id: id } };
+    if (req.endpoint === id) return { json: { impact_id: id, status: "PARTIAL", input_cutoff_ns: String(start),
+      next_cursor: req.params.cursor ? "" : cursor, boundaries: ["coverage_gap"],
+      targets: [{ strongest_claim: req.params.cursor ? "L1" : "L0", job_id: "job-a", target,
+        witness_refs: [{ event }, { event: target }] }] } };
+  } });
+  await click("Timeline");
+  await page.locator("#diag-timeline button").filter({ hasText: "CPU_RUNNABLE" }).click();
+  await click("Find downstream targets");
+  await click("Next targets");
+  await page.locator("#diag-inspector").getByText(/L1/).first().waitFor();
+  const submitted = requests.find(r => r.endpoint === "impacts").body;
+  assert.deepEqual(submitted.resource, nodes[0].resources[0]);
+  assert.deepEqual(submitted.job_ids, ["job-a"]);
+  assert.equal(submitted.direction, "downstream");
+  assert.equal(requests.filter(r => r.endpoint === id).at(-1).params.cursor, cursor);
+});
+
+test("downstream lookup displays a rejected request beside the resource", async t => {
+  const { page, click } = await inspect(t, { respond: req => {
+    if (req.endpoint === "impacts") return { status: 403, json: { error: "Lookup denied" } };
+  } });
+  await click("Timeline");
+  await page.locator("#diag-timeline button").filter({ hasText: "CPU_RUNNABLE" }).click();
+  await click("Find downstream targets");
+  const output = page.locator("#diag-inspector [role=status]");
+  await output.filter({ hasText: "Lookup denied" }).waitFor({ timeout: 2000 });
+  assert.equal(await output.textContent(), "Lookup denied");
+});
+
+test("coverage slices preserve nanoseconds and gate members stay pinned across pages", async t => {
+  const id = "d".repeat(64);
+  const interval = (kind, a, b) => ({ kind, begin_ns: String(start + a), end_ns: String(start + b) });
+  const { page, click, requests } = await inspect(t, { report: {
+    coverage_assessments: [{ target, state: "VERIFIED", intervals: [
+      interval("CANDIDATE", 2n, 8n), interval("EXPOSED", 4n, 5n), interval("MASKED", 5n, 6n)] }],
+    aggregate_nodes: [{ aggregate_id: id, predicate: "ALL", complete: true, latest_ranks: [100] }]
+  }, respond: req => {
+    if (req.endpoint === "collectives") return { json: { graph_revision: revision,
+      collectives: [{ ...collectives[0], aggregate_ids: [id] }] } };
+    if (req.endpoint === id) {
+      const offset = Number(req.params.offset);
+      return { json: { graph_revision: revision, aggregate_id: id, member_count: 101,
+        next_offset: offset ? null : 100, members: Array.from({ length: offset ? 1 : 100 }, (_, i) =>
+          ({ rank: offset+i, evidence: remote, earliest_ns: String(start), latest_ns: String(start + 1n) })) } };
+    }
+  } });
+  await click("Evidence");
+  const coverage = page.locator("#diag-coverage");
+  assert.match(await coverage.textContent(), /Exposed.*1 ns/);
+  await click("Rank matrix");
+  await click("View members");
+  await click("Next members");
+  const row = page.locator("#diag-collectives tr").filter({ hasText: String(start + 1n) });
+  await row.first().waitFor();
+  assert.equal(await row.count(), 1);
+  assert.match(await row.first().innerText(), /^100/);
+  assert.deepEqual(requests.filter(r => r.endpoint === id).map(r => [r.params.offset, r.params.revision]),
+    [["0", revision], ["100", revision]]);
+});

@@ -136,8 +136,8 @@ causality::Status FactPipeline::emit(v1::Event event) {
 			stamp->clear_uncertainty_ns();
 		} else
 			stamp->set_normalized_ns(t + sync_.offset_ns);
-		const auto bump =
-		        sync_epoch_ + (stamp->domain() == "unix" ? calibrator_.calibration("monotonic").epoch - 1 : 0);
+		const auto bump = sync_epoch_ +
+		                  (stamp->domain() != "monotonic" ? calibrator_.calibration("monotonic").epoch - 1 : 0);
 		if (stamp->calibration_epoch() > UINT64_MAX - bump)
 			stamp->set_calibration_epoch(0);
 		else

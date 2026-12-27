@@ -123,14 +123,14 @@ TEST(SchedulerStateMachine, ConservesWallTimeAndDegradesOnGap) {
 
 	sm.on_switch_in(k, 1000, 0);
 	sm.on_switch_out(k, 1500, false, 0);  // 500 running
-	auto wake = sm.on_wakeup(k, 2000);     // 500 blocked
+	auto wake = sm.on_wakeup(k, 2000);    // 500 blocked
 	EXPECT_TRUE(wake.valid);
 	auto dup_wake = sm.on_wakeup(k, 2100);  // idempotent
 	EXPECT_FALSE(dup_wake.valid);
-	sm.on_switch_in(k, 2300, 1);            // 300 runnable
-	sm.on_gap(k, 2500);                     // 200 running -> UNKNOWN
+	sm.on_switch_in(k, 2300, 1);  // 300 runnable
+	sm.on_gap(k, 2500);           // 200 running -> UNKNOWN
 
-	auto acc = sm.snapshot(k, 3000);        // 500 unknown
+	auto acc = sm.snapshot(k, 3000);  // 500 unknown
 	EXPECT_EQ(acc.running_ns, 700u);
 	EXPECT_EQ(acc.blocked_ns, 500u);
 	EXPECT_EQ(acc.runnable_ns, 300u);

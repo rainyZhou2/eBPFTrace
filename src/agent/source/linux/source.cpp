@@ -282,12 +282,17 @@ public:
 			disable(tcp, "unverified_socket_abi");
 		if (!std::filesystem::exists("/sys/module/nvidia") || !kallsyms_contains({"nvidia_unlocked_ioctl"}))
 			disable(nvidia_rm, "missing_nvidia_module");
-		const bool has_uvm_bh = kallsyms_contains({"uvm_ioctl", "replayable_faults_isr_bottom_half_entry"});
-		const bool has_uvm_legacy =
-		        !has_uvm_bh && kallsyms_contains({"uvm_ioctl", "uvm_gpu_service_replayable_faults"});
-		uvm_fault_sym_ =
-		        has_uvm_bh ? "replayable_faults_isr_bottom_half_entry" : "uvm_gpu_service_replayable_faults";
-		if (!std::filesystem::exists("/sys/module/nvidia_uvm") || (!has_uvm_bh && !has_uvm_legacy))
+		const bool has_uvm_parent =
+		        kallsyms_contains({"uvm_ioctl", "uvm_parent_gpu_service_replayable_faults"});
+		const bool has_uvm_bh =
+		        !has_uvm_parent && kallsyms_contains({"uvm_ioctl", "replayable_faults_isr_bottom_half_entry"});
+		const bool has_uvm_legacy = !has_uvm_parent && !has_uvm_bh &&
+		                            kallsyms_contains({"uvm_ioctl", "uvm_gpu_service_replayable_faults"});
+		uvm_fault_sym_ = has_uvm_parent ? "uvm_parent_gpu_service_replayable_faults"
+		                 : has_uvm_bh   ? "replayable_faults_isr_bottom_half_entry"
+		                                : "uvm_gpu_service_replayable_faults";
+		if (!std::filesystem::exists("/sys/module/nvidia_uvm") ||
+		    (!has_uvm_parent && !has_uvm_bh && !has_uvm_legacy))
 			disable(uvm, "missing_nvidia_uvm");
 		if (!trace_arity(types.get(), "btf_trace_contention_begin", 2) ||
 		    !trace_arity(types.get(), "btf_trace_contention_end", 2))
@@ -787,7 +792,7 @@ struct Source::Runtime {
 			linux_record record;
 			std::memcpy(&record, ptr, len);
 			self.batch.push_back(record);
-			if (++self.chunk >= 512)
+			if (++self.chunk >= 2048)
 				return -EAGAIN;
 			return 0;
 		} catch (...) {
@@ -795,16 +800,29 @@ struct Source::Runtime {
 		}
 	}
 
-	void drain_batch() {
+	void drain_batch(bool flush_all = false) {
 		if (batch.empty())
 			return;
 		if (batch.size() > 1) {
 			std::ranges::stable_sort(
 			        batch, [](const linux_record& a, const linux_record& b) { return a.ts < b.ts; });
 		}
-		for (const auto& record : batch)
-			dispatch(record);
-		batch.clear();
+		if (flush_all) {
+			for (const auto& record : batch)
+				dispatch(record);
+			batch.clear();
+			return;
+		}
+		const uint64_t now_ts = monotonic();
+		const uint64_t cutoff = now_ts > 5000000ULL ? now_ts - 5000000ULL : 0;
+		size_t n = 0;
+		const size_t min_drain = batch.size() > 8192 ? batch.size() - 8192 : 0;
+		while (n < batch.size() && (n < min_drain || batch[n].ts <= cutoff)) {
+			dispatch(batch[n]);
+			++n;
+		}
+		if (n > 0)
+			batch.erase(batch.begin(), batch.begin() + static_cast<std::ptrdiff_t>(n));
 	}
 
 	void adopt_policy() {
@@ -869,7 +887,16 @@ struct Source::Runtime {
 				int rc = ring_buffer__poll(ring.get(), 50);
 				if (rc < 0 && rc != -EINTR && rc != -EAGAIN)
 					throw std::runtime_error("linux_ring_poll_failed");
-				drain_batch();
+				for (size_t i = 0; i < probes.records.size(); ++i) {
+					if (auto* shard = ring_buffer__ring(ring.get(), i);
+					    shard && ring__avail_data_size(shard) > 0) {
+						chunk = 0;
+						int src = ring__consume(shard);
+						if (src < 0 && src != -EINTR && src != -EAGAIN)
+							throw std::runtime_error("linux_ring_poll_failed");
+					}
+				}
+				drain_batch(false);
 				const auto now = Clock::now();
 				{
 					std::lock_guard lock(mu);
@@ -883,6 +910,7 @@ struct Source::Runtime {
 					if (policy.revision != current.revision) {
 						if (rc != 0)
 							continue;
+						drain_batch(true);
 						adopt_policy();
 					}
 				}
@@ -909,13 +937,14 @@ struct Source::Runtime {
 			for (unsigned i = 0; i < 128; ++i) {
 				chunk = 0;
 				int rc = ring_buffer__consume(ring.get());
-				drain_batch();
+				drain_batch(true);
 				if (rc == -EAGAIN)
 					continue;
 				if (rc < 0)
 					throw std::runtime_error("linux_ring_drain_failed");
 				break;
 			}
+			drain_batch(true);
 			check_losses();
 			decoder.lost(monotonic(), 0, {});
 		} catch (...) {

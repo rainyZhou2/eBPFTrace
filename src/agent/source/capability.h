@@ -36,7 +36,6 @@ struct CapabilityReport {
 CapabilityReport probe_capabilities(const ProbeEnvironment& env);
 
 causality::v1::Event make_capability_event(const causality::v1::EventId& id, std::string_view host_id,
-                                           std::string_view job_id, uint64_t raw_ns,
-                                           const CapabilityReport& report);
+                                           std::string_view job_id, uint64_t raw_ns, const CapabilityReport& report);
 
 }  // namespace etrace::agent

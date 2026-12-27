@@ -68,6 +68,8 @@ SdkSocket::SdkSocket(std::string path, std::string host, causality::IEventSink& 
 				fail("remove stale socket");
 		} else if (errno != ENOENT)
 			fail("inspect");
+		const int rcvbuf = 16 * 1024 * 1024;
+		(void)::setsockopt(fd_, SOL_SOCKET, SO_RCVBUF, &rcvbuf, sizeof(rcvbuf));
 		// SO_PASSCRED can autobind a socket on connect, so probe stale paths first.
 		const int pass = 1;
 		if (::setsockopt(fd_, SOL_SOCKET, SO_PASSCRED, &pass, sizeof(pass)))
@@ -113,7 +115,8 @@ bool SdkSocket::process(std::string_view bytes) {
 	if (!providers.contains(e.provider()))
 		return false;
 	if (!e.has_gap() && causality::latency_kind(e).empty() &&
-	    !((e.provider() == "etrace-cupti" && (e.has_activity() || e.has_wait() || e.has_synchronization())) ||
+	    !((e.provider() == "etrace-cupti" &&
+	       (e.has_activity() || e.has_wait() || e.has_synchronization() || e.has_lifecycle())) ||
 	      (e.provider() == "etrace-rdma" && e.has_rdma()) ||
 	      ((e.provider() == "etrace-pytorch" || e.provider() == "etrace-pytorch-fr" ||
 	        e.provider() == "etrace-nccl") &&
@@ -148,32 +151,37 @@ void SdkSocket::run(std::stop_token stop) {
 			fail("poll");
 		if (!status)
 			continue;
-		iovec io{data.data(), data.size()};
-		alignas(cmsghdr) char control[CMSG_SPACE(sizeof(ucred))]{};
-		msghdr msg{};
-		msg.msg_iov = &io;
-		msg.msg_iovlen = 1;
-		msg.msg_control = control;
-		msg.msg_controllen = sizeof(control);
-		ssize_t count = ::recvmsg(fd_, &msg, 0);
-		if (count < 0 && (errno == EAGAIN || errno == EINTR))
-			continue;
-		if (count < 0)
-			fail("receive");
-		auto* header = CMSG_FIRSTHDR(&msg);
-		ucred sender{};
-		if (!header || header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_CREDENTIALS ||
-		    header->cmsg_len != CMSG_LEN(sizeof(sender)) || (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
-			rejected_.Increment();
-			continue;
+		for (int burst = 0; burst < 256 && !stop.stop_requested(); ++burst) {
+			iovec io{data.data(), data.size()};
+			alignas(cmsghdr) char control[CMSG_SPACE(sizeof(ucred))]{};
+			msghdr msg{};
+			msg.msg_iov = &io;
+			msg.msg_iovlen = 1;
+			msg.msg_control = control;
+			msg.msg_controllen = sizeof(control);
+			ssize_t count = ::recvmsg(fd_, &msg, 0);
+			if (count < 0 && errno == EINTR)
+				continue;
+			if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+				break;
+			if (count < 0)
+				fail("receive");
+			auto* header = CMSG_FIRSTHDR(&msg);
+			ucred sender{};
+			if (!header || header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_CREDENTIALS ||
+			    header->cmsg_len != CMSG_LEN(sizeof(sender)) ||
+			    (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+				rejected_.Increment();
+				continue;
+			}
+			std::memcpy(&sender, CMSG_DATA(header), sizeof(sender));
+			pollfd peer{pid_fd_, POLLIN, 0};
+			if (sender.uid != ::geteuid() ||
+			    (coverage_pid_ &&
+			     (static_cast<uint32_t>(sender.pid) != coverage_pid_ || ::poll(&peer, 1, 0) != 0)) ||
+			    !process({data.data(), static_cast<size_t>(count)}))
+				rejected_.Increment();
 		}
-		std::memcpy(&sender, CMSG_DATA(header), sizeof(sender));
-		pollfd peer{pid_fd_, POLLIN, 0};
-		if (sender.uid != ::geteuid() ||
-		    (coverage_pid_ &&
-		     (static_cast<uint32_t>(sender.pid) != coverage_pid_ || ::poll(&peer, 1, 0) != 0)) ||
-		    !process({data.data(), static_cast<size_t>(count)}))
-			rejected_.Increment();
 	}
 }
 

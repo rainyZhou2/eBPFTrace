@@ -43,8 +43,7 @@ void VerbsRdmaSource::stop() noexcept {
 }
 
 causality::Status VerbsRdmaSource::record_event(const WorkRequestKey& wr, uint32_t tgid, uint32_t tid,
-                                                uint64_t start_time_ns,
-                                                causality::v1::RdmaActivity::Action action,
+                                                uint64_t start_time_ns, causality::v1::RdmaActivity::Action action,
                                                 causality::v1::Outcome outcome, uint64_t ts_ns) {
 	if (!running_.load(std::memory_order_acquire) || !sink_) {
 		return causality::Status::Unavailable("rdma source not running");

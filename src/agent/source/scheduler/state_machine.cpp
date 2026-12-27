@@ -21,11 +21,15 @@ void StateMachine::accumulate(Entry& e, causality::v1::State st, uint64_t delta)
 	}
 }
 
-TransitionRecord StateMachine::transition(const ThreadKey& k, causality::v1::State next, uint64_t ts_ns,
-                                          uint32_t cpu) {
+TransitionRecord StateMachine::transition(const ThreadKey& k, causality::v1::State next, uint64_t ts_ns, uint32_t cpu) {
 	auto& e = threads_[k];
-	TransitionRecord rec{.thread = k, .previous = e.state, .next = next, .start_ns = e.since_ns, .end_ns = ts_ns,
-	                     .cpu = cpu, .valid = false};
+	TransitionRecord rec{.thread = k,
+	                     .previous = e.state,
+	                     .next = next,
+	                     .start_ns = e.since_ns,
+	                     .end_ns = ts_ns,
+	                     .cpu = cpu,
+	                     .valid = false};
 	if (!e.initialized) {
 		e.initialized = true;
 		e.state = next;
@@ -128,6 +132,8 @@ causality::v1::State StateMachine::state(const ThreadKey& k) const {
 	return it == threads_.end() ? causality::v1::UNKNOWN : it->second.state;
 }
 
-void StateMachine::erase(const ThreadKey& k) { threads_.erase(k); }
+void StateMachine::erase(const ThreadKey& k) {
+	threads_.erase(k);
+}
 
 }  // namespace etrace::agent::scheduler

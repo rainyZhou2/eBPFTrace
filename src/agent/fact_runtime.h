@@ -39,6 +39,7 @@ struct FactOptions {
 	std::vector<std::string> allowed_probes;
 	std::vector<std::string> startup_probes;
 	std::string kill_file;
+	std::optional<causality::v1::ProbeProfile> probe_profile;
 	bool triggers() const { return auto_followups || trigger_wait_ns || trigger_p99_ns || slo.enabled(); }
 	void validate() const;
 };
@@ -90,6 +91,7 @@ private:
 	prometheus::Gauge& synced_;
 	prometheus::Gauge& clock_error_;
 	std::atomic<uint64_t> gaps_{0};
+	prometheus::Histogram& apply_latency_;
 	prometheus::Counter& dropped_;
 	prometheus::Counter& retries_;
 	prometheus::Counter& sent_;

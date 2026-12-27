@@ -25,6 +25,55 @@ v1::Event snapshot(std::string host = "node") {
 	return e;
 }
 
+TEST(LinuxProbeContract, EnforcesMeasuredProfileAndRejectsStaleOrUnknownCost) {
+	v1::Event e;
+	e.set_host_id("h");
+	e.set_provider("etrace-linux");
+	auto* caps = e.mutable_capabilities();
+	auto& profile = *caps->mutable_profile();
+	profile.set_job_id("training");
+	profile.set_workload("step");
+	profile.set_kernel("kernel");
+	profile.set_version("v1");
+	auto& allowance = *profile.mutable_allowance();
+	allowance.set_user_cpu_ppm(100);
+	allowance.set_bpf_cpu_ppm(0);
+	allowance.set_rss_bytes(1);
+	allowance.set_map_bytes(1);
+	allowance.set_export_bytes_per_second(100);
+	allowance.set_queue_ppm(1);
+	allowance.set_latency_ns(100);
+	for (auto name : {"expensive", "cheap"}) {
+		auto& source = *caps->add_sources();
+		source.set_name(name);
+		source.set_version("1");
+		source.add_resolves("missing");
+		source.set_estimated_events_per_second(source.name() == "cheap" ? 300 : 10);
+		source.set_configurable(true);
+		auto& estimate = *profile.add_sources();
+		estimate.set_name(name);
+		estimate.set_version("1");
+		*estimate.mutable_cost() = allowance;
+		if (source.name() == "expensive")
+			estimate.mutable_cost()->set_bpf_cpu_ppm(1);
+	}
+	auto plan = plan_probes(e, {"missing"}, 1000, 8, 30);
+	ASSERT_EQ(plan.sources_size(), 1);
+	EXPECT_EQ(plan.sources(0), "cheap");
+	EXPECT_EQ(plan.incremental_cost().rss_bytes(), 1u);
+	EXPECT_TRUE(authorized_plan(plan, e, 1000, 8, 15));
+	auto* estimate = profile.mutable_sources(1);
+	estimate->mutable_cost()->clear_user_cpu_ppm();
+	EXPECT_FALSE(authorized_plan(plan, e, 1000, 8, 15));
+	EXPECT_TRUE(plan_probes(e, {"missing"}, 1000, 8, 30).sources().empty());
+	*estimate->mutable_cost() = allowance;
+	estimate->set_gap("missing");
+	estimate->set_attempts(30);
+	EXPECT_TRUE(plan_probes(e, {"missing"}, 1000, 8, 30).sources().empty());
+	estimate->set_resolved(21);
+	EXPECT_FALSE(plan_probes(e, {"missing"}, 1000, 8, 30).sources().empty());
+}
+
 TEST(LinuxProbeContract, SelectsHighValueBundleAndBindsRuntimeInventory) {
 	v1::Event e;
 	e.set_provider("etrace-linux");

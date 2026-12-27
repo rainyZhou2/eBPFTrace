@@ -204,7 +204,7 @@ etrace_library(etrace_causality
           src/causality/workload_graph.cpp src/causality/solver_policy.cpp src/causality/incremental.cpp src/causality/report.cpp src/causality/replay.cpp src/causality/window.cpp src/causality/rules.cpp src/causality/discovery.cpp src/causality/collective_graph.cpp src/causality/resource_graph.cpp
           src/causality/interval_bounds.cpp src/causality/engine.cpp src/causality/impact.cpp
           src/analysis/collective.cpp src/analysis/membership.cpp src/analysis/critical_path.cpp src/analysis/stall.cpp src/analysis/device_coverage.cpp src/analysis/workload.cpp src/analysis/transfer.cpp src/analysis/storage_io.cpp src/analysis/topology.cpp
-          src/analysis/probe_plan.cpp src/analysis/counterfactual.cpp src/analysis/chakra.cpp
+          src/analysis/probe_plan.cpp src/analysis/probe_cost.cpp src/analysis/counterfactual.cpp src/analysis/chakra.cpp
   DEPS etrace_digest etrace_causality_proto absl::flat_hash_map absl::flat_hash_set)
 etrace_library(etrace_model SOURCES src/model/model.cpp DEPS etrace_platform)
 etrace_library(etrace_wire SOURCES src/wire/wire.cpp DEPS etrace_model etrace_proto)

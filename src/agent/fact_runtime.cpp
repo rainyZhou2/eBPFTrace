@@ -1,5 +1,7 @@
 #include "agent/fact_runtime.h"
 
+#include <google/protobuf/json/json.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 #include <algorithm>
 #include <cmath>
@@ -9,6 +11,7 @@
 #include <fstream>
 #include <map>
 #include <set>
+#include "analysis/probe_cost.h"
 
 #include "agent/policy/cluster_profile.h"
 #include "agent/source/linux/catalog.h"
@@ -45,6 +48,8 @@ v1::Event catalog(causality::CapabilitySet caps, const FactOptions& options) {
 	out.set_provider(caps.provider);
 	out.mutable_id()->set_source_instance("capabilities");
 	wall_time(out.mutable_stamp(), now(), options.clock_error_ns);
+	if (options.probe_profile)
+		*out.mutable_capabilities()->mutable_profile() = *options.probe_profile;
 	for (auto& c : caps.sources) {
 		if (!options.adaptive || !included(options.allowed_probes, c.name()))
 			c.set_configurable(false);
@@ -71,9 +76,24 @@ void decode_fields(config::Fields& f, FactOptions& o) {
 	        "max_rss_bytes", o.max_rss_bytes)("max_map_bytes", o.max_map_bytes)(
 	        "max_export_bytes_per_second", o.max_export_bytes_per_second)("max_cpu_ratio", o.max_cpu_ratio)(
 	        "max_bpf_cpu_ratio", o.max_bpf_cpu_ratio)("require_bpf_measurement", o.require_bpf_measurement);
+	std::string json;
+	f("probe_profile_json", json);
+	if (!json.empty()) {
+		if (json.size() > 32768 ||
+		    !google::protobuf::json::JsonStringToMessage(json, &o.probe_profile.emplace()).ok())
+			throw Error("invalid probe_profile_json");
+	}
 }
 
 void FactOptions::validate() const {
+	if (probe_profile) {
+		struct utsname system{};
+		v1::CapabilitySnapshot caps;
+		*caps.mutable_profile() = *probe_profile;
+		if (!causality::ProbeBudget(caps).valid() || probe_profile->job_id() != job_id ||
+		    ::uname(&system) != 0 || probe_profile->kernel() != system.release)
+			throw Error("invalid probe cost profile or kernel and job mismatch");
+	}
 	if (!policy::parse_cluster_tier(cluster_tier))
 		throw Error("cluster_tier must be small, medium or large");
 	if (!max_active_sources || max_active_sources > 32 || history_capacity > 65536 ||
@@ -145,6 +165,8 @@ FactRuntime::FactRuntime(FactOptions options, const grpcexp::Options& transport,
       capture_(options_.trigger_wait_ns, options_.trigger_p99_ns, options_.auto_followups, options_.slo),
       synced_(deps.registry.gauge("etrace_agent_clock_synced")),
       clock_error_(deps.registry.gauge("etrace_agent_clock_error_ns")),
+      apply_latency_(
+              deps.registry.histogram("etrace_plan_apply_seconds", {.0001, .001, .005, .01, .05, .1, .5, 1, 5, 10})),
       dropped_(deps.registry.counter("etrace_agent_fact_rejected_total")),
       retries_(deps.registry.counter("etrace_agent_fact_retries_total")),
       sent_(deps.registry.counter("etrace_agent_fact_batches_sent_total")),
@@ -697,9 +719,12 @@ void FactRuntime::control(std::stop_token stop) {
 			continue;
 		}
 		audit(assigned, "ACCEPTED", "local_policy_verified");
+		const auto started = Clock::now();
 		try {
 			action = controller_.apply_plan(Clock::now(), *allowed, health);
+			apply_latency_.Observe(std::chrono::duration<double>(Clock::now() - started).count());
 		} catch (const Error& e) {
+			apply_latency_.Observe(std::chrono::duration<double>(Clock::now() - started).count());
 			log_.warn("targeted probes unavailable", {{"err", e}, {"diagnosis", assigned.diagnosis_id()}});
 			update(true);
 			report_loss("probe_reconfiguration_failed", 1);

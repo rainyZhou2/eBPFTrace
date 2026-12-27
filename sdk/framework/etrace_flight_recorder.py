@@ -13,7 +13,8 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
-_PHASES = ("HOST_ARRIVAL", "ENQUEUED", "DEVICE_READY", "TRANSFER", "DEVICE_COMPLETE")
+from etrace_phases import phase_name
+
 _TYPES = {"Float": ("float32", 4), "Double": ("float64", 8), "BFloat16": ("bfloat16", 2),
           "Half": ("float16", 2), "Int": ("int32", 4), "Long": ("int64", 8),
           "Short": ("int16", 2), "Bool": ("bool", 1), "Byte": ("uint8", 1), "Char": ("int8", 1)}
@@ -92,8 +93,7 @@ class Collective:
             raise ValueError("root outside group")
 
     def payload(self, phase, host, outcome=None):
-        if phase not in _PHASES:
-            raise ValueError("unknown collective phase")
+        phase = phase_name(phase)
         descriptor = dict(name=self.name, count=self.count, dtype=self.dtype, direction=self.direction)
         if self.root is not None:
             descriptor["root"] = self.root
@@ -258,6 +258,7 @@ class EventSender:
 
     def emit(self, op, phase, timestamp_ns=None, *, outcome=None, uncertainty_ns=0, external_id=None,
              transfer_id=None):
+        phase = phase_name(phase)
         local = self.host_monotonic and timestamp_ns is None and phase == "HOST_ARRIVAL"
         before = time.time_ns() if local else 0
         raw = time.monotonic_ns() if local else 0

@@ -1,0 +1,128 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Bounded hand-off for opt-in workload callbacks using EventSender's datagram transport."""
+
+from collections import deque
+import os
+import re
+import threading
+import time
+
+from etrace_flight_recorder import _number
+
+
+def label(value):
+    if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._:/+-]{1,64}", value):
+        raise ValueError("expected a bounded opaque identifier")
+    return value
+
+
+class WorkloadCallbacks:
+    def __init__(self, sender, kind, *, run_key, engine_epoch, engine_version, measurement_scope,
+                 contract_revision=0, queue_capacity=1024):
+        if type(contract_revision) is not int or contract_revision not in (0, 1):
+            raise ValueError("unsupported workload contract")
+        if type(queue_capacity) is not int or not 1 <= queue_capacity <= 16384:
+            raise ValueError("invalid queue capacity")
+        self._sender = sender
+        self._kind = kind
+        self._run = dict(run_key=label(run_key), engine_epoch=str(_number(engine_epoch, minimum=1)),
+                         engine_version=label(engine_version))
+        self._scope = label(measurement_scope)
+        self._revision = contract_revision
+        self._owner = os.getpid()
+        self._pending = deque(maxlen=queue_capacity)
+        self._queued_members = 0
+        self._ready = threading.Condition()
+        self._closed = False
+        self._overflow = 0
+        self._reported = 0
+        self.dropped = 0
+        self.delivery_errors = 0
+        self._worker = threading.Thread(target=self._deliver, name="etrace-workload", daemon=True)
+        self._worker.start()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+    def _check_owner(self):
+        if self._owner != os.getpid():
+            raise RuntimeError("create new workload callbacks after fork")
+        if self._closed:
+            raise RuntimeError("workload callbacks closed")
+
+    def close(self, timeout=5.0):
+        if type(timeout) not in (float, int) or not 0 < timeout <= 300:
+            raise ValueError("invalid shutdown timeout")
+        if self._owner != os.getpid():
+            raise RuntimeError("cannot close inherited workload callbacks")
+        with self._ready:
+            self._closed = True
+            self._ready.notify()
+        self._worker.join(timeout)
+        if self._worker.is_alive():
+            raise TimeoutError("workload delivery did not quiesce")
+
+    def manifest(self):
+        return dict(self._run, workload_kind=self._kind, measurement_scope=self._scope,
+                    contract_revision=self._revision, callback_version=1, clock_domain="unix")
+
+    def _stamp(self, ns):
+        if _number(ns, 63, 1) + self._sender.error >= 1 << 63:
+            raise ValueError("timestamp outside clock bounds")
+        return dict(domain="unix", raw_ns=str(ns), normalized_ns=str(ns),
+                    uncertainty_ns=str(self._sender.error), calibration_epoch="1")
+
+    def _event(self, begin, **payload):
+        return dict(schema_version=1, job_id=self._sender.job, host_id=self._sender.host,
+                    provider="etrace-workload", contract_revision=self._revision,
+                    stamp=self._stamp(begin), **payload)
+
+    def _enqueue(self, event, latency=None):
+        self._check_owner()
+        if not self._revision and latency is None:
+            return
+        members = len(event.get("batch_membership", {}).get("members", ()))
+        if len(self._pending) == self._pending.maxlen or self._queued_members + members > 16384:
+            self.dropped += 1
+            self._overflow += 1
+            return
+        self._queued_members += members
+        self._pending.append((event if self._revision else None, latency, members))
+        self._ready.notify()
+
+    def _phase(self, member, phase, begin, end, *, result="SATISFIED", latency=None, **details):
+        if (result not in ("SATISFIED", "ERROR", "TIMED_OUT", "CANCELLED")
+                or _number(begin, 63, 1) > _number(end, 63, 1)):
+            raise ValueError("invalid phase result or interval")
+        body = dict(self._run, **member, workload_kind=self._kind, measurement_scope=self._scope,
+                    phase=phase, end=self._stamp(end), result=result, **details)
+        self._enqueue(self._event(begin, workload_phase=body), latency)
+
+    def _deliver(self):
+        while True:
+            with self._ready:
+                self._ready.wait_for(lambda: self._closed or self._pending)
+                if self._pending:
+                    event, latency, members = self._pending.popleft()
+                    self._queued_members -= members
+                elif self._overflow == self._reported or not self._revision:
+                    return
+                else:
+                    event, latency = None, None
+                gap = None
+                if self._revision and self._overflow > self._reported:
+                    gap = dict(first_missing=str(self._reported + 1), last_missing=str(self._overflow),
+                               reason="workload_queue_overflow")
+                    self._reported = self._overflow
+            try:
+                if gap and not self._sender._send(self._event(time.time_ns(), gap=gap)):
+                    self.delivery_errors += 1
+                if event and not self._sender._send(event):
+                    self.delivery_errors += 1
+                if latency and not self._sender.emit_latency(*latency):
+                    self.delivery_errors += 1
+            except (ValueError, RuntimeError, OSError, TypeError, OverflowError):
+                self.delivery_errors += 1

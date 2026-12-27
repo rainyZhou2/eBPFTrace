@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import hashlib
 import json
 import os
 import socket
@@ -63,6 +64,7 @@ def _coll_ev(
             "members": [0, 1, 2],
             "bytes": 4096,
             "phase": phase,
+            "outcome": "SATISFIED",
             "device": _gpu(gpu_id, host),
             "operation": {"name": "AllReduce", "count": 1024, "dtype": "ncclFloat32"},
         },
@@ -70,13 +72,12 @@ def _coll_ev(
 
 
 class DeviceCoverageTest(unittest.TestCase):
-    def test_synthesizes_stalls_ignoring_nccl_spin_kernel_and_clipping_busy_work(self) -> None:
+    def test_only_late_peer_is_a_candidate_despite_nccl_kernel(self) -> None:
         events = [
             _coll_ev("n0", 1, "node-1", 0, "DEVICE_READY", 90_000_000, "gpu0"),
             _coll_ev("n1", 1, "node-2", 1, "DEVICE_READY", 10_000_000, "gpu1"),
             _coll_ev("n2", 1, "node-2", 2, "DEVICE_READY", 10_000_000, "gpu2"),
             _coll_ev("n1", 2, "node-2", 1, "DEVICE_COMPLETE", 95_000_000, "gpu1"),
-            # NCCL collective kernel running during the entire wait does not contradict stall.
             {
                 "schema_version": 1,
                 "provider": "etrace-cupti",
@@ -103,13 +104,13 @@ class DeviceCoverageTest(unittest.TestCase):
         stalls = compute_verified_device_stalls(
             events, "node-2", "job-1", uncertainty_ns=50000
         )
-        # Links from Rank 0 (node-1 gpu0) and Rank 2 (node-2 gpu2 != gpu1) into Rank 1 COMPLETE.
-        self.assertEqual(len(stalls), 2)
+        self.assertEqual(len(stalls), 1)
         for st in stalls:
             self.assertEqual(st["provider"], "etrace-device-coverage")
-            self.assertTrue(st["device_stall"]["activity_coverage_complete"])
+            self.assertFalse(st["device_stall"]["activity_coverage_complete"])
+            self.assertEqual(st["device_stall"]["upstream_phase"]["source_instance"], "n0")
             self.assertGreaterEqual(st["stamp"]["raw_ns"], 10_100_000)
-            self.assertLessEqual(st["device_stall"]["end"]["raw_ns"], 94_900_000)
+            self.assertLessEqual(st["device_stall"]["end"]["raw_ns"], 89_900_000)
 
         # Proto3 JSON omits default-zero rank=0 and sequence=0 fields, stringifies uint64s,
         # and may contain host-only cuda_api_error events without GPU resources.
@@ -132,7 +133,7 @@ class DeviceCoverageTest(unittest.TestCase):
         p3_stalls = compute_verified_device_stalls(
             proto3_events, "node-2", "job-1", uncertainty_ns=50000
         )
-        self.assertEqual(len(p3_stalls), 2)
+        self.assertEqual(len(p3_stalls), 1)
         self.assertIsInstance(p3_stalls[0]["device_stall"]["upstream_phase"]["sequence"], int)
         self.assertIsInstance(p3_stalls[0]["device_stall"]["device"]["generation"], int)
 
@@ -167,6 +168,37 @@ class DeviceCoverageTest(unittest.TestCase):
         ]
         self.assertEqual(compute_verified_device_stalls(full_busy, "node-2", "job-1"), [])
 
+    def test_phase_numbers_and_elapsed_vs_candidate(self):
+        for ts, delay in [(5, 0), (10, 0), (90, 80)]:
+            with self.subTest(ts=ts):
+                events = [_coll_ev("a", 1, "node-1", 0, 3, ts, "gpu0", 0),
+                          _coll_ev("b", 1, "node-2", 1, 3, 10, "gpu1", 0),
+                          _coll_ev("b", 2, "node-2", 1, 5, 95, "gpu1", 0)]
+                for ev in events:
+                    ev["collective"]["members"] = [0, 1]
+                out = compute_verified_device_stalls(events[::-1] + events, "node-2", "job-1")
+                self.assertEqual(len(out), int(delay > 0))
+                if delay:
+                    self.assertEqual(out[0]["device_stall"]["end"]["raw_ns"] - out[0]["stamp"]["raw_ns"], delay)
+                    self.assertFalse(out[0]["device_stall"]["activity_coverage_complete"])
+                for invalid in (0, 2, 4, 6, True, "3", "DEVICE_UNKNOWN"):
+                    events[0]["collective"]["phase"] = invalid
+                    self.assertEqual(compute_verified_device_stalls(events, "node-2", "job-1"), [])
+
+    def test_phase_mapping_matches_proto(self):
+        import re
+        from pathlib import Path
+        from etrace_phases import PHASES, phase_name
+        proto = (Path(__file__).resolve().parents[2] / "api/proto/causality/v1/events.proto").read_text()
+        block = proto.split("enum Phase {", 1)[1].split("}", 1)[0]
+        self.assertEqual(PHASES, {int(n): name for name, n in re.findall(r"(\w+) = (\d+);", block) if int(n)})
+        for n, name in PHASES.items():
+            self.assertEqual(phase_name(n), name)
+            self.assertEqual(phase_name(name), name)
+        for value in [True, 0, 6, -1, "3", None, "ready", 2.0]:
+            with self.assertRaises(ValueError):
+                phase_name(value)
+
     def test_publisher_sends_unix_datagrams(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sock_path = os.path.join(tmp, "stall.sock")
@@ -181,6 +213,45 @@ class DeviceCoverageTest(unittest.TestCase):
                 self.assertEqual(json.loads(raw.decode("utf-8"))["provider"], "etrace-device-coverage")
             finally:
                 srv.close()
+
+
+
+class DeviceManifestTests(unittest.TestCase):
+    def setUp(self):
+        self.device = _gpu("Z3B1MA==", "host")
+        self.activity = dict(id=dict(source_instance="activities", sequence=1), host_id="host", job_id="job",
+                             provider="etrace-cupti", stamp=_stamp(22, 0), resources=[self.device],
+                             activity=dict(activity_kind="cuda_kernel", end=_stamp(29, 0)))
+        self.scope = dict(job_id="job", host_id="host", device=self.device, epoch=3, source="activities",
+                          attestor="proof", first_seq=1, last_seq=1, event_count=1,
+                          opened=_stamp(1, 0), closed=_stamp(100, 0), watermark=_stamp(99, 0),
+                          classes=["compute", "copy", "communication"], sampled=False, dropped=0, exclusive=True)
+
+    def test_authoritative_counts_and_clock_boundaries(self):
+        from etrace_device_coverage import coverage_manifests
+        opened, closed = coverage_manifests([self.activity], **self.scope)
+        self.assertEqual(opened["coverage_manifest"]["close_kind"], "OPEN")
+        self.assertEqual(closed["coverage_manifest"]["digest"],
+                         hashlib.sha256(b"10:activities1:111:cuda_kernel4:unix2:224:unix2:29").hexdigest())
+        self.assertNotIn("device_stall", closed)
+        for invalid in (dict(last_seq=2), dict(event_count=0), dict(watermark=_stamp(0, 0)),
+                        dict(first_seq=0), dict(attestor="activities"), dict(epoch=0)):
+            with self.assertRaises(ValueError):
+                coverage_manifests([self.activity], **{**self.scope, **invalid})
+        with self.assertRaises(ValueError):
+            coverage_manifests([], **self.scope)
+        with self.assertRaises(ValueError):
+            coverage_manifests([{**self.activity,"host_id":"other"}], **self.scope)
+
+    def test_explicit_empty_stream_and_loss(self):
+        from etrace_device_coverage import coverage_manifests
+        args = {**self.scope, "last_seq":0, "event_count":0, "sampled":True, "dropped":3}
+        opened, closed = coverage_manifests([], **args)
+        self.assertTrue(opened["coverage_manifest"]["sampled"])
+        self.assertEqual(closed["coverage_manifest"]["dropped"],3)
+        self.assertEqual(closed["coverage_manifest"]["event_count"],0)
+        self.assertEqual(closed["coverage_manifest"]["digest"],hashlib.sha256(b"").hexdigest())
+
 
 
 if __name__ == "__main__":

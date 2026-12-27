@@ -24,6 +24,7 @@ struct Config {
 	config::Plugin storage;
 	std::string causality_tenant;
 	bool persist_calibrations = false;
+	etrace::query::SimulationPolicy simulation;
 	std::vector<etrace::query::Calibration> simulation_calibrations;
 	config::Plugin trace_backend;
 

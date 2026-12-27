@@ -20,7 +20,8 @@ void decode_fields(config::Fields& f, Config& c) {
 	        "max_chain_depth", c.max_chain_depth)("max_events", c.max_events)(
 	        "trust_forwarded_for", c.trust_forwarded_for)("auth", c.auth)("rate_limit", c.rate_limit)(
 	        "storage", c.storage)("trace_backend", c.trace_backend)("causality_tenant", c.causality_tenant)(
-	        "simulation_calibrations", c.simulation_calibrations)("persist_calibrations", c.persist_calibrations);
+	        "simulation_calibrations", c.simulation_calibrations)("persist_calibrations", c.persist_calibrations)(
+	        "simulation", c.simulation);
 }
 
 void Config::validate() const {
@@ -32,12 +33,18 @@ void Config::validate() const {
 	effective.allow_mtls = http.tls.enabled && http.tls.require_client_cert && auth.scoped_tokens.empty();
 	effective.check();
 	rate_limit.validate();
+	simulation.validate();
+	if ((simulation.publish_predictions && causality_tenant.empty()) ||
+	    (!simulation.active_digests.empty() && !persist_calibrations))
+		throw Error("simulation publication requires tenant scope and persisted references require storage");
 	if (simulation_calibrations.size() > 256 ||
 	    ((!simulation_calibrations.empty() || persist_calibrations) && causality_tenant.empty()))
 		throw Error("simulation calibrations require a tenant and at most 256 entries");
 	std::set<std::tuple<std::string, uint64_t, std::string>> bound;
 	for (const auto& cal : simulation_calibrations) {
 		cal.validate();
+		if (cal.model_version == 2 && cal.validation.tenant != causality_tenant)
+			throw Error("simulation calibration tenant mismatch");
 		if (!bound.emplace(cal.diagnosis_id, cal.revision, cal.scenario_key()).second)
 			throw Error("duplicate graph calibration");
 	}
@@ -72,7 +79,8 @@ void run(std::stop_token st, const Config& cfg) {
 	std::optional<etrace::query::DiagnosisRoutes> diagnoses;
 	if (!cfg.causality_tenant.empty()) {
 		diagnoses.emplace(dynamic_cast<causality::Repository&>(*store), cfg.causality_tenant, log,
-		                  handler.auth(), cfg.simulation_calibrations, cfg.persist_calibrations);
+		                  handler.auth(), cfg.simulation_calibrations, cfg.persist_calibrations, cfg.simulation,
+		                  &reg);
 		diagnoses->routes(srv.server());
 	}
 	etrace::query::ui::routes(srv.server());

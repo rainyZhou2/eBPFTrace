@@ -1,0 +1,335 @@
+#include "query/simulation.h"
+
+#include <google/protobuf/io/coded_stream.h>
+#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
+
+#include <algorithm>
+#include <cmath>
+#include <numeric>
+#include <random>
+#include <set>
+
+#include <nlohmann/json.hpp>
+
+#include "core/causality/facts.h"
+#include "platform/digest.h"
+
+namespace etrace::query {
+namespace {
+
+using namespace causality;
+using Json = nlohmann::json;
+
+constexpr size_t kMinRuns = 5;
+constexpr size_t kBootstrapSamples = 2000;
+constexpr char kRuleVersion[] = "execution-v2";
+
+std::string simulation_slot(const std::string& id, const std::string& scenario) {
+	return sha256_hex("simulation:v2:" + id + ":" + scenario);
+}
+
+void persist(Repository& repo, const std::string& tenant, const std::string& slot, uint64_t revision, ArtifactKind kind,
+             const std::string& data) {
+	const auto digest = sha256_hex(data);
+	const auto rows = repo.artifacts(tenant, slot, revision, 0, kind, 32);
+	if (std::ranges::any_of(rows, [&](const auto& row) { return row.digest == digest; }))
+		return;
+	if (rows.size() >= 32 || data.size() > 65536)
+		throw Error("simulation artifact limit exceeded");
+	repo.save_artifact(tenant, slot, revision, 0, kind, {digest, data});
+}
+
+std::string encode_prediction(v1::Simulation prediction) {
+	auto& effects = *prediction.mutable_effects();
+	std::sort(effects.begin(), effects.end(),
+	          [](const auto& a, const auto& b) { return a.intervention_key() < b.intervention_key(); });
+	std::string bytes;
+	{
+		google::protobuf::io::StringOutputStream output(&bytes);
+		google::protobuf::io::CodedOutputStream wire(&output);
+		wire.SetSerializationDeterministic(true);
+		if (!prediction.SerializeToCodedStream(&wire) || wire.HadError())
+			throw Error("simulation serialization failed");
+	}
+	return bytes;
+}
+
+struct Sample {
+	std::vector<int64_t> differences;
+	int64_t control_sum_ns = 0;
+
+	void include(const CalibrationRun& run) {
+		if (!run.warmup && run.discard_reason.empty()) {
+			control_sum_ns += static_cast<int64_t>(run.control_ns);
+			differences.push_back(static_cast<int64_t>(run.control_ns) -
+			                      static_cast<int64_t>(run.scenario_ns));
+		}
+	}
+	double baseline() const { return static_cast<double>(control_sum_ns) / differences.size(); }
+	double delta() const {
+		return std::accumulate(differences.begin(), differences.end(), 0.0) / differences.size();
+	}
+};
+
+std::string samples(const CalibrationRecordV2& v, Sample& training, Sample& holdout, v1::SimulationValidation& stats) {
+	std::set<std::string_view> ids, blocks;
+	for (const auto& run : v.training) {
+		if (!ids.insert(run.run_id).second)
+			return "non_independent_runs";
+		blocks.insert(run.time_block);
+		training.include(run);
+	}
+	for (const auto& run : v.holdout) {
+		if (!ids.insert(run.run_id).second || blocks.contains(run.time_block))
+			return "non_independent_runs";
+		holdout.include(run);
+	}
+	stats.set_training_runs(training.differences.size());
+	stats.set_holdout_runs(holdout.differences.size());
+	stats.set_noise_band_ns(std::max({v.resolution_ns, v.clock_error_ns * 2, v.noise_ns}));
+	if (training.differences.size() < kMinRuns || holdout.differences.size() < kMinRuns)
+		return "missing_independent_holdout";
+	return {};
+}
+
+void confidence(const Sample& sample, v1::SimulationValidation& stats) {
+	const auto n = sample.differences.size();
+	std::mt19937_64 engine(0x455452414345);
+	std::uniform_int_distribution<size_t> index(0, n - 1);
+	std::vector<double> means(kBootstrapSamples);
+	for (auto& mean : means) {
+		int64_t sum = 0;
+		for (size_t i = 0; i < n; ++i)
+			sum += sample.differences[index(engine)];
+		mean = static_cast<double>(sum) / n;
+	}
+	std::ranges::sort(means);
+	constexpr auto tail = kBootstrapSamples / 40;
+	stats.set_ci95_lower_ns(std::floor(means[tail - 1]));
+	stats.set_ci95_upper_ns(std::ceil(means[kBootstrapSamples - tail]));
+}
+
+std::string evaluate(const Sample& training, const Sample& holdout, v1::Simulation& sim, double limit) {
+	auto& stats = *sim.mutable_validation();
+	auto error = [&](double actual) {
+		return std::abs(static_cast<double>(sim.predicted_baseline_ns()) - actual) / actual;
+	};
+	stats.set_baseline_relative_error(std::max(error(training.baseline()), error(holdout.baseline())));
+	if (stats.baseline_relative_error() > limit)
+		return "baseline_error";
+	confidence(holdout, stats);
+	const auto measured = holdout.delta();
+	stats.set_measured_delta_ns(std::llround(measured));
+	if (std::abs(measured) <= stats.noise_band_ns())
+		return "indistinguishable_from_noise";
+	if (stats.ci95_lower_ns() <= 0 && stats.ci95_upper_ns() >= 0)
+		return "holdout_interval_crosses_zero";
+	if ((sim.signed_delta_ns() > 0) != (measured > 0) || !sim.signed_delta_ns())
+		return "direction_mismatch";
+	stats.set_delta_relative_error(std::abs((sim.signed_delta_ns() - measured) / measured));
+	if (stats.delta_relative_error() > limit)
+		return "delta_error";
+	return {};
+}
+
+}  // namespace
+
+causality::v1::Simulation validated_simulation(const v1::WindowInput& input, const std::string& diagnosis_id,
+                                               const std::vector<v1::Intervention>& changes, const Calibration* record,
+                                               const SimulationPolicy& policy, int64_t now_ns,
+                                               const causality::SolveBudget& budget) {
+	v1::Simulation sim;
+	sim.set_graph_revision(input.revision());
+	sim.set_scenario_key(sha256_hex(causality::scenario_key(changes)));
+	auto reject = [&](const std::string& reason) {
+		sim.set_status(reason == "indistinguishable_from_noise" ? reason : "model_unvalidated");
+		sim.add_rejection_reasons(reason);
+		sim.clear_signed_delta_ns();
+		sim.clear_benefit_ns();
+		sim.clear_benefit_bounds();
+		sim.clear_interaction_ns();
+		sim.clear_effects();
+		sim.clear_scenario_ns();
+		return sim;
+	};
+	if (!record || record->model_version != 2)
+		return reject("missing_independent_holdout");
+	if (!policy.publish_predictions)
+		return reject("publication_disabled");
+	policy.validate();
+	record->validate();
+	const auto& v = record->validation;
+	if (record->diagnosis_id != diagnosis_id || record->revision != input.revision() ||
+	    record->scenario_key() != causality::scenario_key(changes) || v.tenant != input.tenant() ||
+	    v.job_id != input.job_id() || v.target_source != input.target().source_instance() ||
+	    v.target_sequence != input.target().sequence())
+		return reject("scope_mismatch");
+	if (v.revoked)
+		return reject("calibration_revoked");
+	if (v.expires_at_ns <= now_ns)
+		return reject("calibration_expired");
+	if (v.rule_version != kRuleVersion)
+		return reject("rule_version_mismatch");
+	if (v.domain != policy.domain)
+		return reject("domain_mismatch");
+	if (input.ByteSizeLong() > budget.max_input_bytes + 65536)
+		return reject("snapshot_too_large");
+	auto snapshot = input;
+	snapshot.clear_revision();
+	if (sha256_hex(snapshot.SerializeAsString()) != v.snapshot_digest)
+		return reject("snapshot_mismatch");
+
+	Sample training, holdout;
+	v1::SimulationValidation stats;
+	if (auto failure = samples(v, training, holdout, stats); !failure.empty())
+		return reject(failure);
+	causality::CalibrationCheck check{true, policy.max_relative_error,
+	                                  static_cast<uint64_t>(std::llround(training.baseline()))};
+	check.scope = causality::CalibrationScope{
+	        v.tenant, v.job_id, v.target_source, v.target_sequence, record->revision, record->scenario_key(),
+	        false,    true};
+	sim = causality::simulate(input, changes, check, budget);
+	if (!sim.has_signed_delta_ns())
+		return sim;
+	if (sim.model() != v.model)
+		return reject("model_mismatch");
+	if (sim.expanded_targets_digest() != v.expanded_targets_digest)
+		return reject("expanded_targets_mismatch");
+
+	const auto data = record->serialize();
+	const auto encoded = Json::parse(data).at("validation");
+	stats.set_training_digest(sha256_hex(encoded.at("training").dump()));
+	stats.set_holdout_digest(sha256_hex(encoded.at("holdout").dump()));
+	stats.set_expires_at_ns(v.expires_at_ns);
+	*sim.mutable_validation() = std::move(stats);
+	sim.set_validation_ref(sha256_hex(data));
+	sim.set_snapshot_digest(v.snapshot_digest);
+	sim.set_rule_version(v.rule_version);
+	sim.set_model_version(record->model_version);
+	sim.set_model_digest(sha256_hex(Json::array({v.rule_version, v.model, record->model_version, v.domain,
+	                                             v.snapshot_digest, sim.validation().training_digest()})
+	                                        .dump()));
+	sim.set_calibration_scope("diagnosis_revision_independent_holdout_v2");
+	sim.mutable_applicability()->insert(v.domain.begin(), v.domain.end());
+	if (auto failure = evaluate(training, holdout, sim, policy.max_relative_error); !failure.empty())
+		return reject(failure);
+	if (budget.interrupted())
+		return reject(budget.stop.stop_requested() ? "cancelled" : "deadline_exceeded");
+	return sim;
+}
+
+SimulationService::SimulationService(Repository& repo, std::string tenant, std::vector<Calibration> calibrations,
+                                     bool persist_calibrations, SimulationPolicy policy)
+    : repo_(repo),
+      tenant_(std::move(tenant)),
+      calibrations_(std::move(calibrations)),
+      persist_calibrations_(persist_calibrations),
+      policy_(std::move(policy)) {}
+
+std::optional<Calibration> SimulationService::calibration(const std::string& id, uint64_t revision,
+                                                          const std::string& scenario) const {
+	for (const auto& item : calibrations_) {
+		if (item.diagnosis_id == id && item.revision == revision && sha256_hex(item.scenario_key()) == scenario)
+			return item;
+	}
+	if (!persist_calibrations_ || policy_.active_digests.empty())
+		return {};
+	std::optional<Calibration> active;
+	for (const auto& row :
+	     repo_.artifacts(tenant_, simulation_slot(id, scenario), revision, 0, ArtifactKind::calibration, 32)) {
+		if (std::ranges::find(policy_.active_digests, row.digest) == policy_.active_digests.end())
+			continue;
+		if (active)
+			return {};
+		config::decode(YAML::Load(row.data), active.emplace(), "calibration");
+		if (active->diagnosis_id != id || active->revision != revision ||
+		    sha256_hex(active->scenario_key()) != scenario || sha256_hex(active->serialize()) != row.digest)
+			throw Error("calibration scope mismatch");
+	}
+	return active;
+}
+
+v1::Simulation SimulationService::run(const std::string& id, const v1::Diagnosis& report,
+                                      const std::vector<v1::Intervention>& changes, const SolveBudget& budget) const {
+	const auto revision = report.graph_revision();
+	const auto scenario = sha256_hex(scenario_key(changes));
+	auto reject = [&](const std::string& reason) {
+		v1::Simulation sim;
+		sim.set_status("model_unvalidated");
+		sim.set_graph_revision(revision);
+		sim.set_scenario_key(scenario);
+		sim.add_rejection_reasons(reason);
+		return sim;
+	};
+	const auto record = calibration(id, revision, scenario);
+	if (!record || record->model_version != 2)
+		return reject("missing_independent_holdout");
+	if (!policy_.publish_predictions)
+		return reject("publication_disabled");
+	if (report.truncated() || report.status() != "COMPLETE")
+		return reject("incomplete_execution_model");
+	auto current = [&] {
+		const auto latest = repo_.diagnosis(tenant_, id);
+		return latest && latest->graph_revision() == revision && latest->status() == "COMPLETE";
+	};
+	if (!current())
+		return reject("revision_superseded");
+	const auto input = repo_.snapshot(tenant_, id, revision, budget.max_events, budget.max_input_bytes);
+	if (!input || input->tenant() != tenant_ || input->job_id() != report.job_id() ||
+	    input->revision() != revision || key(input->target()) != key(report.target()))
+		return reject("missing_snapshot");
+	auto sim = validated_simulation(*input, id, changes, &*record, policy_, unix_nano(now()), budget);
+	if (!sim.has_signed_delta_ns())
+		return sim;
+	const auto slot = simulation_slot(id, scenario);
+	if (persist_calibrations_)
+		persist(repo_, tenant_, slot, revision, ArtifactKind::calibration, record->serialize());
+	if (!current())
+		return reject("revision_superseded");
+	if (record->validation.expires_at_ns <= unix_nano(now()))
+		return reject("calibration_expired");
+	if (budget.interrupted())
+		return reject(budget.stop.stop_requested() ? "cancelled" : "deadline_exceeded");
+	persist(repo_, tenant_, slot, revision, ArtifactKind::simulation, encode_prediction(sim));
+	return sim;
+}
+
+std::vector<HistoricalSimulation> SimulationService::history(const std::string& id, uint64_t revision,
+                                                             const std::string& scenario) const {
+	const auto artifacts =
+	        repo_.artifacts(tenant_, simulation_slot(id, scenario), revision, 0, ArtifactKind::simulation, 32);
+	if (artifacts.empty())
+		return {};
+	const auto current = calibration(id, revision, scenario);
+	const auto latest = repo_.diagnosis(tenant_, id);
+	const auto ref = current ? sha256_hex(current->serialize()) : "";
+	std::vector<HistoricalSimulation> history;
+	for (const auto& row : artifacts) {
+		auto& [item, reason] = history.emplace_back();
+		if (!item.ParseFromString(row.data) || item.graph_revision() != revision ||
+		    item.scenario_key() != scenario || !item.has_signed_delta_ns() || item.validation_ref().empty())
+			throw Error("invalid historical simulation");
+		if (!current || current->model_version != 2)
+			reason = "calibration_unavailable";
+		else if (current->validation.revoked)
+			reason = "calibration_revoked";
+		else if (item.validation_ref() != ref)
+			reason = "calibration_replaced";
+		else if (current->validation.expires_at_ns <= unix_nano(now()))
+			reason = "calibration_expired";
+		else if (item.rule_version() != kRuleVersion)
+			reason = "rule_version_mismatch";
+		else if (policy_.domain != current->validation.domain)
+			reason = "domain_mismatch";
+		else if (!policy_.publish_predictions)
+			reason = "publication_disabled";
+		else if (!latest || latest->graph_revision() != revision)
+			reason = "revision_superseded";
+		else if (item.validation().baseline_relative_error() > policy_.max_relative_error ||
+		         item.validation().delta_relative_error() > policy_.max_relative_error)
+			reason = "error_threshold_changed";
+	}
+	return history;
+}
+
+}  // namespace etrace::query

@@ -14,6 +14,7 @@
 #include <string_view>
 
 #include "causality/engine.h"
+#include "causality/replay.h"
 #include "core/causality/facts.h"
 #include "platform/digest.h"
 #include "platform/hex.h"
@@ -56,61 +57,28 @@ std::string encode(const google::protobuf::Message& message) {
 	return result;
 }
 
-std::vector<Calibration> registry(Repository& repo, std::string_view tenant, const std::string& id, uint64_t revision,
-                                  const std::vector<Calibration>& configured,
-                                  const std::vector<v1::Intervention>& changes) {
-	const auto key = causality::scenario_key(changes);
-	const auto slot = sha256_hex("calibration:" + id + ":" + key);
-	auto rows = repo.artifacts(tenant, slot, revision, 0, ArtifactKind::calibration, 2);
-	if (rows.size() > 1)
-		return {};
-	for (const auto& item : configured) {
-		if (item.diagnosis_id != id || item.revision != revision || item.scenario_key() != key)
-			continue;
-		Json steps = Json::array();
-		for (const auto& step : item.changes())
-			steps.push_back({{"source_instance", step.event().source_instance()},
-			                 {"sequence", step.event().sequence()},
-			                 {"reduction_ns", step.reduction_ns()},
-			                 {"capacity", step.capacity()}});
-		auto data = Json{
-		        {"diagnosis_id", id},
-		        {"revision", revision},
-		        {"model_version", item.model_version},
-		        {"observed_baseline_ns", item.observed_baseline_ns},
-		        {"observed_scenario_ns", item.observed_scenario_ns},
-		        {"interventions",
-		         steps}}.dump();
-		if (data.size() > 65536)
-			throw Error("calibration too large");
-		if (rows.empty()) {
-			repo.save_artifact(tenant, slot, revision, 0, ArtifactKind::calibration,
-			                   {sha256_hex(data), data});
-			rows = repo.artifacts(tenant, slot, revision, 0, ArtifactKind::calibration, 2);
-		}
-		if (rows.size() != 1 || rows.front().data != data)
-			return {};
-		break;
-	}
-	if (rows.empty())
-		return {};
-	Calibration result;
-	config::decode(YAML::Load(rows.front().data), result, "calibration");
-	if (result.diagnosis_id != id || result.revision != revision || result.scenario_key() != key)
-		throw Error("calibration scope mismatch");
-	return {std::move(result)};
+Json simulation_json(const v1::Simulation& sim) {
+	auto body = Json::parse(encode(sim));
+	if (!sim.has_benefit_ns())
+		body["benefit_ns"] = nullptr;
+	if (!sim.has_signed_delta_ns())
+		body["signed_delta_ns"] = nullptr;
+	return body;
 }
 
 }  // namespace
 
 DiagnosisRoutes::DiagnosisRoutes(causality::Repository& repo, std::string tenant, log::Logger log, const Auth& auth,
-                                 std::vector<Calibration> calibrations, bool persist_calibrations)
+                                 std::vector<Calibration> calibrations, bool persist_calibrations,
+                                 SimulationPolicy policy, telemetry::Registry* registry)
     : repo_(repo),
       tenant_(std::move(tenant)),
       log_(std::move(log)),
       auth_(auth),
-      calibrations_(std::move(calibrations)),
-      persist_calibrations_(persist_calibrations) {}
+      simulations_(repo, tenant_, std::move(calibrations), persist_calibrations, std::move(policy)),
+      decisions_(registry ? &registry->counter_family("etrace_simulation_decisions_total",
+                                                      "Simulation publication decisions by model and reason.")
+                          : nullptr) {}
 
 const AccessScope* DiagnosisRoutes::scope(const httplib::Request& req, std::string_view job, int denial) const {
 	auto* access = auth_.restricted(req.get_header_value("Authorization"));
@@ -518,69 +486,53 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		        v1::SimulationRequest scenario;
 		        if (req.body.size() > 65536 ||
 		            !google::protobuf::json::JsonStringToMessage(req.body, &scenario).ok() ||
-		            scenario.graph_revision() == 0 || scenario.interventions().empty() ||
-		            scenario.interventions_size() > 128) {
+		            !scenario.graph_revision() || scenario.interventions().empty() ||
+		            scenario.interventions_size() > 128 ||
+		            !std::ranges::all_of(scenario.interventions(), valid_intervention))
 			        throw ClientError{400, "invalid simulation request"};
-		        }
-		        for (const auto& intervention : scenario.interventions()) {
-			        if (intervention.has_speedup_percent()) {
-				        const bool has_match = (intervention.has_match_operation() &&
-				                                !intervention.match_operation().empty()) ||
-				                               (intervention.has_match_resource_kind() &&
-				                                !intervention.match_resource_kind().empty());
-				        if (intervention.speedup_percent() == 0 ||
-				            intervention.speedup_percent() > 100 || !has_match ||
-				            intervention.has_event() || intervention.has_capacity() ||
-				            intervention.reduction_ns() || intervention.has_minimum_reduction_ns() ||
-				            intervention.has_maximum_reduction_ns()) {
-					        throw ClientError{400, "invalid intervention"};
-				        }
-				        continue;
-			        }
-			        if (!valid(intervention.event()) ||
-			            (intervention.has_capacity()
-			                     ? (!intervention.capacity() || intervention.reduction_ns() ||
-			                        intervention.has_minimum_reduction_ns() ||
-			                        intervention.has_maximum_reduction_ns())
-			                     : (!intervention.reduction_ns() ||
-			                        intervention.minimum_reduction_ns() > intervention.reduction_ns() ||
-			                        (intervention.has_maximum_reduction_ns() &&
-			                         intervention.maximum_reduction_ns() < intervention.reduction_ns())))) {
-				        throw ClientError{400, "invalid intervention"};
-			        }
-		        }
 		        const auto id = req.matches[1].str();
-		        auto report = read(req, scenario.graph_revision());
-		        if (report.graph_revision() != scenario.graph_revision()) {
+		        const auto revision = scenario.graph_revision();
+		        const auto report = read(req, revision);
+		        if (report.graph_revision() != revision)
 			        throw ClientError{409, "a published graph revision is required"};
-		        }
-		        const causality::SolveBudget budget;
-		        auto input = repo_.snapshot(tenant_, id, scenario.graph_revision(), budget.max_events,
-		                                    budget.max_input_bytes);
-		        if (!input) {
-			        http::write_json(res, 200,
-			                         Json{{"status", "model_unvalidated"},
-			                              {"graph_revision", std::to_string(report.graph_revision())},
-			                              {"benefit_ns", nullptr}}
-			                                 .dump());
-			        return;
-		        }
-
-		        std::vector<v1::Intervention> changes(scenario.interventions().begin(),
-		                                              scenario.interventions().end());
-		        const auto check = calibrated_model(
-		                *input, id,
-		                persist_calibrations_ ? registry(repo_, tenant_, id, scenario.graph_revision(),
-		                                                 calibrations_, changes)
-		                                      : calibrations_,
-		                changes, budget);
-		        auto sim = causality::simulate(*input, changes, check, budget);
-		        auto body = Json::parse(encode(sim));
-		        if (!sim.has_benefit_ns()) {
-			        body["benefit_ns"] = nullptr;
-		        }
-		        http::write_json(res, 200, body.dump());
+		        const std::vector<v1::Intervention> changes(scenario.interventions().begin(),
+		                                                    scenario.interventions().end());
+		        SolveBudget budget;
+		        budget.deadline = std::chrono::steady_clock::now() + 5s;
+		        const auto sim = simulations_.run(id, report, changes, budget);
+		        if (decisions_)
+			        decisions_
+			                ->Add({{"model", sim.model().empty() ? "unknown" : sim.model()},
+			                       {"reason", sim.rejection_reasons().empty() ? sim.status()
+			                                                                  : sim.rejection_reasons(0)}})
+			                .Increment();
+		        http::write_json(res, 200, simulation_json(sim).dump());
 	        }));
+	server.Get(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/simulations/([0-9a-f]{64}))",
+	           guarded([this, read](const auto& req, auto& res) {
+		           const auto revision = number<uint64_t>(req, "revision", 0);
+		           if (!revision)
+			           throw ClientError{400, "a published revision is required"};
+		           const auto report = read(req, revision);
+		           const auto id = req.matches[1].str();
+		           const auto key = req.matches[2].str();
+		           if (report.graph_revision() != revision)
+			           throw ClientError{404, "simulation not found"};
+		           auto history = Json::array();
+		           for (const auto& item : simulations_.history(id, revision, key)) {
+			           auto value = simulation_json(item.prediction);
+			           value["invalidated"] = !item.invalidation_reason.empty();
+			           value["invalidation_reason"] = item.invalidation_reason;
+			           history.push_back(std::move(value));
+		           }
+		           if (history.empty())
+			           throw ClientError{404, "simulation not found"};
+		           http::write_json(res, 200,
+		                            Json{{"scenario_key", key},
+		                                 {"graph_revision", std::to_string(revision)},
+		                                 {"predictions", history}}
+		                                    .dump());
+	           }));
 	server.Post(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/cancel)",
 	            guarded([this, read](const auto& req, auto& res) {
 		            read(req);

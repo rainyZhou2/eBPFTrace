@@ -9,6 +9,7 @@
 #include "query/diagnosis.h"
 #include "query/http.h"
 #include "query/impact.h"
+#include "simulation_fixture.h"
 #include "storage/clickhouse/clickhouse.h"
 
 namespace etrace {
@@ -230,21 +231,29 @@ TEST_F(WindowStorage, CalibrationRemainsBoundAfterQueryRestart) {
 	auto input = store->load("tenant", job, 10, 8192);
 	auto out = causality::solve(input);
 	ASSERT_EQ(out.status(), "COMPLETE") << out.DebugString();
+	const auto record = query::testing::approved(input, {"zz", 1, 2}, 5, 3);
+	const auto scenario = sha256_hex(record.scenario_key());
 	input.clear_revision();
 	auto data = input.SerializeAsString();
 	auto hash = sha256_hex(data);
 	store->save_artifact("tenant", job.id, job.revision, job.input_cutoff, causality::ArtifactKind::input,
 	                     {hash, data});
 	store->publish("tenant", job, out, hash);
-	auto attempt = [&](std::vector<query::Calibration> records, int amount, bool persistent) {
+	auto attempt = [&](std::vector<query::Calibration> records, int amount, bool persistent,
+	                   std::string expected_rejection = {}) {
 		query::Service svc(*store);
 		query::HandlerOptions options;
 		options.auth.tokens = {"operator"};
+		options.auth.scoped_tokens = {{"reader", {"bounded"}, true}, {"other", {"elsewhere"}, true}};
 		query::Handler handler(svc, nullptr, options, log::Logger::discard());
 		httplib::Server server;
 		handler.routes(server);
+		auto policy = query::testing::publication();
+		if (persistent && expected_rejection != "missing_independent_holdout")
+			policy.active_digests.push_back(sha256_hex(record.serialize()));
+		telemetry::Registry registry(false);
 		query::DiagnosisRoutes diagnoses(*store, "tenant", log::Logger::discard(), handler.auth(), records,
-		                                 persistent);
+		                                 persistent, policy, &registry);
 		diagnoses.routes(server);
 		int port = server.bind_to_any_port("127.0.0.1");
 		ASSERT_GT(port, 0);
@@ -266,23 +275,49 @@ TEST_F(WindowStorage, CalibrationRemainsBoundAfterQueryRestart) {
 		ASSERT_TRUE(result);
 		ASSERT_EQ(result->status, 200) << result->body;
 		auto body = nlohmann::json::parse(result->body);
-		if (amount == 2 && persistent)
+		if (amount == 2 && persistent && expected_rejection.empty()) {
 			EXPECT_EQ(body["benefit_ns"], "2") << result->body;
-		else
+			EXPECT_EQ(body["signed_delta_ns"], "2");
+			EXPECT_EQ(body["scenario_key"], scenario);
+		} else {
 			EXPECT_TRUE(body["benefit_ns"].is_null()) << result->body;
+			EXPECT_TRUE(body.at("signed_delta_ns").is_null());
+			ASSERT_FALSE(body.at("rejection_reasons").empty());
+			if (!expected_rejection.empty()) {
+				EXPECT_EQ(body.at("rejection_reasons").at(0), expected_rejection);
+			}
+		}
+		EXPECT_NE(registry.text().find("etrace_simulation_decisions_total"), std::string::npos);
+		const auto path = "/api/v1/diagnoses/" + job.id + "/simulations/" + scenario + "?revision=1";
+		auto history = client.Get(path, httplib::Headers{{"Authorization", "Bearer reader"}});
+		ASSERT_TRUE(history);
+		ASSERT_EQ(history->status, 200) << history->body;
+		const auto predictions = nlohmann::json::parse(history->body).at("predictions");
+		ASSERT_EQ(predictions.size(), 1u);
+		EXPECT_EQ(predictions[0].at("validation_ref"), sha256_hex(record.serialize()));
+		if (expected_rejection == "calibration_revoked") {
+			EXPECT_EQ(predictions[0].at("invalidated"), true);
+			EXPECT_EQ(predictions[0].at("invalidation_reason"), "calibration_revoked");
+		}
+		auto denied = client.Get(path, httplib::Headers{{"Authorization", "Bearer other"}});
+		ASSERT_TRUE(denied);
+		EXPECT_EQ(denied->status, 404);
+		request["calibrated"] = true;
+		auto forged = client.Post("/api/v1/diagnoses/" + job.id + "/simulate",
+		                          httplib::Headers{{"Authorization", "Bearer operator"}}, request.dump(),
+		                          "application/json");
+		ASSERT_TRUE(forged);
+		EXPECT_EQ(forged->status, 400);
 	};
-	query::Calibration record;
-	record.diagnosis_id = job.id;
-	record.revision = 1;
-	record.observed_baseline_ns = 5;
-	record.observed_scenario_ns = 3;
-	record.source_instance = "zz";
-	record.sequence = 1;
-	record.reduction_ns = 2;
 	attempt({record}, 2, true);
 	attempt({}, 2, true);
 	attempt({}, 3, true);
 	attempt({}, 2, false);
+	attempt({}, 2, true, "missing_independent_holdout");
+	auto revoked = record;
+	revoked.validation.revoked = true;
+	attempt({revoked}, 2, true, "calibration_revoked");
+	attempt({query::Calibration{job.id, 1, 5, 3, "zz", 1, 2}}, 2, true, "missing_independent_holdout");
 }
 
 TEST_F(WindowStorage, MissingRequestOrLaggingRevisionIsNotAContentConflict) {

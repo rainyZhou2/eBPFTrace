@@ -1,0 +1,145 @@
+#include <gtest/gtest.h>
+
+#include "simulation_fixture.h"
+
+namespace etrace::query {
+namespace {
+
+namespace v1 = causality::v1;
+
+v1::WindowInput service() {
+	v1::WindowInput input;
+	input.set_tenant("tenant");
+	input.set_job_id("job");
+	input.set_end_ns(200);
+	input.set_revision(3);
+	auto& e = *input.add_events();
+	e.set_schema_version(1);
+	e.set_job_id("job");
+	e.set_provider("cpu");
+	e.set_host_id("host");
+	e.mutable_id()->set_sequence(1);
+	e.mutable_id()->set_source_instance("svc");
+	e.mutable_execution()->set_kind(v1::RESOURCE_SERVICE);
+	e.mutable_execution()->set_predecessors_complete(true);
+	for (auto* t : {e.mutable_stamp(), e.mutable_execution()->mutable_end()}) {
+		t->set_domain("monotonic");
+		t->set_calibration_epoch(1);
+		t->set_uncertainty_ns(0);
+		t->set_normalized_ns(t == e.mutable_stamp() ? 0 : 100);
+		t->set_raw_ns(t->normalized_ns());
+	}
+	*input.mutable_target() = e.id();
+	return input;
+}
+
+class SimulationValidation : public ::testing::Test {
+protected:
+	v1::WindowInput input = service();
+	SimulationPolicy policy = testing::publication();
+	Calibration record =
+	        testing::approved(input, {.match_operation = "RESOURCE_SERVICE", .speedup_percent = 20}, 101, 81);
+	std::vector<v1::Intervention> request = record.changes();
+	v1::Simulation run() { return validated_simulation(input, record.diagnosis_id, request, &record, policy, 100); }
+	void rejected(std::string_view reason) {
+		const auto sim = run();
+		EXPECT_FALSE(sim.has_benefit_ns()) << sim.DebugString();
+		EXPECT_FALSE(sim.has_signed_delta_ns());
+		EXPECT_FALSE(sim.has_scenario_ns());
+		EXPECT_FALSE(sim.has_benefit_bounds());
+		EXPECT_TRUE(sim.effects().empty());
+		ASSERT_FALSE(sim.rejection_reasons().empty());
+		EXPECT_EQ(sim.rejection_reasons(0), reason) << sim.DebugString();
+	}
+};
+
+TEST_F(SimulationValidation, V01IndependentEvidenceAndServerApprovalAreRequired) {
+	EXPECT_THROW(config::parse<CalibrationRun>("{run_id: a, time_block: b, unmonitored_ns: 9, control_ns: 10}"),
+	             Error);
+	EXPECT_THROW(config::parse<CalibrationRecordV2>("{resolution_ns: 1, noise_ns: 0}"), Error);
+	auto imported = config::parse<Calibration>(record.serialize());
+	ASSERT_EQ(imported.serialize(), record.serialize());
+	auto sim = run();
+	ASSERT_EQ(sim.status(), "fixed_dag_prediction") << sim.DebugString();
+	EXPECT_EQ(sim.signed_delta_ns(), 20);
+	EXPECT_EQ(sim.validation().holdout_runs(), 8u);
+	EXPECT_EQ(sim.validation().ci95_lower_ns(), 20);
+	EXPECT_EQ(sim.validation().ci95_upper_ns(), 20);
+	EXPECT_EQ(sim.validation_ref(), sha256_hex(record.serialize()));
+	EXPECT_FALSE(validated_simulation(input, record.diagnosis_id, request, nullptr, policy, 100).has_benefit_ns());
+	policy.publish_predictions = false;
+	rejected("publication_disabled");
+	policy.publish_predictions = true;
+	record.validation.holdout.clear();
+	rejected("missing_independent_holdout");
+	policy.require_independent_holdout = false;
+	EXPECT_THROW(policy.validate(), Error);
+	policy.require_independent_holdout = true;
+	policy.max_relative_error = 0.11;
+	EXPECT_THROW(policy.validate(), Error);
+}
+
+TEST_F(SimulationValidation, V02DriftRevocationAndLeakedRunsBlockPublication) {
+	auto saved = record.validation;
+	auto& v = record.validation;
+	v.holdout[0].run_id = v.training[0].run_id;
+	rejected("non_independent_runs");
+	v = saved;
+	v.holdout[0].time_block = v.training[0].time_block;
+	rejected("non_independent_runs");
+	v = saved;
+	v.revoked = true;
+	rejected("calibration_revoked");
+	v = saved;
+	v.expires_at_ns = 100;
+	rejected("calibration_expired");
+	v = saved;
+	v.domain["driver"] = "changed";
+	rejected("domain_mismatch");
+	v = saved;
+	v.rule_version = "legacy";
+	rejected("rule_version_mismatch");
+	v = saved;
+	v.expanded_targets_digest = std::string(64, 'b');
+	rejected("expanded_targets_mismatch");
+	v = saved;
+	v.snapshot_digest = std::string(64, 'b');
+	rejected("snapshot_mismatch");
+	v = saved;
+	input.set_revision(4);
+	rejected("scope_mismatch");
+	input.set_revision(3);
+	request[0].set_speedup_percent(30);
+	rejected("scope_mismatch");
+}
+
+TEST_F(SimulationValidation, V03NoiseCrossingZeroDirectionAndErrorsSuppressPredictions) {
+	auto& v = record.validation;
+	for (auto& run : v.holdout)
+		run.scenario_ns = run.control_ns;
+	EXPECT_EQ(run().status(), "indistinguishable_from_noise");
+	rejected("indistinguishable_from_noise");
+	for (auto& run : v.holdout)
+		run.scenario_ns = 100;
+	v.clock_error_ns = 2;
+	rejected("indistinguishable_from_noise");
+	v.clock_error_ns = 0;
+	for (size_t i = 0; i < v.holdout.size(); ++i)
+		v.holdout[i].scenario_ns = i % 2 ? 141 : 21;
+	rejected("holdout_interval_crosses_zero");
+	for (auto& run : v.holdout)
+		run.scenario_ns = 121;
+	rejected("direction_mismatch");
+	for (auto& run : v.holdout)
+		run.scenario_ns = 91;
+	rejected("delta_error");
+	for (auto& run : v.holdout)
+		run.control_ns = 150;
+	rejected("baseline_error");
+	for (auto& run : v.holdout)
+		run.warmup = true;
+	rejected("missing_independent_holdout");
+}
+
+}  // namespace
+}  // namespace etrace::query

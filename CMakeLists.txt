@@ -216,7 +216,7 @@ etrace_library(etrace_storage_drivers SOURCES src/storage/drivers.cpp DEPS etrac
 etrace_library(etrace_tracing SOURCES src/tracing/tracing.cpp src/tracing/jaeger.cpp src/tracing/tempo.cpp src/tracing/storage_backend.cpp DEPS etrace_platform etrace_storage etrace_otlp_proto)
 etrace_library(etrace_query
   SOURCES src/query/flame.cpp src/query/pprof.cpp src/query/json.cpp src/query/service.cpp src/query/http.cpp
-          src/query/auth.cpp src/query/calibration.cpp src/query/impact.cpp src/query/diagnosis.cpp src/query/ui.cpp ${UI_INDEX} ${UI_JS} ${CAUSE_JS} ${UI_CSS}
+          src/query/auth.cpp src/query/calibration.cpp src/query/simulation.cpp src/query/impact.cpp src/query/diagnosis.cpp src/query/ui.cpp ${UI_INDEX} ${UI_JS} ${CAUSE_JS} ${UI_CSS}
   DEPS etrace_storage etrace_tracing etrace_causality)
 etrace_library(etrace_collector
   SOURCES src/collector/service.cpp src/collector/grpc.cpp src/collector/otlp.cpp src/collector/auth.cpp src/collector/causality/legacy.cpp src/collector/causality/capture.cpp

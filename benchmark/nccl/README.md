@@ -63,3 +63,20 @@ Status: **measured on a 4-GPU NVIDIA Tesla V100-SXM2-32GB node** (`ecs.gn6e-c12g
 ## Controlled multi-rank workload
 
 [acceptance.py](acceptance.py) exercises two NCCL communicators, controlled arrival delay, point-to-point transfers, CUDA event re-recording and graph replay. See [the adapter guide](../../docs/gpu-adapters.md) for the build matrix, agent configuration, control runs and hardware acceptance boundaries.
+
+## Paired DDP, FSDP and TP training
+
+Use [training.py](training.py) in a fresh private directory on an isolated single host. PyTorch must provide Gloo for CPU tests or NCCL and one CUDA device per rank for GPU tests. The controller spawns fresh worker processes in randomized, counterbalanced order with separate rendezvous files. It does not require torchrun. Keep external injection and NCCL profiling hooks unset. Unavailable hardware produces a recorded skip and exit 77.
+
+```sh
+python3 benchmark/nccl/training.py /tmp/etrace-cpu-ddp --backend gloo --strategy DDP --pairs 1 --warmup 1 --steps 4 --width 16 --tokens 8
+python3 benchmark/nccl/training.py /tmp/etrace-gpu-fsdp --backend nccl --strategy FSDP --world-size 2 --pairs 5
+python3 benchmark/nccl/training.py /tmp/etrace-gpu-tp --backend nccl --strategy TP --world-size 4 --pairs 5 --delay-ranks 0 2 --delay-ms 10
+python3 benchmark/diagnosis/paired.py /tmp/etrace-gpu-tp
+```
+
+The timed model uses two dense bias-free FP32 projections and ReLU. DDP and FSDP consume separate tokens on each rank. Tensor parallelism shards the hidden dimension and reduces the outputs with an autograd-aware collective. `--tokens` is the number of input rows per data-parallel rank or the shared count for TP. Both attempts get identical data, warmup and optional delays. The delay affects the selected ranks on odd measured steps only. It sleeps in the test process and changes no node configuration. No delay is injected by default. An attempt timeout defaults to 300 seconds.
+
+Each step ends after the optimizer, device synchronization where applicable and an explicit barrier. The reference timer records the rank-local monotonic duration including callback submission. The comparison uses the largest elapsed rank duration per step and the largest whole-window rank duration. No timestamps from different hosts are subtracted. SDK wall-clock observations use the local clock resolution with no cross-host calibration. The framework mode receives the bounded SDK stream on a private Unix datagram socket and stores it for independent verification. This isolates the framework's contribution from full-pipeline overhead.
+
+For MFU, pass one measured or documented dense FP32 peak in FLOPs/s per allocated device to `--peak-flops-s` and a provenance identifier to `--peak-source`. The numerator counts six matrix multiplies at two FLOPs per multiply-add, including input gradients. It excludes activation, optimizer and communication costs. The denominator multiplies wall seconds by the sum of the peaks. Omit unavailable peaks and the report leaves MFU null. See the [assessment contract](../diagnosis/README.md) for artifacts, confidence intervals and minimum repetitions.

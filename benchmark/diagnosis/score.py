@@ -4,6 +4,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import random
 import statistics
 
 
@@ -98,6 +99,140 @@ def percentile(values, p):
     return sorted(values)[math.ceil(len(values) * p) - 1] if values else None
 
 
+def bootstrap(values, seed):
+    """Take one differential per independently randomized run."""
+    if not values:
+        return None
+    if len(values) > 1024:
+        raise ValueError("too many bootstrap samples")
+    rng = random.Random(seed)
+    estimates = [statistics.fmean(rng.choices(values, k=len(values))) for _ in range(2000)]
+    estimates.sort()
+    return [estimates[49], estimates[-50]]
+
+
+def integer(value, minimum=0):
+    if isinstance(value, str) and len(value) <= 20:
+        magnitude = value.removeprefix("-") if minimum < 0 else value
+        if magnitude.isascii() and magnitude.isdecimal():
+            value = int(value)
+    if type(value) is not int or not minimum <= value < 1 << 63:
+        raise ValueError("invalid integer")
+    return value
+
+
+def holdout_check(record, baseline, prediction, evaluation_run):
+    """Recompute measurement gates using raw run pairs from the pinned controller input."""
+    ids = {evaluation_run}
+    training_blocks = set()
+    counts = {}
+    for split in ("training", "holdout"):
+        samples = record[split]
+        if not isinstance(samples, list) or len(samples) > 128:
+            raise ValueError("invalid holdout split")
+        controls, differences = [], []
+        for run in samples:
+            run_id, block = run["run_id"], run["time_block"]
+            if (not isinstance(run_id, str) or not run_id or run_id in ids or not isinstance(block, str)
+                    or not block or (split == "holdout" and block in training_blocks)):
+                raise ValueError("non-independent runs")
+            ids.add(run_id)
+            if split == "training":
+                training_blocks.add(block)
+            if type(run["warmup"]) is not bool or not isinstance(run["discard_reason"], str):
+                raise ValueError("invalid holdout exclusions")
+            if run["warmup"] or run["discard_reason"]:
+                continue
+            integer(run["unmonitored_ns"], 1)
+            control = integer(run["control_ns"], 1)
+            controls.append(control)
+            differences.append(control - integer(run["scenario_ns"]))
+        if len(controls) < 5:
+            raise ValueError("missing independent holdout")
+        counts[split] = len(controls)
+        if 10 * abs(integer(baseline, 1) * len(controls) - sum(controls)) > sum(controls):
+            raise ValueError("baseline error")
+    noise = max(integer(record["resolution_ns"], 1), 2 * integer(record["clock_error_ns"]), integer(record["noise_ns"]))
+    effect = statistics.fmean(differences)
+    if abs(effect) <= noise:
+        raise ValueError("indistinguishable_from_noise")
+    bounds = bootstrap(differences, 0x455452414345)
+    if bounds[0] <= 0 <= bounds[1]:
+        raise ValueError("holdout interval crosses zero")
+    if prediction * effect <= 0:
+        raise ValueError("direction mismatch")
+    if 10 * abs(prediction * len(differences) - sum(differences)) > abs(sum(differences)):
+        raise ValueError("delta error")
+    rounded = (abs(sum(differences)) * 2 + len(differences)) // (len(differences) * 2)
+    return dict(ci95_ns=bounds, delta_ns=rounded if effect > 0 else -rounded, noise_ns=noise, **counts)
+
+
+def canonical_digest(data):
+    return hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+                                     allow_nan=False).encode()).hexdigest()
+
+
+def verified_prediction(row, simulation, calibration, target):
+    if calibration is None:
+        raise ValueError("unregistered holdout")
+    raw = calibration["record"]
+    record = raw["validation"]
+    stats = simulation["validation"]
+    predicted = integer(simulation["signed_delta_ns"], -(1 << 63))
+    required_domain = {"device", "topology", "driver", "runtime", "algorithm", "parallelism", "input",
+                       "concurrency", "scheduler", "cache", "workload", "rank_layout", "batch"}
+    if (not isinstance(record["domain"], dict) or not required_domain.issubset(record["domain"])
+            or not all(record["domain"].values())):
+        raise ValueError("invalid calibration domain")
+    if (simulation.get("invalidated") or simulation.get("rejection_reasons") or raw["model_version"] != 2
+            or simulation["model_version"] != 2 or record["revoked"] is not False
+            or simulation["status"] not in ("fixed_dag_prediction", "resource_constrained_prediction", "predicted_regression")
+            or not record["approved_by"] or not record["domain"] or simulation["applicability"] != record["domain"]
+            or simulation["scenario_key"] != calibration["scenario_key"]
+            or simulation["validation_ref"] != canonical_digest(raw)
+            or simulation["model_digest"] != canonical_digest([record["rule_version"], record["model"], 2,
+                                                              record["domain"], record["snapshot_digest"],
+                                                              stats["training_digest"]])
+            or integer(raw["revision"]) != row["revision"] or integer(simulation["graph_revision"]) != row["revision"]
+            or row["diagnosis_id"] != raw["diagnosis_id"]
+            or record["target_source"] != target["source_instance"]
+            or integer(record["target_sequence"]) != integer(target["sequence"])
+            or integer(record["expires_at_ns"]) <= integer(calibration["evaluated_at_ns"], 1)
+            or integer(stats["expires_at_ns"]) != integer(record["expires_at_ns"])
+            or any(simulation[k] != record[k] for k in ("snapshot_digest", "rule_version", "expanded_targets_digest", "model"))
+            or any(stats[k + "_digest"] != canonical_digest(record[k]) for k in ("training", "holdout"))):
+        raise ValueError("prediction scope or validation mismatch")
+    low, high = (integer(stats["ci95_" + side + "_ns"], -(1 << 63)) for side in ("lower", "upper"))
+    check = holdout_check(record, simulation["predicted_baseline_ns"], predicted, row["run_id"])
+    if (low > high or low * predicted <= 0 or high * predicted <= 0
+            or any(integer(stats[k + "_runs"]) != check[k] for k in ("training", "holdout"))
+            or integer(stats["noise_band_ns"]) != check["noise_ns"]
+            or integer(stats["measured_delta_ns"], -(1 << 63)) != check["delta_ns"]
+            or any(type(stats[k]) not in (int, float) or not 0 <= stats[k] <= .1
+                   for k in ("baseline_relative_error", "delta_relative_error"))):
+        raise ValueError("invalid holdout statistics")
+    return predicted
+
+
+def thresholds(stats):
+    def check(value, minimum=None, maximum=None):
+        if value is None:
+            return "MISSING"
+        return "FAIL" if ((minimum is not None and value < minimum) or
+                          (maximum is not None and value > maximum)) else "PASS"
+
+    return dict(false_confirmations=check(stats["false_confirmations"]["one_sided_upper95"], maximum=.01),
+                top1=check(stats["top1"]["rate"], minimum=.85), top3=check(stats["top3"]["rate"], minimum=.95),
+                impact_precision=check(stats["impact"]["precision"], minimum=.90),
+                impact_recall=check(stats["impact"]["recall"], minimum=.90),
+                unknown=check(stats["unknown"]["rate"], maximum=.15),
+                safe_degradation=check(stats["safe_degradation"]["rate"], minimum=1),
+                diagnosis_p95=check(stats["diagnosis"]["p95_ns"] if stats["diagnosis"]["count"] >= 200
+                                    and stats["diagnosis"]["count"] == stats["all"]["total"] else None,
+                                    maximum=5_000_000_000),
+                prediction_p90=check(stats["predictions"]["p90_absolute_relative_error"], maximum=.10))
+
+
 def summarize(rows, threshold_ns=0):
     def coverage(items):
         matched = sum(result is not None for _, result in items)
@@ -122,6 +257,7 @@ def summarize(rows, threshold_ns=0):
     errors = [abs((r["prediction"] - t["measured_delta_ns"]) / t["measured_delta_ns"])
               for t, r in accepted if abs(t["measured_delta_ns"]) > t["noise_ns"]]
     performance = [r["elapsed_ns"] for _, r in rows if r and r.get("elapsed_ns") is not None]
+    latencies = [r["query_latency_ns"] for _, r in rows if r and r.get("query_latency_ns") is not None]
     return dict(all=coverage(rows), above_threshold=coverage([(t, r) for t, r in rows
                                                              if t["duration_ns"] >= threshold_ns]),
                 identifiable=coverage(known), labels=sets(rows, "labels"), top1=top(1), top3=top(3),
@@ -131,6 +267,7 @@ def summarize(rows, threshold_ns=0):
                     rejected=len(tested) - len(accepted), significant=len(errors),
                     median_absolute_relative_error=statistics.median(errors) if errors else None,
                     p90_absolute_relative_error=percentile(errors, .9)),
+                diagnosis=dict(count=len(latencies), p95_ns=percentile(latencies, .95)),
                 replay=dict(count=len(performance), p95_ns=percentile(performance, .95)))
 
 
@@ -138,7 +275,7 @@ def identifier(event):
     return "%s#%d" % (event["source_instance"], int(event["sequence"]))
 
 
-def observation(row, simulation, target, level):
+def observation(row, simulation, target, level, calibration=None):
     if "error" in row:
         raise ValueError(row["error"])
     report = row["report"]
@@ -165,14 +302,7 @@ def observation(row, simulation, target, level):
     unknown = report["truncated"] or (report["status"] != "COMPLETE" and (level != "OBSERVED" or not labels))
     prediction = simulation.get("signed_delta_ns")
     if prediction is not None:
-        prediction = int(prediction)
-        validation = simulation.get("validation", {})
-        if (not simulation.get("validation_ref") or simulation.get("invalidated")
-                or simulation.get("rejection_reasons") or simulation.get("model_version") != 2
-                or validation.get("holdout_runs", 0) < 5
-                or int(validation.get("ci95_lower_ns", 0)) * int(validation.get("ci95_upper_ns", 0)) <= 0
-                or prediction * int(validation.get("ci95_lower_ns", 0)) <= 0):
-            raise ValueError("unvalidated prediction")
+        prediction = verified_prediction(row, simulation, calibration, target)
     return dict(roots=roots, labels=labels, affected_ranks=report.get("affected_ranks"), unknown=unknown,
                 prediction=prediction, elapsed_ns=row["elapsed_ns"])
 
@@ -182,8 +312,6 @@ def evaluate(output):
     execution = json.loads((output / "execution.json").read_text(encoding="utf-8"))
     if execution["events_digest"] != manifest["inputs"]["events"]:
         raise ValueError("solver input differs from registered events")
-    manifest["execution"] = execution
-    (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
     if (manifest["version"] != 1 or manifest["match"] != ["run_id", "operation_id", "revision"]
             or manifest["time_tolerance_ns"] < 0 or manifest["threshold_ns"] < 0 or manifest["exclusions"]):
         raise ValueError("invalid evaluation policy")
@@ -193,6 +321,14 @@ def evaluate(output):
         if name in ("truth", "coverage", "events") and digest(path) != manifest["inputs"][name]:
             raise ValueError("modified " + name)
         files[name] = indexed(path)
+    calibrations = {}
+    if "calibrations" in manifest["inputs"]:
+        path = output / "calibrations.jsonl"
+        if digest(path) != manifest["inputs"]["calibrations"]:
+            raise ValueError("modified calibrations")
+        calibrations = indexed(path)
+        if set(calibrations) - set(files["truth"]):
+            raise ValueError("unregistered calibration")
     cases = files["truth"]
     if not cases or sorted(cases) != sorted(manifest["run_ids"]):
         raise ValueError("incomplete truth manifest")
@@ -217,7 +353,23 @@ def evaluate(output):
             if (coverage["transport"] != truth["transport"] or not truth["restored"]
                     or coverage["count"] != len(window["events"]) or window["revision"] != truth["revision"]):
                 raise ValueError("transport, restoration or input mismatch")
-            result = observation(files["diagnoses"][key], files["simulations"][key], window["target"], truth["level"])
+            calibration = calibrations.get(key)
+            if calibration is not None:
+                scope = calibration["record"]["validation"]
+                if (calibration["operation_id"] != truth["operation_id"] or scope["tenant"] != window["tenant"]
+                        or scope["job_id"] != window["job_id"]):
+                    raise ValueError("calibration scope mismatch")
+            result = observation(files["diagnoses"][key], files["simulations"][key], window["target"],
+                                 truth["level"], calibration)
+            if (manifest.get("diagnosis_config") == {"agents": 2, "workers": 1, "events": 10000}
+                    and coverage["count"] == 10000):
+                timing = files["diagnoses"][key].get("visibility")
+                if timing is not None:
+                    received = integer(timing["last_required_received_ns"], 1)
+                    ready = integer(timing["revision_queryable_ns"], received)
+                    if not timing["clock_domain"] or integer(timing["revision"]) != truth["revision"]:
+                        raise ValueError("invalid query timing")
+                    result["query_latency_ns"] = ready - received
             if set(result["labels"]) != set(truth["labels"]) or set(result["roots"]) != set(truth["roots"]):
                 reason = "label or root mismatch"
             if not truth["identifiable"] and (not result["unknown"] or result["prediction"] is not None):
@@ -228,17 +380,19 @@ def evaluate(output):
             if predicted is not None and (actual is None or abs(actual) <= truth["noise_ns"]
                                           or actual * predicted <= 0 or abs((predicted - actual) / actual) > .1):
                 reason = "unverified prediction or excessive error"
-        except (ValueError, KeyError, TypeError) as error:
+        except (ValueError, KeyError, TypeError, AttributeError, OverflowError) as error:
             reason = str(error)
         if reason:
             failures.append(dict(run_id=key, reason=reason))
         rows.append((truth, result))
     threshold = manifest["threshold_ns"]
     groups = sorted({t["family"] for t in cases.values()})
-    metrics = dict(overall=summarize(rows, threshold), failures=failures, release_eligible=False,
+    metrics = dict(overall=summarize(rows, threshold), execution=execution, failures=failures, release_eligible=False,
                    hardware_validation=manifest["hardware_validation"],
                    strata={name: summarize([(t, r) for t, r in rows if t["family"] == name], threshold)
                            for name in groups})
+    metrics["thresholds"] = thresholds(metrics["overall"])
+    metrics["stratum_thresholds"] = {name: thresholds(data) for name, data in metrics["strata"].items()}
     (output / "metrics.json").write_text(json.dumps(metrics, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     report = ["# Blind replay", "", "Hardware validation " + manifest["hardware_validation"],
               "", "These results are for offline assessment only. Replay times include CLI startup.",

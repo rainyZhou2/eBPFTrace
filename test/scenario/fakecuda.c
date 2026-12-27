@@ -93,6 +93,12 @@ EXPORT CUresult cuEventRecord(CUevent e, CUstream s)
 	return 0;
 }
 
+EXPORT CUresult cuStreamWaitEvent(CUstream s, CUevent e, unsigned flags)
+{
+	sink = (uintptr_t)s + (uintptr_t)e + flags;
+	return 0;
+}
+
 /* Queues a graph; the following stream sync is what waits for it. */
 EXPORT CUresult cuGraphLaunch(CUgraphExec e, CUstream s)
 {
@@ -103,6 +109,7 @@ EXPORT CUresult cuGraphLaunch(CUgraphExec e, CUstream s)
 CUresult cuStreamSynchronize(CUstream s);
 CUresult cuEventSynchronize(CUevent e);
 CUresult cuEventRecord(CUevent e, CUstream s);
+CUresult cuStreamWaitEvent(CUstream s, CUevent e, unsigned flags);
 CUresult cuGraphLaunch(CUgraphExec e, CUstream s);
 CUresult cuLaunchKernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by, unsigned bz,
 			unsigned shmem, CUstream s, void **params, void **extra);
@@ -157,6 +164,12 @@ EXPORT int cudaEventSynchronize(CUevent e)
 EXPORT int cudaEventRecord(CUevent e, CUstream s)
 {
 	last_error = cuEventRecord(e, s);
+	return last_error;
+}
+
+EXPORT int cudaStreamWaitEvent(CUstream s, CUevent e, unsigned flags)
+{
+	last_error = cuStreamWaitEvent(s, e, flags);
 	return last_error;
 }
 

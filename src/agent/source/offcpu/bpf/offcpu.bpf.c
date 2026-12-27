@@ -270,8 +270,23 @@ struct event_binding {
 struct nccl_mark {
 	__u64 ts;
 	__u64 comm;
+	__u64 peer_handle;
+	__u32 peer_owner;
+	__u8 has_peer;
 	__u8 op;
-	__u8 _pad[7];
+	__u8 _pad[2];
+};
+
+struct proc_nccl_mark {
+	__u64 ts;
+	__u64 comm;
+	__u64 prod_handle;
+	__u64 wait_handle;
+	__u32 prod_owner;
+	__u32 wait_owner;
+	__u8 has_wait;
+	__u8 op;
+	__u8 _pad[6];
 };
 
 struct last_wait {
@@ -421,6 +436,11 @@ DEFINE_MAP(counts_1, BPF_MAP_TYPE_PERCPU_HASH, struct offcpu_key, struct offcpu_
 DEFINE_MAP(scratch_stack, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, struct stack, 1);
 DEFINE_MAP(scratch_py_stack, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, struct py_stack, 1);
 DEFINE_LRU_MAP(nccl_marks, struct handle_key, struct nccl_mark, 16384);
+DEFINE_MAP(proc_nccl_marks, BPF_MAP_TYPE_LRU_HASH, __u32, struct proc_nccl_mark, 4096);
+/* Per-process cutoff of the last device or context synchronization. Every
+ * NCCL mark stamped at or before it has completed on the GPU, including
+ * copies that cross-stream event waits left on other streams. */
+DEFINE_MAP(nccl_drain, BPF_MAP_TYPE_LRU_HASH, __u32, __u64, 4096);
 DEFINE_MAP(stream_creates, BPF_MAP_TYPE_LRU_HASH, __u32, struct stream_create, 4096);
 DEFINE_LRU_MAP(blocking_streams, struct handle_key, __u8, 16384);
 DEFINE_LRU_MAP(runtime_stubs, struct handle_key, __u64, 16384);
@@ -1604,6 +1624,75 @@ int on_stream_destroy(void *ctx)
 	return 0;
 }
 
+static __always_inline bool nccl_live(__u32 tgid, __u64 ts)
+{
+	if (!ts)
+		return false;
+	__u64 *drained = bpf_map_lookup_elem(&nccl_drain, &tgid);
+	return !drained || ts > *drained;
+}
+
+static __always_inline void clear_nccl_key(__u32 tgid, __u32 owner, __u64 handle, __u64 cutoff, __u64 exact_ts)
+{
+	struct handle_key hk = { .tgid = tgid, .owner = owner, .handle = handle };
+	struct nccl_mark *m = bpf_map_lookup_elem(&nccl_marks, &hk);
+	if (!m || !m->ts)
+		return;
+	__u64 mts = m->ts;
+	if (exact_ts ? mts == exact_ts : mts <= cutoff)
+		__sync_val_compare_and_swap(&m->ts, mts, 0);
+}
+
+__noinline __u32 consume_nccl_sync(__u32 tgid, __u64 cutoff, __u32 api_mode, __u32 owner, __u64 handle)
+{
+	__u32 tid = (__u32)bpf_get_current_pid_tgid();
+	__u32 api = api_mode & 0xff;
+	__u32 has_stream = (api_mode >> 8) & 1;
+	if (!has_stream) {
+		if (api != 3 && api != 12)
+			return 0;
+		__u8 pop = 0;
+		struct proc_nccl_mark *pm = bpf_map_lookup_elem(&proc_nccl_marks, &tgid);
+		if (pm) {
+			__u64 pts = pm->ts;
+			__u8 op = pm->op;
+			if (pts && pts <= cutoff && __sync_val_compare_and_swap(&pm->ts, pts, 0) == pts) {
+				pop = op;
+				clear_nccl_key(tgid, pm->prod_owner, pm->prod_handle, cutoff, 0);
+				if (pm->has_wait)
+					clear_nccl_key(tgid, pm->wait_owner, pm->wait_handle, cutoff, 0);
+			}
+		}
+		/* Context/device synchronization drains every stream of the process. */
+		clear_nccl_key(tgid, 0, 0, cutoff, 0);
+		if (tid)
+			clear_nccl_key(tgid, tid, 0, cutoff, 0);
+		__u64 *drained = bpf_map_lookup_elem(&nccl_drain, &tgid);
+		if (!drained) {
+			bpf_map_update_elem(&nccl_drain, &tgid, &cutoff, BPF_NOEXIST);
+		} else if (*drained < cutoff) {
+			*drained = cutoff;
+		}
+		return pop;
+	}
+	struct handle_key key = { .tgid = tgid, .owner = owner, .handle = handle };
+	struct nccl_mark *mark = bpf_map_lookup_elem(&nccl_marks, &key);
+	if (!mark)
+		return 0;
+	__u64 ts = mark->ts;
+	__u8 op = mark->op;
+	if (!nccl_live(tgid, ts) || ts > cutoff || __sync_val_compare_and_swap(&mark->ts, ts, 0) != ts)
+		return 0;
+	if (mark->has_peer)
+		clear_nccl_key(tgid, mark->peer_owner, mark->peer_handle, cutoff, ts);
+	if (handle == 0 && tid)
+		clear_nccl_key(tgid, owner ? 0 : tid, 0, cutoff, ts);
+	struct proc_nccl_mark *pm = bpf_map_lookup_elem(&proc_nccl_marks, &tgid);
+	if (pm && pm->ts == ts)
+		__sync_val_compare_and_swap(&pm->ts, ts, 0);
+	return op;
+}
+
 static __always_inline void snapshot_gpu(struct gpu_wait *w, __u32 tid, __u64 arg, __u64 cookie)
 {
 	__u8 kind = (__u8)(cookie >> 8);
@@ -1611,7 +1700,7 @@ static __always_inline void snapshot_gpu(struct gpu_wait *w, __u32 tid, __u64 ar
 	__u32 owner = 0;
 	struct launch *l;
 	if (kind == GPU_ARG_NONE) {
-		/* A host allocation or copy is not evidence of an NCCL wait. */
+		w->nccl_op = (__u8)consume_nccl_sync(w->tgid, cutoff, w->api, 0, 0);
 		l = bpf_map_lookup_elem(&proc_launches, &w->tgid);
 	} else {
 		if (kind == GPU_ARG_EVENT) {
@@ -1627,13 +1716,7 @@ static __always_inline void snapshot_gpu(struct gpu_wait *w, __u32 tid, __u64 ar
 			owner = stream_owner(arg, tid, cookie);
 		}
 		struct handle_key key = stream_key(w->tgid, w->stream, owner);
-		struct nccl_mark *mark = bpf_map_lookup_elem(&nccl_marks, &key);
-		if (mark) {
-			__u64 ts = mark->ts;
-			__u8 op = mark->op;
-			if (ts && ts <= cutoff && __sync_val_compare_and_swap(&mark->ts, ts, 0) == ts)
-				w->nccl_op = op;
-		}
+		w->nccl_op = (__u8)consume_nccl_sync(w->tgid, cutoff, (__u32)w->api | 0x100u, key.owner, key.handle);
 		l = bpf_map_lookup_elem(&stream_launches, &key);
 	}
 	if (!l || l->ts > cutoff)
@@ -1799,15 +1882,29 @@ int on_nccl_enter(void *ctx)
 	default:
 		return 0;
 	}
-	struct handle_key key = stream_key(cur->tgid, stream, stream_owner(stream, cur->pid, 0));
-	struct nccl_mark m = { .ts = bpf_ktime_get_ns(), .comm = comm, .op = (__u8)cookie };
+	__u32 tgid = cur->tgid;
+	__u64 now = bpf_ktime_get_ns();
+	struct handle_key key = stream_key(tgid, stream, stream_owner(stream, cur->pid, 0));
+	struct nccl_mark m = { .ts = now, .comm = comm, .op = (__u8)cookie };
 	/* A stream sync carries no communicator. Do not guess between
 	 * distinct outstanding operations on that same stream. */
 	struct nccl_mark *old = bpf_map_lookup_elem(&nccl_marks, &key);
-	if (old && old->ts && (old->comm != comm || old->op != m.op))
+	if (old && nccl_live(tgid, old->ts) && (old->comm != comm || old->op != m.op))
 		m.op = 0;
 	if (bpf_map_update_elem(&nccl_marks, &key, &m, BPF_ANY))
 		record_drop(DROP_GPU);
+
+	struct proc_nccl_mark pm = {
+		.ts = now,
+		.comm = comm,
+		.prod_handle = key.handle,
+		.prod_owner = key.owner,
+		.op = (__u8)cookie,
+	};
+	struct proc_nccl_mark *pold = bpf_map_lookup_elem(&proc_nccl_marks, &tgid);
+	if (pold && nccl_live(tgid, pold->ts) && (pold->comm != comm || pold->op != pm.op))
+		pm.op = 0;
+	bpf_map_update_elem(&proc_nccl_marks, &tgid, &pm, BPF_ANY);
 	return 0;
 }
 
@@ -2019,13 +2116,32 @@ int on_gpu_stream_wait_event(void *ctx)
 		return 0;
 
 	struct nccl_mark *pm = bpf_map_lookup_elem(&nccl_marks, &prod_key);
-	if (pm && pm->ts && pm->ts <= binding->ts && pm->op) {
-		struct nccl_mark propagated = *pm;
-		struct nccl_mark *wm = bpf_map_lookup_elem(&nccl_marks, &wait_key);
-		if (wm && wm->ts && (wm->comm != propagated.comm || wm->op != propagated.op))
+	struct nccl_mark *wm = bpf_map_lookup_elem(&nccl_marks, &wait_key);
+	/* A producer mark that a context synchronization already drained adds no
+	 * outstanding collective to the waiter. A runtime call and its nested
+	 * driver call propagate the same mark twice; the second is a no-op. */
+	if (pm && nccl_live(tgid, pm->ts) && pm->ts <= binding->ts && !(wm && wm->ts == pm->ts)) {
+		pm->peer_handle = wait_key.handle;
+		pm->peer_owner = wait_key.owner;
+		pm->has_peer = 1;
+		struct nccl_mark propagated = {
+			.ts = pm->ts,
+			.comm = pm->comm,
+			.peer_handle = prod_key.handle,
+			.peer_owner = prod_key.owner,
+			.has_peer = 1,
+			.op = pm->op,
+		};
+		if (wm && nccl_live(tgid, wm->ts) && (wm->comm != propagated.comm || wm->op != propagated.op))
 			propagated.op = 0;
 		if (bpf_map_update_elem(&nccl_marks, &wait_key, &propagated, BPF_ANY))
 			record_drop(DROP_GPU);
+		struct proc_nccl_mark *pcur = bpf_map_lookup_elem(&proc_nccl_marks, &tgid);
+		if (pcur && pcur->ts == pm->ts) {
+			pcur->wait_handle = wait_key.handle;
+			pcur->wait_owner = wait_key.owner;
+			pcur->has_wait = 1;
+		}
 	}
 
 	struct launch *pl = bpf_map_lookup_elem(&stream_launches, &prod_key);
@@ -2111,6 +2227,8 @@ int BPF_PROG(on_exit, struct task_struct *p)
 		struct handle_key legacy = { .tgid = tid };
 		clear_stream(&legacy);
 		bpf_map_delete_elem(&proc_launches, &tid);
+		bpf_map_delete_elem(&proc_nccl_marks, &tid);
+		bpf_map_delete_elem(&nccl_drain, &tid);
 		bpf_map_delete_elem(&py_procs, &tid);
 	}
 	return 0;

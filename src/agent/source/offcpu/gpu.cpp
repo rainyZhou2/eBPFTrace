@@ -145,6 +145,9 @@ uint64_t match_api(std::string_view sym) {
 }
 
 uint8_t match_nccl(std::string_view sym) {
+	if (sym == "ncclBcast") {
+		return 2;
+	}
 	return index(kNcclOps, sym, false);
 }
 
@@ -162,8 +165,10 @@ std::vector<uprobes::Probe> probes(const std::string& path) {
 			out.push_back({kExitProg, name, true, api});
 		} else if (auto op = match_nccl(name)) {
 			// Index of the stream parameter in each NCCL signature, in kNcclOps order.
+			// Legacy 6-argument ncclBcast(buff, count, dtype, root, comm, stream) has stream at index 5.
 			constexpr std::array<uint64_t, kNcclOps.size()> stream_arg = {6, 6, 7, 5, 6, 5, 5};
-			out.push_back({kNcclProg, name, false, op | (stream_arg[op - 1] << 8)});
+			const uint64_t sarg = (name == "ncclBcast") ? 5ULL : stream_arg[op - 1];
+			out.push_back({kNcclProg, name, false, op | (sarg << 8)});
 		} else if (auto create = index(kCreates, name, true)) {
 			out.push_back({kCreateProg, name, false, create == 1 ? 0ULL : 1ULL});
 			out.push_back({kCreateRetProg, name, true, 0});

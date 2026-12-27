@@ -290,6 +290,7 @@ TEST(Gpu, MatchSymbols) {
 	EXPECT_EQ(match_api("cuStreamSynchronizeX"), 0);
 	EXPECT_EQ(nccl_name(match_nccl("ncclReduceScatter")), "ncclReduceScatter");
 	EXPECT_EQ(nccl_name(match_nccl("ncclReduce")), "ncclReduce");
+	EXPECT_EQ(nccl_name(match_nccl("ncclBcast")), "ncclBroadcast");
 	EXPECT_EQ(match_nccl("ncclAllReduce_v2"), 0);
 	EXPECT_EQ(api_name(0), "");
 	EXPECT_EQ(api_name(200), "");
@@ -303,15 +304,21 @@ TEST(Gpu, MatchSymbols) {
 TEST(Gpu, ProbesFromDynamicSymbols) {
 	using namespace agent::offcpu;
 	std::string dir = std::string(ETRACE_SOURCE_DIR) + "/test/scenario/";
-	std::set<std::string> enter, exit;
+	std::set<std::string> enter, exit, stream_waits;
 	for (const auto& p : gpu::probes(dir + "libcuda.so.1")) {
 		if (p.prog == gpu::kEventRecordProg) {
 			EXPECT_EQ(p.symbol, "cuEventRecord");
 			continue;
 		}
+		if (p.prog == gpu::kStreamWaitProg) {
+			EXPECT_FALSE(p.retprobe) << p.symbol;
+			stream_waits.insert(p.symbol);
+			continue;
+		}
 		(p.retprobe ? exit : enter).insert(p.symbol);
 		EXPECT_NE(p.cookie, 0u) << p.symbol;
 	}
+	EXPECT_EQ(stream_waits, std::set<std::string>{"cuStreamWaitEvent"});
 	EXPECT_TRUE(enter.contains("cuStreamSynchronize"));
 	EXPECT_TRUE(enter.contains("cuStreamSynchronize_ptsz"));
 	EXPECT_EQ(enter, exit) << "every entry probe needs its return probe";

@@ -41,6 +41,7 @@ int cuLaunchKernel(void *f, unsigned gx, unsigned gy, unsigned gz, unsigned bx, 
 int cuStreamSynchronize(void *s);
 int cudaLaunchKernel(const void *func, dim3 grid, dim3 block, void **args, size_t shmem, void *s);
 int cudaEventRecord(void *e, void *s);
+int cudaStreamWaitEvent(void *s, void *e, unsigned flags);
 int cudaEventSynchronize(void *e);
 int cudaStreamSynchronize(void *s);
 int cuCtxSynchronize(void);
@@ -108,6 +109,33 @@ static void isolation(void)
 	cudaEventSynchronize((void *)0x99);
 }
 
+static void crossstream(void)
+{
+	void *a, *b;
+	cudaStreamCreateWithFlags(&a, 0);
+	cudaStreamCreateWithFlags(&b, 1);
+
+	/* Event waits copy a collective mark onto two other streams. The context
+	 * sync completes it, so the copy left on 0x7200 must not later replace
+	 * the broadcast queued on b. */
+	ncclAllReduce(NULL, NULL, 1, 0, 0, (void *)0xabc, a);
+	cudaEventRecord((void *)0x41, a);
+	cudaStreamWaitEvent((void *)0x7200, (void *)0x41, 0);
+	cudaStreamWaitEvent((void *)0x7300, (void *)0x41, 0);
+	cuCtxSynchronize();
+	ncclBroadcast(NULL, NULL, 1, 0, 0, (void *)0xdef, b);
+	cudaEventRecord((void *)0x42, (void *)0x7200);
+	cudaStreamWaitEvent(b, (void *)0x42, 0);
+	cudaStreamSynchronize(b);
+
+	/* Two outstanding collectives reach b, one through an event wait. */
+	ncclAllReduce(NULL, NULL, 1, 0, 0, (void *)0xabc, a);
+	cudaEventRecord((void *)0x43, a);
+	ncclSend(NULL, 1, 0, 1, (void *)0xabc, b);
+	cudaStreamWaitEvent(b, (void *)0x43, 0);
+	cudaStreamSynchronize(b);
+}
+
 int main(int argc, char **argv)
 {
 	void *f = NULL;
@@ -121,6 +149,10 @@ int main(int argc, char **argv)
 
 	if (argc > 1 && strcmp(argv[1], "isolation") == 0) {
 		isolation();
+		goto done;
+	}
+	if (argc > 1 && strcmp(argv[1], "crossstream") == 0) {
+		crossstream();
 		goto done;
 	}
 

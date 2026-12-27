@@ -67,6 +67,24 @@ bool valid_storage_io(const v1::Event& event) {
 	    (io.has_retry_after() && (io.phase() != IO::DEVICE_SERVICE || !valid(io.retry_after()) ||
 	                              key(io.retry_after()) == key(event.id()) || io.attempt() < 2)))
 		return false;
+	if (io.has_controls()) {
+		const auto& c = io.controls();
+		if (io.phase() != IO::DEVICE_SERVICE || c.context_digest().size() != 64)
+			return false;
+		for (const auto* ref : {&c.before(), &c.peer(), &c.local(), &c.healthy_device()})
+			if (ref->ByteSizeLong() && (!valid(*ref) || key(*ref) == key(event.id())))
+				return false;
+	}
+	if (io.has_replay_gate()) {
+		const auto& g = io.replay_gate();
+		if (io.phase() != IO::COMMIT || g.candidates_size() > 64 ||
+		    (io.acknowledgement() != v1::ANY && io.acknowledgement() != v1::QUORUM))
+			return false;
+		std::set<EventKey> unique;
+		for (const auto& id : g.candidates())
+			if (!valid(id) || key(id) == key(event.id()) || !unique.insert(key(id)).second)
+				return false;
+	}
 	std::set<EventKey> refs;
 	for (const auto& id : io.accepted())
 		if (!valid(id) || key(id) == key(event.id()) || !refs.insert(key(id)).second)

@@ -1,4 +1,5 @@
 #include "causality/impact.h"
+#include "causality/impact_delay.h"
 
 #include <algorithm>
 #include <deque>
@@ -107,7 +108,10 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 		v1::ImpactTarget match;
 		*match.mutable_target() = result.events[target]->id();
 		match.set_strongest_claim(dependency ? "L1" : "L0");
-		match.add_missing_evidence(dependency ? "comparable_baseline" : "verified_dependency");
+		if (dependency && reasons.empty() && !out.truncated())
+			assess_delay(result, window, path, match);
+		else
+			match.add_missing_evidence(dependency ? "incomplete_impact_graph" : "verified_dependency");
 		for (auto it = path.rbegin(); it != path.rend(); ++it) {
 			auto* ref = match.add_witness_refs();
 			if (*it < count)

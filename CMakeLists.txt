@@ -226,7 +226,7 @@ etrace_library(etrace_unwind SOURCES src/unwind/unwind.cpp src/unwind/sframe.cpp
 etrace_library(etrace_agent
   SOURCES src/agent/pipeline.cpp src/agent/plugins.cpp src/agent/policy.cpp
           src/agent/policy/capture.cpp src/agent/source/time_sync.cpp src/agent/policy/cai.cpp src/agent/policy/control_loop.cpp src/agent/policy/cluster_profile.cpp
-          src/agent/exporter/grpc.cpp src/agent/exporter/pyroscope.cpp
+          src/agent/exporter/grpc.cpp src/agent/exporter/pyroscope.cpp src/agent/exporter/otlp.cpp
           src/agent/processor/container.cpp src/agent/processor/symbolize.cpp
           src/agent/source/capability.cpp src/agent/source/fact_pipeline.cpp
           src/agent/fact_runtime.cpp src/agent/source/sdk_socket.cpp
@@ -240,7 +240,7 @@ etrace_library(etrace_agent
           src/agent/source/offcpu/uprobes.cpp src/agent/source/offcpu/gpu.cpp src/agent/source/offcpu/unwinder.cpp
           src/agent/source/offcpu/python_unwinder.cpp src/agent/source/offcpu/source.cpp
           ${BPF_FP_SRC} ${BPF_DWARF_SRC} ${BPF_FP_TS_SRC} ${BPF_DWARF_TS_SRC}
-  DEPS etrace_wire etrace_query etrace_symbol etrace_unwind etrace_libbpf)
+  DEPS etrace_wire etrace_query etrace_symbol etrace_unwind etrace_libbpf etrace_otlp_proto)
 etrace_library(etrace_doctor
   SOURCES src/doctor/checks.cpp src/doctor/session.cpp src/doctor/report.cpp src/doctor/render.cpp
   DEPS etrace_agent etrace_query)

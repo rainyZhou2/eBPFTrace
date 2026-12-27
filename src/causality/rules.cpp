@@ -5,6 +5,9 @@
 #include <set>
 #include <string>
 
+#include "analysis/storage_io.h"
+#include "analysis/transfer.h"
+
 namespace etrace::causality {
 
 const v1::Identity* local_resource(const v1::Event& event, std::string_view kind) {
@@ -555,6 +558,14 @@ const RuleRegistry& default_rule_registry() {
 		        std::make_unique<PredicateRule>(v1::CUDA_EVENT_RECORD, "R-CUDA-02/1", event_record, false));
 		r.register_rule(std::make_unique<PredicateRule>(v1::COLLECTIVE_PHASE, "R-NCCL-01/1", collective, true));
 		r.register_rule(std::make_unique<PredicateRule>(v1::RDMA_COMPLETION, "R-RDMA-01/2", rdma));
+		r.register_rule(std::make_unique<PredicateRule>(v1::RELATION_STORAGE_REQUEST, "R-STORAGE-01/1",
+		                                                storage_binding, true));
+		r.register_rule(std::make_unique<PredicateRule>(v1::RELATION_COMPLETION_ACK, "R-STORAGE-02/1",
+		                                                storage_binding, true));
+		r.register_rule(std::make_unique<PredicateRule>(v1::RELATION_WORKLOAD_CONSUME, "R-STORAGE-03/1",
+		                                                storage_binding, true));
+		r.register_rule(std::make_unique<PredicateRule>(v1::RELATION_TRANSFER_PAIR, "R-REMOTE-01/1",
+		                                                transfer_binding, true));
 		r.register_rule(std::make_unique<PredicateRule>(v1::RDMA_POST, "R-RDMA-02/1", rdma_post));
 		r.register_rule(std::make_unique<PredicateRule>(v1::THREAD_ORDER, "R-SCHED-03/1", thread_order));
 		r.register_rule(std::make_unique<PredicateRule>(v1::CUDA_SUBMISSION, "R-CUDA-03/1", cuda_submission));

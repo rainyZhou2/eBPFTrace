@@ -95,5 +95,104 @@ TEST(ExtendedEvidence, BatchSurvivesAgentNormalizationAndSerialization) {
 	*b->add_members() = *m;
 	EXPECT_FALSE(pipeline.emit(e).ok());
 }
+
+TEST(ExtendedEvidence, OutputMetricsStayBoundToRequestAttempt) {
+	v1::WindowInput input;
+	input.set_tenant("tenant");
+	input.set_job_id("job");
+	input.set_revision(1);
+	input.set_end_ns(1000);
+	auto add = [&](int seq, int t, int attempt, const char* phase, int tokens, int index) {
+		auto& e = *input.add_events();
+		e = event("etrace-workload", seq, t);
+		auto* w = e.mutable_workload_phase();
+		w->set_workload_kind("sglang");
+		w->set_engine_version("v1");
+		w->set_engine_epoch(1);
+		w->set_run_key("engine");
+		w->set_unit_key("request");
+		w->set_measurement_scope("server");
+		w->set_attempt(attempt);
+		w->set_phase(phase);
+		w->set_result(v1::SATISFIED);
+		w->set_output_tokens(tokens);
+		if (tokens)
+			w->set_token_index(index);
+		*w->mutable_end() = at(t);
+		*input.mutable_target() = e.id();
+	};
+	add(1, 20, 1, "REQUEST", 0, 0);
+	add(2, 40, 2, "REQUEST", 0, 0);
+	add(3, 80, 1, "OUTPUT", 1, 0);
+	auto single = solve(input);
+	ASSERT_EQ(single.claims_size(), 1);
+	EXPECT_EQ(single.claims(0).bounds().lower_ns(), 60u);
+	add(4, 100, 1, "OUTPUT", 2, 1);
+	auto multiple = solve(input);
+	std::map<std::string, uint64_t> values;
+	for (auto& claim : multiple.claims())
+		values.emplace(claim.kind(), claim.bounds().lower_ns());
+	EXPECT_EQ(values.at("ttft_ns"), 60u);
+	EXPECT_EQ(values.at("tpot_ns"), 10u);
+	EXPECT_EQ(values.at("itl_ns"), 20u);
+	input.mutable_events(3)->mutable_workload_phase()->set_attempt(2);
+	EXPECT_TRUE(solve(input).claims().empty());
+}
+TEST(ExtendedEvidence, VerifiesRemoteVisibilityAndConsumerSeparately) {
+	v1::WindowInput input;
+	input.set_tenant("tenant");
+	input.set_job_id("job");
+	input.set_revision(1);
+	input.set_end_ns(100);
+	using Segment = v1::TransferSegment;
+	for (int i = 1; i <= 3; ++i) {
+		auto& e = *input.add_events();
+		e = event("etrace-transport", i == 1 ? 1 : i - 1, i * 10);
+		e.set_host_id(i == 1 ? "a" : "b");
+		e.mutable_id()->set_source_instance(e.host_id());
+		auto* resource = e.add_resources();
+		resource->set_kind("rdma_transfer");
+		resource->set_scope("job");
+		resource->set_opaque_id("msg");
+		resource->set_generation(2);
+		auto* t = e.mutable_transfer_segment();
+		t->set_connection_epoch(2);
+		t->set_transfer_id("msg");
+		t->set_direction("a_to_b");
+		t->set_transport("RDMA");
+		t->set_operation("SEND");
+		t->set_proof(i == 1 ? "posted" : i == 2 ? "recv_cqe" : "consumed");
+		t->set_stage(static_cast<Segment::Stage>(i));
+		if (i > 1)
+			*t->mutable_previous() = input.events(i - 2).id();
+		t->set_outcome(v1::SATISFIED);
+		t->set_channel(0);
+		t->set_segment(0);
+		t->set_bytes(1024);
+		t->set_exclusive_cq(true);
+		t->set_signaled(true);
+		t->set_wr_id(0);
+		t->set_wr_generation(3);
+		for (auto* peer : {t->mutable_src(), t->mutable_dst()}) {
+			peer->set_kind("rdma_qp");
+			peer->set_scope(peer == t->mutable_src() ? "a" : "b");
+			peer->set_opaque_id("qp");
+			peer->set_generation(1);
+		}
+		*input.mutable_target() = e.id();
+	}
+	auto d = solve(input);
+	ASSERT_EQ(d.edges_size(), 2) << d.DebugString();
+	EXPECT_EQ(d.edges(1).grade(), v1::SEMANTIC);
+	auto* post = input.mutable_events(0)->mutable_transfer_segment();
+	post->set_transport("SOCKET");
+	EXPECT_NE(solve(input).status(), "COMPLETE");
+	post->set_transport("RDMA");
+	post->set_exclusive_cq(false);
+	EXPECT_NE(solve(input).status(), "COMPLETE");
+	post->set_exclusive_cq(true);
+	post->set_wr_generation(4);
+	EXPECT_NE(solve(input).status(), "COMPLETE");
+}
 }  // namespace
 }  // namespace etrace::causality

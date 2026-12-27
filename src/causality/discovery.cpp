@@ -5,6 +5,9 @@
 
 #include "causality/rules.h"
 
+#include "analysis/storage_io.h"
+#include "analysis/transfer.h"
+
 namespace etrace::causality {
 namespace {
 
@@ -280,6 +283,10 @@ std::span<const DependencyIndex::Gate> DependencyIndex::stream_gates(const v1::E
 }
 
 std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::set<std::string>& reasons) const {
+	if (e.has_storage_io())
+		return storage_dependencies(window_, e, reasons);
+	if (e.has_transfer_segment())
+		return transfer_dependencies(window_, e, reasons);
 	std::vector<v1::Dependency> result;
 	std::set<EventKey> included;
 	std::set<std::pair<v1::Relation, ResourceKey>> explicit_keys;

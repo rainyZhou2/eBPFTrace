@@ -163,8 +163,10 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 		        event.has_gap() && event.gap().has_first_time_ns() && event.gap().has_last_time_ns() &&
 		        event.gap().first_time_ns() < input.end_ns() && event.gap().last_time_ns() >= input.begin_ns();
 		if (!valid(event) || event.job_id() != input.job_id() ||
-		    (!reported_loss && event.stamp().has_normalized_ns() &&
-		     (event.stamp().normalized_ns() < input.begin_ns() ||
+		    (!reported_loss && !event.has_group_membership() && event.stamp().has_normalized_ns() &&
+		     ((event.stamp().normalized_ns() < input.begin_ns() &&
+		       (!end(event) || !end(event)->has_normalized_ns() ||
+		        end(event)->normalized_ns() <= input.begin_ns())) ||
 		      event.stamp().normalized_ns() >= input.end_ns()))) {
 			reject(event);
 			continue;

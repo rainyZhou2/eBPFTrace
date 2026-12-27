@@ -7,7 +7,9 @@
 
 #include "analysis/critical_path.h"
 #include "analysis/stall.h"
+#include "analysis/workload.h"
 #include "causality/discovery.h"
+#include "causality/impact.h"
 #include "causality/interval_bounds.h"
 #include "causality/resource_graph.h"
 #include "causality/rules.h"
@@ -76,9 +78,13 @@ std::optional<uint64_t> duration(const v1::Event& event, std::set<std::string>& 
 		reasons.insert("failed_device_operation");
 		return {};
 	}
-	if (event.has_observation() || event.has_capabilities()) {
+	if (event.has_workload_phase() || event.has_batch_membership() || event.has_observation() ||
+	    event.has_capabilities() || event.has_coverage_manifest() || event.has_group_membership() ||
+	    event.has_device_stall()) {
 		return {};
 	}
+	if (event.has_storage_io() && event.storage_io().phase() != v1::StorageIO::DEVICE_SERVICE)
+		return 0;
 	if (const auto* finish = end(event)) {
 		auto raw_length = elapsed(start(event), *finish);
 		if (!raw_length || (event.has_execution() &&
@@ -119,7 +125,8 @@ bool complete_predecessors(const v1::Event& event) {
 	if (event.has_activity()) {
 		return event.activity().predecessors_complete();
 	}
-	return event.has_wait() || event.point_predecessors_complete();
+	return event.has_transfer_segment() || event.has_storage_io() || event.has_wait() ||
+	       event.point_predecessors_complete();
 }
 
 void quarantine(v1::DependencyEdge& edge, const char* reason) {
@@ -128,10 +135,11 @@ void quarantine(v1::DependencyEdge& edge, const char* reason) {
 	edge.clear_separation();
 }
 
-bool bounded_scope(const v1::WindowInput& input) {
+bool bounded_scope(const v1::WindowInput& input, const v1::ImpactFilter* impact) {
 	return !input.tenant().empty() && input.tenant().size() <= 256 && !input.job_id().empty() &&
 	       input.job_id().size() <= 256 && input.begin_ns() < input.end_ns() && input.revision() > 0 &&
-	       valid(input.target());
+	       (impact ? stable(impact->resource()) && impact->input_cutoff_ns() >= input.end_ns()
+	               : valid(input.target()));
 }
 
 }  // namespace
@@ -204,7 +212,8 @@ static NodeBindings resolve(const Window& window, const DependencyIndex& index, 
 	return resolved;
 }
 
-Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache* cache) {
+Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache* cache,
+             const v1::ImpactFilter* impact) {
 	Solved result;
 	auto& out = result.diagnosis;
 	out.set_status("PARTIAL");
@@ -213,7 +222,7 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 	out.set_job_id(input.job_id());
 	out.set_clock_quality("unknown");
 	*out.mutable_target() = input.target();
-	if (!bounded_scope(input)) {
+	if (!bounded_scope(input, impact)) {
 		out.set_status("FAILED");
 		out.add_unknown_reasons("invalid_window");
 		return result;
@@ -234,7 +243,7 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 		reasons.insert("rejected_events");
 	}
 	auto target = window.events.find(key(input.target()));
-	if (target == window.events.end()) {
+	if (!impact && target == window.events.end()) {
 		out.add_unknown_reasons("target_not_observed");
 		if (out.truncated()) {
 			out.add_unknown_reasons("budget_exhausted");
@@ -249,11 +258,22 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 		cache = nullptr;
 	const DependencyIndex index(window);
 	auto& queue = result.events;
-	queue.push_back(target->second);
-	std::set<const v1::Event*> reached{target->second};
-	std::set<EventKey> evidence{target->first};
-	result.positions.emplace(target->first, 0);
-	result.graph.resize(1);
+	std::set<const v1::Event*> reached;
+	std::set<EventKey> evidence;
+	auto enqueue = [&](const v1::Event* e) {
+		result.positions.emplace(key(e->id()), queue.size());
+		queue.push_back(e);
+		reached.insert(e);
+		evidence.insert(key(e->id()));
+	};
+	if (impact) {
+		for (const auto& [_, event] : window.events)
+			if (impact_target(*event) || has_resource(*event, impact->resource()))
+				enqueue(event);
+	} else {
+		enqueue(target->second);
+	}
+	result.graph.resize(queue.size());
 	size_t normalized = 0;
 	for (size_t i = 0; i < queue.size(); ++i) {
 		const auto& event = *queue[i];
@@ -384,6 +404,10 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 		result.graph[i].prerequisites.assign(unique_parents.begin(), unique_parents.end());
 	}
 
+	if (impact) {
+		finish_impact(result, window, *impact, reasons, budget);
+		return result;
+	}
 	index.append_peer_context(out, evidence, budget.max_edges);
 	if (reasons.contains("discovery_budget_exhausted") || reasons.contains("cuda_gate_budget_exhausted")) {
 		mark_boundary(out, input.target(), "discovery_budget_exhausted");
@@ -475,6 +499,10 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 			if (local_queue)
 				reasons.insert("unquantified_local_queue");
 		}
+	}
+	if (target->second->has_workload_phase()) {
+		measure_workload(out, *target->second, window.events, evidence);
+		reasons.insert("unbound_workload_boundary");
 	}
 	if (!out.truncated())
 		measure_stalls(out, input, window.events, evidence);

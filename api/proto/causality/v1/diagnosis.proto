@@ -99,6 +99,21 @@ message AggregateNode {
   optional uint64 slack_ns = 14;
   bytes ready_bitmap = 15;
   repeated uint32 failed_ranks = 16;
+  message Partition {
+    uint32 offset = 1;
+    uint32 count = 2;
+    bytes ready_bitmap = 3;
+    string input_digest = 4;
+    repeated uint32 missing_ranks = 5;
+    optional sint64 maximum_ready_ns = 6;
+    optional sint64 second_ready_ns = 7;
+    optional sint64 upper_ready_ns = 8;
+    optional sint64 second_upper_ns = 9;
+    repeated EventId latest_refs = 10;
+  }
+  repeated Partition partitions = 17;
+  string partition_digest = 18;
+  optional sint64 second_upper_ns = 19;
 }
 
 message RankPhase {
@@ -123,6 +138,10 @@ message CollectiveSummary {
   DurationBounds device_complete_skew = 13;
   repeated string reason_codes = 14;
   repeated string aggregate_ids = 15;
+  uint32 attempt = 16;
+  optional uint32 channel = 17;
+  optional uint32 segment = 18;
+  string interaction_id = 19;
 }
 
 message Coverage {
@@ -163,6 +182,26 @@ message ProbePlan {
   repeated string decision_reasons = 12;
   ProbeCost incremental_cost = 13;
   string cost_version = 14;
+  string comparison = 15;
+  string host_role = 16;
+  repeated ProbeTrial trials = 17;
+  sint64 target_end_ns = 18;
+  string workload_class = 19;
+}
+
+message ProbeTrial {
+  string profile = 1;
+  string source = 2;
+  string version = 3;
+  string gap = 4;
+  uint32 attempts = 5;
+  uint32 resolved = 6;
+}
+
+message ProbeRecommendation {
+  string gap = 1;
+  string action = 2;
+  string reason = 3;
 }
 
 message Claim {
@@ -189,6 +228,7 @@ message CoverageAssessment {
     MASKED = 4;
     EXPOSED = 5;
     UNVERIFIED = 6;
+    POSSIBLE_EXPOSURE = 7;
   }
   message Interval {
     Kind kind = 1;
@@ -210,6 +250,14 @@ message ImpactFilter {
   sint64 input_cutoff_ns = 3;
 }
 
+message ImpactPath {
+  repeated NodeRef refs = 1;
+  repeated EventId competing_refs = 2;
+  repeated string blockers = 3;
+  DurationBounds delay_ns = 4;
+  repeated EventId control_refs = 5;
+}
+
 message ImpactTarget {
   EventId target = 1;
   string strongest_claim = 2;
@@ -219,6 +267,10 @@ message ImpactTarget {
   DurationBounds benefit_ns = 6;
   repeated EventId control_refs = 7;
   string validation_ref = 8;
+  repeated ImpactPath paths = 9;
+  repeated EventId contradicting_refs = 10;
+  repeated string next_steps = 11;
+  string redundancy = 12;
 }
 
 message ImpactSummary {
@@ -268,6 +320,15 @@ message Diagnosis {
   uint32 unproductive_rounds = 39;
   repeated EvidenceGap evidence_gaps = 36;
   uint32 closed_gaps = 40;
+  string snapshot_state = 50;
+  sint64 snapshot_expires_at_ns = 51;
+  SnapshotManifest manifest = 52;
+  string capture_ref = 41;
+  uint64 parent_revision = 42;
+  repeated ProbeRecommendation probe_recommendations = 43;
+  optional uint64 peer_partition_impact_ns = 44;
+  optional uint64 peer_gpu_impact_upper_ns = 45;
+  optional uint64 peer_partition_impact_upper_ns = 46;
 }
 
 message Intervention {
@@ -303,6 +364,10 @@ message SimulationValidation {
   optional double delta_relative_error = 9;
   sint64 expires_at_ns = 10;
   optional sint64 measured_delta_ns = 11;
+  optional double monitoring_cost_ns = 12;
+  optional double baseline_offset_ns = 13;
+  optional double corrected_baseline_ns = 14;
+  optional double holdout_monitoring_cost_ns = 15;
 }
 
 message Simulation {
@@ -331,6 +396,10 @@ message Simulation {
   string rule_version = 23;
   uint32 model_version = 24;
   optional sint64 gpu_busy_delta_ns = 25;
+  optional sint64 gpu_allocated_delta_ns = 26;
+  optional sint64 partition_allocated_delta_ns = 27;
+  optional sint64 recoverable_idle_ns = 28;
+  string allocation_model_digest = 29;
 }
 
 message EvidenceGap {

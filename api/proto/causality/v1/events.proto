@@ -70,6 +70,21 @@ message ReplayResource {
   bool non_preemptive = 9;
 }
 
+message ExecutionScope {
+  string host_boot_id = 1;
+  Identity process = 2;
+  Identity device = 3;
+  Identity physical_device = 4;
+  Identity context = 5;
+  Identity stream = 6;
+  Identity owner = 7;
+  uint32 host_tgid = 8;
+  uint32 namespace_tgid = 9;
+  uint32 host_tid = 10;
+  uint32 namespace_tid = 11;
+  uint64 pid_namespace = 12;
+}
+
 message Event {
   EventId id = 1;
   uint32 schema_version = 2;
@@ -86,7 +101,10 @@ message Event {
   string provider = 13;
   bool point_predecessors_complete = 14;
   ReplayResource replay_resource = 15;
+  ControlGroup delay_controls = 39;
+  DeviceAllocation allocation = 40;
   optional uint64 replay_release_ns = 19; // Offset from the replay origin, independent of queueing.
+  ExecutionScope execution_scope = 16;
   string capture_ref = 17;
   uint32 contract_revision = 18;
   oneof payload {
@@ -154,6 +172,19 @@ message WaitCondition {
   optional uint32 quorum = 5;
   ClockStamp end = 6;
   Relation completion_relation = 7;
+  optional uint64 timeout_ns = 8;
+  ReplayGate replay_gate = 9;
+  bool alternatives_complete = 10;
+}
+
+message CoverageHeartbeat {
+  string source = 1;
+  uint64 epoch = 2;
+  uint64 last_seq = 3;
+  uint64 event_count = 4;
+  uint64 dropped = 5;
+  bool invalidated = 6;
+  ClockStamp watermark = 7;
 }
 
 message DeviceActivity {
@@ -164,6 +195,7 @@ message DeviceActivity {
   optional uint64 launch_instance = 5;
   bool predecessors_complete = 6;
   EventId progress_service = 7;
+  CoverageHeartbeat coverage_heartbeat = 8;
 }
 
 enum Phase {
@@ -250,6 +282,10 @@ message CollectiveActivity {
   ExchangePlan exchange = 23;
   optional uint32 quorum = 24;
   EventId progress_service = 25;
+  string bridge_id = 26;
+  string transport_id = 27;
+  uint64 connection_epoch = 28;
+  optional uint32 ordered_channel = 29;
 }
 
 message CoverageGap {
@@ -398,6 +434,12 @@ message CoverageManifest {
   string digest = 11;
   optional uint64 event_count = 12;
   bool exclusive = 13;
+  string sharing = 14;
+  message Context {
+    uint32 id = 1;
+    EventId completion = 2;
+  }
+  repeated Context contexts = 15;
 }
 
 message WindowInput {
@@ -415,6 +457,7 @@ message WindowInput {
   repeated Event sequence_context = 11;
   sint64 input_cutoff_ns = 12;
   SolverPolicy solver_policy = 13;
+  SnapshotManifest manifest = 14;
 }
 
 message WorkloadPhase {
@@ -458,6 +501,13 @@ message WorkloadPhase {
   string parallel_mode = 38;
   string step_contract = 39;
   string rank_set_digest = 40;
+  string operation_id = 41;
+  repeated string required_operations = 42;
+  string checkpoint_id = 43;
+  string resource_id = 44;
+  optional uint32 expert_id = 45;
+  uint32 routed_tokens = 46;
+  uint64 producer_epoch = 47;
 }
 
 message BatchMember {
@@ -486,6 +536,9 @@ message StorageIO {
     REPLICA_ACK = 2;
     COMMIT = 3;
     CONSUME = 4;
+    DEVICE_QUEUE = 5;
+    FLUSH_BARRIER = 6;
+    EC_DECODE = 7;
   }
   Phase phase = 1;
   string request_id = 2;
@@ -523,6 +576,10 @@ message StorageIO {
   ReplayGate replay_gate = 34;
   ControlGroup controls = 35;
   ClockStamp join_begin = 36;
+  string io_id = 37;
+  repeated PhysicalExtent extents = 38;
+  bool buffered = 39;
+  bool durable = 40;
 }
 
 message TransferSegment {
@@ -567,6 +624,10 @@ message TopologyBinding {
   string policy_hash = 12;
   bool complete = 13;
   repeated string missing_reasons = 14;
+  string path_set = 15;
+  uint32 path_count = 16;
+  optional bool available = 17;
+  uint32 minimum_paths = 18;
 }
 
 message DeviceRegistration {
@@ -578,6 +639,9 @@ message DeviceRegistration {
   string attestor = 6;
   string physical_device = 7;
   uint64 physical_generation = 8;
+  string sharing = 9;
+  repeated uint32 contexts = 10;
+  uint64 heartbeat_ttl_ns = 11;
 }
 
 message SolverPolicy {
@@ -596,6 +660,7 @@ message SolverPolicy {
   uint32 previous_unproductive_rounds = 13;
   bool feedback_available = 14;
   uint32 previous_semantic_edges = 15;
+  repeated string trusted_memberships = 22;
 }
 
 message ProbeCost {
@@ -640,4 +705,36 @@ message ControlGroup {
   EventId local = 4;
   EventId healthy_device = 5;
   bool independent = 6;
+}
+
+message PhysicalExtent {
+  string request_id = 1;
+  uint64 offset = 2;
+  uint64 length = 3;
+  uint64 attempt = 4;
+}
+
+message DeviceAllocation {
+  Identity device = 1;
+  string allocation_id = 2;
+  string billing_scope = 3;
+  uint64 begin_ns = 4;
+  uint64 end_ns = 5;
+  bool release_on_completion = 6;
+  bool complete = 7;
+  string model_digest = 8;
+}
+
+message SnapshotManifest {
+  uint32 version = 1;
+  repeated uint32 contracts = 2;
+  string policy_digest = 3;
+  string clock_digest = 4;
+  string coverage_digest = 5;
+  string topology_digest = 6;
+  string membership_digest = 7;
+  string rules = 8;
+  string model = 9;
+  uint64 fact_count = 10;
+  sint64 cutoff_ns = 11;
 }

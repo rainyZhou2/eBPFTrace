@@ -17,6 +17,18 @@ message CaptureTrigger {
   uint64 parent_revision = 3;
   sint64 history_begin_ns = 4;
   string reason = 5;
+  uint32 sample_count = 6;
+  sint64 sample_window_begin_ns = 7;
+  sint64 sample_window_end_ns = 8;
+  string quantile_method = 9;
+  string workload_class = 10;
+  repeated EventId samples = 11;
+  uint64 quantile_ns = 12;
+  uint64 threshold_ns = 13;
+  string capture_ref = 14;
+  uint64 policy_epoch = 15;
+  uint64 fence = 16;
+  string comparison = 17;
 }
 
 message DiagnosisRequest {
@@ -29,6 +41,9 @@ message DiagnosisRequest {
   sint64 trigger_deadline_ns = 7;
   uint64 parent_revision = 8;
   ImpactFilter impact = 9;
+  string capture_ref = 10;
+  CaptureTrigger trigger = 11;
+  repeated ProbeTrial trials = 12;
 }
 
 message ImpactRequest {
@@ -45,6 +60,9 @@ message ImpactRequest {
 message PlanRequest {
   string job_id = 1;
   string host_id = 2;
+  uint32 control_version = 3;
+  string feedback_profile = 4;
+  string active_capture_ref = 5;
 }
 
 message PlanAssignment {
@@ -56,6 +74,13 @@ message PlanAssignment {
   string plan_id = 6;
   uint64 policy_epoch = 7;
   uint64 fence = 8;
+  sint64 grant_start_ns = 9;
+  bool revoked = 10;
+  sint64 issued_ns = 11;
+  repeated string priority_hosts = 12;
+  repeated ProbeTrial feedback = 13;
+  string feedback_profile = 14;
+  uint32 closed_gaps = 15;
 }
 
 message SimulationRequest {
@@ -85,4 +110,10 @@ message PlanOutcome {
   uint64 duration_ns = 13;
   uint64 exported_bytes = 14;
   uint64 fence = 15;
+  sint64 started_ns = 16;
+  sint64 stopped_ns = 17;
+  ProbeCost incremental_cost = 18;
+  uint32 closed_gaps = 19;
+  uint64 revocation_epoch = 20;
+  ProbeCost estimated_cost = 21;
 }

@@ -1,0 +1,259 @@
+{{- if .Values.query.enabled }}
+{{- $fullname := include "etrace.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $replicas := int (include "etrace.queryReplicas" .) -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-query
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "query") | nindent 4 }}
+data:
+  query.yaml: |
+    log:
+      level: info
+      format: json
+    admin:
+      listen: ":9433"
+    http:
+      listen: ":8080"
+      {{- if .Values.tls.enabled }}
+      tls:
+        enabled: true
+        cert_file: /etc/etrace/tls/tls.crt
+        key_file: /etc/etrace/tls/tls.key
+        ca_file: /etc/etrace/tls/ca.crt
+      {{- end }}
+    auth:
+      realm: etrace
+      tokens:
+        - "${ETRACE_QUERY_TOKEN:?query token is required}"
+      basic_user: "${ETRACE_QUERY_USER}"
+      basic_password: "${ETRACE_QUERY_PASSWORD}"
+    rate_limit:
+      enabled: {{ .Values.query.rateLimit.enabled }}
+      rate: {{ .Values.query.rateLimit.rate }}
+      burst: {{ .Values.query.rateLimit.burst }}
+    {{- if and .Values.causality.enabled .Values.tls.enabled }}
+    causality_tenant: "${ETRACE_CAUSALITY_TENANT}"
+    {{- end }}
+    storage:
+      driver: clickhouse
+      options:
+        addrs: {{ toJson .Values.clickhouse.addresses }}
+        database: {{ .Values.clickhouse.database | quote }}
+        cluster: {{ .Values.clickhouse.cluster | quote }}
+        username: "${CLICKHOUSE_USER}"
+        password: "${CLICKHOUSE_PASSWORD}"
+        max_execution_time: 30s
+        max_memory_usage: 1073741824
+        max_rows_to_group_by: 2000000
+        causality_enabled: {{ .Values.causality.enabled }}
+        auto_migrate: false
+    trace_backend:
+      driver: {{ .Values.query.traceBackend.driver }}
+      {{- if eq .Values.query.traceBackend.driver "tempo" }}
+      options:
+        url: {{ .Values.query.traceBackend.tempo.url | quote }}
+        {{- if .Values.query.traceBackend.tempo.tenantId }}
+        tenant_id: {{ .Values.query.traceBackend.tempo.tenantId | quote }}
+        {{- end }}
+        timeout: {{ .Values.query.traceBackend.tempo.timeout }}
+      {{- else if eq .Values.query.traceBackend.driver "jaeger" }}
+      options:
+        url: {{ .Values.query.traceBackend.jaeger.url | quote }}
+        timeout: {{ .Values.query.traceBackend.jaeger.timeout }}
+      {{- end }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-query
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "query") | nindent 4 }}
+spec:
+  replicas: {{ $replicas }}
+  selector:
+    matchLabels:
+      {{- include "etrace.selectorLabels" (dict "Name" .Chart.Name "Chart" .Chart "Release" .Release "Values" .Values "component" "query") | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ printf "%s-%s-%v" .Values.global.clusterTier .Values.query.traceBackend.driver .Values.tls.enabled | sha256sum }}
+      labels:
+        {{- include "etrace.componentLabels" (dict "root" . "component" "query") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.query.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.query.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "etrace.selectorLabels" (dict "Name" .Chart.Name "Chart" .Chart "Release" .Release "Values" .Values "component" "query") | nindent 20 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+      containers:
+        - name: query
+          image: {{ include "etrace.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["query", "-config", "/etc/etrace/query.yaml"]
+          ports:
+            - name: http
+              containerPort: 8080
+            - name: admin
+              containerPort: 9433
+          env:
+            - name: ETRACE_QUERY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "etrace.authSecretName" . }}
+                  key: {{ .Values.auth.keys.queryToken }}
+            - name: ETRACE_QUERY_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "etrace.authSecretName" . }}
+                  key: {{ .Values.auth.keys.queryUser }}
+            - name: ETRACE_QUERY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "etrace.authSecretName" . }}
+                  key: {{ .Values.auth.keys.queryPassword }}
+            - name: CLICKHOUSE_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "etrace.clickhouseSecretName" . }}
+                  key: {{ .Values.clickhouse.keys.username }}
+            - name: CLICKHOUSE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "etrace.clickhouseSecretName" . }}
+                  key: {{ .Values.clickhouse.keys.password }}
+            {{- if .Values.causality.existingSecret }}
+            - name: ETRACE_CAUSALITY_TENANT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.causality.existingSecret }}
+                  key: {{ .Values.causality.keys.tenant }}
+            {{- else }}
+            - name: ETRACE_CAUSALITY_TENANT
+              value: {{ .Values.causality.tenant | quote }}
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            timeoutSeconds: 3
+          resources:
+            {{- include "etrace.queryResources" . | nindent 12 }}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/etrace
+              readOnly: true
+            {{- if .Values.tls.enabled }}
+            - name: tls
+              mountPath: /etc/etrace/tls
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}-query
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ include "etrace.queryTlsSecret" . }}
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-query
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "query") | nindent 4 }}
+spec:
+  type: {{ .Values.query.service.type }}
+  selector:
+    {{- include "etrace.selectorLabels" (dict "Name" .Chart.Name "Chart" .Chart "Release" .Release "Values" .Values "component" "query") | nindent 4 }}
+  ports:
+    - name: http
+      port: {{ .Values.query.service.port }}
+      targetPort: http
+    - name: admin
+      port: 9433
+      targetPort: admin
+{{- $pdbEnabled := (ne .Values.query.pdb.enabled nil) | ternary .Values.query.pdb.enabled (gt $replicas 1) -}}
+{{- if $pdbEnabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-query
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "query") | nindent 4 }}
+spec:
+  minAvailable: {{ if ne .Values.query.pdb.minAvailable nil }}{{ int .Values.query.pdb.minAvailable }}{{ else if eq .Values.global.clusterTier "large" }}2{{ else }}1{{ end }}
+  selector:
+    matchLabels:
+      {{- include "etrace.selectorLabels" (dict "Name" .Chart.Name "Chart" .Chart "Release" .Release "Values" .Values "component" "query") | nindent 6 }}
+{{- end }}
+{{- $hpaEnabled := (ne .Values.query.hpa.enabled nil) | ternary .Values.query.hpa.enabled (eq .Values.global.clusterTier "large") -}}
+{{- if $hpaEnabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $fullname }}-query
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "query") | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $fullname }}-query
+  minReplicas: {{ if ne .Values.query.hpa.minReplicas nil }}{{ int .Values.query.hpa.minReplicas }}{{ else }}{{ $replicas }}{{ end }}
+  maxReplicas: {{ if ne .Values.query.hpa.maxReplicas nil }}{{ int .Values.query.hpa.maxReplicas }}{{ else }}10{{ end }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.query.hpa.targetCPUUtilizationPercentage }}
+{{- end }}
+{{- end }}

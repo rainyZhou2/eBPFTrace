@@ -1,0 +1,33 @@
+apiVersion: v2
+name: etrace
+description: Production eBPF off-CPU, CUDA/NCCL wait profiler, OpenTelemetry correlate, and evidence-constrained heterogeneous causality engine.
+type: application
+version: 0.2.0
+appVersion: "0.2.0"
+kubeVersion: ">=1.25.0-0"
+home: https://github.com/rainyZhou2/eBPFTrace
+icon: https://raw.githubusercontent.com/rainyZhou2/eBPFTrace/main/docs/assets/architecture.png
+sources:
+  - https://github.com/rainyZhou2/eBPFTrace
+keywords:
+  - ebpf
+  - profiling
+  - off-cpu
+  - cuda
+  - nccl
+  - opentelemetry
+  - clickhouse
+  - causality
+maintainers:
+  - name: rainyZhou2
+    url: https://github.com/rainyZhou2
+annotations:
+  artifacthub.io/license: Apache-2.0
+  artifacthub.io/category: monitoring-logging
+  artifacthub.io/operator: "false"
+  artifacthub.io/prerelease: "false"
+  artifacthub.io/links: |
+    - name: Documentation
+      url: https://github.com/rainyZhou2/eBPFTrace/tree/main/docs
+    - name: Causality Guide
+      url: https://github.com/rainyZhou2/eBPFTrace/blob/main/docs/causality.md

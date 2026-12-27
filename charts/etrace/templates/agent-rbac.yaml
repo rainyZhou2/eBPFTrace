@@ -1,0 +1,40 @@
+{{- if .Values.agent.enabled }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ include "etrace.fullname" . }}-agent
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "agent") | nindent 4 }}
+automountServiceAccountToken: {{ .Values.agent.preflight.enabled }}
+{{- if .Values.agent.preflight.enabled }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ include "etrace.fullname" . }}-agent-events
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "agent") | nindent 4 }}
+rules:
+  - apiGroups: [""]
+    resources: ["events"]
+    verbs: ["create", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "etrace.fullname" . }}-agent-events
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "agent") | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "etrace.fullname" . }}-agent
+    namespace: {{ .Release.Namespace }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ include "etrace.fullname" . }}-agent-events
+{{- end }}
+{{- end }}

@@ -1,0 +1,18 @@
+eTrace ({{ .Chart.Version }}) has been deployed in tier "{{ .Values.global.clusterTier }}".
+
+1. Security & mTLS:
+{{- if .Values.tls.enabled }}
+   mTLS is ENABLED (reload_interval={{ .Values.tls.reloadInterval }}, require_client_cert={{ .Values.tls.requireClientCert }}).
+{{- else }}
+   WARNING: TLS is disabled (allowInsecure={{ .Values.tls.allowInsecure }}). Do not use in production.
+{{- end }}
+
+2. Query UI & API:
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "etrace.fullname" . }}-query 8443:{{ .Values.query.service.port }}
+   Open {{ if .Values.tls.enabled }}https{{ else }}http{{ end }}://127.0.0.1:8443
+
+3. Trace Correlation Backend:
+   Configured driver: {{ .Values.query.traceBackend.driver }}
+{{- if eq .Values.query.traceBackend.driver "storage" }}
+   Send OpenTelemetry application traces directly to Collector gRPC ({{ include "etrace.fullname" . }}-collector:4317) or OTLP HTTP (:{{ .Values.collector.otlpHttp.port }}).
+{{- end }}

@@ -1,0 +1,344 @@
+{{- if .Values.agent.enabled }}
+{{- $fullname := include "etrace.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-agent
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "agent") | nindent 4 }}
+data:
+  agent.yaml: |
+    node: ${NODE_NAME}
+    labels:
+      cluster: {{ .Values.global.clusterName | quote }}
+    proc_root: /host/proc
+    interval: {{ .Values.agent.interval }}
+    log:
+      level: info
+      format: json
+    admin:
+      listen: ":9431"
+    spool:
+      dir: /var/lib/etrace/spool
+      max_bytes: {{ include "etrace.agentSpoolBytes" . }}
+    sources:
+      - driver: offcpu
+        options:
+          cluster_tier: {{ .Values.global.clusterTier }}
+          min_block: {{ .Values.agent.minBlock }}
+          gpu:
+            enabled: {{ .Values.agent.gpu.enabled }}
+            library_patterns: {{ toJson .Values.agent.gpu.libraryPatterns }}
+    processors:
+      - driver: container
+      - driver: symbolize
+    {{- if .Values.agent.control.enabled }}
+    control:
+      http:
+        listen: ":{{ .Values.agent.control.port }}"
+        {{- if .Values.tls.enabled }}
+        tls:
+          enabled: true
+          cert_file: /etc/etrace/tls/tls.crt
+          key_file: /etc/etrace/tls/tls.key
+          ca_file: /etc/etrace/tls/ca.crt
+          require_client_cert: {{ .Values.tls.requireClientCert }}
+          reload_interval: {{ .Values.tls.reloadInterval }}
+        {{- else }}
+        tls:
+          enabled: false
+          allow_insecure: {{ .Values.tls.allowInsecure }}
+        {{- end }}
+      tokens:
+        - "${ETRACE_CONTROL_TOKEN:?control token is required}"
+      max_sessions: {{ .Values.agent.control.maxSessions }}
+      socket_dir: {{ .Values.agent.control.socketDir | quote }}
+    {{- end }}
+    exporter:
+      driver: {{ .Values.agent.exporter.driver }}
+      options:
+        {{- if eq .Values.agent.exporter.driver "otlp" }}
+        protocol: {{ .Values.agent.exporter.otlp.protocol }}
+        {{- if eq .Values.agent.exporter.otlp.protocol "grpc" }}
+        target: {{ default (printf "dns:///%s-collector-headless.%s.svc.cluster.local:4317" $fullname $ns) .Values.agent.exporter.otlp.target | quote }}
+        {{- else }}
+        url: {{ default (printf "https://%s-collector.%s.svc.cluster.local:%d" $fullname $ns (int .Values.collector.otlpHttp.port)) .Values.agent.exporter.otlp.url | quote }}
+        {{- end }}
+        service_name: etrace
+        export_profiles: {{ .Values.agent.exporter.otlp.exportProfiles }}
+        export_spans: {{ .Values.agent.exporter.otlp.exportSpans }}
+        min_span_duration: {{ .Values.agent.exporter.otlp.minSpanDuration }}
+        {{- else }}
+        target: "dns:///{{ $fullname }}-collector-headless.{{ $ns }}.svc.cluster.local:4317"
+        {{- end }}
+        token: "${ETRACE_INGEST_TOKEN:?ingest token is required}"
+        {{- if .Values.tls.enabled }}
+        tls:
+          enabled: true
+          cert_file: /etc/etrace/tls/tls.crt
+          key_file: /etc/etrace/tls/tls.key
+          ca_file: /etc/etrace/tls/ca.crt
+          server_name: "{{ $fullname }}-collector.{{ $ns }}.svc.cluster.local"
+          reload_interval: {{ .Values.tls.reloadInterval }}
+        {{- else }}
+        tls:
+          enabled: false
+          allow_insecure: {{ .Values.tls.allowInsecure }}
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-agent
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "agent") | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "etrace.selectorLabels" (dict "Name" .Chart.Name "Chart" .Chart "Release" .Release "Values" .Values "component" "agent") | nindent 4 }}
+  ports:
+    - name: admin
+      port: 9431
+      targetPort: admin
+    {{- if .Values.agent.control.enabled }}
+    - name: control
+      port: {{ .Values.agent.control.port }}
+      targetPort: control
+    {{- end }}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ $fullname }}-agent
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "agent") | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "etrace.selectorLabels" (dict "Name" .Chart.Name "Chart" .Chart "Release" .Release "Values" .Values "component" "agent") | nindent 6 }}
+  updateStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: {{ .Values.agent.maxUnavailable }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ printf "%s-%s-%v" .Values.global.clusterTier .Values.agent.exporter.driver .Values.tls.enabled | sha256sum }}
+      labels:
+        {{- include "etrace.componentLabels" (dict "root" . "component" "agent") | nindent 8 }}
+    spec:
+      serviceAccountName: {{ $fullname }}-agent
+      automountServiceAccountToken: {{ .Values.agent.preflight.enabled }}
+      hostPID: true
+      {{- if .Values.agent.priorityClassName }}
+      priorityClassName: {{ .Values.agent.priorityClassName }}
+      {{- end }}
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.agent.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.agent.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if .Values.agent.preflight.enabled }}
+      initContainers:
+        - name: kernel-preflight
+          image: "{{ .Values.agent.preflight.image.repository }}:{{ .Values.agent.preflight.image.tag }}"
+          imagePullPolicy: {{ .Values.agent.preflight.image.pullPolicy }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: POD_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              missing=""
+              if [ ! -r /sys/kernel/btf/vmlinux ]; then
+                missing="missing /sys/kernel/btf/vmlinux (CONFIG_DEBUG_INFO_BTF required)"
+              fi
+              if [ ! -f /host/cgroup/cgroup.controllers ]; then
+                if [ -n "$missing" ]; then
+                  missing="$missing; missing cgroup v2 unified hierarchy"
+                else
+                  missing="missing cgroup v2 unified hierarchy (/sys/fs/cgroup/cgroup.controllers)"
+                fi
+              fi
+              if [ -z "$missing" ]; then
+                exit 0
+              fi
+              msg="Node ${NODE_NAME} (kernel $(uname -r)) incompatible with eTrace eBPF CO-RE: ${missing}"
+              echo "WARNING: ${msg}" >&2
+              if [ -r /var/run/secrets/kubernetes.io/serviceaccount/token ] && command -v wget >/dev/null 2>&1; then
+                tok="$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)"
+                ts="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+                ev_name="${POD_NAME}.preflight.$(date +%s)"
+                payload="{\"apiVersion\":\"v1\",\"kind\":\"Event\",\"metadata\":{\"name\":\"${ev_name}\",\"namespace\":\"${POD_NAMESPACE}\"},\"involvedObject\":{\"apiVersion\":\"v1\",\"kind\":\"Pod\",\"name\":\"${POD_NAME}\",\"namespace\":\"${POD_NAMESPACE}\",\"uid\":\"${POD_UID}\"},\"reason\":\"KernelIncompatible\",\"message\":\"${msg}\",\"type\":\"Warning\",\"firstTimestamp\":\"${ts}\",\"lastTimestamp\":\"${ts}\",\"source\":{\"component\":\"etrace-kernel-preflight\",\"host\":\"${NODE_NAME}\"}}"
+                wget -qO- --header="Authorization: Bearer ${tok}" --header="Content-Type: application/json" \
+                  --ca-certificate=/var/run/secrets/kubernetes.io/serviceaccount/ca.crt \
+                  --post-data="${payload}" \
+                  "https://kubernetes.default.svc/api/v1/namespaces/${POD_NAMESPACE}/events" >/dev/null 2>&1 || true
+              fi
+              {{- if eq .Values.agent.preflight.mode "fail" }}
+              exit 1
+              {{- else }}
+              printf '%s\n' "${msg}" > /run/etrace-preflight/incompatible
+              exit 0
+              {{- end }}
+          volumeMounts:
+            - name: btf
+              mountPath: /sys/kernel/btf
+              readOnly: true
+            - name: cgroup
+              mountPath: /host/cgroup
+              readOnly: true
+            - name: preflight-state
+              mountPath: /run/etrace-preflight
+      {{- end }}
+      containers:
+        - name: agent
+          image: {{ include "etrace.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          {{- if and .Values.agent.preflight.enabled (eq .Values.agent.preflight.mode "park") }}
+          command:
+            - /bin/sh
+            - -ec
+            - |
+              if [ -f /run/etrace-preflight/incompatible ]; then
+                cat /run/etrace-preflight/incompatible >&2
+                trap 'exit 0' TERM INT
+                while :; do sleep 3600 & wait $!; done
+              fi
+              exec /usr/local/bin/etrace agent -config /etc/etrace/agent.yaml
+          {{- else }}
+          args: ["agent", "-config", "/etc/etrace/agent.yaml"]
+          {{- end }}
+          ports:
+            - name: admin
+              containerPort: 9431
+            {{- if .Values.agent.control.enabled }}
+            - name: control
+              containerPort: {{ .Values.agent.control.port }}
+            {{- end }}
+          env:
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
+            - name: ETRACE_INGEST_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "etrace.authSecretName" . }}
+                  key: {{ .Values.auth.keys.ingestToken }}
+            {{- if .Values.agent.control.enabled }}
+            - name: ETRACE_CONTROL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "etrace.authSecretName" . }}
+                  key: {{ .Values.auth.keys.controlToken }}
+            {{- end }}
+          securityContext:
+            privileged: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              add: ["BPF", "PERFMON", "SYS_RESOURCE", "SYS_PTRACE", "SYSLOG"]
+              drop: ["ALL"]
+          {{- if not (and .Values.agent.preflight.enabled (eq .Values.agent.preflight.mode "park")) }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+          {{- end }}
+          resources:
+            {{- include "etrace.agentResources" . | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/etrace
+              readOnly: true
+            {{- if .Values.tls.enabled }}
+            - name: tls
+              mountPath: /etc/etrace/tls
+              readOnly: true
+            {{- end }}
+            - name: proc
+              mountPath: /host/proc
+              readOnly: true
+            - name: btf
+              mountPath: /sys/kernel/btf
+              readOnly: true
+            - name: spool
+              mountPath: /var/lib/etrace
+            {{- if .Values.agent.control.enabled }}
+            - name: job-sockets
+              mountPath: {{ .Values.agent.control.socketDir }}
+            {{- end }}
+            {{- if .Values.agent.preflight.enabled }}
+            - name: preflight-state
+              mountPath: /run/etrace-preflight
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}-agent
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ include "etrace.agentTlsSecret" . }}
+        {{- end }}
+        - name: proc
+          hostPath:
+            path: /proc
+        - name: btf
+          hostPath:
+            path: /sys/kernel/btf
+        - name: cgroup
+          hostPath:
+            path: /sys/fs/cgroup
+        - name: spool
+          hostPath:
+            path: {{ .Values.agent.hostSpoolPath }}
+            type: DirectoryOrCreate
+        {{- if .Values.agent.control.enabled }}
+        - name: job-sockets
+          hostPath:
+            path: {{ .Values.agent.control.socketDir }}
+            type: DirectoryOrCreate
+        {{- end }}
+        {{- if .Values.agent.preflight.enabled }}
+        - name: preflight-state
+          emptyDir:
+            medium: Memory
+        {{- end }}
+{{- end }}

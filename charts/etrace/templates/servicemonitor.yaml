@@ -1,0 +1,40 @@
+{{- if .Values.observability.serviceMonitor.enabled }}
+{{- $fullname := include "etrace.fullname" . -}}
+{{- $ns := default .Release.Namespace .Values.observability.serviceMonitor.namespace -}}
+{{- range $comp := list "agent" "collector" "query" "graph-worker" }}
+{{- $enabled := true -}}
+{{- if eq $comp "agent" }}{{ $enabled = $.Values.agent.enabled }}{{- end }}
+{{- if eq $comp "collector" }}{{ $enabled = $.Values.collector.enabled }}{{- end }}
+{{- if eq $comp "query" }}{{ $enabled = $.Values.query.enabled }}{{- end }}
+{{- if eq $comp "graph-worker" }}{{ $enabled = and $.Values.graphWorker.enabled $.Values.causality.enabled }}{{- end }}
+{{- if $enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ $fullname }}-{{ $comp }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" $ "component" $comp) | nindent 4 }}
+    {{- with $.Values.observability.serviceMonitor.additionalLabels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  jobLabel: app.kubernetes.io/component
+  namespaceSelector:
+    matchNames:
+      - {{ $.Release.Namespace }}
+  selector:
+    matchLabels:
+      {{- include "etrace.selectorLabels" (dict "Name" $.Chart.Name "Chart" $.Chart "Release" $.Release "Values" $.Values "component" $comp) | nindent 6 }}
+  endpoints:
+    - port: admin
+      path: /metrics
+      interval: {{ $.Values.observability.serviceMonitor.interval }}
+      scrapeTimeout: {{ $.Values.observability.serviceMonitor.scrapeTimeout }}
+      relabelings:
+        - targetLabel: job
+          replacement: etrace-{{ $comp }}
+---
+{{- end }}
+{{- end }}
+{{- end }}

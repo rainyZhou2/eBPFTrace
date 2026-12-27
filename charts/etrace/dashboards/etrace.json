@@ -1,0 +1,827 @@
+{
+  "uid": "etrace-causality",
+  "title": "eTrace · Causality operations",
+  "tags": [
+    "etrace",
+    "causality"
+  ],
+  "schemaVersion": 38,
+  "version": 1,
+  "editable": false,
+  "timezone": "browser",
+  "refresh": "30s",
+  "time": {
+    "from": "now-1h",
+    "to": "now"
+  },
+  "templating": {
+    "list": [
+      {
+        "name": "prometheus",
+        "label": "Prometheus",
+        "type": "datasource",
+        "query": "prometheus",
+        "refresh": 1,
+        "multi": false,
+        "includeAll": false
+      }
+    ]
+  },
+  "panels": [
+    {
+      "id": 1,
+      "title": "Scrape availability",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "A successful scrape does not establish readiness.",
+      "gridPos": {
+        "x": 0,
+        "y": 0,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "up{job=~\"etrace-(agent|collector|query|graph-worker)\"}",
+          "legendFormat": "{{job}} · {{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 2,
+      "title": "Pod readiness",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "Requires kube-state-metrics in the monitored cluster.",
+      "gridPos": {
+        "x": 12,
+        "y": 0,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "kube_pod_status_ready{namespace=\"etrace\",pod=~\"etrace-(agent|collector|query|graph-worker)-.+\",condition=\"true\"}",
+          "legendFormat": "{{pod}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 3,
+      "title": "Agent evidence loss",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "These signals can overlap. Avoid summing them into an event loss estimate.",
+      "gridPos": {
+        "x": 0,
+        "y": 9,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(etrace_agent_fact_gaps_total[$__rate_interval])",
+          "legendFormat": "Gaps · {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "rate(etrace_agent_fact_rejected_total[$__rate_interval])",
+          "legendFormat": "Rejected · {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "rate(etrace_agent_fact_overflow_total[$__rate_interval])",
+          "legendFormat": "Overflow · {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "D",
+          "expr": "rate(etrace_agent_fact_evicted_total[$__rate_interval])",
+          "legendFormat": "Evicted · {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "E",
+          "expr": "rate(etrace_agent_sdk_rejected_total[$__rate_interval])",
+          "legendFormat": "SDK rejects · {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "F",
+          "expr": "rate(etrace_offcpu_events_dropped_total[$__rate_interval])",
+          "legendFormat": "Off-CPU drops · {{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 4,
+      "title": "Agent clock synchronization",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "Zero indicates unsynchronized time.",
+      "gridPos": {
+        "x": 12,
+        "y": 9,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "etrace_agent_clock_synced",
+          "legendFormat": "Synced · {{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 5,
+      "title": "Agent disk queues",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 18,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0,
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "etrace_agent_fact_spool_bytes",
+          "legendFormat": "Facts · {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "etrace_agent_queue_bytes",
+          "legendFormat": "Batches · {{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 6,
+      "title": "Delivery and spool faults",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 18,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(etrace_agent_fact_retries_total[$__rate_interval])",
+          "legendFormat": "Fact retries · {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "rate(etrace_agent_batches_exported_total{result=\"retry\"}[$__rate_interval])",
+          "legendFormat": "Batch retries · {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "rate(etrace_agent_fact_corrupt_total[$__rate_interval])",
+          "legendFormat": "Corrupt facts · {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "D",
+          "expr": "rate(etrace_agent_queue_corrupt_total[$__rate_interval])",
+          "legendFormat": "Corrupt batches · {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "E",
+          "expr": "rate(etrace_agent_queue_evicted_total[$__rate_interval])",
+          "legendFormat": "Batch evictions · {{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 7,
+      "title": "Collector throughput and throttling",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 27,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(etrace_collector_fact_throttled_total[$__rate_interval])",
+          "legendFormat": "Throttled · {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "rate(etrace_collector_batches_total[$__rate_interval])",
+          "legendFormat": "Batches {{result}} · {{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 8,
+      "title": "Collector write latency",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "Storage writes for the batch ingest path.",
+      "gridPos": {
+        "x": 12,
+        "y": 27,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.5, rate(etrace_collector_write_seconds_bucket[$__rate_interval]))",
+          "legendFormat": "p50 · {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, rate(etrace_collector_write_seconds_bucket[$__rate_interval]))",
+          "legendFormat": "p95 · {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, rate(etrace_collector_write_seconds_bucket[$__rate_interval]))",
+          "legendFormat": "p99 · {{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 9,
+      "title": "Worker job latency",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "Target p95 at or below 5 seconds.",
+      "gridPos": {
+        "x": 0,
+        "y": 36,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "s",
+          "min": 0,
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "histogram_quantile(0.5, rate(etrace_worker_run_seconds_bucket[$__rate_interval]))",
+          "legendFormat": "p50 · {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "histogram_quantile(0.95, rate(etrace_worker_run_seconds_bucket[$__rate_interval]))",
+          "legendFormat": "p95 · {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "histogram_quantile(0.99, rate(etrace_worker_run_seconds_bucket[$__rate_interval]))",
+          "legendFormat": "p99 · {{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 10,
+      "title": "Worker polling batch",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "description": "Jobs in each worker's latest polling batch. Replicas may observe the same jobs.",
+      "gridPos": {
+        "x": 12,
+        "y": 36,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "min": 0,
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "etrace_worker_pending",
+          "legendFormat": "Pending · {{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 11,
+      "title": "Worker outcomes",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 45,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(etrace_worker_publications_total[$__rate_interval])",
+          "legendFormat": "Publications · {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "B",
+          "expr": "rate(etrace_worker_failures_total[$__rate_interval])",
+          "legendFormat": "Failures · {{instance}}",
+          "range": true
+        },
+        {
+          "refId": "C",
+          "expr": "rate(etrace_worker_lost_leases_total[$__rate_interval])",
+          "legendFormat": "Lost leases · {{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 12,
+      "title": "Worker incremental reuse",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 45,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "min": 0,
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(etrace_worker_reused_nodes_total[$__rate_interval])",
+          "legendFormat": "Reused nodes · {{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 13,
+      "title": "CPU consumption",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "x": 0,
+        "y": 54,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "cores",
+          "min": 0,
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "rate(process_cpu_seconds_total{job=~\"etrace-(agent|collector|query|graph-worker)\"}[$__rate_interval])",
+          "legendFormat": "{{job}} · {{instance}}",
+          "range": true
+        }
+      ]
+    },
+    {
+      "id": 14,
+      "title": "Resident memory",
+      "type": "timeseries",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${prometheus}"
+      },
+      "gridPos": {
+        "x": 12,
+        "y": 54,
+        "w": 12,
+        "h": 9
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "bytes",
+          "min": 0,
+          "custom": {
+            "fillOpacity": 8,
+            "lineWidth": 2,
+            "showPoints": "never"
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom",
+          "calcs": [
+            "lastNotNull",
+            "max"
+          ]
+        },
+        "tooltip": {
+          "mode": "multi",
+          "sort": "desc"
+        }
+      },
+      "targets": [
+        {
+          "refId": "A",
+          "expr": "process_resident_memory_bytes{job=~\"etrace-(agent|collector|query|graph-worker)\"}",
+          "legendFormat": "{{job}} · {{instance}}",
+          "range": true
+        }
+      ]
+    }
+  ]
+}

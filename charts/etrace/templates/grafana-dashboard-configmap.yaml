@@ -1,0 +1,19 @@
+{{- if .Values.observability.grafanaDashboard.enabled }}
+{{- $fullname := include "etrace.fullname" . -}}
+{{- $ns := default .Release.Namespace .Values.observability.grafanaDashboard.namespace -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-grafana-dashboard
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.commonLabels" . | nindent 4 }}
+    {{ .Values.observability.grafanaDashboard.sidecarLabel }}: {{ .Values.observability.grafanaDashboard.sidecarLabelValue | quote }}
+  {{- with .Values.observability.grafanaDashboard.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+data:
+  etrace-causality.json: |-
+{{ .Files.Get "dashboards/etrace.json" | indent 4 }}
+{{- end }}

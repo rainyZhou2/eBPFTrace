@@ -1,0 +1,217 @@
+{{- if and .Values.graphWorker.enabled .Values.causality.enabled }}
+{{- $fullname := include "etrace.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $replicas := int (include "etrace.graphWorkerReplicas" .) -}}
+{{- $leaseEnabled := eq (include "etrace.graphWorkerLeaseEnabled" .) "true" -}}
+{{- if $leaseEnabled }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $fullname }}-graph-worker
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "graph-worker") | nindent 4 }}
+automountServiceAccountToken: true
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: {{ $fullname }}-graph-worker-lease
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "graph-worker") | nindent 4 }}
+rules:
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["create", "get", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ $fullname }}-graph-worker-lease
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "graph-worker") | nindent 4 }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $fullname }}-graph-worker
+    namespace: {{ $ns }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ $fullname }}-graph-worker-lease
+---
+{{- end }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-graph-worker
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "graph-worker") | nindent 4 }}
+data:
+  graph-worker.yaml: |
+    log:
+      level: info
+      format: json
+    admin:
+      listen: ":9434"
+    tenant: "${ETRACE_CAUSALITY_TENANT:?causality tenant is required}"
+    poll_interval: {{ .Values.graphWorker.pollInterval }}
+    lease:
+      k8s_enabled: {{ $leaseEnabled }}
+      ttl: {{ .Values.graphWorker.lease.ttl }}
+      {{- if $leaseEnabled }}
+      namespace: {{ $ns | quote }}
+      {{- end }}
+    storage:
+      driver: clickhouse
+      options:
+        addrs: {{ toJson .Values.clickhouse.addresses }}
+        database: {{ .Values.clickhouse.database | quote }}
+        cluster: {{ .Values.clickhouse.cluster | quote }}
+        username: "${CLICKHOUSE_USER}"
+        password: "${CLICKHOUSE_PASSWORD}"
+        causality_enabled: true
+        auto_migrate: false
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-graph-worker
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "graph-worker") | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "etrace.selectorLabels" (dict "Name" .Chart.Name "Chart" .Chart "Release" .Release "Values" .Values "component" "graph-worker") | nindent 4 }}
+  ports:
+    - name: admin
+      port: 9434
+      targetPort: admin
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ $fullname }}-graph-worker
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "graph-worker") | nindent 4 }}
+spec:
+  replicas: {{ $replicas }}
+  serviceName: {{ $fullname }}-graph-worker
+  selector:
+    matchLabels:
+      {{- include "etrace.selectorLabels" (dict "Name" .Chart.Name "Chart" .Chart "Release" .Release "Values" .Values "component" "graph-worker") | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ printf "%s-%v-%d" .Values.global.clusterTier $leaseEnabled $replicas | sha256sum }}
+      labels:
+        {{- include "etrace.componentLabels" (dict "root" . "component" "graph-worker") | nindent 8 }}
+    spec:
+      {{- if $leaseEnabled }}
+      serviceAccountName: {{ $fullname }}-graph-worker
+      automountServiceAccountToken: true
+      {{- else }}
+      automountServiceAccountToken: false
+      {{- end }}
+      terminationGracePeriodSeconds: 45
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.graphWorker.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.graphWorker.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- if gt $replicas 1 }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "etrace.selectorLabels" (dict "Name" .Chart.Name "Chart" .Chart "Release" .Release "Values" .Values "component" "graph-worker") | nindent 20 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+      containers:
+        - name: graph-worker
+          image: {{ include "etrace.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["graph-worker", "-config", "/etc/etrace/graph-worker.yaml"]
+          ports:
+            - name: admin
+              containerPort: 9434
+          env:
+            {{- if .Values.causality.existingSecret }}
+            - name: ETRACE_CAUSALITY_TENANT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.causality.existingSecret }}
+                  key: {{ .Values.causality.keys.tenant }}
+            {{- else }}
+            - name: ETRACE_CAUSALITY_TENANT
+              value: {{ .Values.causality.tenant | quote }}
+            {{- end }}
+            - name: CLICKHOUSE_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "etrace.clickhouseSecretName" . }}
+                  key: {{ .Values.clickhouse.keys.username }}
+            - name: CLICKHOUSE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "etrace.clickhouseSecretName" . }}
+                  key: {{ .Values.clickhouse.keys.password }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            timeoutSeconds: 3
+          resources:
+            {{- include "etrace.graphWorkerResources" . | nindent 12 }}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: configuration
+              mountPath: /etc/etrace
+              readOnly: true
+      volumes:
+        - name: configuration
+          configMap:
+            name: {{ $fullname }}-graph-worker
+{{- $pdbEnabled := (ne .Values.graphWorker.pdb.enabled nil) | ternary .Values.graphWorker.pdb.enabled (gt $replicas 1) -}}
+{{- if $pdbEnabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-graph-worker
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "graph-worker") | nindent 4 }}
+spec:
+  minAvailable: {{ if ne .Values.graphWorker.pdb.minAvailable nil }}{{ int .Values.graphWorker.pdb.minAvailable }}{{ else if eq .Values.global.clusterTier "large" }}2{{ else }}1{{ end }}
+  selector:
+    matchLabels:
+      {{- include "etrace.selectorLabels" (dict "Name" .Chart.Name "Chart" .Chart "Release" .Release "Values" .Values "component" "graph-worker") | nindent 6 }}
+{{- end }}
+{{- end }}

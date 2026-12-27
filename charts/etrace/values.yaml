@@ -1,0 +1,215 @@
+global:
+  # Cluster scale preset: small (<=32 nodes) | medium (32..512 nodes) | large (512+ nodes).
+  # Controls default CPU/Memory requests & limits, HPA, PDB, spool sizes, and graphWorker HA replicas.
+  clusterTier: medium
+  clusterName: k8s-prod
+  imagePullSecrets: []
+
+nameOverride: ""
+fullnameOverride: ""
+
+image:
+  repository: ghcr.io/rainyzhou2/etrace
+  tag: ""
+  pullPolicy: IfNotPresent
+
+# Security baseline: mTLS + cert-manager automatic issuance & FileWatcher hot-rotation ON by default.
+tls:
+  enabled: true
+  requireClientCert: true
+  # Must only be set to true when tls.enabled=false on isolated test networks; otherwise template fails closed.
+  allowInsecure: false
+  reloadInterval: 30s
+  duration: 2160h
+  renewBefore: 360h
+  certManager:
+    enabled: true
+    # When true and issuerRef.name is empty, creates a namespace-local self-signed root CA Issuer.
+    createSelfSignedCA: true
+    issuerRef:
+      name: ""
+      kind: Issuer
+      group: cert-manager.io
+  collector:
+    existingSecret: ""
+  query:
+    existingSecret: ""
+  agent:
+    existingSecret: ""
+
+auth:
+  # Reference an existing Secret containing ingest/query/control tokens instead of chart-managed Secret.
+  existingSecret: ""
+  keys:
+    ingestToken: ingest-token
+    queryToken: query-token
+    queryUser: query-user
+    queryPassword: query-password
+    controlToken: control-token
+  # Used only when existingSecret is empty (leave blank to auto-generate random 32-byte hex values on install).
+  ingestToken: ""
+  queryToken: ""
+  queryUser: etrace
+  queryPassword: ""
+  controlToken: ""
+
+clickhouse:
+  addresses:
+    - "clickhouse.etrace.svc.cluster.local:9000"
+  database: etrace
+  cluster: ""
+  ttlDays: 7
+  factTtlDays: 1
+  diagnosisTtlDays: 7
+  existingSecret: ""
+  keys:
+    username: clickhouse-user
+    password: clickhouse-password
+  username: etrace
+  password: ""
+  migrationJob:
+    enabled: false
+    backoffLimit: 3
+
+causality:
+  enabled: true
+  tenant: default
+  existingSecret: ""
+  keys:
+    tenant: tenant
+  autoDiagnose: true
+
+agent:
+  enabled: true
+  interval: 10s
+  minBlock: 1ms
+  maxUnavailable: 10%
+  priorityClassName: system-node-critical
+  hostSpoolPath: /var/lib/etrace
+  # null = auto-derived from global.clusterTier (small: 256Mi, medium: 512Mi, large: 1Gi)
+  spoolMaxBytes: null
+  gpu:
+    enabled: true
+    libraryPatterns:
+      - libcuda.so
+      - libcudart.so
+      - libnccl.so
+      - libibverbs.so
+  # Optional outbound exporter override ("grpc" to eTrace collector, "otlp", or "pyroscope").
+  exporter:
+    driver: grpc
+    otlp:
+      protocol: grpc
+      target: ""
+      url: ""
+      exportProfiles: true
+      exportSpans: true
+      minSpanDuration: 5ms
+  # Node-local dynamic control endpoint for etrace-operator CausalityPolicy & ETraceCluster.
+  control:
+    enabled: true
+    port: 9435
+    maxSessions: 16
+    socketDir: /var/run/etrace/jobs
+  # Kernel capability preflight InitContainer verifying /sys/kernel/btf/vmlinux and cgroup v2.
+  preflight:
+    enabled: true
+    image:
+      repository: alpine
+      tag: "3.20"
+      pullPolicy: IfNotPresent
+    # "park": emit Warning Event `KernelIncompatible` and idle cleanly without CrashLoopBackOff spam.
+    # "fail": emit Warning Event and exit non-zero.
+    mode: park
+  tolerations:
+    - operator: Exists
+  nodeSelector: {}
+  resources: {}
+
+collector:
+  enabled: true
+  # null = auto-derived from global.clusterTier (small: 1, medium: 3, large: 5)
+  replicas: null
+  otlpHttp:
+    enabled: true
+    port: 4318
+  hpa:
+    # null = auto-derived from global.clusterTier (small: false, medium/large: true)
+    enabled: null
+    minReplicas: null
+    maxReplicas: null
+    targetCPUUtilizationPercentage: 70
+  pdb:
+    enabled: null
+    minAvailable: null
+  nodeSelector: {}
+  tolerations: []
+  resources: {}
+
+graphWorker:
+  enabled: true
+  # null = auto-derived from global.clusterTier (small: 1, medium: 2, large: 3).
+  # Whenever effective replicas > 1, coordination.k8s.io/leases RBAC and lease.k8s_enabled=true are auto-wired.
+  replicas: null
+  pollInterval: 2s
+  lease:
+    ttl: 30s
+    forceK8s: false
+  pdb:
+    enabled: null
+    minAvailable: null
+  nodeSelector: {}
+  tolerations: []
+  resources: {}
+
+query:
+  enabled: true
+  # null = auto-derived from global.clusterTier (small: 1, medium: 2, large: 3)
+  replicas: null
+  service:
+    type: ClusterIP
+    port: 8443
+  rateLimit:
+    enabled: true
+    rate: 20.0
+    burst: 40.0
+  # Native "storage" backend reads OTLP spans directly from ClickHouse without Jaeger;
+  # also supports "tempo" (OTLP Protobuf/JSON + TraceQL) and "jaeger".
+  traceBackend:
+    driver: storage
+    tempo:
+      url: "http://tempo.observability.svc.cluster.local:3200"
+      tenantId: ""
+      timeout: 5s
+    jaeger:
+      url: "http://jaeger-query.observability.svc.cluster.local:16686"
+      timeout: 5s
+  hpa:
+    enabled: null
+    minReplicas: null
+    maxReplicas: null
+    targetCPUUtilizationPercentage: 75
+  pdb:
+    enabled: null
+    minAvailable: null
+  nodeSelector: {}
+  tolerations: []
+  resources: {}
+
+observability:
+  serviceMonitor:
+    enabled: false
+    namespace: ""
+    interval: 30s
+    scrapeTimeout: 10s
+    additionalLabels: {}
+  prometheusRule:
+    enabled: false
+    namespace: ""
+    additionalLabels: {}
+  grafanaDashboard:
+    enabled: false
+    namespace: ""
+    sidecarLabel: grafana_dashboard
+    sidecarLabelValue: "1"
+    annotations: {}

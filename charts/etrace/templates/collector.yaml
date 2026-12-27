@@ -1,0 +1,279 @@
+{{- if .Values.collector.enabled }}
+{{- $fullname := include "etrace.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $replicas := int (include "etrace.collectorReplicas" .) -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ $fullname }}-collector
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "collector") | nindent 4 }}
+data:
+  collector.yaml: |
+    log:
+      level: info
+      format: json
+    admin:
+      listen: ":9432"
+    grpc:
+      listen: ":4317"
+      max_connection_age: 5m
+      {{- if .Values.tls.enabled }}
+      tls:
+        enabled: true
+        cert_file: /etc/etrace/tls/tls.crt
+        key_file: /etc/etrace/tls/tls.key
+        ca_file: /etc/etrace/tls/ca.crt
+        require_client_cert: {{ .Values.tls.requireClientCert }}
+        reload_interval: {{ .Values.tls.reloadInterval }}
+      {{- end }}
+    {{- if .Values.collector.otlpHttp.enabled }}
+    otlp_http:
+      listen: ":{{ .Values.collector.otlpHttp.port }}"
+      {{- if .Values.tls.enabled }}
+      tls:
+        enabled: true
+        cert_file: /etc/etrace/tls/tls.crt
+        key_file: /etc/etrace/tls/tls.key
+        ca_file: /etc/etrace/tls/ca.crt
+        require_client_cert: {{ .Values.tls.requireClientCert }}
+      {{- end }}
+    {{- end }}
+    tokens:
+      - "${ETRACE_INGEST_TOKEN:?ingest token is required}"
+    {{- if and .Values.causality.enabled .Values.tls.enabled }}
+    causality_tenant: "${ETRACE_CAUSALITY_TENANT}"
+    fact_policy:
+      auto_diagnose: {{ .Values.causality.autoDiagnose }}
+    {{- end }}
+    storage:
+      driver: clickhouse
+      options:
+        addrs: {{ toJson .Values.clickhouse.addresses }}
+        database: {{ .Values.clickhouse.database | quote }}
+        cluster: {{ .Values.clickhouse.cluster | quote }}
+        username: "${CLICKHOUSE_USER}"
+        password: "${CLICKHOUSE_PASSWORD}"
+        ttl_days: {{ .Values.clickhouse.ttlDays }}
+        fact_ttl_days: {{ .Values.clickhouse.factTtlDays }}
+        diagnosis_ttl_days: {{ .Values.clickhouse.diagnosisTtlDays }}
+        causality_enabled: {{ .Values.causality.enabled }}
+        auto_migrate: {{ not .Values.clickhouse.migrationJob.enabled }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $fullname }}-collector
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "collector") | nindent 4 }}
+spec:
+  replicas: {{ $replicas }}
+  selector:
+    matchLabels:
+      {{- include "etrace.selectorLabels" (dict "Name" .Chart.Name "Chart" .Chart "Release" .Release "Values" .Values "component" "collector") | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  template:
+    metadata:
+      annotations:
+        checksum/config: {{ printf "%s-%v-%v" .Values.global.clusterTier .Values.tls.enabled .Values.causality.enabled | sha256sum }}
+      labels:
+        {{- include "etrace.componentLabels" (dict "root" . "component" "collector") | nindent 8 }}
+    spec:
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
+      {{- with .Values.global.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.collector.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.collector.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "etrace.selectorLabels" (dict "Name" .Chart.Name "Chart" .Chart "Release" .Release "Values" .Values "component" "collector") | nindent 14 }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    {{- include "etrace.selectorLabels" (dict "Name" .Chart.Name "Chart" .Chart "Release" .Release "Values" .Values "component" "collector") | nindent 20 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+      containers:
+        - name: collector
+          image: {{ include "etrace.image" . | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["collector", "-config", "/etc/etrace/collector.yaml"]
+          ports:
+            - name: grpc
+              containerPort: 4317
+            {{- if .Values.collector.otlpHttp.enabled }}
+            - name: otlp-http
+              containerPort: {{ .Values.collector.otlpHttp.port }}
+            {{- end }}
+            - name: admin
+              containerPort: 9432
+          env:
+            - name: ETRACE_INGEST_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "etrace.authSecretName" . }}
+                  key: {{ .Values.auth.keys.ingestToken }}
+            - name: CLICKHOUSE_USER
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "etrace.clickhouseSecretName" . }}
+                  key: {{ .Values.clickhouse.keys.username }}
+            - name: CLICKHOUSE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "etrace.clickhouseSecretName" . }}
+                  key: {{ .Values.clickhouse.keys.password }}
+            {{- if .Values.causality.existingSecret }}
+            - name: ETRACE_CAUSALITY_TENANT
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.causality.existingSecret }}
+                  key: {{ .Values.causality.keys.tenant }}
+            {{- else }}
+            - name: ETRACE_CAUSALITY_TENANT
+              value: {{ .Values.causality.tenant | quote }}
+            {{- end }}
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: admin
+            periodSeconds: 5
+            timeoutSeconds: 3
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: admin
+            periodSeconds: 10
+            timeoutSeconds: 3
+          resources:
+            {{- include "etrace.collectorResources" . | nindent 12 }}
+          securityContext:
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /etc/etrace
+              readOnly: true
+            {{- if .Values.tls.enabled }}
+            - name: tls
+              mountPath: /etc/etrace/tls
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ $fullname }}-collector
+        {{- if .Values.tls.enabled }}
+        - name: tls
+          secret:
+            secretName: {{ include "etrace.collectorTlsSecret" . }}
+        {{- end }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-collector-headless
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "collector") | nindent 4 }}
+spec:
+  clusterIP: None
+  selector:
+    {{- include "etrace.selectorLabels" (dict "Name" .Chart.Name "Chart" .Chart "Release" .Release "Values" .Values "component" "collector") | nindent 4 }}
+  ports:
+    - name: grpc
+      port: 4317
+      targetPort: grpc
+    - name: admin
+      port: 9432
+      targetPort: admin
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ $fullname }}-collector
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "collector") | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "etrace.selectorLabels" (dict "Name" .Chart.Name "Chart" .Chart "Release" .Release "Values" .Values "component" "collector") | nindent 4 }}
+  ports:
+    - name: grpc
+      port: 4317
+      targetPort: grpc
+    {{- if .Values.collector.otlpHttp.enabled }}
+    - name: otlp-http
+      port: {{ .Values.collector.otlpHttp.port }}
+      targetPort: otlp-http
+    {{- end }}
+{{- $pdbEnabled := (ne .Values.collector.pdb.enabled nil) | ternary .Values.collector.pdb.enabled (gt $replicas 1) -}}
+{{- if $pdbEnabled }}
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ $fullname }}-collector
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "collector") | nindent 4 }}
+spec:
+  minAvailable: {{ if ne .Values.collector.pdb.minAvailable nil }}{{ int .Values.collector.pdb.minAvailable }}{{ else if eq .Values.global.clusterTier "large" }}3{{ else }}2{{ end }}
+  selector:
+    matchLabels:
+      {{- include "etrace.selectorLabels" (dict "Name" .Chart.Name "Chart" .Chart "Release" .Release "Values" .Values "component" "collector") | nindent 6 }}
+{{- end }}
+{{- $hpaEnabled := (ne .Values.collector.hpa.enabled nil) | ternary .Values.collector.hpa.enabled (ne .Values.global.clusterTier "small") -}}
+{{- if $hpaEnabled }}
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: {{ $fullname }}-collector
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "collector") | nindent 4 }}
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: {{ $fullname }}-collector
+  minReplicas: {{ if ne .Values.collector.hpa.minReplicas nil }}{{ int .Values.collector.hpa.minReplicas }}{{ else }}{{ $replicas }}{{ end }}
+  maxReplicas: {{ if ne .Values.collector.hpa.maxReplicas nil }}{{ int .Values.collector.hpa.maxReplicas }}{{ else if eq .Values.global.clusterTier "large" }}24{{ else }}12{{ end }}
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: {{ .Values.collector.hpa.targetCPUUtilizationPercentage }}
+{{- end }}
+{{- end }}

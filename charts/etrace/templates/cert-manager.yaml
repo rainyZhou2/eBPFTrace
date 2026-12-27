@@ -1,0 +1,137 @@
+{{- include "etrace.validateSecurity" . -}}
+{{- if and .Values.tls.enabled .Values.tls.certManager.enabled }}
+{{- $fullname := include "etrace.fullname" . -}}
+{{- $ns := .Release.Namespace -}}
+{{- $issuerName := include "etrace.issuerName" . -}}
+{{- $issuerKind := default "Issuer" .Values.tls.certManager.issuerRef.kind -}}
+{{- $issuerGroup := default "cert-manager.io" .Values.tls.certManager.issuerRef.group -}}
+{{- if and (empty .Values.tls.certManager.issuerRef.name) .Values.tls.certManager.createSelfSignedCA }}
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $fullname }}-selfsigned
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.commonLabels" . | nindent 4 }}
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $fullname }}-ca
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.commonLabels" . | nindent 4 }}
+spec:
+  isCA: true
+  commonName: {{ $fullname }}-root-ca
+  secretName: {{ $fullname }}-ca-tls
+  duration: 87600h
+  renewBefore: 720h
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+  issuerRef:
+    name: {{ $fullname }}-selfsigned
+    kind: Issuer
+    group: cert-manager.io
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: {{ $issuerName }}
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.commonLabels" . | nindent 4 }}
+spec:
+  ca:
+    secretName: {{ $fullname }}-ca-tls
+---
+{{- end }}
+{{- if and .Values.collector.enabled (empty .Values.tls.collector.existingSecret) }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $fullname }}-collector
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "collector") | nindent 4 }}
+spec:
+  secretName: {{ include "etrace.collectorTlsSecret" . }}
+  duration: {{ .Values.tls.duration }}
+  renewBefore: {{ .Values.tls.renewBefore }}
+  usages:
+    - digital signature
+    - key encipherment
+    - server auth
+    - client auth
+  dnsNames:
+    - {{ $fullname }}-collector
+    - {{ $fullname }}-collector.{{ $ns }}.svc
+    - {{ $fullname }}-collector.{{ $ns }}.svc.cluster.local
+    - {{ $fullname }}-collector-headless
+    - {{ $fullname }}-collector-headless.{{ $ns }}.svc
+    - {{ $fullname }}-collector-headless.{{ $ns }}.svc.cluster.local
+  issuerRef:
+    name: {{ $issuerName }}
+    kind: {{ $issuerKind }}
+    group: {{ $issuerGroup }}
+---
+{{- end }}
+{{- if and .Values.query.enabled (empty .Values.tls.query.existingSecret) }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $fullname }}-query
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "query") | nindent 4 }}
+spec:
+  secretName: {{ include "etrace.queryTlsSecret" . }}
+  duration: {{ .Values.tls.duration }}
+  renewBefore: {{ .Values.tls.renewBefore }}
+  usages:
+    - digital signature
+    - key encipherment
+    - server auth
+  dnsNames:
+    - {{ $fullname }}-query
+    - {{ $fullname }}-query.{{ $ns }}.svc
+    - {{ $fullname }}-query.{{ $ns }}.svc.cluster.local
+  issuerRef:
+    name: {{ $issuerName }}
+    kind: {{ $issuerKind }}
+    group: {{ $issuerGroup }}
+---
+{{- end }}
+{{- if and .Values.agent.enabled (empty .Values.tls.agent.existingSecret) }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ $fullname }}-agent
+  namespace: {{ $ns }}
+  labels:
+    {{- include "etrace.componentLabels" (dict "root" . "component" "agent") | nindent 4 }}
+spec:
+  secretName: {{ include "etrace.agentTlsSecret" . }}
+  duration: {{ .Values.tls.duration }}
+  renewBefore: {{ .Values.tls.renewBefore }}
+  commonName: {{ $fullname }}-agent
+  usages:
+    - digital signature
+    - key encipherment
+    - client auth
+    - server auth
+  dnsNames:
+    - {{ $fullname }}-agent
+    - "*.{{ $fullname }}-agent.{{ $ns }}.svc.cluster.local"
+    - localhost
+  ipAddresses:
+    - 127.0.0.1
+  issuerRef:
+    name: {{ $issuerName }}
+    kind: {{ $issuerKind }}
+    group: {{ $issuerGroup }}
+{{- end }}
+{{- end }}

@@ -13,6 +13,7 @@ namespace etrace::app::causality_cli {
 struct PushConfig {
 	etrace::agent::grpcexp::Options collector;
 	std::string input;
+	std::string input_format = "protobuf";
 	void validate() const;
 };
 

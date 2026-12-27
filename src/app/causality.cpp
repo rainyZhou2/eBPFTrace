@@ -18,7 +18,7 @@ using etrace::causality::SolveBudget;
 namespace facts = etrace::causality::v1;
 
 template <class Message>
-Message read_input(const std::string& path, size_t limit) {
+Message read_input(const std::string& path, size_t limit, bool json = false) {
 	std::ifstream file;
 	if (path != "-") {
 		file.open(path, std::ios::binary);
@@ -37,7 +37,13 @@ Message read_input(const std::string& path, size_t limit) {
 		bytes.append(chunk.data(), n);
 	}
 	Message message;
-	if (!input.eof() || !message.ParseFromString(bytes)) {
+	if (!input.eof())
+		throw Error("failed reading input");
+	if (json) {
+		if (!google::protobuf::json::JsonStringToMessage(bytes, &message).ok() ||
+		    message.ByteSizeLong() > limit)
+			throw Error("cannot decode JSON input");
+	} else if (!message.ParseFromString(bytes)) {
 		throw Error("cannot decode protobuf input");
 	}
 	return message;
@@ -46,29 +52,33 @@ Message read_input(const std::string& path, size_t limit) {
 }  // namespace
 
 void decode_fields(config::Fields& f, PushConfig& c) {
-	f("collector", c.collector)("input", c.input);
+	f("collector", c.collector)("input", c.input)("input_format", c.input_format);
 }
 
 void PushConfig::validate() const {
 	collector.validate();
+	if (input_format != "json" && input_format != "protobuf")
+		throw Error("invalid input format");
 	if (!collector.tls.enabled || input.empty()) {
-		throw Error("causality push requires TLS and a protobuf input path");
+		throw Error("causality push requires TLS and an input path");
 	}
 }
 
 void push(std::stop_token stop, const PushConfig& c) {
-	auto batch = read_input<facts::FactBatch>(c.input, kFactBatchBytes);
+	auto batch = read_input<facts::FactBatch>(c.input, kFactBatchBytes, c.input_format == "json");
 	etrace::agent::grpcexp::Exporter(c.collector).export_facts(stop, batch);
 }
 
 int replay(const std::vector<std::string>& args, std::ostream& out, std::ostream& err) {
 	std::string path = "-";
+	bool json_input = false;
 	flags::FlagSet parser("causality-replay", err);
 	parser.string("input", path, "WindowInput binary protobuf file, or - for stdin");
+	parser.boolean("json", json_input, "read WindowInput as protobuf JSON");
 	try {
 		parser.parse(args);
 		const SolveBudget budget;
-		auto input = read_input<facts::WindowInput>(path, budget.max_input_bytes);
+		auto input = read_input<facts::WindowInput>(path, budget.max_input_bytes, json_input);
 		const auto result = solve(input, budget);
 		std::string json;
 		google::protobuf::json::PrintOptions options;

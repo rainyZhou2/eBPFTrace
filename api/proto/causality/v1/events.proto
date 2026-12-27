@@ -108,6 +108,7 @@ message Event {
     WorkloadPhase workload_phase = 35;
     TransferSegment transfer_segment = 36;
     BatchMembership batch_membership = 37;
+    TopologyBinding topology_binding = 38;
   }
 }
 
@@ -409,6 +410,8 @@ message WindowInput {
   bool targeted_slice = 10;
   // Out-of-window records that account for sequence holes without entering the causal graph.
   repeated Event sequence_context = 11;
+  sint64 input_cutoff_ns = 12;
+  SolverPolicy solver_policy = 13;
 }
 
 message WorkloadPhase {
@@ -434,6 +437,24 @@ message WorkloadPhase {
   uint32 shard = 20;
   uint32 input_tokens = 21;
   uint32 reused_tokens = 22;
+  optional uint32 rank = 23;
+  optional uint64 global_step = 24;
+  uint64 microbatch = 25;
+  uint32 pipeline_stage = 26;
+  string parallel_group = 27;
+  uint32 world_size = 28;
+  string transfer_id = 29;
+  uint32 draft_tokens = 30;
+  uint32 accepted_tokens = 31;
+  string model_id = 32;
+  string block_id = 33;
+  string reuse_token = 34;
+  string producer = 35;
+  string consumer = 36;
+  string winner = 37;
+  string parallel_mode = 38;
+  string step_contract = 39;
+  string rank_set_digest = 40;
 }
 
 message BatchMember {
@@ -452,6 +473,7 @@ message BatchMembership {
   ClockStamp end = 7;
   Outcome result = 8;
   repeated BatchMember members = 9;
+  EventId boundary_ref = 10;
 }
 
 message StorageIO {
@@ -491,6 +513,10 @@ message StorageIO {
   sint64 valid_from_ns = 27;
   sint64 valid_until_ns = 28;
   string fragment_id = 29;
+  bool require_topology = 30;
+  string operation = 31;
+  EventId retry_after = 32;
+  uint64 backoff_ns = 33;
 }
 
 message TransferSegment {
@@ -518,4 +544,46 @@ message TransferSegment {
   uint64 wr_generation = 16;
   optional uint64 wr_id = 17;
   string proof = 18;
+}
+
+message TopologyBinding {
+  Identity resource_a = 1;
+  string relation = 2;
+  Identity resource_b = 3;
+  sint64 valid_from_ns = 4;
+  sint64 valid_until_ns = 5;
+  sint64 observed_at_ns = 6;
+  string snapshot_id = 7;
+  string source = 8;
+  string mapping_quality = 9;
+  uint64 generation = 10;
+  string cluster = 11;
+  string policy_hash = 12;
+  bool complete = 13;
+  repeated string missing_reasons = 14;
+}
+
+message DeviceRegistration {
+  string host = 1;
+  string device = 2;
+  uint64 generation = 3;
+  string source = 4;
+  uint64 epoch = 5;
+  string attestor = 6;
+  string physical_device = 7;
+  uint64 physical_generation = 8;
+}
+
+message SolverPolicy {
+  string rule_version = 1;
+  uint64 max_events = 2;
+  uint64 max_edges = 3;
+  uint64 max_input_bytes = 4;
+  uint64 max_result_bytes = 5;
+  uint64 max_branches = 6;
+  uint64 max_ranked_causes = 7;
+  optional uint64 reference_baseline_ns = 8;
+  string reference_model = 9;
+  repeated DeviceRegistration devices = 10;
+  string algorithm_version = 11;
 }

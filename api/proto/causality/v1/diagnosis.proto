@@ -213,6 +213,10 @@ message ImpactTarget {
   string strongest_claim = 2;
   repeated NodeRef witness_refs = 3;
   repeated string missing_evidence = 4;
+  DurationBounds delay_ns = 5;
+  DurationBounds benefit_ns = 6;
+  repeated EventId control_refs = 7;
+  string validation_ref = 8;
 }
 
 message ImpactSummary {
@@ -259,6 +263,7 @@ message Diagnosis {
   uint32 metric_semantics_version = 38;
   repeated AggregateNode aggregate_nodes = 35;
   repeated AggregateEdge aggregate_edges = 37;
+  uint32 unproductive_rounds = 39;
 }
 
 message Intervention {
@@ -321,4 +326,5 @@ message Simulation {
   string snapshot_digest = 22;
   string rule_version = 23;
   uint32 model_version = 24;
+  optional sint64 gpu_busy_delta_ns = 25;
 }

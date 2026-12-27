@@ -211,7 +211,7 @@ grpc::Status GrpcHandler::PushFacts(grpc::ServerContext* ctx, const causality::v
 		trusted = credential && coverage_.contains(*credential);
 	}
 	for (const auto& event : req->events()) {
-		if ((event.has_storage_io() || event.has_transfer_segment()) &&
+		if ((event.has_storage_io() || event.has_topology_binding() || event.has_transfer_segment()) &&
 		    (!credential || !std::ranges::any_of(grants_, [&](const auto& g) {
 			    return g.host == event.host_id() && g.job == event.job_id() &&
 			           g.provider == event.provider() && auth::constant_time_equal(*credential, g.token);

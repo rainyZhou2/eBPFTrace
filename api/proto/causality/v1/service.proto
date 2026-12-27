@@ -55,6 +55,7 @@ message PlanAssignment {
   uint32 round = 5;
   string plan_id = 6;
   uint64 policy_epoch = 7;
+  uint64 fence = 8;
 }
 
 message SimulationRequest {
@@ -80,4 +81,8 @@ message PlanOutcome {
   repeated string active_probes = 9;
   string reason = 10;
   uint64 losses = 11;
+  uint64 event_count = 12;
+  uint64 duration_ns = 13;
+  uint64 exported_bytes = 14;
+  uint64 fence = 15;
 }

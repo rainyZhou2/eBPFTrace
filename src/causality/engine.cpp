@@ -265,7 +265,7 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 	if (cache && !cache->prepare(input, window, budget))
 		cache = nullptr;
 	const DependencyIndex index(window);
-	const WorkloadIndex workloads(window);
+	WorkloadIndex workloads(window);
 	auto& queue = result.events;
 	std::set<const v1::Event*> reached;
 	std::set<EventKey> evidence;

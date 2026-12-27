@@ -196,6 +196,57 @@ TEST(ExtendedEvidence, CompletionConsumesOnlyProvenLocalWork) {
 	auto all = solve(input);
 	EXPECT_EQ(all.status(), "COMPLETE") << all.DebugString();
 	EXPECT_EQ(all.edges_size(), 2);
+	input.mutable_events(3)->mutable_workload_phase()->set_engine_epoch(2);
+	EXPECT_EQ(solve(input).status(), "PARTIAL");
+	input.mutable_events(3)->mutable_workload_phase()->set_engine_epoch(1);
+	input.mutable_events(3)->set_host_id("host");
+	input.mutable_events(2)->set_host_id("host");
+	*input.mutable_events(3)->mutable_workload_phase()->mutable_end() = at(81);
+	EXPECT_EQ(solve(input).status(), "PARTIAL");
+}
+TEST(ExtendedEvidence, KvConsumptionBindsOnlyTheVerifiedWinningBranch) {
+	v1::WindowInput input;
+	input.set_tenant("tenant");
+	input.set_job_id("job");
+	input.set_revision(1);
+	input.set_end_ns(100);
+	auto phase = [&](const char* name, int t) {
+		auto& e = *input.add_events();
+		e = event("etrace-workload", input.events_size(), t);
+		auto& w = *e.mutable_workload_phase();
+		w.set_workload_kind("vllm");
+		w.set_engine_epoch(1);
+		w.set_engine_version("v1");
+		w.set_run_key("run");
+		w.set_unit_key("unit");
+		w.set_phase(name);
+		w.set_attempt(1);
+		w.set_measurement_scope("server");
+		w.set_result(v1::SATISFIED);
+		*w.mutable_end() = at(t + 1);
+		w.set_block_id("block");
+		w.set_model_id("model");
+		w.set_model_version("v1");
+		w.set_reuse_token("token");
+		w.set_cache_namespace("tenant");
+		w.set_kv_generation(1);
+		w.set_transfer_id("x");
+		w.set_producer("p");
+		w.set_consumer("c");
+		*input.mutable_target() = e.id();
+	};
+	phase("KV_TRANSFER_START", 5);
+	phase("KV_TRANSFER_END", 20);
+	phase("KV_AVAILABLE", 25);
+	phase("KV_CONSUME", 30);
+	input.mutable_events(3)->mutable_workload_phase()->set_winner("TRANSFER");
+	auto verified = solve(input);
+	EXPECT_EQ(verified.edges_size(), 3) << verified.DebugString();
+	EXPECT_EQ(verified.status(), "COMPLETE");
+	input.mutable_events(1)->mutable_workload_phase()->set_kv_generation(2);
+	const auto conflict = solve(input);
+	EXPECT_EQ(conflict.status(), "PARTIAL");
+	EXPECT_TRUE(conflict.edges().empty());
 }
 TEST(ExtendedEvidence, VerifiesRemoteVisibilityAndConsumerSeparately) {
 	v1::WindowInput input;

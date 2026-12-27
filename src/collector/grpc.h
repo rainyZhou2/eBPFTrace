@@ -13,12 +13,21 @@
 
 namespace etrace::collector {
 
+struct EvidenceGrant {
+	std::string token;
+	std::string job;
+	std::string host;
+	std::string provider;
+};
+void decode_fields(config::Fields& f, EvidenceGrant& grant);
+
 struct FactPolicy {
 	bool auto_diagnose = false;
 	uint32_t max_inflight = 32;
 	ratelimit::Policy job_rate{true, 100, 200};
 	ratelimit::Policy tenant_rate{true, 500, 1000};
 	std::vector<std::string> coverage_tokens;
+	std::vector<EvidenceGrant> evidence_grants;
 	void validate() const;
 };
 void decode_fields(config::Fields& f, FactPolicy& policy);
@@ -34,6 +43,8 @@ public:
 	grpc::Status Push(grpc::ServerContext* ctx, const etrace::v1::PushRequest* req,
 	                  etrace::v1::PushResponse* resp) override;
 
+	grpc::Status GetCapabilities(grpc::ServerContext*, const causality::v1::CapabilityRequest*,
+	                             causality::v1::ContractCapabilities*) override;
 	grpc::Status PollPlan(grpc::ServerContext* ctx, const causality::v1::PlanRequest* req,
 	                      causality::v1::PlanAssignment* resp) override;
 	grpc::Status PushFacts(grpc::ServerContext* ctx, const causality::v1::FactBatch* req,
@@ -52,6 +63,7 @@ private:
 	std::counting_semaphore<1024> inflight_;
 	ratelimit::Limiter jobs_, tenant_rate_, triggers_;
 	auth::TokenSet coverage_;
+	std::vector<EvidenceGrant> grants_;
 	prometheus::Counter* throttled_;
 };
 

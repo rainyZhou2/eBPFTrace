@@ -39,6 +39,12 @@ enum Relation {
   CUDA_COLLECTIVE = 12;
   RDMA_POST = 13;
   EXECUTION_ORDER = 14;
+  RELATION_WORKLOAD_CONSUME = 15;
+  RELATION_STORAGE_REQUEST = 16;
+  RELATION_COMPLETION_ACK = 17;
+  RELATION_TRANSFER_PAIR = 18;
+  RELATION_BATCH_DEPENDENCY = 19;
+  RELATION_COLLECTIVE_GATE = 20;
 }
 
 message Dependency {
@@ -57,6 +63,11 @@ message ReplayResource {
   uint32 capacity = 2;
   Discipline discipline = 3;
   uint32 priority = 4;
+  bool members_complete = 5;
+  bool no_external_occupancy = 6;
+  bool initially_empty = 7;
+  bool service_excludes_queueing = 8;
+  bool non_preemptive = 9;
 }
 
 message Event {
@@ -75,6 +86,9 @@ message Event {
   string provider = 13;
   bool point_predecessors_complete = 14;
   ReplayResource replay_resource = 15;
+  optional uint64 replay_release_ns = 19; // Offset from the replay origin, independent of queueing.
+  string capture_ref = 17;
+  uint32 contract_revision = 18;
   oneof payload {
     StateTransition transition = 20;
     WaitCondition wait = 21;
@@ -88,6 +102,12 @@ message Event {
     CapabilitySnapshot capabilities = 29;
     ObservedInterval observation = 30;
     DeviceStall device_stall = 31;
+    CoverageManifest coverage_manifest = 32;
+    GroupMembership group_membership = 33;
+    StorageIO storage_io = 34;
+    WorkloadPhase workload_phase = 35;
+    TransferSegment transfer_segment = 36;
+    BatchMembership batch_membership = 37;
   }
 }
 
@@ -161,6 +181,42 @@ message Operation {
   string direction = 5;
 }
 
+enum RankSpace {
+  RANK_SPACE_UNSPECIFIED = 0;
+  RANK_GLOBAL = 1;
+  RANK_LOCAL = 2;
+}
+
+message RankBinding {
+  uint32 global_rank = 1;
+  uint32 local_rank = 2;
+  Identity process = 3;
+  Identity device = 4;
+  sint64 valid_from_ns = 5;
+  sint64 valid_until_ns = 6;
+}
+
+message GroupMembership {
+  string group_uuid = 1;
+  uint64 epoch = 2;
+  RankSpace rank_space = 3;
+  uint32 count = 4;
+  uint32 chunk_index = 5;
+  uint32 chunk_count = 6;
+  repeated RankBinding mappings = 7;
+  // ASCII SHA-256 of the unchunked message in local-rank order, fields 5, 6 and 8 cleared.
+  bytes digest = 8;
+}
+
+message ExchangePlan {
+  message Peer {
+    uint32 rank = 1;
+    uint64 bytes = 2;
+  }
+  repeated Peer sends = 1;
+  repeated Peer receives = 2;
+}
+
 message CollectiveActivity {
   Operation operation = 1;
   uint64 sequence = 2;
@@ -173,6 +229,24 @@ message CollectiveActivity {
   Outcome outcome = 9;
   string sequence_namespace = 10;
   Identity device = 11;
+  bytes membership_ref = 12;
+  RankSpace rank_space = 13;
+  optional uint32 src_rank = 14;
+  optional uint32 dst_rank = 15;
+  enum Role {
+    ROLE_UNSPECIFIED = 0;
+    SEND = 1;
+    RECV = 2;
+  }
+  Role role = 16;
+  optional uint32 peer_rank = 17;
+  optional uint32 channel = 18;
+  optional uint32 segment = 19;
+  string interaction_id = 20;
+  string phase_origin = 21;
+  uint32 attempt = 22;
+  ExchangePlan exchange = 23;
+  optional uint32 quorum = 24;
 }
 
 message CoverageGap {
@@ -291,6 +365,35 @@ message DeviceStall {
   EventId upstream_phase = 4;
   EventId blocked_phase = 5;
   bool activity_coverage_complete = 6;
+  repeated EventId coverage_refs = 7;
+  repeated EventId blocker_refs = 8;
+  enum IntervalKind {
+    LEGACY_CANDIDATE = 0;
+    PROTOCOL_BLOCKED = 1;
+  }
+  IntervalKind interval_kind = 9;
+  uint32 evidence_version = 10;
+}
+
+message CoverageManifest {
+  enum CloseKind {
+    UNSPECIFIED = 0;
+    OPEN = 1;
+    NATURAL_COMPLETION = 2;
+  }
+  string source = 1;
+  uint64 epoch = 2;
+  Identity scope = 3;
+  repeated string classes = 4;
+  optional uint64 first_seq = 5;
+  optional uint64 last_seq = 6;
+  uint64 dropped = 7;
+  bool sampled = 8;
+  ClockStamp watermark = 9;
+  CloseKind close_kind = 10;
+  string digest = 11;
+  optional uint64 event_count = 12;
+  bool exclusive = 13;
 }
 
 message WindowInput {
@@ -306,4 +409,113 @@ message WindowInput {
   bool targeted_slice = 10;
   // Out-of-window records that account for sequence holes without entering the causal graph.
   repeated Event sequence_context = 11;
+}
+
+message WorkloadPhase {
+  string workload_kind = 1;
+  string run_key = 2;
+  string unit_key = 3;
+  string phase = 4;
+  uint64 attempt = 5;
+  ClockStamp end = 6;
+  Outcome result = 7;
+  EventId boundary_ref = 8;
+  string measurement_scope = 9;
+  string engine_version = 10;
+  string branch = 11;
+  uint64 engine_epoch = 12;
+  uint32 output_tokens = 13;
+  optional uint64 token_index = 14;
+  string batch_id = 15;
+  uint64 batch_generation = 16;
+  string model_version = 17;
+  string cache_namespace = 18;
+  uint64 kv_generation = 19;
+  uint32 shard = 20;
+  uint32 input_tokens = 21;
+  uint32 reused_tokens = 22;
+}
+
+message BatchMember {
+  string unit_key = 1;
+  string branch = 2;
+  uint64 attempt = 3;
+}
+
+message BatchMembership {
+  string run_key = 1;
+  string batch_id = 2;
+  string engine_version = 3;
+  string phase = 4;
+  uint64 engine_epoch = 5;
+  uint64 batch_generation = 6;
+  ClockStamp end = 7;
+  Outcome result = 8;
+  repeated BatchMember members = 9;
+}
+
+message StorageIO {
+  enum Phase {
+    UNSPECIFIED = 0;
+    DEVICE_SERVICE = 1;
+    REPLICA_ACK = 2;
+    COMMIT = 3;
+    CONSUME = 4;
+  }
+  Phase phase = 1;
+  string request_id = 2;
+  uint64 attempt = 3;
+  string checkpoint_id = 4;
+  uint64 commit_generation = 5;
+  string shard_id = 6;
+  string future_id = 7;
+  Identity device = 8;
+  Identity target = 9;
+  string cluster = 10;
+  string placement_version = 11;
+  string object_token = 12;
+  string version_id = 13;
+  string bucket_token = 14;
+  string upload_id = 15;
+  uint32 part_no = 16;
+  uint64 offset = 17;
+  uint64 length = 18;
+  ClockStamp end = 19;
+  Outcome outcome = 20;
+  bool actual_hit = 21;
+  bool joined = 22;
+  Predicate acknowledgement = 23;
+  uint32 required = 24;
+  repeated EventId accepted = 25;
+  string snapshot_ref = 26;
+  sint64 valid_from_ns = 27;
+  sint64 valid_until_ns = 28;
+  string fragment_id = 29;
+}
+
+message TransferSegment {
+  enum Stage {
+    UNSPECIFIED = 0;
+    LOCAL_POST = 1;
+    REMOTE_VISIBLE = 2;
+    REMOTE_CONSUME = 3;
+  }
+  string transfer_id = 1;
+  uint64 connection_epoch = 2;
+  Identity src = 3;
+  Identity dst = 4;
+  string direction = 5;
+  Stage stage = 6;
+  optional uint32 channel = 7;
+  optional uint32 segment = 8;
+  uint64 bytes = 9;
+  Outcome outcome = 10;
+  string transport = 11;
+  string operation = 12;
+  EventId previous = 13;
+  bool exclusive_cq = 14;
+  bool signaled = 15;
+  uint64 wr_generation = 16;
+  optional uint64 wr_id = 17;
+  string proof = 18;
 }

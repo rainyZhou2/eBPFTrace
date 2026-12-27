@@ -31,6 +31,7 @@ message DependencyEdge {
 
 message CriticalBranch {
   repeated EventId nodes = 1;
+  repeated NodeRef node_refs = 2;
 }
 
 message TraversalBoundary {
@@ -44,6 +45,7 @@ message RankedCause {
   repeated EventId path = 3;
   optional uint64 attributable_ns = 4;
   string reason = 5;
+  repeated NodeRef path_refs = 6;
 }
 
 message WaitCycle {
@@ -56,6 +58,47 @@ message CriticalPath {
   repeated EventId critical_nodes = 2;
   repeated CriticalBranch branches = 3;
   bool branches_truncated = 4;
+  repeated NodeRef critical_node_refs = 5;
+}
+
+message NodeRef {
+  oneof ref {
+    EventId event = 1;
+    string aggregate_id = 2;
+  }
+}
+
+message AggregateEdge {
+  NodeRef prerequisite = 1;
+  NodeRef dependent = 2;
+  EvidenceGrade grade = 3;
+  string rule = 4;
+  Relation relation = 5;
+}
+
+message AggregateNode {
+  message Member {
+    uint32 rank = 1;
+    EventId evidence = 2;
+    optional sint64 earliest_ns = 3;
+    optional sint64 latest_ns = 4;
+  }
+  string aggregate_id = 1;
+  Predicate predicate = 2;
+  bool complete = 3;
+  string reason = 4;
+  repeated uint32 missing_ranks = 5;
+  repeated uint32 latest_ranks = 6;
+  repeated Member members = 7;
+  optional sint64 maximum_ready_ns = 8;
+  optional sint64 second_ready_ns = 9;
+  optional sint64 upper_ready_ns = 10;
+  bytes required_member_digest = 11;
+  repeated EventId membership_refs = 12;
+  optional uint32 quorum = 13;
+  optional uint64 slack_ns = 14;
+  bytes ready_bitmap = 15;
+  repeated uint32 failed_ranks = 16;
 }
 
 message RankPhase {
@@ -78,6 +121,8 @@ message CollectiveSummary {
   bool incomplete = 11;
   DurationBounds transfer_skew = 12;
   DurationBounds device_complete_skew = 13;
+  repeated string reason_codes = 14;
+  repeated string aggregate_ids = 15;
 }
 
 message Coverage {
@@ -111,6 +156,69 @@ message ProbePlan {
   uint32 estimated_events_per_second = 5;
   uint32 ttl_seconds = 6;
   EventId capability_evidence = 7;
+  string planner_version = 8;
+  uint32 remaining_events_per_second = 9;
+  uint32 utility = 10;
+  string inputs_digest = 11;
+  repeated string decision_reasons = 12;
+}
+
+message Claim {
+  string claim_id = 1;
+  string kind = 2;
+  string level = 3;
+  string state = 4;
+  Identity scope = 5;
+  EventId target = 6;
+  string unit = 7;
+  repeated EventId evidence_refs = 8;
+  repeated string rule_versions = 9;
+  repeated string reason_codes = 10;
+  DurationBounds bounds = 11;
+  string aggregate_id = 12;
+}
+
+message CoverageAssessment {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    CANDIDATE = 1;
+    COVERED = 2;
+    BLOCKED = 3;
+    MASKED = 4;
+    EXPOSED = 5;
+    UNVERIFIED = 6;
+  }
+  message Interval {
+    Kind kind = 1;
+    sint64 begin_ns = 2;
+    sint64 end_ns = 3;
+  }
+  Identity scope = 1;
+  EventId target = 2;
+  string state = 3;
+  repeated string reason_codes = 4;
+  repeated EventId evidence_refs = 5;
+  repeated Interval intervals = 6;
+  bool intervals_truncated = 7;
+}
+
+message ImpactFilter {
+  Identity resource = 1;
+  bool include_exposures = 2;
+  sint64 input_cutoff_ns = 3;
+}
+
+message ImpactTarget {
+  EventId target = 1;
+  string strongest_claim = 2;
+  repeated NodeRef witness_refs = 3;
+  repeated string missing_evidence = 4;
+}
+
+message ImpactSummary {
+  ImpactFilter filter = 1;
+  repeated ImpactTarget targets = 2;
+  repeated string topology_refs = 3;
 }
 
 message Diagnosis {
@@ -144,6 +252,13 @@ message Diagnosis {
   uint32 round = 28;
   uint32 attempt = 29;
   sint64 retry_after_ns = 30;
+  repeated Claim claims = 31;
+  repeated CoverageAssessment coverage_assessments = 32;
+  ImpactSummary impact_summary = 33;
+  string snapshot_ref = 34;
+  uint32 metric_semantics_version = 38;
+  repeated AggregateNode aggregate_nodes = 35;
+  repeated AggregateEdge aggregate_edges = 37;
 }
 
 message Intervention {
@@ -162,6 +277,23 @@ message InterventionEffect {
   EventId event = 1;
   optional uint64 standalone_benefit_ns = 2;
   optional uint64 marginal_benefit_ns = 3;
+  optional sint64 standalone_delta_ns = 4;
+  optional sint64 marginal_delta_ns = 5;
+  string intervention_key = 6;
+}
+
+message SimulationValidation {
+  uint32 training_runs = 1;
+  uint32 holdout_runs = 2;
+  string training_digest = 3;
+  string holdout_digest = 4;
+  optional sint64 ci95_lower_ns = 5;
+  optional sint64 ci95_upper_ns = 6;
+  optional uint64 noise_band_ns = 7;
+  optional double baseline_relative_error = 8;
+  optional double delta_relative_error = 9;
+  sint64 expires_at_ns = 10;
+  optional sint64 measured_delta_ns = 11;
 }
 
 message Simulation {
@@ -175,4 +307,18 @@ message Simulation {
   repeated InterventionEffect effects = 8;
   DurationBounds benefit_bounds = 9;
   string calibration_scope = 10;
+  optional sint64 signed_delta_ns = 11;
+  string validation_ref = 12;
+  map<string, string> applicability = 13;
+  repeated string rejection_reasons = 14;
+  string model_digest = 15;
+  string sensitivity_kind = 16;
+  optional sint64 interaction_ns = 17;
+  string scenario_key = 18;
+  string expanded_targets_digest = 19;
+  SimulationValidation validation = 20;
+  string model = 21;
+  string snapshot_digest = 22;
+  string rule_version = 23;
+  uint32 model_version = 24;
 }

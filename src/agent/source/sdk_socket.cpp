@@ -103,24 +103,26 @@ bool SdkSocket::process(std::string_view bytes) {
 	namespace v1 = causality::v1;
 	v1::Event e;
 	if (!google::protobuf::json::JsonStringToMessage(bytes, &e).ok() || !causality::valid(e.id()) ||
-	    e.has_capabilities() || !e.dependencies().empty() || e.has_device_stall() != (coverage_pid_ != 0))
+	    e.has_capabilities() || !e.dependencies().empty() ||
+	    (e.has_device_stall() || e.has_coverage_manifest()) != (coverage_pid_ != 0))
 		return false;
 	if (coverage_pid_) {
 		if (e.host_id().empty())
 			e.set_host_id(host_);
 		return e.host_id() == host_ && causality::valid_device_evidence(e) && sink_.emit(std::move(e)).ok();
 	}
-	static const std::set<std::string> providers = {"etrace-cupti", "etrace-nccl", "etrace-pytorch",
-	                                                "etrace-pytorch-fr", "etrace-rdma"};
+	static const std::set<std::string> providers = {"etrace-cupti",      "etrace-nccl", "etrace-pytorch",
+	                                                "etrace-pytorch-fr", "etrace-rdma", "etrace-workload"};
 	if (!providers.contains(e.provider()))
 		return false;
 	if (!e.has_gap() && causality::latency_kind(e).empty() &&
 	    !((e.provider() == "etrace-cupti" &&
 	       (e.has_activity() || e.has_wait() || e.has_synchronization() || e.has_lifecycle())) ||
 	      (e.provider() == "etrace-rdma" && e.has_rdma()) ||
+	      (e.provider() == "etrace-workload" && (e.has_workload_phase() || e.has_batch_membership())) ||
 	      ((e.provider() == "etrace-pytorch" || e.provider() == "etrace-pytorch-fr" ||
 	        e.provider() == "etrace-nccl") &&
-	       e.has_collective())))
+	       (e.has_collective() || e.has_group_membership()))))
 		return false;
 	auto fill = [&](v1::Identity* id) {
 		if (id->scope().empty())

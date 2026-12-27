@@ -255,9 +255,9 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		            v1::DiagnosisRequest command;
 		            if (!google::protobuf::json::JsonStringToMessage(req.body, &command).ok() ||
 		                !command.parent_id().empty() || command.round() || command.trigger_deadline_ns() ||
-		                command.parent_revision() || !valid_query_token(command.job_id()) ||
-		                !valid(command.target()) || command.begin_ns() <= 0 ||
-		                command.end_ns() <= command.begin_ns() ||
+		                command.parent_revision() || command.has_impact() ||
+		                !valid_query_token(command.job_id()) || !valid(command.target()) ||
+		                command.begin_ns() <= 0 || command.end_ns() <= command.begin_ns() ||
 		                command.end_ns() - command.begin_ns() > kMaxWindowNs ||
 		                command.begin_ns() < unix_nano(now() - 24h) || command.end_ns() > unix_nano(now())) {
 			            throw ClientError{400, "invalid job, completed window or target"};

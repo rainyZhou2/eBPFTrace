@@ -34,8 +34,13 @@ void Config::validate() const {
 	}
 	auth_config().validate();
 	fact_policy.validate();
-	if ((fact_policy.auto_diagnose || !fact_policy.coverage_tokens.empty()) && causality_tenant.empty())
+	if ((fact_policy.auto_diagnose || !fact_policy.coverage_tokens.empty() ||
+	     !fact_policy.evidence_grants.empty()) &&
+	    causality_tenant.empty())
 		throw Error("fact policy requires authenticated causality tenant");
+	for (const auto& grant : fact_policy.evidence_grants)
+		if (std::ranges::find(tokens, grant.token) == tokens.end())
+			throw Error("evidence requires an explicit ingest token");
 	for (const auto& token : fact_policy.coverage_tokens)
 		if (token.empty() || std::ranges::find(tokens, token) == tokens.end())
 			throw Error("coverage requires an explicit ingest token");

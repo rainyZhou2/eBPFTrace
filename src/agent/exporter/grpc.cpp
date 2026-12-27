@@ -1,5 +1,6 @@
 #include "agent/exporter/grpc.h"
 
+#include <algorithm>
 #include <format>
 #include <vector>
 
@@ -127,6 +128,24 @@ causality::v1::PlanAssignment Exporter::poll_plan(std::stop_token st, const caus
 void Exporter::export_facts(std::stop_token st, const causality::v1::FactBatch& batch) {
 	if (batch.ByteSizeLong() > static_cast<size_t>(opts_.max_send_msg_bytes)) {
 		throw PermanentError("causality fact batch exceeds the configured send limit");
+	}
+	if (std::ranges::any_of(batch.events(),
+	                        [](auto& e) { return e.contract_revision() || e.payload_case() >= 32; })) {
+		grpc::ClientContext ctx;
+		ctx.set_deadline(std::chrono::system_clock::now() + std::min(opts_.timeout, Duration(2s)));
+		if (!opts_.token.empty())
+			ctx.AddMetadata("authorization", "Bearer " + opts_.token);
+		std::stop_callback cancel(st, [&ctx] { ctx.TryCancel(); });
+		causality::v1::ContractCapabilities capabilities;
+		auto status = stub_->GetCapabilities(&ctx, {}, &capabilities);
+		if (!status.ok() && status.error_code() != grpc::StatusCode::UNIMPLEMENTED)
+			throw Error("collector capability check unavailable");
+		for (auto& e : batch.events())
+			if (e.contract_revision() > capabilities.contract_revision() ||
+			    (e.payload_case() >= 32 &&
+			     std::ranges::find(capabilities.payload_tags(), static_cast<uint32_t>(e.payload_case())) ==
+			             capabilities.payload_tags().end()))
+				throw PermanentError("unsupported_contract");
 	}
 	push(st, batch, &etrace::v1::IngestService::Stub::PushFacts);
 }

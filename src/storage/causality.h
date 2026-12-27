@@ -34,7 +34,7 @@ struct Artifact {
 	std::string digest;
 	std::string data;
 };
-enum class ArtifactKind : uint8_t { input = 1, calibration = 2 };
+enum class ArtifactKind : uint8_t { input = 1, calibration = 2, simulation = 3, plan_outcome = 4, impact_request = 5 };
 class RequestConflict : public Error {
 public:
 	RequestConflict() : Error("idempotency key is already bound to another request") {}

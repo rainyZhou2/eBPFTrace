@@ -2,6 +2,8 @@
 
 #include <limits>
 
+#include "core/causality/evidence.h"
+
 namespace etrace::causality {
 namespace {
 
@@ -67,21 +69,46 @@ std::string_view latency_kind(const v1::Event& e) {
 			return {};
 	}
 }
+std::string activity_record(const v1::Event& event) {
+	std::string record;
+	auto field = [&](const std::string& value) { record += std::to_string(value.size()) + ":" + value; };
+	field(event.id().source_instance());
+	field(std::to_string(event.id().sequence()));
+	field(event.activity().activity_kind());
+	for (auto* s : {&event.stamp(), &event.activity().end()}) {
+		field(s->domain());
+		field(std::to_string(s->raw_ns()));
+	}
+	return record;
+}
+
 bool valid_device_evidence(const v1::Event& event) {
+	if (event.provider() != "etrace-device-coverage" || !event.dependencies().empty())
+		return false;
+	if (event.has_coverage_manifest()) {
+		const auto& m = event.coverage_manifest();
+		return stable(m.scope()) && m.scope().kind() == "gpu" && m.scope().scope() == event.host_id() &&
+		       bounded(m.source()) && m.source() != event.id().source_instance() && m.epoch() &&
+		       m.classes_size() <= 32 && m.digest().size() <= 64 &&
+		       (m.close_kind() == v1::CoverageManifest::OPEN ||
+		        m.close_kind() == v1::CoverageManifest::NATURAL_COMPLETION);
+	}
 	const auto& s = event.device_stall();
-	if (event.provider() != "etrace-device-coverage" || !s.activity_coverage_complete() || !stable(s.device()) ||
-	    !stable(s.physical_device()) || s.device().scope() != event.host_id() ||
-	    s.physical_device().scope() != event.host_id() || !valid(s.upstream_phase()) || !valid(s.blocked_phase()) ||
+	if (!event.has_device_stall() || !stable(s.device()) || !stable(s.physical_device()) ||
+	    s.device().scope() != event.host_id() || s.physical_device().scope() != event.host_id() ||
+	    !valid(s.upstream_phase()) || !valid(s.blocked_phase()) ||
 	    key(s.upstream_phase()) == key(s.blocked_phase()) || s.physical_device().kind() != "gpu" ||
 	    (s.device().kind() != "gpu_partition" && key(s.device()) != key(s.physical_device())) ||
-	    !event.dependencies().empty())
+	    s.coverage_refs_size() > 32 || s.blocker_refs_size() > 64 || s.evidence_version() > 1 ||
+	    !v1::DeviceStall_IntervalKind_IsValid(s.interval_kind()))
 		return false;
 	return elapsed(event.stamp(), s.end()).value_or(0) > 0;
 }
 
 bool valid(const v1::Event& event) {
-	if (event.schema_version() != 1 || !valid(event.id()) || !bounded(event.job_id()) ||
-	    !bounded(event.host_id()) || !bounded(event.provider(), 128) || !valid_stamp(event.stamp()) ||
+	if (event.schema_version() != 1 || event.contract_revision() > 1 || event.capture_ref().size() > 256 ||
+	    !valid(event.id()) || !bounded(event.job_id()) || !bounded(event.host_id()) ||
+	    !bounded(event.provider(), 128) || !valid_stamp(event.stamp()) ||
 	    event.payload_case() == v1::Event::PAYLOAD_NOT_SET || event.resources_size() > 32 ||
 	    event.dependencies_size() > 64 || event.ByteSizeLong() > 65536 ||
 	    (!event.trace_id().empty() && event.trace_id().size() != 16) ||
@@ -105,7 +132,15 @@ bool valid(const v1::Event& event) {
 			return false;
 		}
 	}
-	if (event.wait().prerequisites_size() > 64 || event.collective().members_size() > 4096 ||
+	if ((event.has_storage_io() && !valid_storage_io(event)) ||
+	    (event.has_transfer_segment() && !valid_transfer(event)) ||
+	    ((event.has_batch_membership() || event.has_workload_phase()) && !valid_workload(event)) ||
+	    (event.has_collective() &&
+	     (!v1::Phase_IsValid(event.collective().phase()) || event.collective().phase() == v1::PHASE_UNSPECIFIED ||
+	      !v1::Outcome_IsValid(event.collective().outcome()))) ||
+	    (event.has_coverage_manifest() && !valid_device_evidence(event)) ||
+	    (event.has_group_membership() && !valid_membership_chunk(event.group_membership())) ||
+	    event.wait().prerequisites_size() > 64 || event.collective().members_size() > 4096 ||
 	    event.capabilities().sources_size() > 32 ||
 	    (event.has_lifecycle() && !valid(event.lifecycle().resource()))) {
 		return false;
@@ -154,6 +189,12 @@ const v1::ClockStamp& start(const v1::Event& event) {
 }
 
 const v1::ClockStamp* end(const v1::Event& event) {
+	if (event.has_batch_membership() && event.batch_membership().has_end())
+		return &event.batch_membership().end();
+	if (event.has_workload_phase() && event.workload_phase().has_end())
+		return &event.workload_phase().end();
+	if (event.has_storage_io() && event.storage_io().has_end())
+		return &event.storage_io().end();
 	if (event.has_execution() && event.execution().has_end()) {
 		return &event.execution().end();
 	}

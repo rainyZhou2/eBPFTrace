@@ -23,7 +23,15 @@ v1::ClockStamp* finish(v1::Event& e) {
 		return e.mutable_execution()->mutable_end();
 	if (e.has_device_stall())
 		return e.mutable_device_stall()->mutable_end();
-	return e.mutable_observation()->mutable_end();
+	if (e.has_workload_phase())
+		return e.mutable_workload_phase()->mutable_end();
+	if (e.has_batch_membership())
+		return e.mutable_batch_membership()->mutable_end();
+	if (e.has_storage_io())
+		return e.mutable_storage_io()->mutable_end();
+	if (e.has_observation())
+		return e.mutable_observation()->mutable_end();
+	return nullptr;
 }
 }  // namespace
 
@@ -145,6 +153,8 @@ causality::Status FactPipeline::emit(v1::Event event) {
 	};
 	normalize(event.mutable_stamp());
 	normalize(finish(event));
+	if (event.has_coverage_manifest() && event.coverage_manifest().has_watermark())
+		normalize(event.mutable_coverage_manifest()->mutable_watermark());
 	if (!causality::valid(event))
 		return Status::Invalid("invalid fact");
 	seq_by_source_[source] = std::max(seq, id->sequence());
@@ -205,18 +215,26 @@ std::vector<v1::FactBatch> FactPipeline::drain_batches(int64_t now_ns) {
 		gaps.swap(gaps_);
 	}
 	std::vector<v1::FactBatch> out;
-	size_t bytes = 0;
+	struct Pending {
+		size_t index = 0;
+		size_t bytes = 0;
+	};
+	// A collector may reject a new payload without invalidating the entire legacy batch.
+	std::map<std::pair<uint32_t, int>, Pending> pending;
 	auto append = [&](v1::Event e) {
-		// Length-delimited field tag and size take at most four bytes for 64 KiB.
+		const int feature =
+		        e.payload_case() >= v1::Event::kDeviceStall ? static_cast<int>(e.payload_case()) : 0;
+		auto& group = pending[{e.contract_revision(), feature}];
 		const size_t cost = e.ByteSizeLong() + 4;
-		if (out.empty() || static_cast<size_t>(out.back().events_size()) >= cfg_.max_batch_events ||
-		    bytes + cost > cfg_.max_batch_bytes) {
+		if (!group.bytes || static_cast<size_t>(out[group.index].events_size()) >= cfg_.max_batch_events ||
+		    group.bytes + cost > cfg_.max_batch_bytes) {
+			group.index = out.size();
 			auto& batch = out.emplace_back();
 			batch.set_batch_id(random_hex(16));
-			bytes = batch.ByteSizeLong();
+			group.bytes = batch.ByteSizeLong();
 		}
-		*out.back().add_events() = std::move(e);
-		bytes += cost;
+		*out[group.index].add_events() = std::move(e);
+		group.bytes += cost;
 	};
 	for (auto& item : ready)
 		append(std::move(item.event));

@@ -3,6 +3,7 @@
 #include <string_view>
 #include <utility>
 
+#include <algorithm>
 #include <cmath>
 #include "collector/causality/capture.h"
 #include "collector/causality/legacy.h"
@@ -12,11 +13,23 @@
 
 namespace etrace::collector {
 
+void decode_fields(config::Fields& f, EvidenceGrant& g) {
+	f("job", g.job)("host", g.host)("token", g.token)("provider", g.provider);
+}
+
 void decode_fields(config::Fields& f, FactPolicy& p) {
 	f("max_inflight", p.max_inflight)("auto_diagnose", p.auto_diagnose)("job_rate", p.job_rate)(
-	        "tenant_rate", p.tenant_rate)("coverage_tokens", p.coverage_tokens);
+	        "tenant_rate", p.tenant_rate)("coverage_tokens", p.coverage_tokens)("evidence_grants",
+	                                                                            p.evidence_grants);
 }
 void FactPolicy::validate() const {
+	if (evidence_grants.size() > 256)
+		throw Error("too many evidence grants");
+	for (const auto& g : evidence_grants)
+		if (g.job.empty() || g.job.size() > 256 || g.host.empty() || g.host.size() > 256 || g.token.empty() ||
+		    (g.provider != "etrace-storage" && g.provider != "etrace-transport" &&
+		     g.provider != "etrace-linux"))
+			throw Error("invalid evidence grant");
 	job_rate.validate();
 	tenant_rate.validate();
 	if (!max_inflight || max_inflight > 1024 || !std::isfinite(job_rate.rate) || !std::isfinite(tenant_rate.rate) ||
@@ -38,6 +51,7 @@ GrpcHandler::GrpcHandler(Ingester& ing, Auth auth, wire::Limits limits, log::Log
       tenant_rate_(policy.tenant_rate),
       triggers_({true, 1, 8}),
       coverage_(std::move(policy.coverage_tokens)),
+      grants_(std::move(policy.evidence_grants)),
       throttled_(reg ? &reg->counter("etrace_collector_fact_throttled_total") : nullptr) {}
 
 bool GrpcHandler::authorized(const grpc::ServerContext& ctx) const {
@@ -78,6 +92,19 @@ grpc::Status GrpcHandler::Push(grpc::ServerContext* ctx, const etrace::v1::PushR
 		log_.error("grpc handler failed with a non-standard exception", {{"method", "Push"}});
 		return grpc::Status(grpc::StatusCode::INTERNAL, "internal error");
 	}
+}
+
+grpc::Status GrpcHandler::GetCapabilities(grpc::ServerContext* ctx, const causality::v1::CapabilityRequest*,
+                                          causality::v1::ContractCapabilities* response) {
+	if (!authorized(*ctx))
+		return {grpc::StatusCode::UNAUTHENTICATED, "invalid token"};
+	if (!facts_)
+		return {grpc::StatusCode::UNIMPLEMENTED, "diagnostics disabled"};
+	response->set_contract_revision(1);
+	const auto* oneof = causality::v1::Event::descriptor()->FindOneofByName("payload");
+	for (int i = 0; i < oneof->field_count(); ++i)
+		response->add_payload_tags(oneof->field(i)->number());
+	return grpc::Status::OK;
 }
 
 grpc::Status GrpcHandler::PollPlan(grpc::ServerContext* ctx, const causality::v1::PlanRequest* req,
@@ -125,13 +152,21 @@ grpc::Status GrpcHandler::PushFacts(grpc::ServerContext* ctx, const causality::v
 		~Slot() { slots.release(); }
 	} slot{inflight_};
 	bool trusted = false;
-	if (!coverage_.empty() && ctx->client_metadata().count("authorization") == 1) {
+	std::optional<std::string> credential;
+	if (ctx->client_metadata().count("authorization") == 1) {
 		const auto& value = ctx->client_metadata().find("authorization")->second;
-		auto token = auth::bearer_token({value.data(), value.size()});
-		trusted = token && coverage_.contains(*token);
+		credential = auth::bearer_token({value.data(), value.size()});
+		trusted = credential && coverage_.contains(*credential);
 	}
 	for (const auto& event : req->events()) {
-		if (event.has_device_stall() && (!trusted || !causality::valid_device_evidence(event)))
+		if ((event.has_storage_io() || event.has_transfer_segment()) &&
+		    (!credential || !std::ranges::any_of(grants_, [&](const auto& g) {
+			    return g.host == event.host_id() && g.job == event.job_id() &&
+			           g.provider == event.provider() && auth::constant_time_equal(*credential, g.token);
+		    })))
+			return {grpc::StatusCode::INVALID_ARGUMENT, "untrusted infrastructure evidence"};
+		if ((event.has_device_stall() || event.has_coverage_manifest()) &&
+		    (!trusted || !causality::valid_device_evidence(event)))
 			return {grpc::StatusCode::INVALID_ARGUMENT, "untrusted device coverage"};
 		if (first.job_id() != event.job_id() || first.host_id() != event.host_id() ||
 		    !causality::valid(event)) {

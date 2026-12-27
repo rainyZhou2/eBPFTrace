@@ -28,6 +28,18 @@ message DiagnosisRequest {
   uint32 round = 6;
   sint64 trigger_deadline_ns = 7;
   uint64 parent_revision = 8;
+  ImpactFilter impact = 9;
+}
+
+message ImpactRequest {
+  Identity resource = 1;
+  repeated string job_ids = 2;
+  sint64 begin_ns = 3;
+  sint64 end_ns = 4;
+  string direction = 5;
+  bool include_exposures = 6;
+  optional uint32 max_targets = 7;
+  sint64 input_cutoff_ns = 8;
 }
 
 message PlanRequest {
@@ -41,9 +53,31 @@ message PlanAssignment {
   ProbePlan plan = 3;
   sint64 expires_ns = 4;
   uint32 round = 5;
+  string plan_id = 6;
+  uint64 policy_epoch = 7;
 }
 
 message SimulationRequest {
   uint64 graph_revision = 1;
   repeated Intervention interventions = 2;
+}
+
+message CapabilityRequest {}
+message ContractCapabilities {
+  uint32 contract_revision = 1;
+  repeated uint32 payload_tags = 2;
+}
+
+message PlanOutcome {
+  string diagnosis_id = 1;
+  uint64 revision = 2;
+  string job_id = 3;
+  string host = 4;
+  string plan_id = 5;
+  uint64 policy_epoch = 6;
+  string state = 7;
+  sint64 observed_ns = 8;
+  repeated string active_probes = 9;
+  string reason = 10;
+  uint64 losses = 11;
 }

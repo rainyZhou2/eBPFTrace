@@ -189,21 +189,22 @@ etrace_embed(CAUSE_JS etrace::query::ui::assets causality_js ${CMAKE_SOURCE_DIR}
 etrace_embed(UI_JS etrace::query::ui::assets app_js ${CMAKE_SOURCE_DIR}/src/query/ui/app.js)
 etrace_embed(UI_CSS etrace::query::ui::assets app_css ${CMAKE_SOURCE_DIR}/src/query/ui/app.css)
 
+etrace_library(etrace_digest SOURCES src/platform/digest.cpp DEPS OpenSSL::Crypto)
 etrace_library(etrace_platform
-  SOURCES src/platform/time.cpp src/platform/digest.cpp src/platform/log.cpp src/platform/config.cpp src/platform/backoff.cpp
+  SOURCES src/platform/time.cpp src/platform/log.cpp src/platform/config.cpp src/platform/backoff.cpp
           src/platform/spool.cpp src/platform/lifecycle.cpp src/platform/flags.cpp src/platform/url.cpp
           src/platform/tls.cpp src/platform/http.cpp src/platform/telemetry.cpp src/platform/grpc.cpp
           src/platform/auth.cpp src/platform/ratelimit.cpp src/platform/compress.cpp
-  DEPS yaml-cpp::yaml-cpp httplib::httplib nlohmann_json::nlohmann_json prometheus-cpp::core gRPC::grpc++
+  DEPS etrace_digest yaml-cpp::yaml-cpp httplib::httplib nlohmann_json::nlohmann_json prometheus-cpp::core gRPC::grpc++
        OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB)
 
 etrace_library(etrace_causality
-  SOURCES src/core/causality/facts.cpp src/core/causality/clock.cpp
+  SOURCES src/core/causality/facts.cpp src/core/causality/evidence.cpp src/core/causality/clock.cpp
           src/causality/incremental.cpp src/causality/report.cpp src/causality/replay.cpp src/causality/window.cpp src/causality/rules.cpp src/causality/discovery.cpp src/causality/resource_graph.cpp
           src/causality/interval_bounds.cpp src/causality/engine.cpp
           src/analysis/collective.cpp src/analysis/critical_path.cpp src/analysis/stall.cpp
           src/analysis/probe_plan.cpp src/analysis/counterfactual.cpp src/analysis/chakra.cpp
-  DEPS etrace_causality_proto absl::flat_hash_map absl::flat_hash_set)
+  DEPS etrace_digest etrace_causality_proto absl::flat_hash_map absl::flat_hash_set)
 etrace_library(etrace_model SOURCES src/model/model.cpp DEPS etrace_platform)
 etrace_library(etrace_wire SOURCES src/wire/wire.cpp DEPS etrace_model etrace_proto)
 etrace_library(etrace_storage SOURCES src/storage/storage.cpp src/storage/memory/memory.cpp DEPS etrace_model)

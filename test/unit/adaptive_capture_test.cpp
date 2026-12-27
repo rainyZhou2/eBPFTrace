@@ -56,6 +56,7 @@ TEST(Capture, TrustedCoverageAndBackpressureOverGrpc) {
 	auto* s = e.mutable_device_stall();
 	*s->mutable_end() = end;
 	s->set_activity_coverage_complete(true);
+	e.set_contract_revision(1);
 	auto* d = s->mutable_device();
 	d->set_scope("node");
 	d->set_kind("gpu");

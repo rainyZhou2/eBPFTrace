@@ -25,7 +25,8 @@ std::optional<v1::DiagnosisRequest> capture_request(const v1::FactBatch& batch, 
 	auto latency = causality::latency_kind(*target);
 	if (!target->stamp().has_normalized_ns() || target->stamp().normalized_ns() < trigger.history_begin_ns() ||
 	    (latency.empty() && target->provider() != "etrace-linux" && target->provider() != "etrace.offcpu") ||
-	    (!target->has_wait() && !target->has_observation() && target->execution().kind() != v1::CPU_RUNNABLE))
+	    (latency.empty() && !target->has_wait() && !target->has_observation() &&
+	     target->execution().kind() != v1::CPU_RUNNABLE))
 		return {};
 	auto* end = causality::end(*target);
 	if (!end || !end->has_normalized_ns() || end->normalized_ns() >= now ||

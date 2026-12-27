@@ -120,6 +120,34 @@ TEST(Capture, KeepsFrozenStartAndRequiresNewWait) {
 	session.cancel();
 	EXPECT_FALSE(session.detect(b, history, base + 3000));
 }
+TEST(Capture, TypedStepRequiresExplicitBoundaryToTrigger) {
+	agent::policy::HistoryRing history(8);
+	agent::policy::Capture session(0, 0, false, {.step_ns = 900});
+	v1::FactBatch b;
+	auto& e = *b.add_events();
+	e = wait_event();
+	auto finish = e.wait().end();
+	e.set_provider("etrace-workload");
+	e.set_contract_revision(1);
+	auto& w = *e.mutable_workload_phase();
+	*w.mutable_end() = finish;
+	w.set_phase("STEP");
+	w.set_workload_kind("training");
+	w.set_result(v1::SATISFIED);
+	w.set_run_key("run");
+	w.set_unit_key("step");
+	w.set_attempt(1);
+	w.set_engine_epoch(1);
+	w.set_engine_version("1");
+	w.set_measurement_scope("wall");
+	EXPECT_FALSE(session.detect(b, history, base + 2000));
+	w.mutable_boundary_ref()->set_source_instance("source");
+	w.mutable_boundary_ref()->set_sequence(2);
+	EXPECT_TRUE(session.detect(b, history, base + 2000));
+	EXPECT_TRUE(collector::capture_request(b, nullptr, base + 2000));
+	w.clear_boundary_ref();
+	EXPECT_FALSE(collector::capture_request(b, nullptr, base + 2000));
+}
 TEST(Capture, ApplicationLatencyTriggersOnlyWithMatchingLocalBudget) {
 	agent::policy::HistoryRing history(8);
 	agent::policy::Capture session(0, 0, false, {.ttft_ns = 900});

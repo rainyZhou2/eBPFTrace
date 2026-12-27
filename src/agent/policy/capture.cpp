@@ -40,7 +40,8 @@ bool Capture::detect(v1::FactBatch& batch, const HistoryRing& history, int64_t n
 		const auto latency = causality::latency_kind(event);
 		if ((latency.empty() && event.provider() != "etrace-linux" && event.provider() != "etrace.offcpu") ||
 		    !finish ||
-		    (!event.has_wait() && !event.has_observation() && event.execution().kind() != v1::CPU_RUNNABLE) ||
+		    (latency.empty() && !event.has_wait() && !event.has_observation() &&
+		     event.execution().kind() != v1::CPU_RUNNABLE) ||
 		    !event.stamp().has_normalized_ns() || !finish->has_normalized_ns() ||
 		    finish->normalized_ns() > now || event.stamp().normalized_ns() < now - 60000000000LL)
 			continue;

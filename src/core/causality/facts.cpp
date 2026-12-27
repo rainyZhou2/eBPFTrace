@@ -55,6 +55,15 @@ bool has_resource(const v1::Event& event, const v1::Identity& id) {
 }
 
 std::string_view latency_kind(const v1::Event& e) {
+	if (e.has_workload_phase()) {
+		const auto& phase = e.workload_phase();
+		if (valid_workload(e) && phase.has_boundary_ref() && key(phase.boundary_ref()) != key(e.id()) &&
+		    phase.result() == v1::SATISFIED &&
+		    ((phase.workload_kind() == "training" && phase.phase() == "STEP") ||
+		     (phase.workload_kind() != "training" && (phase.phase() == "TPOT" || phase.phase() == "TTFT"))))
+			return phase.phase();
+		return {};
+	}
 	if (e.provider() != "etrace-pytorch" || !e.has_observation() || !e.dependencies().empty() ||
 	    !e.resources().empty() || e.has_actor())
 		return {};
@@ -148,6 +157,10 @@ bool valid(const v1::Event& event) {
 		return false;
 	}
 	if (event.has_capabilities()) {
+		if (event.capabilities().has_profile() && (event.capabilities().profile().ByteSizeLong() > 32768 ||
+		                                           event.capabilities().profile().sources_size() > 32 ||
+		                                           event.capabilities().profile().job_id() != event.job_id()))
+			return false;
 		for (const auto& source : event.capabilities().sources()) {
 			if (!bounded(source.name(), 64) || source.version().size() > 128 ||
 			    source.unavailable_reason().size() > 256 || source.prerequisites_size() > 32 ||

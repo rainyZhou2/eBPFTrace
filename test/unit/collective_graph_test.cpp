@@ -71,6 +71,20 @@ protected:
 	}
 };
 
+TEST_F(CollectiveGraphTest, LegacyTorchRanksRemainGlobalDuringRollingUpgrade) {
+	phase(0, v1::DEVICE_READY, 2);
+	auto& upgraded = phase(1, v1::DEVICE_READY, 2);
+	upgraded.set_contract_revision(1);
+	upgraded.mutable_collective()->set_rank_space(v1::RANK_GLOBAL);
+	phase(0, v1::DEVICE_COMPLETE, 2);
+	auto report = solve(input);
+	ASSERT_EQ(report.collectives_size(), 1);
+	EXPECT_FALSE(report.collectives(0).descriptor_conflict());
+	upgraded.mutable_collective()->set_rank_space(v1::RANK_LOCAL);
+	auto conflict = solve(input);
+	EXPECT_TRUE(conflict.collectives(0).descriptor_conflict());
+}
+
 TEST_F(CollectiveGraphTest, TorchGlobalPairPreservesRankAndSequenceZero) {
 	auto& send = phase(0, v1::DEVICE_READY, 0);
 	auto& receive = phase(2, v1::DEVICE_COMPLETE, 0);

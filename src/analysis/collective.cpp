@@ -102,13 +102,26 @@ bool valid_direction(const v1::CollectiveActivity& c, const std::set<uint32_t>& 
 	                                         ":" + std::to_string(dst);
 }
 
+v1::RankSpace effective_space(const v1::Event& e) {
+	const auto& c = e.collective();
+	if (e.contract_revision() || c.rank_space() || !c.membership_ref().empty())
+		return c.rank_space();
+	const auto& ns = c.sequence_namespace();
+	if ((e.provider() == "etrace-pytorch" && (ns == "torch_pg" || ns.starts_with("torch_pg:"))) ||
+	    (e.provider() == "etrace-pytorch-fr" && (ns == "torch_fr" || ns.starts_with("torch_fr:"))))
+		return v1::RANK_GLOBAL;
+	if (e.provider() == "etrace-nccl" && ns.starts_with("nccl_v5:"))
+		return v1::RANK_LOCAL;
+	return c.rank_space();
+}
+
 std::string_view mismatch(const v1::Event& first, const v1::Event& next) {
 	const auto& a = first.collective();
 	const auto& b = next.collective();
 	const bool pair = point_to_point(a);
 	if (first.provider() != next.provider())
 		return "provider_mismatch";
-	if (a.rank_space() != b.rank_space() || a.membership_ref() != b.membership_ref())
+	if (effective_space(first) != effective_space(next) || a.membership_ref() != b.membership_ref())
 		return "membership_mismatch";
 	if (!pair &&
 	    (a.operation().name() != b.operation().name() || a.operation().direction() != b.operation().direction()))

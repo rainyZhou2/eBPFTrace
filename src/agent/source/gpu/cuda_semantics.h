@@ -21,12 +21,15 @@ enum class StreamKind : uint8_t {
 	ptds = 3,
 };
 
+// context_id is an adapter cookie for one process and device partition, never a CUDA ordinal.
 struct StreamKey {
 	uint64_t context_id = 0;
 	uint64_t stream_handle = 0;
 	uint64_t generation = 1;
 	uint32_t thread_tid = 0;
 	StreamKind kind = StreamKind::blocking;
+	uint64_t context_generation = 1;
+	uint64_t thread_start_ns = 0;
 };
 
 struct EventRecordBinding {
@@ -50,6 +53,8 @@ public:
 	causality::Status reconfigure(const causality::ProbePolicy& policy) override;
 	void stop() noexcept override;
 
+	causality::Status destroy_context(const StreamKey& stream, uint64_t ts_ns);
+	causality::Status destroy_event(const StreamKey& stream, uint64_t event_handle, uint64_t ts_ns);
 	causality::Status destroy_stream(const StreamKey& stream, uint64_t ts_ns);
 	causality::Status record_launch(const StreamKey& stream, uint64_t correlation_id, uint64_t begin_ns,
 	                                uint64_t end_ns, uint64_t graph_launch_instance = 0);
@@ -59,19 +64,25 @@ public:
 	                                           uint64_t ts_ns);
 	causality::Status record_event_synchronize(uint32_t tgid, uint32_t tid, uint64_t event_handle,
 	                                           uint64_t begin_ns, uint64_t end_ns, uint64_t context_id = 0,
-	                                           uint64_t thread_start_ns = 0);
+	                                           uint64_t thread_start_ns = 0, uint64_t context_generation = 1);
 
 	// Returns all active blocking streams in context when legacy default stream syncs.
 	std::vector<uint64_t> legacy_barrier_targets(uint64_t context_id) const;
 
 private:
 	using StreamSlot = std::tuple<uint64_t, uint64_t, uint32_t>;
+	struct ContextState {
+		uint64_t generation;
+		bool active;
+	};
 	struct StreamState {
 		StreamKey key;
 		uint64_t token;
 		uint64_t sequence;
 		bool active = true;
 	};
+	void retire_context(uint64_t context);
+	causality::Status publish_gap(std::unique_lock<std::mutex>& lock, uint64_t ts, const char* reason);
 	causality::Status track_stream(const StreamKey&, StreamState*&);
 	causality::v1::Identity stream_identity(const StreamState&) const;
 	causality::v1::Identity event_identity(const EventRecordBinding&) const;
@@ -89,6 +100,7 @@ private:
 	size_t inflight_ = 0;
 	std::string instance_;
 	uint64_t token_ = 0;
+	std::map<uint64_t, ContextState> contexts_;
 	std::map<StreamSlot, StreamState> streams_;
 	std::map<std::pair<uint64_t, uint64_t>, std::deque<EventRecordBinding>> records_;
 };

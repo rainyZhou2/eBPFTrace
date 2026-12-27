@@ -146,6 +146,7 @@ struct Batch {
 	Time window_end{};
 	std::vector<OffCPUSample> offcpu;
 	std::vector<OffCPUEvent> events;
+	uint64_t gpu_identity_gaps = 0;  // Local loss accounting for the fact observer.
 
 	bool empty() const { return offcpu.empty() && events.empty(); }
 };

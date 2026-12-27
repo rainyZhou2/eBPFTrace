@@ -12,6 +12,9 @@ namespace etrace::agent::offcpu::gpu {
 
 // The BPF programs that time GPU waits, mark NCCL collectives and track
 // kernel launches.
+inline constexpr const char* kContextProg = "on_gpu_context_enter";
+inline constexpr const char* kContextRetProg = "on_gpu_context_exit";
+inline constexpr const char* kMarkerRetProg = "on_gpu_marker_exit";
 inline constexpr const char* kEnterProg = "on_gpu_enter";
 inline constexpr const char* kExitProg = "on_gpu_exit";
 inline constexpr const char* kNcclProg = "on_nccl_enter";

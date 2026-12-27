@@ -29,8 +29,9 @@ namespace etrace::agent::offcpu {
 
 namespace {
 
-constexpr const char* kDropReasons[] = {"stack", "counts", "start", "wake", "event", "chain", "gpu"};
+constexpr const char* kDropReasons[] = {"stack", "counts", "start", "wake", "event", "chain", "gpu", "gpu_identity"};
 constexpr uint32_t kEventDropIndex = 4;
+constexpr uint32_t kGpuGapIndex = 7;
 
 // Record kinds written by the dump_waits iterator, see offcpu.bpf.c.
 constexpr uint32_t kDumpStart = 1;
@@ -128,7 +129,8 @@ void Source::configure(BpfObject& obj) {
 	obj.set_const<uint32_t>("chain_depth", static_cast<uint32_t>(opts_.chain_depth));
 	obj.set_const<uint64_t>("gpu_min_wait_ns", ns(opts_.gpu.min_wait));
 	for (const auto* p : {gpu::kEnterProg, gpu::kExitProg, gpu::kNcclProg, gpu::kCreateProg, gpu::kCreateRetProg,
-	                      gpu::kDestroyProg, gpu::kEventRecordProg, gpu::kStreamWaitProg}) {
+	                      gpu::kDestroyProg, gpu::kEventRecordProg, gpu::kStreamWaitProg, gpu::kContextProg,
+	                      gpu::kContextRetProg, gpu::kMarkerRetProg}) {
 		obj.set_autoload(p, gpu_);
 	}
 	for (const auto* p : {gpu::kLaunchProg, gpu::kLaunchRetProg, gpu::kFnEnterProg, gpu::kFnExitProg}) {
@@ -276,6 +278,7 @@ void Source::start() {
 }
 
 void Source::start_gpu() {
+	last_gpu_gaps_ = 0;
 	uprobes::Scanner sc{proc_root_, opts_.gpu.library_patterns, opts_.gpu.paths};
 	gpu_probes_ = std::make_unique<uprobes::Manager>(sc, gpu::probes, "gpu", *obj_, log_);
 	if (opts_.gpu.launches) {
@@ -555,7 +558,7 @@ void Source::collect(model::Batch& b) {
 	for (const auto& e : pending) {
 		b.events.push_back(to_event(e, offset, lookup, kernels, python));
 	}
-	report_drops();
+	report_drops(b);
 }
 
 std::vector<model::OffCPUEvent> Source::blocked() {
@@ -732,11 +735,17 @@ bool Source::unwind_loaded(uint32_t tgid) {
 	return bpf_map_lookup_elem(obj_->map_fd("unwind_procs"), &tgid, &p) == 0;
 }
 
-void Source::report_drops() {
+void Source::report_drops(model::Batch& batch) {
 	int fd = obj_->map_fd("drops");
 	for (uint32_t i = 0; i < std::size(kDropReasons); i++) {
 		if (auto v = percpu_u64(fd, i)) {
 			drops_.Add({{"reason", kDropReasons[i]}}).Set(static_cast<double>(*v));
+			if (i == kGpuGapIndex) {
+				batch.gpu_identity_gaps += *v >= last_gpu_gaps_ ? *v - last_gpu_gaps_ : *v;
+				last_gpu_gaps_ = *v;
+			}
+		} else if (gpu_ && i == kGpuGapIndex) {
+			++batch.gpu_identity_gaps;
 		}
 	}
 }

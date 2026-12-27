@@ -78,7 +78,7 @@ void Pipeline::collect(Time start, Time end) {
 			log_.warn("collect failed", {{"source", s->name()}, {"err", e}});
 		}
 	}
-	if (b.empty()) {
+	if (b.empty() && !b.gpu_identity_gaps) {
 		return;
 	}
 	try {
@@ -93,6 +93,8 @@ void Pipeline::collect(Time start, Time end) {
 			log_.warn("fact observation failed", {{"err", e}, {"batch", b.id}});
 		}
 	}
+	if (b.empty())
+		return;
 	etrace::v1::Batch pb;
 	wire::to_proto(b, pb);
 	std::string data;

@@ -46,6 +46,8 @@ struct thread_info {
 
 struct task_struct {
 	struct thread_info thread_info;
+	struct task_struct *group_leader;
+	__u64 start_time;
 	int pid;
 	int tgid;
 	char comm[TASK_COMM_LEN];
@@ -165,6 +167,13 @@ struct start_rec {
  * their own. Snapshot attribution on entry so blocked() and completed waits
  * see the same launch even if another thread submits or re-records an event. */
 struct gpu_wait {
+	__u64 context;
+	__u64 sequence;
+	__u64 owner;
+	__u64 event;
+	__u64 record;
+	__u64 mark_ts;
+	__u64 launch_ts;
 	__u64 ts;
 	__u64 sp;
 	__u64 ustack;
@@ -220,13 +229,12 @@ struct gpu_wait {
 
 #define KERNEL_NAME_LEN 128
 
-/* The last kernel queued on a stream or by a process, and how many were
+/* The last kernel queued on a stream or in a context, and how many were
  * queued since the last wait on it. */
 struct launch {
 	__u64 kernel;
 	__u64 ts;
-	__u32 tid;
-	__u32 count;
+	__u64 count;
 	__u8 kind;
 	__u8 _pad[7];
 };
@@ -254,39 +262,56 @@ struct fn_lookup {
 	__u64 stub;
 };
 
+struct gpu_key {
+	__u64 context;
+	__u64 owner;
+	__u64 handle;
+};
+
+struct stream_lifetime {
+	__u64 cookie;
+	__u8 blocking;
+	__u8 _pad[7];
+};
+
 struct stream_create {
 	__u64 out;
 	__u32 flags;
 	__u32 depth;
-};
-
-struct event_binding {
-	__u64 stream;
-	__u64 ts;
-	__u32 owner;
-	__u32 _pad;
+	__u64 context;
+	__u64 sequence;
 };
 
 struct nccl_mark {
 	__u64 ts;
 	__u64 comm;
-	__u64 peer_handle;
-	__u32 peer_owner;
-	__u8 has_peer;
 	__u8 op;
-	__u8 _pad[2];
+	__u8 _pad[7];
 };
 
-struct proc_nccl_mark {
+struct event_binding {
+	__u64 stream;
 	__u64 ts;
-	__u64 comm;
-	__u64 prod_handle;
-	__u64 wait_handle;
-	__u32 prod_owner;
-	__u32 wait_owner;
-	__u8 has_wait;
-	__u8 op;
-	__u8 _pad[6];
+	__u64 owner;
+	struct nccl_mark mark;
+	struct launch launch;
+};
+
+enum marker_action {
+	SUBMIT_NCCL = 1,
+	RECORD_EVENT,
+	STREAM_GATE,
+	DESTROY_STREAM,
+	DESTROY_EVENT,
+};
+
+struct marker_call {
+	struct gpu_key key;
+	struct event_binding binding;
+	__u64 sp;
+	__u64 sequence;
+	__u32 action;
+	__u32 depth;
 };
 
 struct last_wait {
@@ -424,7 +449,7 @@ DEFINE_LRU_MAP(tls_reg, __u32, struct tls_ref, 65536);
 DEFINE_MAP(scratch_chain, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, struct chain, 1);
 DEFINE_MAP(scratch_wait, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, struct last_wait, 1);
 DEFINE_MAP(scratch_gpu, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, struct gpu_wait, 1);
-DEFINE_MAP(gpu_waits, BPF_MAP_TYPE_LRU_HASH, __u32, struct gpu_wait, 4096);
+DEFINE_MAP(gpu_waits, BPF_MAP_TYPE_HASH, __u32, struct gpu_wait, 4096);
 #endif
 DEFINE_LRU_MAP(stacks, __u64, struct stack, 32768);
 DEFINE_LRU_MAP(py_stacks, __u64, struct py_stack, 16384);
@@ -435,18 +460,17 @@ DEFINE_MAP(counts_0, BPF_MAP_TYPE_PERCPU_HASH, struct offcpu_key, struct offcpu_
 DEFINE_MAP(counts_1, BPF_MAP_TYPE_PERCPU_HASH, struct offcpu_key, struct offcpu_val, 65536);
 DEFINE_MAP(scratch_stack, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, struct stack, 1);
 DEFINE_MAP(scratch_py_stack, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, struct py_stack, 1);
-DEFINE_LRU_MAP(nccl_marks, struct handle_key, struct nccl_mark, 16384);
-DEFINE_MAP(proc_nccl_marks, BPF_MAP_TYPE_LRU_HASH, __u32, struct proc_nccl_mark, 4096);
-/* Per-process cutoff of the last device or context synchronization. Every
- * NCCL mark stamped at or before it has completed on the GPU, including
- * copies that cross-stream event waits left on other streams. */
-DEFINE_MAP(nccl_drain, BPF_MAP_TYPE_LRU_HASH, __u32, __u64, 4096);
-DEFINE_MAP(stream_creates, BPF_MAP_TYPE_LRU_HASH, __u32, struct stream_create, 4096);
-DEFINE_LRU_MAP(blocking_streams, struct handle_key, __u8, 16384);
-DEFINE_LRU_MAP(runtime_stubs, struct handle_key, __u64, 16384);
-DEFINE_LRU_MAP(stream_launches, struct handle_key, struct launch, 16384);
-DEFINE_MAP(proc_launches, BPF_MAP_TYPE_LRU_HASH, __u32, struct launch, 4096);
-DEFINE_LRU_MAP(event_streams, struct handle_key, struct event_binding, 16384);
+/* Identity and consumption maps must expose capacity failures, never silently evict an outstanding wait. */
+DEFINE_MAP(nccl_marks, BPF_MAP_TYPE_HASH, struct gpu_key, struct nccl_mark, 16384);
+DEFINE_MAP(context_marks, BPF_MAP_TYPE_HASH, __u64, struct nccl_mark, 8192);
+DEFINE_MAP(marker_calls, BPF_MAP_TYPE_HASH, __u32, struct marker_call, 4096);
+DEFINE_MAP(stream_creates, BPF_MAP_TYPE_HASH, __u32, struct stream_create, 4096);
+DEFINE_MAP(stream_lifetimes, BPF_MAP_TYPE_HASH, struct gpu_key, struct stream_lifetime, 16384);
+DEFINE_MAP(runtime_stubs, BPF_MAP_TYPE_LRU_HASH, struct gpu_key, __u64, 16384);
+DEFINE_MAP(driver_functions, BPF_MAP_TYPE_LRU_HASH, struct gpu_key, __u64, 16384);
+DEFINE_MAP(stream_launches, BPF_MAP_TYPE_HASH, struct gpu_key, struct launch, 16384);
+DEFINE_MAP(context_launches, BPF_MAP_TYPE_HASH, __u64, struct launch, 8192);
+DEFINE_MAP(event_streams, BPF_MAP_TYPE_HASH, struct gpu_key, struct event_binding, 16384);
 DEFINE_MAP(fn_lookups, BPF_MAP_TYPE_LRU_HASH, __u32, struct fn_lookup, 4096);
 DEFINE_LRU_MAP(kernel_names, struct handle_key, struct kernel_name, 16384);
 DEFINE_MAP(launch_hits, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, __u64, 1);
@@ -470,6 +494,7 @@ enum drop_reason {
 	DROP_EVENT = 4,
 	DROP_CHAIN = 5,
 	DROP_GPU = 6,
+	DROP_GPU_IDENTITY = 7,
 };
 
 static __always_inline void record_drop(__u32 reason)
@@ -1547,23 +1572,42 @@ int BPF_PROG(on_switch, bool preempt, struct task_struct *prev, struct task_stru
 	return 0;
 }
 
-static __always_inline __u32 stream_owner(__u64 stream, __u32 tid, __u64 cookie)
+#include "gpu_context.bpf.h"
+
+static __always_inline struct gpu_key stream_key(const struct gpu_thread *state, __u64 stream, __u64 cookie)
 {
-	return stream == 2 || (!stream && (cookie & GPU_PTDS)) ? tid : 0;
+	struct gpu_key key = { .context = state->active.cookie, .handle = stream <= 2 ? 0 : stream };
+	if (stream > 2) {
+		struct stream_lifetime *lifetime = bpf_map_lookup_elem(&stream_lifetimes, &key);
+		if (lifetime)
+			key.owner = lifetime->cookie;
+	} else if (stream == 2 || (!stream && (cookie & GPU_PTDS))) {
+		key.owner = state->owner;
+	}
+	return key;
 }
 
-static __always_inline struct handle_key stream_key(__u32 tgid, __u64 stream, __u32 owner)
+static __always_inline void clear_stream(struct gpu_key *key)
 {
-	/* 0 and CU_STREAM_LEGACY alias each other. PTDS is keyed by its
-	 * submitting thread, including when an event crosses threads. */
-	return (struct handle_key){ .tgid = tgid, .owner = owner, .handle = stream <= 2 ? 0 : stream };
-}
-
-static __always_inline void clear_stream(struct handle_key *key)
-{
+	struct gpu_key slot = { .context = key->context, .handle = key->handle };
+	struct stream_lifetime *life = bpf_map_lookup_elem(&stream_lifetimes, &slot);
+	if (life && key->owner && life->cookie != key->owner) {
+		record_drop(DROP_GPU_IDENTITY);
+		return;
+	}
+	if (life) {
+		key->owner = life->cookie;
+		bpf_map_delete_elem(&stream_lifetimes, &slot);
+	}
 	bpf_map_delete_elem(&stream_launches, key);
-	bpf_map_delete_elem(&blocking_streams, key);
-	bpf_map_delete_elem(&nccl_marks, key);
+	struct nccl_mark *mark = bpf_map_lookup_elem(&nccl_marks, key);
+	if (mark) {
+		struct nccl_mark *latest = bpf_map_lookup_elem(&context_marks, &key->context);
+		__u64 ts = mark->ts;
+		if (latest && ts)
+			__sync_val_compare_and_swap(&latest->ts, ts, 0);
+		bpf_map_delete_elem(&nccl_marks, key);
+	}
 }
 
 SEC("uprobe")
@@ -1578,21 +1622,25 @@ int on_stream_create(void *ctx)
 		prev->depth++;
 		return 0;
 	}
+	struct gpu_thread *state = current_gpu(cur);
+	if (!state)
+		return 0;
 	struct stream_create create = {
 		.out = uprobe_arg(ctx, 0),
 		.flags = bpf_get_attach_cookie(ctx) ? (__u32)uprobe_arg(ctx, 1) : 0,
 		.depth = 1,
+		.context = state->active.cookie,
+		.sequence = state->sequence,
 	};
 	if (bpf_map_update_elem(&stream_creates, &tid, &create, BPF_ANY))
-		record_drop(DROP_GPU);
+		invalidate_gpu(state);
 	return 0;
 }
 
 SEC("uretprobe")
 int on_stream_created(void *ctx)
 {
-	__u64 id = bpf_get_current_pid_tgid();
-	__u32 tid = id;
+	__u32 tid = bpf_get_current_pid_tgid();
 	struct stream_create *create = bpf_map_lookup_elem(&stream_creates, &tid);
 	if (!create)
 		return 0;
@@ -1600,135 +1648,126 @@ int on_stream_created(void *ctx)
 		create->depth--;
 		return 0;
 	}
-	struct handle_key key = { .tgid = id >> 32 };
-	if (!(__u32)((__u64 *)ctx)[UPROBE_RC] &&
-	    !bpf_probe_read_user(&key.handle, sizeof(key.handle), (void *)create->out) && key.handle > 2) {
-		__u8 blocking = !(create->flags & 1); /* CU_STREAM_NON_BLOCKING */
-		clear_stream(&key);
-		if (blocking && bpf_map_update_elem(&blocking_streams, &key, &blocking, BPF_ANY))
-			record_drop(DROP_GPU);
+	struct gpu_thread *state = current_gpu((void *)bpf_get_current_task_btf());
+	struct gpu_key key = { .context = create->context };
+	if (!state || state->active.cookie != create->context || state->sequence != create->sequence) {
+		record_drop(DROP_GPU_IDENTITY);
+	} else if (!(__u32)((__u64 *)ctx)[UPROBE_RC]) {
+		if (bpf_probe_read_user(&key.handle, sizeof(key.handle), (void *)create->out) || key.handle <= 2) {
+			record_drop(DROP_GPU_IDENTITY);
+		} else {
+			struct stream_lifetime life = { .cookie = next_cookie(), .blocking = !(create->flags & 1) };
+			clear_stream(&key);
+			key.owner = 0;
+			if (!life.cookie || bpf_map_update_elem(&stream_lifetimes, &key, &life, BPF_NOEXIST))
+				invalidate_gpu(state);
+		}
 	}
 	bpf_map_delete_elem(&stream_creates, &tid);
 	return 0;
 }
 
-SEC("uprobe")
-int on_stream_destroy(void *ctx)
+static __always_inline bool live_marker(const struct nccl_mark *mark, __u64 drain, __u64 cutoff)
 {
-	struct task_struct *cur = (void *)bpf_get_current_task_btf();
-	if (!wanted(cur))
-		return 0;
-	struct handle_key key = { .tgid = cur->tgid, .handle = uprobe_arg(ctx, 0) };
-	if (key.handle > 2)
-		clear_stream(&key);
-	return 0;
+	return mark && mark->ts > drain && mark->ts <= cutoff;
 }
 
-static __always_inline bool nccl_live(__u32 tgid, __u64 ts)
-{
-	if (!ts)
-		return false;
-	__u64 *drained = bpf_map_lookup_elem(&nccl_drain, &tgid);
-	return !drained || ts > *drained;
-}
-
-static __always_inline void clear_nccl_key(__u32 tgid, __u32 owner, __u64 handle, __u64 cutoff, __u64 exact_ts)
-{
-	struct handle_key hk = { .tgid = tgid, .owner = owner, .handle = handle };
-	struct nccl_mark *m = bpf_map_lookup_elem(&nccl_marks, &hk);
-	if (!m || !m->ts)
-		return;
-	__u64 mts = m->ts;
-	if (exact_ts ? mts == exact_ts : mts <= cutoff)
-		__sync_val_compare_and_swap(&m->ts, mts, 0);
-}
-
-__noinline __u32 consume_nccl_sync(__u32 tgid, __u64 cutoff, __u32 api_mode, __u32 owner, __u64 handle)
-{
-	__u32 tid = (__u32)bpf_get_current_pid_tgid();
-	__u32 api = api_mode & 0xff;
-	__u32 has_stream = (api_mode >> 8) & 1;
-	if (!has_stream) {
-		if (api != 3 && api != 12)
-			return 0;
-		__u8 pop = 0;
-		struct proc_nccl_mark *pm = bpf_map_lookup_elem(&proc_nccl_marks, &tgid);
-		if (pm) {
-			__u64 pts = pm->ts;
-			__u8 op = pm->op;
-			if (pts && pts <= cutoff && __sync_val_compare_and_swap(&pm->ts, pts, 0) == pts) {
-				pop = op;
-				clear_nccl_key(tgid, pm->prod_owner, pm->prod_handle, cutoff, 0);
-				if (pm->has_wait)
-					clear_nccl_key(tgid, pm->wait_owner, pm->wait_handle, cutoff, 0);
-			}
-		}
-		/* Context/device synchronization drains every stream of the process. */
-		clear_nccl_key(tgid, 0, 0, cutoff, 0);
-		if (tid)
-			clear_nccl_key(tgid, tid, 0, cutoff, 0);
-		__u64 *drained = bpf_map_lookup_elem(&nccl_drain, &tgid);
-		if (!drained) {
-			bpf_map_update_elem(&nccl_drain, &tgid, &cutoff, BPF_NOEXIST);
-		} else if (*drained < cutoff) {
-			*drained = cutoff;
-		}
-		return pop;
-	}
-	struct handle_key key = { .tgid = tgid, .owner = owner, .handle = handle };
-	struct nccl_mark *mark = bpf_map_lookup_elem(&nccl_marks, &key);
-	if (!mark)
-		return 0;
-	__u64 ts = mark->ts;
-	__u8 op = mark->op;
-	if (!nccl_live(tgid, ts) || ts > cutoff || __sync_val_compare_and_swap(&mark->ts, ts, 0) != ts)
-		return 0;
-	if (mark->has_peer)
-		clear_nccl_key(tgid, mark->peer_owner, mark->peer_handle, cutoff, ts);
-	if (handle == 0 && tid)
-		clear_nccl_key(tgid, owner ? 0 : tid, 0, cutoff, ts);
-	struct proc_nccl_mark *pm = bpf_map_lookup_elem(&proc_nccl_marks, &tgid);
-	if (pm && pm->ts == ts)
-		__sync_val_compare_and_swap(&pm->ts, ts, 0);
-	return op;
-}
-
-static __always_inline void snapshot_gpu(struct gpu_wait *w, __u32 tid, __u64 arg, __u64 cookie)
+static __always_inline void snapshot_gpu(struct gpu_wait *w, struct task_struct *cur, __u64 arg, __u64 cookie)
 {
 	__u8 kind = (__u8)(cookie >> 8);
-	__u64 cutoff = w->ts;
-	__u32 owner = 0;
+	if (kind == GPU_ARG_STREAM)
+		w->stream = arg;
+	if (kind == GPU_ARG_NONE && w->api != 3 && w->api != 12)
+		return;
+	struct gpu_thread *state = current_gpu(cur);
+	if (!state)
+		return;
+	w->context = state->active.cookie;
+	w->sequence = state->sequence;
 	struct launch *l;
+	struct nccl_mark *mark;
 	if (kind == GPU_ARG_NONE) {
-		w->nccl_op = (__u8)consume_nccl_sync(w->tgid, cutoff, w->api, 0, 0);
-		l = bpf_map_lookup_elem(&proc_launches, &w->tgid);
-	} else {
-		if (kind == GPU_ARG_EVENT) {
-			struct handle_key event = { .tgid = w->tgid, .handle = arg };
-			struct event_binding *binding = bpf_map_lookup_elem(&event_streams, &event);
-			if (!binding || binding->ts > cutoff)
-				return;
-			w->stream = binding->stream;
-			owner = binding->owner;
-			cutoff = binding->ts;
-		} else {
-			w->stream = arg;
-			owner = stream_owner(arg, tid, cookie);
+		mark = bpf_map_lookup_elem(&context_marks, &w->context);
+		l = bpf_map_lookup_elem(&context_launches, &w->context);
+	} else if (kind == GPU_ARG_EVENT) {
+		struct gpu_key event = { .context = w->context, .handle = arg };
+		struct event_binding *binding = bpf_map_lookup_elem(&event_streams, &event);
+		if (!binding || !binding->ts || binding->ts > w->ts) {
+			w->context = 0;
+			record_drop(DROP_GPU_IDENTITY);
+			return;
 		}
-		struct handle_key key = stream_key(w->tgid, w->stream, owner);
-		w->nccl_op = (__u8)consume_nccl_sync(w->tgid, cutoff, (__u32)w->api | 0x100u, key.owner, key.handle);
+		w->stream = binding->stream;
+		w->owner = binding->owner;
+		w->event = arg;
+		w->record = binding->ts;
+		mark = &binding->mark;
+		l = &binding->launch;
+	} else {
+		struct gpu_key key = stream_key(state, arg, cookie);
+		w->owner = key.owner;
+		mark = bpf_map_lookup_elem(&nccl_marks, &key);
 		l = bpf_map_lookup_elem(&stream_launches, &key);
 	}
-	if (!l || l->ts > cutoff)
+	if (live_marker(mark, state->drain, w->ts)) {
+		w->mark_ts = mark->ts;
+		w->nccl_op = mark->op;
+	}
+	if (!l || !l->ts || l->ts > w->ts)
 		return;
 	w->kernel = l->kernel;
 	w->kernel_kind = l->kind;
-	w->launches = l->count;
-	l->count = 0;
-	if (kind != GPU_ARG_NONE && !owner && w->stream <= 1) {
-		struct launch *proc = bpf_map_lookup_elem(&proc_launches, &w->tgid);
-		if (proc && proc->ts == l->ts && proc->count == w->launches)
-			proc->count = 0;
+	w->launches = l->ts > state->drain ? l->count : 0;
+	w->launch_ts = l->ts;
+}
+
+static __always_inline void consume_launch(struct launch *launch, const struct gpu_wait *w)
+{
+	if (launch && launch->ts == w->launch_ts)
+		__sync_val_compare_and_swap(&launch->count, w->launches, 0);
+}
+
+static __always_inline void finish_gpu(struct gpu_wait *w, bool success)
+{
+	if (!w->context)
+		return;
+	struct gpu_thread *state = current_gpu((void *)bpf_get_current_task_btf());
+	if (!success || !state || state->active.cookie != w->context || state->sequence != w->sequence) {
+		w->kernel = 0;
+		w->kernel_kind = 0;
+		w->launches = 0;
+		w->nccl_op = 0;
+		if (success)
+			record_drop(DROP_GPU_IDENTITY);
+		return;
+	}
+	struct nccl_mark *latest = bpf_map_lookup_elem(&context_marks, &w->context);
+	if (latest && w->mark_ts)
+		__sync_val_compare_and_swap(&latest->ts, w->mark_ts, 0);
+	if (w->api == 3 || w->api == 12) {
+		struct context_lifetime *life = bpf_map_lookup_elem(&gpu_contexts, &state->active.key);
+		if (life && life->cookie == w->context) {
+			__u64 old = life->drain;
+			if (old < w->ts && __sync_val_compare_and_swap(&life->drain, old, w->ts) != old)
+				record_drop(DROP_GPU_IDENTITY);
+		}
+		consume_launch(bpf_map_lookup_elem(&context_launches, &w->context), w);
+		return;
+	}
+	struct gpu_key key = { .context = w->context, .owner = w->owner, .handle = w->stream <= 2 ? 0 : w->stream };
+	struct nccl_mark *mark = bpf_map_lookup_elem(&nccl_marks, &key);
+	if (mark && w->mark_ts)
+		__sync_val_compare_and_swap(&mark->ts, w->mark_ts, 0);
+	consume_launch(bpf_map_lookup_elem(&stream_launches, &key), w);
+	if (!key.handle && !key.owner)
+		consume_launch(bpf_map_lookup_elem(&context_launches, &w->context), w);
+	if (w->event) {
+		struct gpu_key event = { .context = w->context, .handle = w->event };
+		struct event_binding *binding = bpf_map_lookup_elem(&event_streams, &event);
+		if (binding && binding->ts == w->record) {
+			__sync_val_compare_and_swap(&binding->mark.ts, w->mark_ts, 0);
+			consume_launch(&binding->launch, w);
+		}
 	}
 }
 
@@ -1762,8 +1801,17 @@ int on_gpu_enter(void *ctx)
 	    now - open->ts < GPU_WAIT_TIMEOUT_NS && sp < open->sp) {
 		if (open->depth < 255)
 			open->depth++;
+		else {
+			open->context = 0;
+			open->kernel_kind = 0;
+			open->nccl_op = 0;
+			record_drop(DROP_GPU_IDENTITY);
+		}
 		return 0;
 	}
+
+	if (open && open->depth)
+		record_drop(DROP_GPU_IDENTITY);
 
 #ifdef ETRACE_TASK_STORAGE
 	/* Whatever is left is a call whose return was never seen. */
@@ -1785,7 +1833,7 @@ int on_gpu_enter(void *ctx)
 	w->sp = sp;
 	w->tgid = cur->tgid;
 	w->api = (__u8)cookie;
-	snapshot_gpu(w, tid, uprobe_arg(ctx, 0), cookie);
+	snapshot_gpu(w, cur, uprobe_arg(ctx, 0), cookie);
 	w->depth = 1;
 	w->has_trace = read_trace_ref(tls, w->tgid, &w->trace);
 	w->sampled = w->has_trace || sample_now(tid, now);
@@ -1797,7 +1845,7 @@ int on_gpu_enter(void *ctx)
 	g->open = 1;
 #else
 	if (bpf_map_update_elem(&gpu_waits, &tid, w, BPF_ANY))
-		record_drop(DROP_GPU);
+		record_drop(DROP_GPU_IDENTITY);
 #endif
 	return 0;
 }
@@ -1825,6 +1873,10 @@ int on_gpu_exit(void *ctx)
 
 	__u64 now = bpf_ktime_get_ns();
 	__u64 delta = now - w->ts;
+	bool matched = w->api == (__u8)bpf_get_attach_cookie(ctx) && delta < GPU_WAIT_TIMEOUT_NS;
+	if (!matched)
+		record_drop(DROP_GPU_IDENTITY);
+	finish_gpu(w, matched && !(__u32)((__u64 *)ctx)[UPROBE_RC]);
 	if (delta < gpu_min_wait_ns || delta > max_block_ns)
 		goto out;
 
@@ -1857,13 +1909,51 @@ out:
 	return 0;
 }
 
+static __always_inline void submit_marker(void *ctx, struct marker_call *call)
+{
+	__u32 tid = bpf_get_current_pid_tgid();
+	struct marker_call *previous = bpf_map_lookup_elem(&marker_calls, &tid);
+	call->sp = ((__u64 *)ctx)[UPROBE_SP];
+	if (previous && call->sp < previous->sp) {
+		previous->depth++;
+		return;
+	}
+	if (previous)
+		record_drop(DROP_GPU_IDENTITY);
+	call->depth = 1;
+	if (bpf_map_update_elem(&marker_calls, &tid, call, BPF_ANY))
+		invalidate_gpu(bpf_map_lookup_elem(&gpu_threads, &tid));
+}
+
+SEC("uprobe")
+int on_stream_destroy(void *ctx)
+{
+	struct task_struct *cur = (void *)bpf_get_current_task_btf();
+	if (!wanted(cur))
+		return 0;
+	struct gpu_thread *state = current_gpu(cur);
+	if (!state)
+		return 0;
+	struct marker_call call = {
+		.action = bpf_get_attach_cookie(ctx) ? DESTROY_EVENT : DESTROY_STREAM,
+		.key = { .context = state->active.cookie, .handle = uprobe_arg(ctx, 0) },
+		.sequence = state->sequence,
+	};
+	if (call.action == DESTROY_STREAM)
+		call.key = stream_key(state, call.key.handle, 0);
+	submit_marker(ctx, &call);
+	return 0;
+}
+
 SEC("uprobe")
 int on_nccl_enter(void *ctx)
 {
 	struct task_struct *cur = (void *)bpf_get_current_task_btf();
 	if (!wanted(cur))
 		return 0;
-
+	struct gpu_thread *state = current_gpu(cur);
+	if (!state)
+		return 0;
 	__u64 cookie = bpf_get_attach_cookie(ctx);
 	__u64 stream, comm;
 	switch (cookie >> 8) {
@@ -1882,48 +1972,152 @@ int on_nccl_enter(void *ctx)
 	default:
 		return 0;
 	}
-	__u32 tgid = cur->tgid;
-	__u64 now = bpf_ktime_get_ns();
-	struct handle_key key = stream_key(tgid, stream, stream_owner(stream, cur->pid, 0));
-	struct nccl_mark m = { .ts = now, .comm = comm, .op = (__u8)cookie };
-	/* A stream sync carries no communicator. Do not guess between
-	 * distinct outstanding operations on that same stream. */
-	struct nccl_mark *old = bpf_map_lookup_elem(&nccl_marks, &key);
-	if (old && nccl_live(tgid, old->ts) && (old->comm != comm || old->op != m.op))
-		m.op = 0;
-	if (bpf_map_update_elem(&nccl_marks, &key, &m, BPF_ANY))
-		record_drop(DROP_GPU);
-
-	struct proc_nccl_mark pm = {
-		.ts = now,
-		.comm = comm,
-		.prod_handle = key.handle,
-		.prod_owner = key.owner,
-		.op = (__u8)cookie,
+	struct marker_call call = {
+		.action = SUBMIT_NCCL,
+		.key = stream_key(state, stream, 0),
+		.sequence = state->sequence,
+		.binding.mark = { .op = (__u8)cookie, .comm = comm },
 	};
-	struct proc_nccl_mark *pold = bpf_map_lookup_elem(&proc_nccl_marks, &tgid);
-	if (pold && nccl_live(tgid, pold->ts) && (pold->comm != comm || pold->op != pm.op))
-		pm.op = 0;
-	bpf_map_update_elem(&proc_nccl_marks, &tgid, &pm, BPF_ANY);
+	submit_marker(ctx, &call);
+	return 0;
+}
+
+static __always_inline void store_nccl(void *map, void *key, const struct nccl_mark *source, struct gpu_thread *state)
+{
+	struct nccl_mark mark = *source;
+	struct nccl_mark *old = bpf_map_lookup_elem(map, key);
+	if (old && old->ts > state->drain && (old->comm != mark.comm || old->op != mark.op))
+		mark.op = 0;
+	if (bpf_map_update_elem(map, key, &mark, BPF_ANY))
+		invalidate_gpu(state);
+}
+
+SEC("uprobe")
+int on_gpu_event_record(void *ctx)
+{
+	struct task_struct *cur = (void *)bpf_get_current_task_btf();
+	if (!wanted(cur))
+		return 0;
+	struct gpu_thread *state = current_gpu(cur);
+	if (!state)
+		return 0;
+	__u64 stream = uprobe_arg(ctx, 1);
+	struct gpu_key key = stream_key(state, stream, bpf_get_attach_cookie(ctx));
+	struct marker_call call = {
+		.action = RECORD_EVENT,
+		.key = { .context = key.context, .handle = uprobe_arg(ctx, 0) },
+		.sequence = state->sequence,
+		.binding = { .stream = stream, .owner = key.owner, .ts = bpf_ktime_get_ns() },
+	};
+	struct nccl_mark *mark = bpf_map_lookup_elem(&nccl_marks, &key);
+	if (live_marker(mark, state->drain, call.binding.ts))
+		call.binding.mark = *mark;
+	struct launch *launch = bpf_map_lookup_elem(&stream_launches, &key);
+	if (launch && launch->ts <= call.binding.ts && launch->ts > state->drain)
+		call.binding.launch = *launch;
+	submit_marker(ctx, &call);
+	return 0;
+}
+
+SEC("uprobe")
+int on_gpu_stream_wait_event(void *ctx)
+{
+	struct task_struct *cur = (void *)bpf_get_current_task_btf();
+	if (!wanted(cur))
+		return 0;
+	struct gpu_thread *state = current_gpu(cur);
+	if (!state)
+		return 0;
+	struct gpu_key event = { .context = state->active.cookie, .handle = uprobe_arg(ctx, 1) };
+	struct event_binding *binding = bpf_map_lookup_elem(&event_streams, &event);
+	if (!binding || !binding->ts) {
+		record_drop(DROP_GPU_IDENTITY);
+		return 0;
+	}
+	struct marker_call call = {
+		.action = STREAM_GATE,
+		.key = stream_key(state, uprobe_arg(ctx, 0), bpf_get_attach_cookie(ctx)),
+		.sequence = state->sequence,
+		.binding = *binding,
+	};
+	submit_marker(ctx, &call);
+	return 0;
+}
+
+SEC("uretprobe")
+int on_gpu_marker_exit(void *ctx)
+{
+	__u32 tid = bpf_get_current_pid_tgid();
+	struct marker_call *call = bpf_map_lookup_elem(&marker_calls, &tid);
+	if (!call)
+		return 0;
+	if (call->depth > 1) {
+		call->depth--;
+		return 0;
+	}
+	if ((__u32)((__u64 *)ctx)[UPROBE_RC])
+		goto out;
+	struct gpu_thread *state = current_gpu((void *)bpf_get_current_task_btf());
+	if (!state || call->key.context != state->active.cookie || call->sequence != state->sequence) {
+		record_drop(DROP_GPU_IDENTITY);
+		goto out;
+	}
+	struct gpu_key key = call->key;
+	struct event_binding *binding = &call->binding;
+	switch (call->action) {
+	case DESTROY_STREAM:
+		if (key.handle > 2)
+			clear_stream(&key);
+		break;
+	case DESTROY_EVENT:
+		bpf_map_delete_elem(&event_streams, &key);
+		break;
+	case RECORD_EVENT:
+		binding->ts = bpf_ktime_get_ns();
+		if (bpf_map_update_elem(&event_streams, &key, binding, BPF_ANY))
+			invalidate_gpu(state);
+		break;
+	case SUBMIT_NCCL:
+		binding->mark.ts = bpf_ktime_get_ns();
+		store_nccl(&nccl_marks, &key, &binding->mark, state);
+		store_nccl(&context_marks, &key.context, &binding->mark, state);
+		break;
+	case STREAM_GATE: {
+		if (key.handle == (binding->stream <= 2 ? 0 : binding->stream) && key.owner == binding->owner)
+			break;
+		if (binding->mark.ts > state->drain) {
+			binding->mark.ts = bpf_ktime_get_ns();
+			store_nccl(&nccl_marks, &key, &binding->mark, state);
+		}
+		struct launch *previous = bpf_map_lookup_elem(&stream_launches, &key);
+		if (binding->launch.ts > state->drain && (!previous || previous->ts < binding->launch.ts) &&
+		    bpf_map_update_elem(&stream_launches, &key, &binding->launch, BPF_ANY))
+			invalidate_gpu(state);
+		break;
+	}
+	}
+out:
+	bpf_map_delete_elem(&marker_calls, &tid);
 	return 0;
 }
 
 /* Launch tracking. These probes fire for every kernel launch, so the agent
  * counts hits in launch_hits and detaches them when the rate gets too high
  * for the uprobe trap cost. */
-static __always_inline void note_launch(void *map, void *key, __u64 kernel, __u8 kind, __u32 tid, __u64 now)
+static __always_inline void note_launch(void *map, void *key, __u64 kernel, __u8 kind,
+                                        struct gpu_thread *state, __u64 now)
 {
 	struct launch *l = bpf_map_lookup_elem(map, key);
-	if (!l) {
-		struct launch init = { .kernel = kernel, .ts = now, .tid = tid, .count = 1, .kind = kind };
-		bpf_map_update_elem(map, key, &init, BPF_NOEXIST);
+	if (!l || l->ts <= state->drain) {
+		struct launch init = { .kernel = kernel, .ts = now, .count = 1, .kind = kind };
+		if (bpf_map_update_elem(map, key, &init, l ? BPF_EXIST : BPF_NOEXIST))
+			invalidate_gpu(state);
 		return;
 	}
 	l->kernel = kernel;
 	l->kind = kind;
-	l->tid = tid;
 	l->ts = now;
-	l->count++;
+	__sync_fetch_and_add(&l->count, 1);
 }
 
 SEC("uprobe")
@@ -1938,7 +2132,10 @@ int on_gpu_launch(void *ctx)
 	if (hits)
 		(*hits)++;
 
-	__u32 tid = cur->pid, tgid = cur->tgid;
+	struct gpu_thread *state = current_gpu(cur);
+	if (!state)
+		return 0;
+	__u32 tid = cur->pid;
 	__u64 cookie = bpf_get_attach_cookie(ctx);
 	__u64 kernel = 0, stream = 0, cfg;
 	__u8 kind = 0, open_scope = 0, consume_scope = 0;
@@ -1963,7 +2160,7 @@ int on_gpu_launch(void *ctx)
 		open_scope = 1;
 		break;
 	case LAUNCH_CUDA_HANDLE: {
-		struct handle_key hk = { .tgid = tgid, .handle = uprobe_arg(ctx, 0) };
+		struct gpu_key hk = { .context = state->active.cookie, .handle = uprobe_arg(ctx, 0) };
 		__u64 *stub = bpf_map_lookup_elem(&runtime_stubs, &hk);
 		stream = uprobe_arg(ctx, 7);
 		open_scope = 1;
@@ -2031,15 +2228,22 @@ int on_gpu_launch(void *ctx)
 			bpf_map_delete_elem(&launch_scope, &tid);
 		}
 	}
-	struct handle_key hk = stream_key(tgid, stream, stream_owner(stream, tid, cookie));
-	note_launch(&stream_launches, &hk, kernel, kind, tid, now);
+	if (kind == KERNEL_FUNC) {
+		struct gpu_key function = { .context = state->active.cookie, .handle = kernel };
+		__u64 *token = bpf_map_lookup_elem(&driver_functions, &function);
+		kernel = token ? *token : 0;
+	}
+	struct gpu_key hk = stream_key(state, stream, cookie);
+	note_launch(&stream_launches, &hk, kernel, kind, state, now);
 	/* Streams created before attachment have unknown flags. Only a
 	 * confirmed blocking stream participates in the legacy barrier. */
-	if (stream > 2 && bpf_map_lookup_elem(&blocking_streams, &hk)) {
-		struct handle_key legacy = { .tgid = tgid };
-		note_launch(&stream_launches, &legacy, kernel, kind, tid, now);
+	struct gpu_key slot = { .context = hk.context, .handle = hk.handle };
+	struct stream_lifetime *life = stream > 2 ? bpf_map_lookup_elem(&stream_lifetimes, &slot) : NULL;
+	if (life && life->cookie == hk.owner && life->blocking) {
+		struct gpu_key legacy = { .context = hk.context };
+		note_launch(&stream_launches, &legacy, kernel, kind, state, now);
 	}
-	note_launch(&proc_launches, &tgid, kernel, kind, tid, now);
+	note_launch(&context_launches, &hk.context, kernel, kind, state, now);
 	return 0;
 }
 
@@ -2067,91 +2271,6 @@ int on_gpu_launch_ret(void *ctx)
 		bpf_map_delete_elem(&launch_scope, &tid);
 	else
 		bpf_map_update_elem(&launch_scope, &tid, &open, BPF_ANY);
-	return 0;
-}
-
-/* cuEventRecord(event, stream) and the runtime's cudaEventRecord: a later
- * event sync waits for the work queued on that stream. */
-SEC("uprobe")
-int on_gpu_event_record(void *ctx)
-{
-	struct task_struct *cur = (void *)bpf_get_current_task_btf();
-	if (!wanted(cur))
-		return 0;
-
-	struct handle_key hk = { .tgid = cur->tgid, .handle = uprobe_arg(ctx, 0) };
-	__u64 stream = uprobe_arg(ctx, 1);
-	struct event_binding binding = {
-		.stream = stream,
-		.ts = bpf_ktime_get_ns(),
-		.owner = stream_owner(stream, cur->pid, bpf_get_attach_cookie(ctx)),
-	};
-	if (bpf_map_update_elem(&event_streams, &hk, &binding, BPF_ANY))
-		record_drop(DROP_GPU);
-	return 0;
-}
-
-/* cuStreamWaitEvent(waiter_stream, event, flags) and cudaStreamWaitEvent:
- * propagates the recorded producer stream's NCCL collective mark and kernel
- * attribution across the event gate so a subsequent host sync on waiter_stream
- * attributes waits queued behind cross-stream collectives or producer kernels. */
-SEC("uprobe")
-int on_gpu_stream_wait_event(void *ctx)
-{
-	struct task_struct *cur = (void *)bpf_get_current_task_btf();
-	if (!wanted(cur))
-		return 0;
-
-	__u32 tgid = cur->tgid, tid = cur->pid;
-	__u64 waiter_raw = uprobe_arg(ctx, 0);
-	struct handle_key ev_key = { .tgid = tgid, .handle = uprobe_arg(ctx, 1) };
-	struct event_binding *binding = bpf_map_lookup_elem(&event_streams, &ev_key);
-	if (!binding || !binding->ts)
-		return 0;
-
-	struct handle_key prod_key = stream_key(tgid, binding->stream, binding->owner);
-	struct handle_key wait_key =
-		stream_key(tgid, waiter_raw, stream_owner(waiter_raw, tid, bpf_get_attach_cookie(ctx)));
-	if (prod_key.handle == wait_key.handle && prod_key.owner == wait_key.owner)
-		return 0;
-
-	struct nccl_mark *pm = bpf_map_lookup_elem(&nccl_marks, &prod_key);
-	struct nccl_mark *wm = bpf_map_lookup_elem(&nccl_marks, &wait_key);
-	/* A producer mark that a context synchronization already drained adds no
-	 * outstanding collective to the waiter. A runtime call and its nested
-	 * driver call propagate the same mark twice; the second is a no-op. */
-	if (pm && nccl_live(tgid, pm->ts) && pm->ts <= binding->ts && !(wm && wm->ts == pm->ts)) {
-		pm->peer_handle = wait_key.handle;
-		pm->peer_owner = wait_key.owner;
-		pm->has_peer = 1;
-		struct nccl_mark propagated = {
-			.ts = pm->ts,
-			.comm = pm->comm,
-			.peer_handle = prod_key.handle,
-			.peer_owner = prod_key.owner,
-			.has_peer = 1,
-			.op = pm->op,
-		};
-		if (wm && nccl_live(tgid, wm->ts) && (wm->comm != propagated.comm || wm->op != propagated.op))
-			propagated.op = 0;
-		if (bpf_map_update_elem(&nccl_marks, &wait_key, &propagated, BPF_ANY))
-			record_drop(DROP_GPU);
-		struct proc_nccl_mark *pcur = bpf_map_lookup_elem(&proc_nccl_marks, &tgid);
-		if (pcur && pcur->ts == pm->ts) {
-			pcur->wait_handle = wait_key.handle;
-			pcur->wait_owner = wait_key.owner;
-			pcur->has_wait = 1;
-		}
-	}
-
-	struct launch *pl = bpf_map_lookup_elem(&stream_launches, &prod_key);
-	if (pl && pl->ts && pl->ts <= binding->ts) {
-		struct launch *wl = bpf_map_lookup_elem(&stream_launches, &wait_key);
-		if (!wl || wl->ts < pl->ts) {
-			struct launch copy = *pl;
-			bpf_map_update_elem(&stream_launches, &wait_key, &copy, BPF_ANY);
-		}
-	}
 	return 0;
 }
 
@@ -2190,16 +2309,20 @@ int on_gpu_fn_exit(void *ctx)
 	if (!fl)
 		return 0;
 
-	struct handle_key hk = { .tgid = id >> 32 };
+	struct gpu_thread *state = current_gpu((void *)bpf_get_current_task_btf());
+	struct gpu_key hk = { .context = state ? state->active.cookie : 0 };
 	struct kernel_name n = {};
-	if (!(__u32)((__u64 *)ctx)[UPROBE_RC] &&
+	if (state && !(__u32)((__u64 *)ctx)[UPROBE_RC] &&
 	    !bpf_probe_read_user(&hk.handle, sizeof(hk.handle), (void *)fl->out) && hk.handle) {
 		if (fl->stub) {
 			__u64 stub = fl->stub;
 			if (bpf_map_update_elem(&runtime_stubs, &hk, &stub, BPF_ANY))
 				record_drop(DROP_GPU);
 		} else if (bpf_probe_read_user_str(n.name, sizeof(n.name), (void *)fl->name) > 0) {
-			bpf_map_update_elem(&kernel_names, &hk, &n, BPF_ANY);
+			struct handle_key name = { .tgid = id >> 32, .handle = next_cookie() };
+			if (!name.handle || bpf_map_update_elem(&kernel_names, &name, &n, BPF_ANY) ||
+			    bpf_map_update_elem(&driver_functions, &hk, &name.handle, BPF_ANY))
+				record_drop(DROP_GPU_IDENTITY);
 		}
 	}
 	bpf_map_delete_elem(&fn_lookups, &tid);
@@ -2221,14 +2344,11 @@ int BPF_PROG(on_exit, struct task_struct *p)
 	bpf_map_delete_elem(&fn_lookups, &tid);
 	bpf_map_delete_elem(&stream_creates, &tid);
 	bpf_map_delete_elem(&py_tstates, &tid);
-	struct handle_key ptds = { .tgid = p->tgid, .owner = tid };
-	clear_stream(&ptds);
+	bpf_map_delete_elem(&marker_calls, &tid);
+	bpf_map_delete_elem(&context_calls, &tid);
+	if (!bpf_map_delete_elem(&gpu_threads, &tid) && tid == p->tgid)
+		record_drop(DROP_GPU_IDENTITY);
 	if (tid == p->tgid) {
-		struct handle_key legacy = { .tgid = tid };
-		clear_stream(&legacy);
-		bpf_map_delete_elem(&proc_launches, &tid);
-		bpf_map_delete_elem(&proc_nccl_marks, &tid);
-		bpf_map_delete_elem(&nccl_drain, &tid);
 		bpf_map_delete_elem(&py_procs, &tid);
 	}
 	return 0;

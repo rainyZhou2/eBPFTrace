@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <chrono>
 #include <future>
 #include <thread>
@@ -50,9 +51,12 @@ TEST(GpuSemantics, EventWaitBindsAtEntryAndDoesNotCrossContexts) {
 	auto second = source.record_event(stream, 9, 120);
 	EXPECT_EQ(first.record_generation, 1u);
 	EXPECT_EQ(second.record_generation, 2u);
-	ASSERT_TRUE(source.record_event_synchronize(22, 23, 9, 110, 130).ok());
+	ASSERT_TRUE(source.record_event_synchronize(22, 23, 9, 110, 130, 1).ok());
 	auto& prerequisite = sink.events.back().wait().prerequisites(0);
 	EXPECT_EQ(prerequisite.generation(), first.record_generation);
+	ASSERT_TRUE(source.record_event_synchronize(22, 23, 9, 110, 130).ok());
+	EXPECT_EQ(sink.events.back().wait().mode(), causality::v1::OPAQUE);
+	EXPECT_TRUE(sink.events.back().wait().prerequisites().empty());
 	ASSERT_TRUE(source.record_stream_wait_event(other, 9, 140).ok());
 	EXPECT_TRUE(sink.events.back().resources(0).partial());
 	ASSERT_TRUE(source.record_stream_wait_event(stream, 9, 141).ok());
@@ -121,6 +125,49 @@ TEST(GpuSemantics, ShutdownQuiescesSinkBeforeReturning) {
 	EXPECT_TRUE(event.get().ok());
 	stop.get();
 	EXPECT_FALSE(source.record_launch({1, 8}, 2, 30, 40).ok());
+}
+
+TEST(GpuSemantics, ContextAndEventLifetimesAreDisjoint) {
+	CudaSemanticsSource source(true);
+	Capture sink;
+	ASSERT_TRUE(source.start({.host_id = "h", .job_id = "j"}, sink).ok());
+	StreamKey a{1, 33}, b{1, 33};
+	a.context_generation = 1;
+	b.context_generation = 2;
+	ASSERT_TRUE(source.record_event(a, 9, 100).status.ok());
+	const auto original = sink.events.back().resources(0);
+	ASSERT_TRUE(source.destroy_event(a, 9, 102).ok());
+	ASSERT_TRUE(source.record_stream_wait_event(a, 9, 105).ok());
+	EXPECT_TRUE(sink.events.back().resources(0).partial());
+	ASSERT_TRUE(source.record_event(a, 9, 110).status.ok());
+	EXPECT_NE(original.opaque_id(), sink.events.back().resources(0).opaque_id());
+	ASSERT_TRUE(source.destroy_context(a, 120).ok());
+	ASSERT_TRUE(source.record_stream_wait_event(b, 9, 140).ok());
+	EXPECT_TRUE(sink.events.back().resources(0).partial());
+	EXPECT_FALSE(source.record_event(a, 9, 145).status.ok());
+	ASSERT_TRUE(source.record_launch(b, 11, 150, 160).ok());
+	EXPECT_EQ(sink.events.back().activity().stream_sequence(), 1u);
+}
+
+TEST(GpuSemantics, PtdsOwnerReuseAndExpiredEventHistory) {
+	CudaSemanticsSource source(true);
+	Capture sink;
+	ASSERT_TRUE(source.start({.host_id = "h", .job_id = "j"}, sink).ok());
+	StreamKey ptds{1, 0, 1, 2, StreamKind::ptds};
+	ptds.thread_start_ns = 1;
+	ASSERT_TRUE(source.record_launch(ptds, 1, 10, 11).ok());
+	const auto first = sink.events.back().actor();
+	ptds.thread_start_ns = 2;
+	ASSERT_TRUE(source.record_launch(ptds, 2, 13, 14).ok());
+	EXPECT_NE(first.opaque_id(), sink.events.back().actor().opaque_id());
+	EXPECT_EQ(sink.events.back().activity().stream_sequence(), 1u);
+	for (uint64_t t = 20; t <= 60; ++t)
+		ASSERT_TRUE(source.record_event(ptds, 5, t).status.ok());
+	ASSERT_TRUE(source.record_stream_wait_event(ptds, 5, 21).ok());
+	EXPECT_TRUE(sink.events.back().resources(0).partial());
+	EXPECT_TRUE(std::ranges::any_of(sink.events, [](const auto& ev) {
+		return ev.has_gap() && ev.gap().reason() == "cuda_event_history_exhausted";
+	}));
 }
 }  // namespace
 }  // namespace etrace::agent::gpu

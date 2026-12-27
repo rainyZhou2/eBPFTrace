@@ -35,6 +35,7 @@ causality::Status CudaSemanticsSource::start(const causality::SourceConfig& cfg,
 	instance_ = std::format("cuda-{:08x}{:08x}{:08x}{:08x}", rng(), rng(), rng(), rng());
 	cfg_ = cfg;
 	token_ = 0;
+	contexts_.clear();
 	streams_.clear();
 	records_.clear();
 	policy_epoch_.store(0);
@@ -69,8 +70,20 @@ void stamp(v1::ClockStamp* stamp, uint64_t ns) {
 
 Status CudaSemanticsSource::track_stream(const StreamKey& stream, StreamState*& state) {
 	auto owner = stream.kind == StreamKind::ptds ? stream.thread_tid : 0;
-	if (!stream.context_id || !stream.generation || (stream.kind == StreamKind::ptds && !owner))
+	if (!stream.context_id || !stream.generation || !stream.context_generation ||
+	    (stream.kind == StreamKind::ptds && !owner))
 		return Status::Invalid("incomplete stream identity");
+	if (contexts_.size() >= max_resources && !contexts_.contains(stream.context_id))
+		return Status::BudgetExhausted("context capacity");
+	auto& context =
+	        contexts_.try_emplace(stream.context_id, ContextState{stream.context_generation, true}).first->second;
+	if (context.generation > stream.context_generation ||
+	    (!context.active && context.generation == stream.context_generation))
+		return Status::Conflict("retired CUDA context");
+	if (context.generation < stream.context_generation) {
+		retire_context(stream.context_id);
+		context = {stream.context_generation, true};
+	}
 	StreamSlot slot{stream.context_id, stream.stream_handle, owner};
 	auto it = streams_.find(slot);
 	if (it == streams_.end()) {
@@ -79,6 +92,11 @@ Status CudaSemanticsSource::track_stream(const StreamKey& stream, StreamState*& 
 		it = streams_.emplace(slot, StreamState{stream, ++token_, 0}).first;
 	}
 	auto& previous = it->second;
+	if (owner && previous.key.thread_start_ns != stream.thread_start_ns) {
+		if (stream.thread_start_ns < previous.key.thread_start_ns)
+			return Status::Conflict("retired PTDS owner");
+		previous = {stream, ++token_, 0};
+	}
 	if (stream.generation < previous.key.generation ||
 	    (stream.generation == previous.key.generation && (!previous.active || stream.kind != previous.key.kind)))
 		return Status::Conflict("ambiguous stream generation");
@@ -93,6 +111,7 @@ v1::Identity CudaSemanticsSource::stream_identity(const StreamState& stream) con
 	id.set_kind("cuda_stream");
 	id.set_opaque_id(std::format("{}:s{}", instance_, stream.token));
 	id.set_generation(stream.key.generation);
+	id.set_partial(stream.key.kind == StreamKind::ptds && !stream.key.thread_start_ns);
 	id.set_scope(cfg_.host_id);
 	return id;
 }
@@ -135,6 +154,58 @@ Status CudaSemanticsSource::publish(std::unique_lock<std::mutex>& lock, v1::Even
 	return status;
 }
 
+Status CudaSemanticsSource::publish_gap(std::unique_lock<std::mutex>& lock, uint64_t ts, const char* reason) {
+	auto ev = base_event(ts);
+	auto* gap = ev.mutable_gap();
+	gap->set_affected_source(instance_);
+	gap->set_first_missing(1);
+	gap->set_last_missing(1);
+	gap->set_reason(reason);
+	return publish(lock, std::move(ev));
+}
+
+void CudaSemanticsSource::retire_context(uint64_t context) {
+	std::erase_if(streams_, [context](const auto& entry) { return std::get<0>(entry.first) == context; });
+	std::erase_if(records_, [context](const auto& entry) { return entry.first.second == context; });
+}
+
+Status CudaSemanticsSource::destroy_context(const StreamKey& stream, uint64_t ts) {
+	std::unique_lock lock(mu_);
+	if (!running_)
+		return Status::Unavailable("cuda source stopped");
+	auto it = contexts_.find(stream.context_id);
+	if (!ts || it == contexts_.end() || !it->second.active || it->second.generation != stream.context_generation)
+		return Status::Conflict("unmatched CUDA context destruction");
+	it->second.active = false;
+	retire_context(stream.context_id);
+	auto ev = base_event(ts);
+	auto* lifecycle = ev.mutable_lifecycle();
+	auto* id = lifecycle->mutable_resource();
+	id->set_scope(cfg_.host_id);
+	id->set_kind("cuda_context");
+	id->set_opaque_id(std::format("{}:c{}", instance_, stream.context_id));
+	id->set_generation(stream.context_generation);
+	lifecycle->set_action(v1::ResourceLifecycle::DESTROY);
+	return publish(lock, std::move(ev));
+}
+
+Status CudaSemanticsSource::destroy_event(const StreamKey& stream, uint64_t handle, uint64_t ts) {
+	std::unique_lock lock(mu_);
+	if (!running_)
+		return Status::Unavailable("cuda source stopped");
+	auto context = contexts_.find(stream.context_id);
+	auto it = records_.find({handle, stream.context_id});
+	if (context == contexts_.end() || context->second.generation != stream.context_generation ||
+	    it == records_.end() || it->second.empty() || it->second.back().recorded_ns > ts)
+		return Status::Conflict("unmatched CUDA event destruction");
+	auto ev = base_event(ts);
+	auto* lifecycle = ev.mutable_lifecycle();
+	*lifecycle->mutable_resource() = event_identity(it->second.back());
+	lifecycle->set_action(v1::ResourceLifecycle::DESTROY);
+	records_.erase(it);
+	return publish(lock, std::move(ev));
+}
+
 Status CudaSemanticsSource::destroy_stream(const StreamKey& stream, uint64_t ts_ns) {
 	std::unique_lock lock(mu_);
 	if (!running_)
@@ -143,7 +214,7 @@ Status CudaSemanticsSource::destroy_stream(const StreamKey& stream, uint64_t ts_
 		return Status::Invalid("invalid stream destruction");
 	auto it = streams_.find({stream.context_id, stream.stream_handle, 0});
 	if (it == streams_.end() || !it->second.active || it->second.key.generation != stream.generation ||
-	    it->second.key.kind != stream.kind)
+	    it->second.key.kind != stream.kind || it->second.key.context_generation != stream.context_generation)
 		return Status::Conflict("unmatched stream destruction");
 	auto ev = base_event(ts_ns);
 	auto* lifecycle = ev.mutable_lifecycle();
@@ -192,7 +263,9 @@ EventRecordBinding CudaSemanticsSource::record_event(const StreamKey& stream, ui
 		return result;
 	auto slot = std::pair{event_handle, stream.context_id};
 	if (records_.size() >= max_resources && !records_.contains(slot)) {
-		result.status = Status::BudgetExhausted("CUDA event capacity");
+		result.status = publish_gap(lock, ts_ns, "cuda_event_capacity");
+		if (result.status.ok())
+			result.status = Status::BudgetExhausted("CUDA event capacity");
 		return result;
 	}
 	auto& history = records_[slot];
@@ -209,7 +282,8 @@ EventRecordBinding CudaSemanticsSource::record_event(const StreamKey& stream, ui
 	          history.empty() ? ++token_ : history.back().token,
 	          {}};
 	history.push_back(result);
-	if (history.size() > max_history)
+	const bool evicted = history.size() > max_history;
+	if (evicted)
 		history.pop_front();
 	auto ev = base_event(completion_ns ? completion_ns : ts_ns);
 	*ev.mutable_actor() = stream_identity(*state);
@@ -224,26 +298,20 @@ EventRecordBinding CudaSemanticsSource::record_event(const StreamKey& stream, ui
 		activity->set_activity_kind("cuda_event_record");
 		stamp(activity->mutable_end(), ts_ns);
 	}
+	const auto session = evicted ? instance_ : std::string{};
 	result.status = publish(lock, std::move(ev));
+	if (evicted && running_ && session == instance_ && result.status.ok())
+		result.status = publish_gap(lock, ts_ns, "cuda_event_history_exhausted");
 	return result;
 }
 
 EventRecordBinding CudaSemanticsSource::visible_record(uint64_t context, uint64_t handle, uint64_t at) const {
-	EventRecordBinding found;
-	for (auto it = records_.lower_bound({handle, context}); it != records_.end() && it->first.first == handle;
-	     ++it) {
-		if (context && it->first.second != context)
-			break;
-		for (auto r = it->second.rbegin(); r != it->second.rend(); ++r) {
-			if (r->recorded_ns <= at) {
-				if (found.token)
-					return {};
-				found = *r;
-				break;
-			}
-		}
-	}
-	return found;
+	const auto it = records_.find({handle, context});
+	if (it != records_.end())
+		for (auto r = it->second.rbegin(); r != it->second.rend(); ++r)
+			if (r->recorded_ns <= at)
+				return *r;
+	return {};
 }
 
 Status CudaSemanticsSource::record_stream_wait_event(const StreamKey& stream, uint64_t handle, uint64_t ts) {
@@ -266,7 +334,8 @@ Status CudaSemanticsSource::record_stream_wait_event(const StreamKey& stream, ui
 }
 
 Status CudaSemanticsSource::record_event_synchronize(uint32_t tgid, uint32_t tid, uint64_t handle, uint64_t begin,
-                                                     uint64_t end, uint64_t context, uint64_t thread_start) {
+                                                     uint64_t end, uint64_t context, uint64_t thread_start,
+                                                     uint64_t context_generation) {
 	std::unique_lock lock(mu_);
 	if (!running_)
 		return Status::Unavailable("cuda source stopped");
@@ -279,7 +348,10 @@ Status CudaSemanticsSource::record_event_synchronize(uint32_t tgid, uint32_t tid
 	actor->set_generation(thread_start);
 	actor->set_partial(thread_start == 0);
 	actor->set_scope(cfg_.host_id);
-	auto eid = event_identity(visible_record(context, handle, begin));
+	const auto scope = contexts_.find(context);
+	const auto known =
+	        scope != contexts_.end() && scope->second.active && scope->second.generation == context_generation;
+	auto eid = event_identity(known ? visible_record(context, handle, begin) : EventRecordBinding{});
 	*ev.add_resources() = eid;
 	auto* wait = ev.mutable_wait();
 	wait->set_wait_id(std::format("{}:wait{}", instance_, ++token_));

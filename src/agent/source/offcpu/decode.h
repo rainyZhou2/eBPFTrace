@@ -167,6 +167,13 @@ struct RawKernelName {
 
 // RawGpuWait mirrors struct gpu_wait, an open host-blocking CUDA call.
 struct RawGpuWait {
+	uint64_t context;
+	uint64_t sequence;
+	uint64_t owner;
+	uint64_t event;
+	uint64_t record;
+	uint64_t mark_ts;
+	uint64_t launch_ts;
 	uint64_t ts;
 	uint64_t sp;
 	uint64_t ustack;

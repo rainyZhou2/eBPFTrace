@@ -37,6 +37,44 @@ static uint64_t now_ns(void)
 static volatile uintptr_t sink;
 
 #if defined(FAKE_CUDA)
+static int fail_sync;
+
+EXPORT CUresult cuCtxCreate_v2(void **out, unsigned flags, int device)
+{
+	sink = flags;
+	*out = (void *)(uintptr_t)(0x10000 + device);
+	return 0;
+}
+
+EXPORT CUresult cuCtxDestroy_v2(void *context)
+{
+	sink = (uintptr_t)context;
+	return 0;
+}
+
+EXPORT CUresult cuCtxPushCurrent_v2(void *context)
+{
+	sink = (uintptr_t)context;
+	return 0;
+}
+
+EXPORT CUresult cuCtxPopCurrent_v2(void **out)
+{
+	sink = (uintptr_t)out;
+	return 0;
+}
+
+EXPORT CUresult cuCtxSetCurrent(void *context)
+{
+	sink = (uintptr_t)context;
+	return 0;
+}
+
+EXPORT void fail_next_sync(void)
+{
+	fail_sync = 1;
+}
+
 /* How long "the GPU" takes, 40ms unless FAKE_CUDA_MS says otherwise. */
 static long gpu_ms(void)
 {
@@ -49,6 +87,10 @@ EXPORT CUresult cuStreamSynchronize(CUstream s)
 {
 	sink = (uintptr_t)s;
 	sleep_ms(gpu_ms());
+	if (fail_sync) {
+		fail_sync = 0;
+		return 1;
+	}
 	return 0;
 }
 
@@ -115,6 +157,23 @@ CUresult cuLaunchKernel(CUfunction f, unsigned gx, unsigned gy, unsigned gz, uns
 			unsigned shmem, CUstream s, void **params, void **extra);
 
 static volatile int last_error;
+
+EXPORT int cudaSetDevice(int device)
+{
+	sink = (uintptr_t)device;
+	return 0;
+}
+
+EXPORT int cudaDeviceReset(void)
+{
+	return 0;
+}
+
+EXPORT int cudaEventDestroy(CUevent e)
+{
+	sink = (uintptr_t)e;
+	return 0;
+}
 
 EXPORT int cudaStreamCreate(CUstream *out)
 {

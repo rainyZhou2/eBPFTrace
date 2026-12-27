@@ -222,6 +222,8 @@ causality::Status FactRuntime::flush(std::stop_token stop) {
 }
 
 void FactRuntime::observe(const model::Batch& batch) {
+	if (batch.gpu_identity_gaps)
+		report_loss("gpu_identity_incomplete", batch.gpu_identity_gaps);
 	for (const auto& event : batch.events) {
 		if (options_.target_pid && event.task.pid != options_.target_pid)
 			continue;

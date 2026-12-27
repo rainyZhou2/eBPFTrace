@@ -91,7 +91,7 @@ private:
 	void gpu_blocked(uint64_t now, int64_t offset, const StackLookup& lookup,
 	                 const std::vector<std::pair<uint32_t, RawGpuWait>>& waits,
 	                 std::vector<model::OffCPUEvent>& out, std::set<uint32_t>& tids);
-	void report_drops();
+	void report_drops(model::Batch& batch);
 	void close_locked();
 	policy::Signals policy_signals();
 	policy::ApplyResult apply_policy(const policy::Decision& decision);
@@ -126,6 +126,7 @@ private:
 	std::mutex gpu_mu_;
 	std::unique_ptr<uprobes::Manager> launch_probes_;
 	uint64_t last_launch_hits_ = 0;
+	uint64_t last_gpu_gaps_ = 0;
 	std::chrono::steady_clock::time_point last_launch_check_{};
 	std::jthread gpu_thread_;
 	std::unique_ptr<unwinder::BpfStore> unwind_store_;

@@ -51,7 +51,11 @@ uint64_t stream_mode(std::string_view name) {
 constexpr std::array<std::string_view, 5> kCreates = {"cudaStreamCreate", "cudaStreamCreateWithFlags",
                                                       "cudaStreamCreateWithPriority", "cuStreamCreate",
                                                       "cuStreamCreateWithPriority"};
-constexpr std::array<std::string_view, 2> kDestroys = {"cudaStreamDestroy", "cuStreamDestroy"};
+constexpr std::array<std::string_view, 4> kDestroys = {"cudaStreamDestroy", "cuStreamDestroy", "cudaEventDestroy",
+                                                       "cuEventDestroy"};
+constexpr std::array<std::string_view, 9> kContextCalls = {
+        "cudaSetDevice", "cuCtxCreate",     "cuCtxSetCurrent",         "cuCtxPushCurrent", "cuCtxPopCurrent",
+        "cuCtxDestroy",  "cudaDeviceReset", "cuDevicePrimaryCtxReset", "cuCtxGetCurrent"};
 
 // Launch calls and their argument layout cookies, as in the BPF program.
 struct Launch {
@@ -82,7 +86,8 @@ constexpr std::array<std::string_view, 2> kFnLookups = {"cuModuleGetFunction", "
 
 // kVariants are the suffixes of versioned and per-thread default stream
 // entry points exported next to a base call.
-constexpr std::array<std::string_view, 7> kVariants = {"", "_v2", "_v3", "_ptsz", "_ptds", "_v2_ptsz", "_v2_ptds"};
+constexpr std::array<std::string_view, 8> kVariants = {"",      "_v2",   "_v3",      "_v4",
+                                                       "_ptsz", "_ptds", "_v2_ptsz", "_v2_ptds"};
 
 bool same_call(std::string_view base, std::string_view sym, bool variants) {
 	if (!sym.starts_with(base)) {
@@ -169,15 +174,22 @@ std::vector<uprobes::Probe> probes(const std::string& path) {
 			constexpr std::array<uint64_t, kNcclOps.size()> stream_arg = {6, 6, 7, 5, 6, 5, 5};
 			const uint64_t sarg = (name == "ncclBcast") ? 5ULL : stream_arg[op - 1];
 			out.push_back({kNcclProg, name, false, op | (sarg << 8)});
+			out.push_back({kMarkerRetProg, name, true, 0});
+		} else if (auto action = index(kContextCalls, name, true)) {
+			out.push_back({kContextProg, name, false, action});
+			out.push_back({kContextRetProg, name, true, action});
 		} else if (auto create = index(kCreates, name, true)) {
 			out.push_back({kCreateProg, name, false, create == 1 ? 0ULL : 1ULL});
 			out.push_back({kCreateRetProg, name, true, 0});
-		} else if (index(kDestroys, name, true)) {
-			out.push_back({kDestroyProg, name, false, 0});
+		} else if (auto destroy = index(kDestroys, name, true)) {
+			out.push_back({kDestroyProg, name, false, destroy > 2 ? 1ULL : 0ULL});
+			out.push_back({kMarkerRetProg, name, true, 0});
 		} else if (index(kEventRecords, name, true)) {
 			out.push_back({kEventRecordProg, name, false, stream_mode(name)});
+			out.push_back({kMarkerRetProg, name, true, 0});
 		} else if (index(kStreamWaitEvents, name, true)) {
 			out.push_back({kStreamWaitProg, name, false, stream_mode(name)});
+			out.push_back({kMarkerRetProg, name, true, 0});
 		} else {
 			continue;
 		}

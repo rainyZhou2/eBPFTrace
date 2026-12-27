@@ -47,6 +47,60 @@ int cudaStreamSynchronize(void *s);
 int cuCtxSynchronize(void);
 int cudaGraphLaunch(void *e, void *s);
 int cuGraphLaunch(void *e, void *s);
+int cudaSetDevice(int device);
+int cudaDeviceReset(void);
+int cudaEventDestroy(void *e);
+int cuCtxCreate_v2(void **out, unsigned flags, int device);
+int cuCtxDestroy_v2(void *context);
+int cuCtxSetCurrent(void *context);
+int cuCtxPushCurrent_v2(void *context);
+int cuCtxPopCurrent_v2(void **out);
+void fail_next_sync(void);
+
+static void contexts(void)
+{
+	void *s = (void *)0x5000, *e = (void *)0x77, *context, *out;
+	ncclSend(NULL, 1, 0, 1, (void *)0xabc, s);
+	cudaStreamSynchronize(s);
+	cudaSetDevice(0);
+	ncclAllReduce(NULL, NULL, 1, 0, 0, (void *)0xabc, s);
+	cudaEventRecord(e, s);
+	cudaSetDevice(1);
+	ncclBroadcast(NULL, NULL, 1, 0, 0, (void *)0xdef, s);
+	cudaEventRecord(e, s);
+	cuCtxSynchronize();
+	cudaSetDevice(0);
+	fail_next_sync();
+	cudaStreamSynchronize(s);
+	cudaEventSynchronize(e);
+	cudaStreamSynchronize(s);
+
+	cuCtxCreate_v2(&context, 0, 0);
+	ncclSend(NULL, 1, 0, 1, (void *)0xabc, s);
+	cudaEventRecord(e, s);
+	cudaStreamWaitEvent((void *)0x7100, e, 0);
+	cudaStreamWaitEvent((void *)0x7200, e, 0);
+	cudaEventRecord(e, (void *)0x7300);
+	cudaStreamSynchronize((void *)0x7100);
+	cudaStreamSynchronize((void *)0x7200);
+	cudaEventSynchronize(e);
+	cudaEventDestroy(e);
+	cudaEventSynchronize(e);
+	cuCtxPopCurrent_v2(&out);
+	cudaStreamSynchronize(s);
+	cuCtxPushCurrent_v2(context);
+	cudaStreamSynchronize(s);
+	ncclSend(NULL, 1, 0, 1, (void *)0xabc, s);
+	cuCtxDestroy_v2(context);
+	cuCtxCreate_v2(&context, 0, 0);
+	cuCtxSetCurrent(context);
+	cudaStreamSynchronize(s);
+	cudaSetDevice(1);
+	ncclSend(NULL, 1, 0, 1, (void *)0xabc, s);
+	cudaDeviceReset();
+	cudaSetDevice(1);
+	cudaStreamSynchronize(s);
+}
 
 /* Stands for the host stub nvcc generates for a __global__ function. */
 __attribute__((noinline)) void matmul_kernel(void)
@@ -147,6 +201,11 @@ int main(int argc, char **argv)
 	if (read(0, &c, 1) != 1)
 		return 1;
 
+	if (argc > 1 && strcmp(argv[1], "contexts") == 0) {
+		contexts();
+		goto done;
+	}
+	cudaSetDevice(0);
 	if (argc > 1 && strcmp(argv[1], "isolation") == 0) {
 		isolation();
 		goto done;

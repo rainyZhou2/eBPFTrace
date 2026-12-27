@@ -306,6 +306,11 @@ TEST(Gpu, ProbesFromDynamicSymbols) {
 	std::string dir = std::string(ETRACE_SOURCE_DIR) + "/test/scenario/";
 	std::set<std::string> enter, exit, stream_waits;
 	for (const auto& p : gpu::probes(dir + "libcuda.so.1")) {
+		if (p.prog == gpu::kMarkerRetProg) {
+			EXPECT_TRUE(p.retprobe);
+			EXPECT_TRUE(p.symbol == "cuEventRecord" || p.symbol == "cuStreamWaitEvent");
+			continue;
+		}
 		if (p.prog == gpu::kEventRecordProg) {
 			EXPECT_EQ(p.symbol, "cuEventRecord");
 			continue;
@@ -319,6 +324,9 @@ TEST(Gpu, ProbesFromDynamicSymbols) {
 		EXPECT_NE(p.cookie, 0u) << p.symbol;
 	}
 	EXPECT_EQ(stream_waits, std::set<std::string>{"cuStreamWaitEvent"});
+	EXPECT_TRUE(enter.contains("cuCtxCreate_v2"));
+	EXPECT_TRUE(enter.contains("cuCtxPushCurrent_v2"));
+	EXPECT_TRUE(enter.contains("cuCtxPopCurrent_v2"));
 	EXPECT_TRUE(enter.contains("cuStreamSynchronize"));
 	EXPECT_TRUE(enter.contains("cuStreamSynchronize_ptsz"));
 	EXPECT_EQ(enter, exit) << "every entry probe needs its return probe";

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import copy
 import json
+import os
 import pathlib
 import subprocess
 import sys
@@ -202,6 +203,26 @@ class StorageExporter(unittest.TestCase):
         second = self.run_export(capture2, "server")
         self.assertEqual(first[:2], second[:2])
         self.assertNotEqual(first[2]["id"], second[2]["id"])
+
+    @unittest.skipUnless(os.environ.get("ETRACE_REPLAY_BIN"), "requires Linux eTrace binary")
+    def test_real_protobuf_replay_requires_authoritative_snapshot(self):
+        def replay(events, target):
+            window = dict(job_id="job", tenant="tenant", begin_ns="1", end_ns="100", revision="1",
+                          input_cutoff_ns="500", target=target, events=events)
+            run = subprocess.run([os.environ["ETRACE_REPLAY_BIN"], "causality-replay", "--json"],
+                                 input=json.dumps(window), capture_output=True, text=True, timeout=10)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            return json.loads(run.stdout)
+        for c, count in ((capture(), 3), (objects(), 5)):
+            server = self.run_export(c, "server")
+            trainer = self.run_export(c, "trainer")
+            target = trainer[1]["id"]
+            complete = replay(server + trainer, target)
+            self.assertEqual(len(complete["edges"]), count)
+            self.assertTrue(all(edge["grade"] == "SEMANTIC" for edge in complete["edges"]))
+            unbound = replay([e for e in server if "storage_io" in e] + trainer, target)
+            self.assertEqual(unbound["status"], "PARTIAL")
+            self.assertEqual(unbound["root_candidates"], [])
 
     def test_retry_and_timeout(self):
         c = capture()

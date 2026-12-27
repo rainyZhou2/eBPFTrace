@@ -92,6 +92,7 @@ private:
 	prometheus::Gauge& clock_error_;
 	std::atomic<uint64_t> gaps_{0};
 	prometheus::Histogram& apply_latency_;
+	prometheus::Counter& persisted_;
 	prometheus::Counter& dropped_;
 	prometheus::Counter& retries_;
 	prometheus::Counter& sent_;

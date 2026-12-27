@@ -33,6 +33,7 @@ SdkSocket::SdkSocket(std::string path, std::string host, causality::IEventSink& 
       host_(std::move(host)),
       sink_(sink),
       rejected_(reg.counter(coverage_pid ? "etrace_agent_coverage_rejected_total" : "etrace_agent_sdk_rejected_total")),
+      received_(reg.counter(coverage_pid ? "etrace_agent_coverage_received_total" : "etrace_agent_sdk_received_total")),
       coverage_pid_(coverage_pid) {
 	sockaddr_un addr{};
 	addr.sun_family = AF_UNIX;
@@ -218,6 +219,8 @@ void SdkSocket::run(std::stop_token stop) {
 			     (static_cast<uint32_t>(sender.pid) != coverage_pid_ || ::poll(&peer, 1, 0) != 0)) ||
 			    !process({data.data(), static_cast<size_t>(count)}))
 				rejected_.Increment();
+			else
+				received_.Increment();
 		}
 	}
 }

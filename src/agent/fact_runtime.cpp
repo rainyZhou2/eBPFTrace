@@ -167,6 +167,7 @@ FactRuntime::FactRuntime(FactOptions options, const grpcexp::Options& transport,
       clock_error_(deps.registry.gauge("etrace_agent_clock_error_ns")),
       apply_latency_(
               deps.registry.histogram("etrace_plan_apply_seconds", {.0001, .001, .005, .01, .05, .1, .5, 1, 5, 10})),
+      persisted_(deps.registry.counter("etrace_agent_facts_persisted_total")),
       dropped_(deps.registry.counter("etrace_agent_fact_rejected_total")),
       retries_(deps.registry.counter("etrace_agent_fact_retries_total")),
       sent_(deps.registry.counter("etrace_agent_fact_batches_sent_total")),
@@ -351,6 +352,7 @@ void FactRuntime::persist() {
 		std::vector<spool::Record> losses;
 		try {
 			queue_.put(batch.SerializeAsString(), &losses);
+			persisted_.Increment(batch.events_size());
 			for (auto& event : batch.events()) {
 				if (event.has_gap())
 					++gaps_;
@@ -731,30 +733,32 @@ void FactRuntime::control(std::stop_token stop) {
 			audit(assigned, "FAILED", "probe_reconfiguration_failed");
 			continue;
 		}
-		if (action.probes_changed) {
-			last = key;
-			applied[key.first] = {key.second, Clock::now() + 300s};
-			active = assigned;
-			activated = Clock::now();
-			start_events = event_count_.load();
-			start_bytes = exported_bytes_.load();
-			start_drops = losses();
-			const auto probes = source_->capabilities();
-			if (!std::ranges::all_of(allowed->sources(), [&](auto& name) {
-				    return std::ranges::any_of(probes.sources,
-				                               [&](auto& c) { return c.name() == name && c.active(); });
-			    })) {
-				audit(assigned, "FAILED", "activation_unconfirmed");
-				update(true);
-				continue;
-			}
-			audit(assigned, "APPLIED", "activation_verified");
-			capture_.arm(assigned, unix_nano(now()), controller_.history());
-			log_.info("targeted probes enabled", {{"diagnosis", last.first},
-			                                      {"history_events", controller_.history().size()},
-			                                      {"ttl_seconds", remaining},
-			                                      {"sources", allowed->sources_size()}});
+		if (!action.probes_changed) {
+			audit(assigned, "REJECTED", "controller_declined");
+			continue;
 		}
+		last = key;
+		applied[key.first] = {key.second, Clock::now() + 300s};
+		active = assigned;
+		activated = Clock::now();
+		start_events = event_count_.load();
+		start_bytes = exported_bytes_.load();
+		start_drops = losses();
+		const auto probes = source_->capabilities();
+		if (!std::ranges::all_of(allowed->sources(), [&](auto& name) {
+			    return std::ranges::any_of(probes.sources,
+			                               [&](auto& c) { return c.name() == name && c.active(); });
+		    })) {
+			audit(assigned, "FAILED", "activation_unconfirmed");
+			update(true);
+			continue;
+		}
+		audit(assigned, "APPLIED", "activation_verified");
+		capture_.arm(assigned, unix_nano(now()), controller_.history());
+		log_.info("targeted probes enabled", {{"diagnosis", last.first},
+		                                      {"history_events", controller_.history().size()},
+		                                      {"ttl_seconds", remaining},
+		                                      {"sources", allowed->sources_size()}});
 	} while (sleep_for(stop, 200ms));
 	update(true);
 }

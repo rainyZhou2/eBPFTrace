@@ -27,6 +27,7 @@ private:
 	std::string advertised_;
 	causality::IEventSink& sink_;
 	prometheus::Counter& rejected_;
+	prometheus::Counter& received_;
 	int fd_ = -1;
 	int lock_ = -1;
 	uint32_t coverage_pid_;

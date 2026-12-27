@@ -212,7 +212,10 @@ grpc::Status GrpcHandler::PollPlan(grpc::ServerContext* ctx, const causality::v1
 				        ->Add({{"decision", token_id ? "granted" : "rejected"},
 				               {"reason", token_id ? "eligible" : "budget_or_conflict"},
 				               {"planner_version",
-				                resp->plan().planner_version().empty() ? "v1" : "v2"}})
+				                resp->plan().planner_version().empty()
+				                        ? "v1"
+				                        : (resp->plan().planner_version() == "profile-v3" ? "v3"
+				                                                                          : "v2")}})
 				        .Increment();
 			if (!token_id || repository->cancelled(tenant_, resp->diagnosis_id()))
 				resp->Clear();

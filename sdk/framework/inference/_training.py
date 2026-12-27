@@ -1,0 +1,109 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Host training boundaries within one explicit distributed job attempt."""
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+import hashlib
+import json
+import time
+
+from etrace_flight_recorder import _number
+from ._publisher import WorkloadCallbacks, boundary, label
+
+_TRAINING = ("STEP", "DATALOADER", "H2D", "FORWARD", "BACKWARD", "OPTIMIZER", "COLLECTIVE",
+             "CHECKPOINT_START", "CHECKPOINT_WAIT")
+
+
+@dataclass(frozen=True)
+class TrainingUnit:
+    global_step: int
+    microbatch: int
+    pipeline_stage: int
+    parallel_group: str
+    rank: int
+
+    def token(self):
+        scope = [_number(self.global_step), _number(self.microbatch), _number(self.pipeline_stage, 32),
+                 label(self.parallel_group), _number(self.rank, 32)]
+        return hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()
+
+
+class TrainingCallbacks(WorkloadCallbacks):
+    """Only an explicitly completed STEP is eligible for the baseline latency signal."""
+
+    def __init__(self, sender, **options):
+        super().__init__(sender, "training", measurement_scope="training", **options)
+
+    def manifest(self):
+        return dict(super().manifest(), phases=_TRAINING)
+
+    def _fields(self, unit):
+        return {}
+
+    def phase(self, unit, phase, begin_ns, end_ns, *, attempt=1, result="SATISFIED", boundary_ref=None):
+        self._check_owner()
+        if not isinstance(unit, TrainingUnit) or phase not in _TRAINING:
+            raise ValueError("invalid training unit or phase")
+        member = dict(unit_key=unit.token(), branch="main", attempt=str(_number(attempt, minimum=1)))
+        latency = None
+        if phase == "STEP" and result == "SATISFIED" and _number(begin_ns, 63, 1) < _number(end_ns, 63, 1):
+            latency = ("STEP", begin_ns, end_ns)
+        with self._ready:
+            self._phase(member, phase, begin_ns, end_ns, result=result, latency=latency,
+                        **self._fields(unit), **boundary(boundary_ref))
+
+
+class DistributedTraining(TrainingCallbacks):
+    """A rank observes only its own phases, even under a global ALL completion contract."""
+
+    def __init__(self, sender, *, parallel_mode, rank, world_size, step_contract, **options):
+        if (_number(rank, 32) >= _number(world_size, 32, 1) or world_size > 65536
+                or parallel_mode not in ("DDP", "FSDP", "TP", "PP", "MOE") or step_contract not in ("LOCAL", "ALL")):
+            raise ValueError("invalid distributed training scope")
+        ranks = list(range(world_size)) if step_contract == "ALL" else [rank]
+        digest = hashlib.sha256(json.dumps(ranks, separators=(",", ":")).encode()).hexdigest()
+        self._distributed = dict(rank=rank, world_size=world_size, parallel_mode=parallel_mode,
+                                 step_contract=step_contract, rank_set_digest=digest)
+        super().__init__(sender, **options)
+
+    @classmethod
+    def from_torch(cls, sender, **options):
+        import torch
+        from torch import distributed
+
+        if not distributed.is_available() or not distributed.is_initialized():
+            raise RuntimeError("initialize the distributed process group before tracing")
+        return cls(sender, rank=distributed.get_rank(), world_size=distributed.get_world_size(),
+                   engine_version=str(torch.__version__), **options)
+
+    def manifest(self):
+        return dict(super().manifest(), **self._distributed)
+
+    def _fields(self, unit):
+        if unit.rank != self._distributed["rank"]:
+            raise ValueError("training phase belongs to a different rank")
+        return dict(self._distributed, global_step=str(unit.global_step), microbatch=str(unit.microbatch),
+                    pipeline_stage=unit.pipeline_stage, parallel_group=unit.parallel_group)
+
+    @contextmanager
+    def span(self, unit, phase, *, attempt=1, boundary_ref=None):
+        """Wrap a synchronous host boundary. Never inserts a barrier or GPU synchronization."""
+        self._check_owner()
+        if not isinstance(unit, TrainingUnit) or phase not in _TRAINING:
+            raise ValueError("invalid training unit or phase")
+        unit.token()
+        self._fields(unit)
+        _number(attempt, minimum=1)
+        boundary(boundary_ref)
+        begin = time.time_ns()
+        try:
+            yield
+        except BaseException:
+            try:
+                self.phase(unit, phase, begin, time.time_ns(), attempt=attempt, result="ERROR")
+            except (ValueError, RuntimeError):
+                with self._ready:
+                    self.dropped += 1
+            raise
+        else:
+            self.phase(unit, phase, begin, time.time_ns(), attempt=attempt, boundary_ref=boundary_ref)

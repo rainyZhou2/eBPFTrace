@@ -2,21 +2,25 @@
 """Version 1 event callbacks. All timestamps are Unix nanoseconds from one measurement scope."""
 
 from collections import OrderedDict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from fractions import Fraction
 import hashlib
 import json
 from typing import Optional
 
 from etrace_flight_recorder import _number
-from ._publisher import WorkloadCallbacks, label
+from ._publisher import WorkloadCallbacks, boundary, label
+from ._cache import CacheBlock, CacheEvidence
+from ._scheduler import SCHEDULERS, ScheduledBatch, membership
+from ._training import DistributedTraining, TrainingCallbacks, TrainingUnit
+
+__all__ = ["CacheBlock", "DistributedTraining", "InferenceCallbacks", "Latency", "Request", "ScheduledBatch",
+           "SchedulerCallbacks", "TrainingCallbacks", "TrainingUnit"]
 
 _MAX_TRACKED = 16384
 _STAGES = ("QUEUE", "ADMISSION", "PREEMPT", "REQUEUE", "MODEL_LOAD", "PREFILL", "DECODE")
 _KV = ("KV_LOOKUP", "KV_VERIFIED_HIT", "KV_ALLOCATE", "KV_EVICT", "KV_TRANSFER_START", "KV_TRANSFER_END",
        "KV_RECOMPUTE", "KV_CONSUME")
-_TRAINING = ("STEP", "DATALOADER", "H2D", "FORWARD", "BACKWARD", "OPTIMIZER", "COLLECTIVE",
-             "CHECKPOINT_START", "CHECKPOINT_WAIT")
 
 
 @dataclass(frozen=True, order=True)
@@ -45,6 +49,8 @@ class _Progress:
     itl: Optional[int] = None
     count: int = 0
     batch: Optional[tuple] = None
+    participation: int = 0
+    blocks: dict = field(default_factory=dict)
 
     def latency(self):
         ttft = self.first - self.start if self.first is not None else None
@@ -59,12 +65,13 @@ class InferenceCallbacks(WorkloadCallbacks):
         if engine not in ("sglang", "vllm") or measurement_scope not in ("server", "gateway", "client"):
             raise ValueError("unsupported engine or measurement scope")
         self._active = {}
+        self._block_count = 0
         self._attempts = OrderedDict()
         self._batches = OrderedDict()
         super().__init__(sender, engine, measurement_scope=measurement_scope, **options)
 
     def manifest(self):
-        return dict(super().manifest(), phases=("REQUEST", "OUTPUT", "FINISH", "CANCEL") + _STAGES + _KV,
+        return dict(super().manifest(), phases=("REQUEST", "OUTPUT", "FINISH", "CANCEL", "KV_AVAILABLE") + _STAGES + _KV,
                     batch_phases=("PREFILL", "DECODE", "MIXED"), max_batch_members=256)
 
     def request(self, unit_key, at_ns, *, attempt=1, branch="main"):
@@ -88,7 +95,8 @@ class InferenceCallbacks(WorkloadCallbacks):
             raise ValueError("foreign, retired or misordered request")
         return state[1]
 
-    def output(self, key, at_ns, *, token_index, tokens=1, batch_id=None, generation=None, boundary_ref=None):
+    def output(self, key, at_ns, *, token_index, tokens=1, batch_id=None, generation=None, boundary_ref=None,
+               draft_tokens=0, accepted_tokens=0):
         self._check_owner()
         _number(tokens, 32, 1)
         _number(token_index)
@@ -97,18 +105,17 @@ class InferenceCallbacks(WorkloadCallbacks):
             if token_index != state.count or (state.last is not None and at_ns < state.last):
                 raise ValueError("discontinuous or out-of-order output")
             _number(state.count + tokens)
-            details = {}
+            details = boundary(boundary_ref)
+            if _number(accepted_tokens, 32) > min(_number(draft_tokens, 32), tokens):
+                raise ValueError("unverified speculative output")
+            if draft_tokens:
+                details.update(draft_tokens=draft_tokens, accepted_tokens=accepted_tokens)
             if batch_id is not None or generation is not None:
                 batch_id = label(batch_id)
                 _number(generation, minimum=1)
                 if not state.batch or state.batch[:2] != (batch_id, generation) or state.batch[2] > at_ns:
                     raise ValueError("missing completed batch membership")
                 details.update(batch_id=batch_id, batch_generation=str(generation))
-            if boundary_ref is not None:
-                if not isinstance(boundary_ref, tuple) or len(boundary_ref) != 2:
-                    raise ValueError("invalid boundary reference")
-                source, sequence = boundary_ref
-                details["boundary_ref"] = dict(source_instance=label(source), sequence=str(_number(sequence, minimum=1)))
             latency = ("TTFT", state.start, at_ns) if not state.count and state.start < at_ns else None
             self._phase(key.member(), "OUTPUT", at_ns, at_ns, token_index=str(token_index),
                         output_tokens=tokens, latency=latency, **details)
@@ -132,6 +139,7 @@ class InferenceCallbacks(WorkloadCallbacks):
             self._phase(key.member(), "CANCEL" if result == "CANCELLED" else "FINISH", at_ns, at_ns,
                         result=result, latency=latency)
             slot = (key.unit_key, key.branch)
+            self._block_count -= len(state.blocks)
             del self._active[slot]
             self._attempts[slot] = key.attempt
             self._attempts.move_to_end(slot)
@@ -152,8 +160,9 @@ class InferenceCallbacks(WorkloadCallbacks):
                         result=result)
             if phase in ("PREEMPT", "REQUEUE") and result == "SATISFIED":
                 state.batch = None
+                state.participation += 1
 
-    def batch(self, members, phase, begin_ns, end_ns, *, batch_id, generation, result="SATISFIED"):
+    def batch(self, members, phase, begin_ns, end_ns, *, batch_id, generation, result="SATISFIED", boundary_ref=None):
         self._check_owner()
         if (self._scope != "server" or phase not in ("PREFILL", "DECODE", "MIXED")
                 or result not in ("SATISFIED", "ERROR", "TIMED_OUT", "CANCELLED")
@@ -168,7 +177,8 @@ class InferenceCallbacks(WorkloadCallbacks):
             if len(set(members)) != len(members):
                 raise ValueError("duplicate batch member")
             body = dict(self._run, phase=phase, batch_id=batch_id, batch_generation=str(generation),
-                        end=self._stamp(end_ns), result=result, members=[key.member() for key in sorted(members)])
+                        end=self._stamp(end_ns), result=result, members=[key.member() for key in sorted(members)],
+                        **boundary(boundary_ref))
             event = self._event(begin_ns, batch_membership=body)
             digest = hashlib.sha256(json.dumps(event, sort_keys=True, separators=(",", ":")).encode()).digest()
             previous = self._batches.get(batch_id)
@@ -200,37 +210,70 @@ class InferenceCallbacks(WorkloadCallbacks):
                         shard=_number(shard, 32), input_tokens=input_tokens, reused_tokens=reused_tokens,
                         result=result)
 
+    def cache(self, key, block, phase, begin_ns, end_ns, *, transfer_id=None, producer=None, consumer=None,
+              winner=None, input_tokens=0, reused_tokens=0, result="SATISFIED", boundary_ref=None):
+        self._check_owner()
+        if (not isinstance(block, CacheBlock) or phase not in _KV + ("KV_AVAILABLE",)
+                or _number(begin_ns, 63, 1) > _number(end_ns, 63, 1)
+                or _number(reused_tokens, 32) > _number(input_tokens, 32)
+                or (phase == "KV_VERIFIED_HIT") != bool(reused_tokens) or (reused_tokens and result != "SATISFIED")):
+            raise ValueError("invalid cache evidence")
+        details = boundary(boundary_ref)
+        transfer = None
+        if phase in ("KV_TRANSFER_START", "KV_TRANSFER_END", "KV_AVAILABLE") or winner == "TRANSFER":
+            transfer = (label(transfer_id), label(producer), label(consumer))
+            if producer == consumer:
+                raise ValueError("cache transfer requires distinct endpoints")
+            details.update(transfer_id=transfer_id, producer=producer, consumer=consumer)
+        elif any(value is not None for value in (transfer_id, producer, consumer)):
+            raise ValueError("unrelated cache transfer")
+        if winner is not None:
+            details["winner"] = label(winner)
+        with self._ready:
+            progress = self._progress(key, begin_ns)
+            state = progress.blocks.get(block)
+            if state is None and self._block_count >= _MAX_TRACKED:
+                raise BufferError("cache tracking capacity")
+            next_state = (state or CacheEvidence()).transition(phase, begin_ns, end_ns, transfer,
+                                                               winner, result == "SATISFIED")
+            self._phase(key.member(), phase, begin_ns, end_ns, model_id=block.model_id,
+                        model_version=block.model_version, cache_namespace=block.cache_namespace,
+                        kv_generation=str(block.generation), shard=block.shard, block_id=block.block_id,
+                        reuse_token=block.reuse_token, input_tokens=input_tokens, reused_tokens=reused_tokens,
+                        result=result, **details)
+            progress.blocks[block] = next_state
+            if state is None:
+                self._block_count += 1
 
-@dataclass(frozen=True)
-class TrainingUnit:
-    global_step: int
-    microbatch: int
-    pipeline_stage: int
-    parallel_group: str
-    rank: int
 
-    def token(self):
-        scope = [_number(self.global_step), _number(self.microbatch), _number(self.pipeline_stage, 32),
-                 label(self.parallel_group), _number(self.rank, 32)]
-        return hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()
+class SchedulerCallbacks(InferenceCallbacks):
+    """Version-pinned scheduler extraction with separate observed completion."""
 
-
-class TrainingCallbacks(WorkloadCallbacks):
-    """Only an explicitly completed STEP is eligible for the baseline latency signal."""
-
-    def __init__(self, sender, **options):
-        super().__init__(sender, "training", measurement_scope="training", **options)
+    def __init__(self, sender, engine, *, engine_version, **options):
+        if (engine, engine_version) not in SCHEDULERS:
+            raise ValueError("unsupported scheduler version")
+        self._schema = SCHEDULERS[(engine, engine_version)]
+        super().__init__(sender, engine, engine_version=engine_version, measurement_scope="server", **options)
 
     def manifest(self):
-        return dict(super().manifest(), phases=_TRAINING)
+        return dict(super().manifest(), scheduler_schema=self._schema, boundary="host",
+                    native_membership=True, native_phase=self._kind == "sglang")
 
-    def phase(self, unit, phase, begin_ns, end_ns, *, attempt=1, result="SATISFIED"):
+    def scheduled(self, native, handles, begin_ns, *, batch_id, generation, phase=None):
         self._check_owner()
-        if not isinstance(unit, TrainingUnit) or phase not in _TRAINING:
-            raise ValueError("invalid training unit or phase")
-        member = dict(unit_key=unit.token(), branch="main", attempt=str(_number(attempt, minimum=1)))
-        latency = None
-        if phase == "STEP" and result == "SATISFIED" and _number(begin_ns, 63, 1) < _number(end_ns, 63, 1):
-            latency = ("STEP", begin_ns, end_ns)
+        phase, keys = membership(self._kind, native, handles, phase)
         with self._ready:
-            self._phase(member, phase, begin_ns, end_ns, result=result, latency=latency)
+            participants = tuple(self._progress(key, begin_ns).participation for key in keys)
+            return ScheduledBatch(keys, participants, phase, begin_ns, label(batch_id), _number(generation, minimum=1))
+
+    def completed(self, scheduled, end_ns, *, result="SATISFIED", boundary_ref=None):
+        self._check_owner()
+        if not isinstance(scheduled, ScheduledBatch):
+            raise ValueError("invalid scheduler snapshot")
+        with self._ready:
+            current = tuple(self._progress(key, scheduled.begin_ns).participation for key in scheduled.members)
+            if current != scheduled.participation:
+                raise ValueError("stale participation interval")
+            return self.batch(scheduled.members, scheduled.phase, scheduled.begin_ns, end_ns,
+                              batch_id=scheduled.batch_id, generation=scheduled.generation,
+                              result=result, boundary_ref=boundary_ref)

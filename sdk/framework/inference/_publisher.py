@@ -7,6 +7,7 @@ import re
 import threading
 import time
 
+from etrace_capabilities import supports
 from etrace_flight_recorder import _number
 
 
@@ -16,9 +17,20 @@ def label(value):
     return value
 
 
+def boundary(ref):
+    if ref is None:
+        return {}
+    if not isinstance(ref, tuple) or len(ref) != 2:
+        raise ValueError("invalid boundary reference")
+    source, sequence = ref
+    return dict(boundary_ref=dict(source_instance=label(source), sequence=str(_number(sequence, minimum=1))))
+
+
 class WorkloadCallbacks:
     def __init__(self, sender, kind, *, run_key, engine_epoch, engine_version, measurement_scope,
-                 contract_revision=0, queue_capacity=1024):
+                 contract_revision=None, queue_capacity=1024):
+        if contract_revision is None:
+            contract_revision = int(supports(35, sender.path) and (kind == "training" or supports(37, sender.path)))
         if type(contract_revision) is not int or contract_revision not in (0, 1):
             raise ValueError("unsupported workload contract")
         if type(queue_capacity) is not int or not 1 <= queue_capacity <= 16384:
@@ -38,6 +50,7 @@ class WorkloadCallbacks:
         self._reported = 0
         self.dropped = 0
         self.delivery_errors = 0
+        self.unsupported_contract = 0
         self._worker = threading.Thread(target=self._deliver, name="etrace-workload", daemon=True)
         self._worker.start()
 
@@ -82,8 +95,10 @@ class WorkloadCallbacks:
 
     def _enqueue(self, event, latency=None):
         self._check_owner()
-        if not self._revision and latency is None:
-            return
+        if not self._revision:
+            self.unsupported_contract += 1
+            if latency is None:
+                return
         members = len(event.get("batch_membership", {}).get("members", ()))
         if len(self._pending) == self._pending.maxlen or self._queued_members + members > 16384:
             self.dropped += 1

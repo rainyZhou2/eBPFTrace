@@ -65,6 +65,7 @@ private:
 	causality::Status flush(std::stop_token stop) override;
 	void heartbeat();
 	void persist();
+	void deliver_outcome(std::stop_token stop);
 	void sample_clock();
 	void report_loss(std::string reason, uint64_t count);
 	void report_batch_loss(const causality::v1::FactBatch& batch, const std::string& reason);
@@ -77,6 +78,7 @@ private:
 	backoff::Policy retry_;
 	log::Logger log_;
 	spool::Spool queue_;
+	spool::Spool outcomes_;
 	grpcexp::Exporter transport_;
 	FactPipeline pipeline_;
 	policy::ControlLoop controller_;

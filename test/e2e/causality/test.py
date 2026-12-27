@@ -337,7 +337,7 @@ if os.environ.get("ETRACE_KERNEL") == "1":
                     return receipt
         return None
 
-    eventually(applied_receipt)
+    applied = eventually(applied_receipt)
     print("PASS: scoped plan outcome bound to applied probes and immutable revision")
     children = eventually(lambda: api(path + "/followups", token=reader)["children"])
     assert len(children) == 1 and children[0]["round"] == 1, children
@@ -353,7 +353,12 @@ if os.environ.get("ETRACE_KERNEL") == "1":
     assert api(child)["status"] == "CANCELLED"
     print("PASS: fresh wait under probe plan created a scoped followup and inherited cancellation")
     wait_baseline()
-    print("PASS: plan applied by the Linux agent and reverted on cancellation")
+    def revoked():
+        outcomes = api(path + "/plans?revision=" + applied["revision"], token=reader)["outcomes"]
+        states = {r["state"] for r in outcomes if r["plan_id"] == applied["plan_id"]}
+        return {"ACCEPTED", "APPLIED", "REVOKED"} <= states
+    eventually(revoked)
+    print("PASS: plan applied, withdrawn and audited on the pinned revision after cancellation")
     print("PASS: eBPF sleep/wake -> same-thread SDK arrival -> rank skew in the published graph")
 
     headers["Idempotency-Key"] = "receiver"

@@ -139,6 +139,9 @@ TEST(ClickHouse, CausalityRetriesLateRevisionAndTenantIsolation) {
 	ASSERT_TRUE(cancelled);
 	EXPECT_EQ(cancelled->status(), "CANCELLED");
 	EXPECT_FALSE(store.probe_plan("tenant", poll).has_plan());
+	const auto audited = store.diagnosis("tenant", "req", 1);
+	ASSERT_TRUE(audited);
+	EXPECT_EQ(audited->SerializeAsString(), first_revision->SerializeAsString());
 	EXPECT_FALSE(store.cancel("other", "req"));
 }
 

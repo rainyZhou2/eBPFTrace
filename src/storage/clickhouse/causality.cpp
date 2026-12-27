@@ -291,7 +291,7 @@ std::optional<causality::v1::Diagnosis> Store::diagnosis(std::string_view tenant
 	*result.mutable_target() = request.target();
 	result.mutable_coverage();
 	result.set_clock_quality("unknown");
-	if (cancelled(tenant, id)) {
+	if (!revision && cancelled(tenant, id)) {
 		result.set_status("CANCELLED");
 		return result;
 	}

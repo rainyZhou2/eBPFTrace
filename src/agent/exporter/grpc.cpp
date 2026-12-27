@@ -133,6 +133,9 @@ void Exporter::report_outcome(std::stop_token st, const causality::v1::PlanOutco
 	std::stop_callback cancel(st, [&ctx] { ctx.TryCancel(); });
 	etrace::v1::PushResponse response;
 	auto status = stub_->ReportPlanOutcome(&ctx, outcome, &response);
+	if (status.error_code() == grpc::StatusCode::INVALID_ARGUMENT ||
+	    status.error_code() == grpc::StatusCode::PERMISSION_DENIED)
+		throw PermanentError("invalid or unauthorized plan outcome");
 	if (!status.ok())
 		throw Error(std::format("probe outcome RPC failed ({})", static_cast<int>(status.error_code())));
 }

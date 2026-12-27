@@ -127,6 +127,8 @@ FactRuntime::FactRuntime(FactOptions options, const grpcexp::Options& transport,
       retry_(retry),
       log_(deps.log),
       queue_(dir + "/facts-" + sha256_hex(options_.job_id).substr(0, 24), max_bytes),
+      outcomes_(dir + "/outcomes-" + sha256_hex(options_.job_id + "\n" + host_).substr(0, 24),
+                std::min<int64_t>(max_bytes, 4 << 20)),
       transport_(transport),
       pipeline_({.host_id = host_,
                  .job_id = options_.job_id,
@@ -169,6 +171,10 @@ FactRuntime::FactRuntime(FactOptions options, const grpcexp::Options& transport,
 		}
 		controller_.register_source("linux", source_.get());
 	}
+	deps.registry.gauge_func("etrace_agent_pending_outcomes", "",
+	                         [this] { return static_cast<double>(outcomes_.size()); });
+	deps.registry.counter_func("etrace_agent_lost_outcomes_total", "",
+	                           [this] { return static_cast<double>(outcomes_.evicted() + outcomes_.corrupted()); });
 	if (queue_.evicted())
 		report_loss("spool_restart_eviction", queue_.evicted());
 	deps.registry.counter_func("etrace_agent_fact_corrupt_total", "",
@@ -387,7 +393,29 @@ void FactRuntime::finish() {
 	persist();
 }
 
+void FactRuntime::deliver_outcome(std::stop_token stop) {
+	auto record = outcomes_.peek();
+	if (!record)
+		return;
+	v1::PlanOutcome receipt;
+	if (!receipt.ParseFromString(record->data) || receipt.host() != host_ || receipt.job_id() != options_.job_id ||
+	    receipt.observed_ns() < unix_nano(now() - 24h)) {
+		outcomes_.quarantine(record->id);
+		log_.warn("expired or corrupt plan outcome", {{"record", record->id}});
+		return;
+	}
+	try {
+		transport_.report_outcome(stop, receipt);
+		outcomes_.ack(record->id);
+	} catch (const PermanentError& e) {
+		outcomes_.quarantine(record->id);
+		log_.error("rejected plan outcome", {{"err", e}, {"plan_id", receipt.plan_id()}});
+	}
+}
+
 void FactRuntime::ship(std::stop_token stop) {
+	auto audit_retry = Clock::time_point::min();
+	int audit_attempt = 0;
 	int attempt = 0;
 	uint64_t corrupt = 0;
 	auto refresh = Clock::time_point::min();
@@ -408,6 +436,18 @@ void FactRuntime::ship(std::stop_token stop) {
 						coverage_->advertise(capabilities);
 				} catch (const std::exception& e) {
 					log_.warn("SDK capability publication failed", {{"err", e}});
+				}
+			}
+			if (outcomes_.size() && Clock::now() >= audit_retry) {
+				try {
+					deliver_outcome(stop);
+					audit_attempt = 0;
+				} catch (const std::exception& e) {
+					if (stop.stop_requested())
+						return;
+					log_.warn("retrying plan outcome", {{"err", e}});
+					audit_retry = Clock::now() + retry_.delay(audit_attempt);
+					audit_attempt = std::min(30, audit_attempt + 1);
 				}
 			}
 			auto record = queue_.peek();
@@ -462,8 +502,10 @@ void FactRuntime::control(std::stop_token stop) {
 	auto last_tick = next;
 	auto losses = [this] { return pipeline_.dropped_count() + gaps_.load(std::memory_order_relaxed); };
 	auto drops = losses();
+	auto activated = Clock::time_point{};
+	uint64_t start_events = 0, start_bytes = 0, start_drops = 0;
 	auto audit = [&](const v1::PlanAssignment& plan, const char* state, const char* reason) {
-		if (plan.plan_id().empty() || stop.stop_requested())
+		if (plan.plan_id().empty())
 			return;
 		v1::PlanOutcome receipt;
 		receipt.set_job_id(req.job_id());
@@ -475,14 +517,21 @@ void FactRuntime::control(std::stop_token stop) {
 		receipt.set_observed_ns(unix_nano(now()));
 		receipt.set_state(state);
 		receipt.set_reason(reason);
-		receipt.set_losses(losses());
+		receipt.set_fence(plan.fence());
+		if (active.plan_id() == plan.plan_id() && activated != Clock::time_point{}) {
+			receipt.set_losses(losses() - start_drops);
+			receipt.set_event_count(event_count_.load() - start_events);
+			receipt.set_exported_bytes(exported_bytes_.load() - start_bytes);
+			receipt.set_duration_ns(
+			        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - activated).count());
+		}
 		if (receipt.state() == "APPLIED")
 			*receipt.mutable_active_probes() = plan.plan().sources();
 		try {
-			transport_.report_outcome(stop, receipt);
+			outcomes_.put(receipt.SerializeAsString());
 		} catch (const std::exception& e) {
-			log_.warn("probe outcome unconfirmed",
-			          {{"err", e}, {"state", state}, {"plan_id", plan.plan_id()}});
+			log_.error("probe outcome persistence failed",
+			           {{"err", e}, {"state", state}, {"plan_id", plan.plan_id()}});
 		}
 	};
 	policy::CaiTelemetry health;
@@ -613,6 +662,12 @@ void FactRuntime::control(std::stop_token stop) {
 			update(true);
 			continue;
 		}
+		if (active.has_plan() && active.plan_id() == assigned.plan_id() && active.fence() != assigned.fence()) {
+			capture_.cancel();
+			capture_allowed_ = false;
+			update(true);
+			continue;
+		}
 		std::erase_if(applied, [&](const auto& item) { return t >= item.second.second; });
 		const auto key = std::pair{assigned.diagnosis_id(), assigned.revision()};
 		if (auto previous = applied.find(key.first);
@@ -641,6 +696,7 @@ void FactRuntime::control(std::stop_token stop) {
 			audit(assigned, "REJECTED", "local_policy_mismatch");
 			continue;
 		}
+		audit(assigned, "ACCEPTED", "local_policy_verified");
 		try {
 			action = controller_.apply_plan(Clock::now(), *allowed, health);
 		} catch (const Error& e) {
@@ -654,6 +710,10 @@ void FactRuntime::control(std::stop_token stop) {
 			last = key;
 			applied[key.first] = {key.second, Clock::now() + 300s};
 			active = assigned;
+			activated = Clock::now();
+			start_events = event_count_.load();
+			start_bytes = exported_bytes_.load();
+			start_drops = losses();
 			const auto probes = source_->capabilities();
 			if (!std::ranges::all_of(allowed->sources(), [&](auto& name) {
 				    return std::ranges::any_of(probes.sources,

@@ -125,6 +125,18 @@ causality::v1::PlanAssignment Exporter::poll_plan(std::stop_token st, const caus
 	return out;
 }
 
+void Exporter::report_outcome(std::stop_token st, const causality::v1::PlanOutcome& outcome) {
+	grpc::ClientContext ctx;
+	ctx.set_deadline(std::chrono::system_clock::now() + std::min(opts_.timeout, Duration(150ms)));
+	if (!opts_.token.empty())
+		ctx.AddMetadata("authorization", "Bearer " + opts_.token);
+	std::stop_callback cancel(st, [&ctx] { ctx.TryCancel(); });
+	etrace::v1::PushResponse response;
+	auto status = stub_->ReportPlanOutcome(&ctx, outcome, &response);
+	if (!status.ok())
+		throw Error(std::format("probe outcome RPC failed ({})", static_cast<int>(status.error_code())));
+}
+
 void Exporter::export_facts(std::stop_token st, const causality::v1::FactBatch& batch) {
 	if (batch.ByteSizeLong() > static_cast<size_t>(opts_.max_send_msg_bytes)) {
 		throw PermanentError("causality fact batch exceeds the configured send limit");

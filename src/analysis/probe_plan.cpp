@@ -6,6 +6,9 @@
 #include <string_view>
 #include <vector>
 
+#include "causality/v1/service.pb.h"
+#include "platform/digest.h"
+
 namespace etrace::causality {
 namespace {
 
@@ -63,14 +66,40 @@ bool compatible(const Choices& selected) {
 	return true;
 }
 
+constexpr std::string_view kPlanner = "heuristic-v2";
+
+uint32_t weight(std::string_view gap) {
+	if (gap == "missing_runqueue_quota" || gap == "missing_mutex_release" || gap == "missing_rwlock_release" ||
+	    gap == "missing_spin_release")
+		return 2;
+	return 1;
+}
+
+std::string fingerprint(const Choices& sources) {
+	v1::CapabilitySnapshot input;
+	for (const auto& [_, source] : sources)
+		*input.add_sources() = *source;
+	return sha256_hex(input.SerializeAsString());
+}
+
 struct Candidate {
 	Choices sources;
 	std::vector<const v1::SourceCapability*> enable;
 	std::set<std::string> covered;
 	uint32_t cost = 0;
+	uint32_t utility = 0;
 };
 
 }  // namespace
+
+std::string plan_identifier(const std::string& id, uint64_t revision, const v1::ProbePlan& plan) {
+	v1::PlanAssignment binding;
+	binding.set_diagnosis_id(id);
+	binding.set_revision(revision);
+	binding.set_policy_epoch(revision);
+	*binding.mutable_plan() = plan;
+	return sha256_hex(binding.SerializeAsString());
+}
 
 v1::ProbePlan plan_probes(const v1::Event& observation, const std::set<std::string>& gaps, uint32_t event_budget,
                           uint32_t source_budget, uint32_t ttl_seconds) {
@@ -88,6 +117,8 @@ v1::ProbePlan plan_probes(const v1::Event& observation, const std::set<std::stri
 			selected.emplace(source.name(), &source);
 		}
 	}
+	if (!compatible(selected))
+		return plan;
 	auto remaining = gaps;
 	std::set<std::string> covered;
 	while (!remaining.empty() && source_budget > 0 && event_budget > 0) {
@@ -107,7 +138,8 @@ v1::ProbePlan plan_probes(const v1::Event& observation, const std::set<std::stri
 				cost += added->estimated_events_per_second();
 				for (const auto& gap : added->resolves()) {
 					if (remaining.contains(gap) && resolves(*added, gap)) {
-						choice.covered.insert(gap);
+						if (choice.covered.insert(gap).second)
+							choice.utility += weight(gap);
 					}
 				}
 			}
@@ -115,8 +147,9 @@ v1::ProbePlan plan_probes(const v1::Event& observation, const std::set<std::stri
 				continue;
 			}
 			choice.cost = static_cast<uint32_t>(cost);
-			if (!best ||
-			    choice.covered.size() * static_cast<uint64_t>(best->cost) > best->covered.size() * cost) {
+			const auto gain = best ? static_cast<uint64_t>(choice.utility) * best->cost : 0;
+			const auto previous = best ? best->utility * cost : 0;
+			if (!best || gain > previous || (gain == previous && cost < best->cost)) {
 				best = std::move(choice);
 			}
 		}
@@ -124,6 +157,7 @@ v1::ProbePlan plan_probes(const v1::Event& observation, const std::set<std::stri
 			break;
 		}
 		event_budget -= best->cost;
+		plan.set_utility(plan.utility() + best->utility);
 		source_budget -= static_cast<uint32_t>(best->enable.size());
 		plan.set_estimated_events_per_second(plan.estimated_events_per_second() + best->cost);
 		for (const auto* source : best->enable) {
@@ -137,6 +171,15 @@ v1::ProbePlan plan_probes(const v1::Event& observation, const std::set<std::stri
 	}
 	if (!plan.sources().empty()) {
 		plan.set_host(observation.host_id());
+		plan.set_planner_version(std::string(kPlanner));
+		plan.set_remaining_events_per_second(event_budget);
+		plan.set_inputs_digest(fingerprint(selected));
+		plan.add_decision_reasons("heuristic_weight_per_incremental_event");
+		for (const auto& gap : remaining) {
+			if (plan.decision_reasons_size() >= 32)
+				break;
+			plan.add_decision_reasons("unresolved:" + gap.substr(0, 128));
+		}
 		plan.set_provider(observation.provider());
 		plan.set_ttl_seconds(ttl_seconds);
 		*plan.mutable_capability_evidence() = observation.id();
@@ -154,6 +197,54 @@ std::optional<v1::ProbePlan> authorized_plan(const v1::ProbePlan& assigned, cons
 	    assigned.ttl_seconds() > 300 || assigned.sources().empty() || assigned.covered_gaps_size() > 64)
 		return {};
 	std::set<std::string> gaps(assigned.covered_gaps().begin(), assigned.covered_gaps().end());
+	if (!assigned.planner_version().empty()) {
+		if (assigned.planner_version() != kPlanner || !remaining_seconds || !assigned.ttl_seconds() ||
+		    assigned.covered_gaps().empty() || local.capabilities().sources_size() > 32 ||
+		    static_cast<size_t>(assigned.sources_size()) > source_budget)
+			return {};
+		Catalog catalog;
+		Choices selected;
+		for (const auto& source : local.capabilities().sources()) {
+			if (source.name().empty() || !catalog.emplace(source.name(), &source).second)
+				return {};
+			if (source.active())
+				selected.emplace(source.name(), &source);
+		}
+		uint64_t cost = 0;
+		std::set<std::string> covered;
+		for (const auto& name : assigned.sources()) {
+			auto match = catalog.find(name);
+			if (match == catalog.end() || selected.contains(name))
+				return {};
+			const auto& source = *match->second;
+			if (!source.configurable() || !source.estimated_events_per_second() ||
+			    !source.unavailable_reason().empty())
+				return {};
+			for (const auto& dependency : source.prerequisites())
+				if (!selected.contains(dependency))
+					return {};
+			selected.emplace(name, &source);
+			cost += source.estimated_events_per_second();
+			for (const auto& gap : source.resolves())
+				if (gaps.contains(gap) && resolves(source, gap))
+					covered.insert(gap);
+		}
+		if (!compatible(selected) || cost > event_budget || cost != assigned.estimated_events_per_second() ||
+		    covered != gaps || fingerprint(selected) != assigned.inputs_digest())
+			return {};
+		std::set<std::string_view> needed;
+		for (auto it = assigned.sources().rbegin(); it != assigned.sources().rend(); ++it) {
+			const auto& src = *selected.at(*it);
+			if (!needed.contains(*it) && !std::ranges::any_of(src.resolves(), [&](const auto& gap) {
+				    return gaps.contains(gap) && resolves(src, gap);
+			    }))
+				return {};
+			needed.insert(src.prerequisites().begin(), src.prerequisites().end());
+		}
+		auto checked = assigned;
+		checked.set_ttl_seconds(std::min(remaining_seconds, assigned.ttl_seconds()));
+		return checked;
+	}
 	auto checked = plan_probes(local, gaps, event_budget, source_budget,
 	                           std::min(assigned.ttl_seconds(), remaining_seconds));
 	if (!std::ranges::equal(checked.sources(), assigned.sources()) ||

@@ -45,6 +45,8 @@ public:
 
 	grpc::Status GetCapabilities(grpc::ServerContext*, const causality::v1::CapabilityRequest*,
 	                             causality::v1::ContractCapabilities*) override;
+	grpc::Status ReportPlanOutcome(grpc::ServerContext*, const causality::v1::PlanOutcome*,
+	                               etrace::v1::PushResponse*) override;
 	grpc::Status PollPlan(grpc::ServerContext* ctx, const causality::v1::PlanRequest* req,
 	                      causality::v1::PlanAssignment* resp) override;
 	grpc::Status PushFacts(grpc::ServerContext* ctx, const causality::v1::FactBatch* req,

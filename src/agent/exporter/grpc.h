@@ -24,6 +24,7 @@ public:
 	explicit Exporter(Options o);
 	void export_batch(std::stop_token st, const model::Batch& b) override;
 	causality::v1::PlanAssignment poll_plan(std::stop_token st, const causality::v1::PlanRequest& request);
+	void report_outcome(std::stop_token st, const causality::v1::PlanOutcome& outcome);
 	void export_facts(std::stop_token st, const causality::v1::FactBatch& batch);
 
 private:

@@ -9,6 +9,8 @@
 
 namespace etrace::causality {
 
+std::string plan_identifier(const std::string& id, uint64_t revision, const v1::ProbePlan& plan);
+
 v1::ProbePlan plan_probes(const v1::Event& observation, const std::set<std::string>& gaps, uint32_t event_budget,
                           uint32_t source_budget, uint32_t ttl_seconds);
 

@@ -25,6 +25,34 @@ v1::Event snapshot(std::string host = "node") {
 	return e;
 }
 
+TEST(LinuxProbeContract, SelectsHighValueBundleAndBindsRuntimeInventory) {
+	v1::Event e;
+	e.set_provider("etrace-linux");
+	e.set_host_id("host");
+	auto add = [&](const char* name, const char* gap, int cost) {
+		auto* c = e.mutable_capabilities()->add_sources();
+		c->set_name(name);
+		c->set_configurable(true);
+		c->set_version("1");
+		c->add_resolves(gap);
+		c->set_estimated_events_per_second(cost);
+		return c;
+	};
+	add("block_io", "missing_bio_binding", 600);
+	add("sched_detail", "scheduler", 400);
+	add("cgroup_quota", "missing_runqueue_quota", 300)->add_prerequisites("sched_detail");
+	auto plan = plan_probes(e, {"missing_runqueue_quota", "missing_bio_binding"}, 1000, 8, 30);
+	ASSERT_EQ(plan.sources_size(), 2);
+	EXPECT_EQ(plan.sources(0), "sched_detail");
+	EXPECT_EQ(plan.sources(1), "cgroup_quota");
+	EXPECT_EQ(plan.estimated_events_per_second(), 700u);
+	EXPECT_EQ(plan.inputs_digest().size(), 64u);
+	EXPECT_FALSE(plan.decision_reasons().empty());
+	EXPECT_TRUE(authorized_plan(plan, e, 1000, 8, 10));
+	e.mutable_capabilities()->mutable_sources(2)->set_version("2");
+	EXPECT_FALSE(authorized_plan(plan, e, 1000, 8, 10));
+}
+
 TEST(LinuxProbeContract, ResolvesOnlyAnIdentifiedFamily) {
 	auto event = snapshot();
 	for (auto [gap, family] : {std::pair{"missing_mutex_release", "pthread_lock"},

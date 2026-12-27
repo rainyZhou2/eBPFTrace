@@ -5,9 +5,12 @@
 
 #include <algorithm>
 #include <cmath>
+#include "analysis/probe_plan.h"
 #include "collector/causality/capture.h"
 #include "collector/causality/legacy.h"
 #include "core/causality/facts.h"
+#include "platform/digest.h"
+#include "platform/hex.h"
 #include "storage/causality.h"
 #include "wire/wire.h"
 
@@ -107,6 +110,50 @@ grpc::Status GrpcHandler::GetCapabilities(grpc::ServerContext* ctx, const causal
 	return grpc::Status::OK;
 }
 
+grpc::Status GrpcHandler::ReportPlanOutcome(grpc::ServerContext* ctx, const causality::v1::PlanOutcome* receipt,
+                                            etrace::v1::PushResponse*) {
+	if (!authorized(*ctx) || ctx->client_metadata().count("authorization") != 1)
+		return {grpc::StatusCode::UNAUTHENTICATED, "missing agent credential"};
+	auto* repo = dynamic_cast<causality::Repository*>(facts_);
+	if (!repo)
+		return {grpc::StatusCode::UNIMPLEMENTED, "diagnostics disabled"};
+	const auto value = ctx->client_metadata().find("authorization")->second;
+	auto token = auth::bearer_token({value.data(), value.size()});
+	if (!token || !std::ranges::any_of(grants_, [&](const auto& g) {
+		    return g.provider == "etrace-linux" && g.job == receipt->job_id() && g.host == receipt->host() &&
+		           auth::constant_time_equal(*token, g.token);
+	    }))
+		return {grpc::StatusCode::PERMISSION_DENIED, "agent not authorized"};
+	const auto& state = receipt->state();
+	if (receipt->ByteSizeLong() > 4096 || !is_lower_hex(receipt->diagnosis_id(), 64) ||
+	    !is_lower_hex(receipt->plan_id(), 64) || !receipt->revision() ||
+	    receipt->policy_epoch() != receipt->revision() || receipt->observed_ns() <= 0 ||
+	    receipt->reason().size() > 128 ||
+	    (state != "ACCEPTED" && state != "APPLIED" && state != "EXPIRED" && state != "FAILED" &&
+	     state != "REJECTED" && state != "REVOKED"))
+		return {grpc::StatusCode::INVALID_ARGUMENT, "invalid outcome"};
+	if (!jobs_.allow(receipt->job_id()) || !tenant_rate_.allow(tenant_))
+		return {grpc::StatusCode::RESOURCE_EXHAUSTED, "outcome ingress budget"};
+	try {
+		auto report = repo->diagnosis(tenant_, receipt->diagnosis_id(), receipt->revision());
+		if (!report || report->job_id() != receipt->job_id() ||
+		    !std::ranges::any_of(report->probe_plans(), [&](auto& p) {
+			    return p.host() == receipt->host() && p.provider() == "etrace-linux" &&
+			           (state != "APPLIED" || std::ranges::equal(p.sources(), receipt->active_probes())) &&
+			           causality::plan_identifier(receipt->diagnosis_id(), receipt->revision(), p) ==
+			                   receipt->plan_id();
+		    }))
+			return {grpc::StatusCode::NOT_FOUND, "assignment not found"};
+		const auto bytes = receipt->SerializeAsString();
+		repo->save_artifact(tenant_, receipt->diagnosis_id(), receipt->revision(), 0,
+		                    causality::ArtifactKind::plan_outcome, {sha256_hex(bytes), bytes});
+		return grpc::Status::OK;
+	} catch (const std::exception& e) {
+		log_.warn("plan audit persistence failed", {{"err", e}});
+		return {grpc::StatusCode::UNAVAILABLE, "audit persistence unavailable"};
+	}
+}
+
 grpc::Status GrpcHandler::PollPlan(grpc::ServerContext* ctx, const causality::v1::PlanRequest* req,
                                    causality::v1::PlanAssignment* resp) {
 	if (!authorized(*ctx))
@@ -119,6 +166,11 @@ grpc::Status GrpcHandler::PollPlan(grpc::ServerContext* ctx, const causality::v1
 		return {grpc::StatusCode::INVALID_ARGUMENT, "invalid probe scope"};
 	try {
 		*resp = repository->probe_plan(tenant_, *req);
+		if (resp->has_plan() && !resp->plan().planner_version().empty()) {
+			resp->set_policy_epoch(resp->revision());
+			resp->set_plan_id(
+			        causality::plan_identifier(resp->diagnosis_id(), resp->revision(), resp->plan()));
+		}
 		return grpc::Status::OK;
 	} catch (const std::exception& e) {
 		log_.warn("probe plan read failed", {{"err", e}});

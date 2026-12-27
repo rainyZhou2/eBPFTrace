@@ -7,6 +7,7 @@
 #include <filesystem>
 #include <format>
 #include <fstream>
+#include <map>
 #include <set>
 
 #include "agent/policy/cluster_profile.h"
@@ -432,7 +433,8 @@ void FactRuntime::control(std::stop_token stop) {
 	req.set_host_id(host_);
 	req.set_job_id(options_.job_id);
 	std::pair<std::string, uint64_t> last;
-	auto enabled_at = Clock::time_point{};
+	v1::PlanAssignment active;
+	std::map<std::string, std::pair<uint64_t, Clock::time_point>> applied;
 	auto last_usage = source_->usage();
 	uint64_t events = event_count_.load(), bytes = exported_bytes_.load();
 	auto next = Clock::now();
@@ -440,6 +442,29 @@ void FactRuntime::control(std::stop_token stop) {
 	auto last_tick = next;
 	auto losses = [this] { return pipeline_.dropped_count() + gaps_.load(std::memory_order_relaxed); };
 	auto drops = losses();
+	auto audit = [&](const v1::PlanAssignment& plan, const char* state, const char* reason) {
+		if (plan.plan_id().empty() || stop.stop_requested())
+			return;
+		v1::PlanOutcome receipt;
+		receipt.set_job_id(req.job_id());
+		receipt.set_host(host_);
+		receipt.set_diagnosis_id(plan.diagnosis_id());
+		receipt.set_revision(plan.revision());
+		receipt.set_policy_epoch(plan.policy_epoch());
+		receipt.set_plan_id(plan.plan_id());
+		receipt.set_observed_ns(unix_nano(now()));
+		receipt.set_state(state);
+		receipt.set_reason(reason);
+		receipt.set_losses(losses());
+		if (receipt.state() == "APPLIED")
+			*receipt.mutable_active_probes() = plan.plan().sources();
+		try {
+			transport_.report_outcome(stop, receipt);
+		} catch (const std::exception& e) {
+			log_.warn("probe outcome unconfirmed",
+			          {{"err", e}, {"state", state}, {"plan_id", plan.plan_id()}});
+		}
+	};
 	policy::CaiTelemetry health;
 	health.max_rss_bytes = options_.max_rss_bytes;
 	health.max_map_bytes = options_.max_map_bytes;
@@ -450,7 +475,14 @@ void FactRuntime::control(std::stop_token stop) {
 	health.max_event_rate = options_.events_per_second;
 	auto update = [&](bool cancel) {
 		try {
-			return cancel ? controller_.kill(Clock::now()) : controller_.step(Clock::now(), health);
+			auto action = cancel ? controller_.kill(Clock::now()) : controller_.step(Clock::now(), health);
+			if (action.probes_changed && active.has_plan() && action.state != policy::CaiState::targeted) {
+				audit(active,
+				      action.state == policy::CaiState::cooldown && !cancel ? "EXPIRED" : "REVOKED",
+				      "baseline_restored");
+				active.Clear();
+			}
+			return action;
 		} catch (const Error& e) {
 			capture_.cancel();
 			capture_allowed_ = false;
@@ -551,10 +583,24 @@ void FactRuntime::control(std::stop_token stop) {
 			}
 			continue;
 		}
+		if ((!assigned.plan().planner_version().empty() &&
+		     (assigned.policy_epoch() != assigned.revision() ||
+		      assigned.plan_id() != causality::plan_identifier(assigned.diagnosis_id(), assigned.revision(),
+		                                                       assigned.plan()))) ||
+		    !is_lower_hex(assigned.diagnosis_id(), 64) || !assigned.revision()) {
+			capture_.cancel();
+			capture_allowed_ = false;
+			update(true);
+			continue;
+		}
+		std::erase_if(applied, [&](const auto& item) { return t >= item.second.second; });
 		const auto key = std::pair{assigned.diagnosis_id(), assigned.revision()};
+		if (auto previous = applied.find(key.first);
+		    previous != applied.end() && key.second <= previous->second.first)
+			continue;
+		if (applied.size() >= 256)
+			continue;
 		if (controller_.state() == policy::CaiState::targeted && key != last) {
-			if (assigned.diagnosis_id() == last.first && t - enabled_at < 5s)
-				continue;
 			capture_.cancel();
 			capture_allowed_ = false;
 			update(true);
@@ -571,19 +617,33 @@ void FactRuntime::control(std::stop_token stop) {
 		capabilities.set_host_id(host_);
 		auto allowed = causality::authorized_plan(plan, capabilities, options_.events_per_second, 8,
 		                                          static_cast<uint32_t>(remaining));
-		if (!allowed)
+		if (!allowed) {
+			audit(assigned, "REJECTED", "local_policy_mismatch");
 			continue;
+		}
 		try {
 			action = controller_.apply_plan(Clock::now(), *allowed, health);
 		} catch (const Error& e) {
 			log_.warn("targeted probes unavailable", {{"err", e}, {"diagnosis", assigned.diagnosis_id()}});
 			update(true);
 			report_loss("probe_reconfiguration_failed", 1);
+			audit(assigned, "FAILED", "probe_reconfiguration_failed");
 			continue;
 		}
 		if (action.probes_changed) {
 			last = key;
-			enabled_at = Clock::now();
+			applied[key.first] = {key.second, Clock::now() + 300s};
+			active = assigned;
+			const auto probes = source_->capabilities();
+			if (!std::ranges::all_of(allowed->sources(), [&](auto& name) {
+				    return std::ranges::any_of(probes.sources,
+				                               [&](auto& c) { return c.name() == name && c.active(); });
+			    })) {
+				audit(assigned, "FAILED", "activation_unconfirmed");
+				update(true);
+				continue;
+			}
+			audit(assigned, "APPLIED", "activation_verified");
 			capture_.arm(assigned, unix_nano(now()), controller_.history());
 			log_.info("targeted probes enabled", {{"diagnosis", last.first},
 			                                      {"history_events", controller_.history().size()},

@@ -3,13 +3,14 @@ set -eu
 cd "$(dirname "$0")"
 export HOST_ARCH="${HOST_ARCH:-$(uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')}"
 selected=0
-for flag in "${ETRACE_KERNEL:-0}" "${ETRACE_CPU_BENCH:-0}" "${ETRACE_SCALE:-0}" "${ETRACE_HA:-0}" "${ETRACE_REPLICATED:-0}" "${ETRACE_FAILURES:-0}"; do
+for flag in "${ETRACE_KERNEL:-0}" "${ETRACE_CPU_BENCH:-0}" "${ETRACE_SCALE:-0}" "${ETRACE_HA:-0}" "${ETRACE_REPLICATED:-0}" "${ETRACE_FAILURES:-0}" "${ETRACE_EVIDENCE:-0}"; do
     case "$flag" in 1) selected=$((selected + 1)) ;; 0) ;; *) exit 2 ;; esac
 done
 if [ "$selected" -gt 1 ]; then echo "Select one causality test mode" >&2; exit 2; fi
 if [ "${ETRACE_KERNEL:-0}" = 1 ] || [ "${ETRACE_CPU_BENCH:-0}" = 1 ]; then export COMPOSE_FILE=compose.yaml:kernel.yaml; fi
 if [ "${ETRACE_SCALE:-0}" = 1 ]; then export COMPOSE_FILE=compose.yaml:scale.yaml; fi
 if [ "${ETRACE_HA:-0}" = 1 ]; then export COMPOSE_FILE=compose.yaml:ha.yaml; fi
+if [ "${ETRACE_EVIDENCE:-0}" = 1 ]; then export COMPOSE_FILE=compose.yaml:evidence.yaml; fi
 if [ "${ETRACE_REPLICATED:-0}" = 1 ]; then
     export COMPOSE_FILE=compose.yaml:replicas.yaml
 fi
@@ -32,7 +33,7 @@ awk '/^auth:$/ {print; print "  scoped_tokens:"
 cp ../../../configs/causality/collector.yaml "$KEYS/collector.yaml"
 cp ../../../configs/causality/agent.yaml "$KEYS/agent.yaml"
 if [ "${ETRACE_KERNEL:-0}" = 1 ]; then
-    echo "fact_policy: {auto_diagnose: true}" >> "$KEYS/collector.yaml"
+    echo 'fact_policy: {auto_diagnose: true, evidence_grants: [{job: training-1, host: node-0, provider: etrace-linux, token: "${ETRACE_INGEST_TOKEN}"}]}' >> "$KEYS/collector.yaml"
     echo "  auto_followups: true" >> "$KEYS/agent.yaml"
     echo "  trigger_ttft_ns: 10000000" >> "$KEYS/agent.yaml"
 fi
@@ -41,6 +42,26 @@ if [ "${ETRACE_REPLICATED:-0}" = 1 ]; then
     for service in collector query worker; do
         echo "    cluster: diagnostics" >> "$KEYS/$service.yaml"
     done
+fi
+if [ "${ETRACE_EVIDENCE:-0}" = 1 ]; then
+    export ETRACE_ATTESTOR_TOKEN="$(openssl rand -hex 24)"
+    sed '/^tokens:/s/]$/, "${ETRACE_ATTESTOR_TOKEN}"]/' ../../../configs/causality/collector.yaml > "$KEYS/collector.yaml"
+    cat >> "$KEYS/collector.yaml" <<'EOF'
+fact_policy:
+  coverage_tokens: ["${ETRACE_ATTESTOR_TOKEN}"]
+  evidence_grants:
+    - {job: training-1, host: node-0, provider: etrace-storage, token: "${ETRACE_ATTESTOR_TOKEN}"}
+    - {job: training-1, host: node-0, provider: etrace-transport, token: "${ETRACE_ATTESTOR_TOKEN}"}
+    - {job: training-1, host: node-1, provider: etrace-transport, token: "${ETRACE_ATTESTOR_TOKEN}"}
+EOF
+    cp ../../../configs/causality/graph-worker.yaml "$KEYS/worker.yaml"
+    cat >> "$KEYS/worker.yaml" <<'EOF'
+device_sources:
+  - {job: training-1, host: node-0, device: gpu0, generation: 1, source: activities, epoch: 3, attestor: proof}
+EOF
+    awk '/^  scoped_tokens:$/ {print; print "    - {token: \"${ETRACE_IMPACT_TOKEN}\", jobs: [training-1, training-2], read_only: false, cross_job_impacts: true}"; next} {print}' "$KEYS/query.yaml" > "$KEYS/scoped.yaml"
+    mv "$KEYS/scoped.yaml" "$KEYS/query.yaml"
+    export ETRACE_IMPACT_TOKEN="$(openssl rand -hex 24)"
 fi
 cleanup() {
     if [ "${paused:-0}" = 1 ]; then docker compose unpause worker || echo "Worker unpause failed" >&2; fi
@@ -140,24 +161,34 @@ if [ "${ETRACE_HA:-0}" = 1 ] || [ "${ETRACE_REPLICATED:-0}" = 1 ] || [ "${ETRACE
     printf '%s\n' "$results" | python3 -c '
 import json, sys
 rows = [json.loads(line) for line in sys.stdin]
-assert len(rows) >= 2
-assert len({r["id"] for r in rows}) == 1
-for revision, row in enumerate(rows, 1):
-    assert row["tenant"] == "isolated" and int(row["revision"]) == revision, row
-    assert int(row["variants"]) == 1 and len(row["input_sha256"]) == len(row["output_sha256"]) == 64, row
-    print(json.dumps(row, sort_keys=True))
+by_id = {}
+for row in rows:
+    by_id.setdefault(row["id"], []).append(row)
+assert len(by_id) == 2, rows
+pinned, live = sorted(by_id.values(), key=len)
+assert len(pinned) == 1 and len(live) >= 2, rows
+for group in (pinned, live):
+    for revision, row in enumerate(group, 1):
+        assert row["tenant"] == "isolated" and int(row["revision"]) == revision, row
+        assert int(row["variants"]) == 1 and len(row["input_sha256"]) == len(row["output_sha256"]) == 64, row
+        print(json.dumps(row, sort_keys=True))
 '
 fi
 if [ "${ETRACE_HA:-0}" = 1 ]; then
     kubectl --request-timeout=15s -n etrace get leases -o json | python3 -c '
 import json, sys
 items = json.load(sys.stdin)["items"]
-assert len(items) == 1
-latest = json.loads(sys.argv[1].splitlines()[-1])
-commit = json.loads(items[0]["metadata"]["annotations"]["etrace.io/publication"])
-assert commit["revision"] == int(latest["revision"]) >= 2 and commit["token"] >= 2
-assert commit["cutoff"] == int(latest["input_cutoff"])
-assert commit["digest"] == latest["publication_sha256"]
+assert len(items) == 2
+commits = [json.loads(item["metadata"]["annotations"]["etrace.io/publication"]) for item in items]
+latest_by_id = {}
+for row in map(json.loads, sys.argv[1].splitlines()):
+    latest_by_id[row["id"]] = row
+for latest in latest_by_id.values():
+    commit, = [entry for entry in commits if entry["digest"] == latest["publication_sha256"]]
+    assert commit["revision"] == int(latest["revision"])
+    if commit["revision"] >= 2:
+        assert commit["token"] >= 2
+    assert commit["cutoff"] == int(latest["input_cutoff"])
 print("PASS: visible revision, cutoff and publication digest match Kubernetes Lease CAS")
 ' "$results"
 fi

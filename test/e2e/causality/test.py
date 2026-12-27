@@ -191,9 +191,43 @@ assert int(c["device_ready_skew"]["upper_ns"]) == 35002000, c
 assert len(c["phases"]) == 5 and not c["descriptor_conflict"], c
 assert not c["propagation"], "skew alone cannot prove a cross-rank wait"
 assert api(path + "/graph?type=nodes&revision=" + first["graph_revision"])["nodes"]
+assert first["metric_semantics_version"] == 2 and len(first["snapshot_ref"]) == 64
+for endpoint in ("claims", "coverage", "plans"):
+    detail = api(path + "/" + endpoint + "?revision=" + first["graph_revision"], token=reader)
+    assert detail["graph_revision"] == first["graph_revision"], detail
 scenario = dict(graph_revision=final["graph_revision"], interventions=[dict(event=request["target"], reduction_ns="1")])
 simulation = api(path + "/simulate?calibrated=true", scenario)
 assert simulation["status"] == "model_unvalidated" and simulation["benefit_ns"] is None, simulation
+impact = dict(resource=dict(kind="collective_group", scope="training-1", generation="1",
+                            opaque_id=base64.b64encode(b"g1").decode("ascii")),
+              job_ids=["training-1"], begin_ns=start, end_ns=end,
+              direction="downstream", include_exposures=True, max_targets=1)
+impact_path = "impacts/" + api("impacts", impact)["impact_id"]
+
+
+def impact_ready():
+    page = api(impact_path)
+    return page if page["status"] in ("COMPLETE", "PARTIAL") else None
+
+
+page = eventually(impact_ready)
+assert len(page["targets"]) == 1 and page["targets"][0]["strongest_claim"] == "L0", page
+assert page["next_cursor"] and page["input_cutoff_ns"], page
+second = api(impact_path+"?cursor="+page["next_cursor"])
+assert second["targets"][0]["target"] != page["targets"][0]["target"]
+assert second["input_cutoff_ns"] == page["input_cutoff_ns"]
+for route, body, token, code in [
+        ("impacts", impact, reader, 403), ("impacts", impact, other, 403),
+        (impact_path, None, other, 404), (impact_path+"?cursor="+"a"*64, None, None, 400),
+        ("impacts", dict(impact, job_ids=["training-1", "training-2"]), None, 403),
+        ("impacts", dict(impact, input_cutoff_ns="1"), None, 400),
+        ("diagnoses", dict(request, impact={"resource":impact["resource"]}), None, 400)]:
+    try:
+        api(route, body, token)
+        raise AssertionError("impact authorization or validation bypass")
+    except urllib.error.HTTPError as exc:
+        assert exc.code == code, (exc, route)
+print("PASS: resource exposure, immutable cursor and scoped authorization")
 assert api(path + "/cancel", {})["status"] == "CANCELLED"
 assert api(path)["status"] == "CANCELLED"
 if os.environ.get("ETRACE_HA") == "1":
@@ -291,6 +325,20 @@ if os.environ.get("ETRACE_KERNEL") == "1":
         assert "sched_detail" in plan["sources"]
     assert plan["sources"]
     eventually(plan_enabled)
+
+    def applied_receipt():
+        latest_revision = int(api(path)["graph_revision"])
+        for revision in range(latest_revision, max(0, latest_revision - 4), -1):
+            receipts = api(path + "/plans?revision=" + str(revision), token=reader)["outcomes"]
+            for receipt in receipts:
+                if receipt["state"] == "APPLIED":
+                    assert receipt["host"] == "node-0" and receipt["revision"] == str(revision)
+                    assert receipt["active_probes"] and len(receipt["plan_id"]) == 64
+                    return receipt
+        return None
+
+    eventually(applied_receipt)
+    print("PASS: scoped plan outcome bound to applied probes and immutable revision")
     children = eventually(lambda: api(path + "/followups", token=reader)["children"])
     assert len(children) == 1 and children[0]["round"] == 1, children
     child = "diagnoses/" + children[0]["id"]

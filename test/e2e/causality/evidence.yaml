@@ -1,0 +1,18 @@
+services:
+  collector:
+    environment: {ETRACE_ATTESTOR_TOKEN: "${ETRACE_ATTESTOR_TOKEN:?}"}
+  worker:
+    command: [etrace, graph-worker, -config, /keys/worker.yaml]
+    volumes:
+      - ${KEYS:?}/worker.yaml:/keys/worker.yaml:ro
+  query:
+    environment: {ETRACE_IMPACT_TOKEN: "${ETRACE_IMPACT_TOKEN:?}"}
+  client:
+    volumes:
+      - ../../../bin/etrace-linux-${HOST_ARCH:-arm64}:/usr/local/bin/etrace:ro
+      - ./evidence.py:/evidence.py:ro
+    environment:
+      ETRACE_ATTESTOR_TOKEN: "${ETRACE_ATTESTOR_TOKEN:?}"
+      ETRACE_INGEST_TOKEN: "${ETRACE_INGEST_TOKEN:?}"
+      ETRACE_IMPACT_TOKEN: "${ETRACE_IMPACT_TOKEN:?}"
+    command: [python, -B, /evidence.py]

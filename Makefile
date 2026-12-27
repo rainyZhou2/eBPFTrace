@@ -26,6 +26,7 @@ test-causality-cpu: build
 	$(MAKE) test-cpu-diagnosis
 	$(MAKE) test-known-delay
 	PYTHONPATH=sdk/framework python3 -m unittest discover -s test/sdk
+	HOST_ARCH=$(HOST_ARCH) ETRACE_EVIDENCE=1 test/e2e/causality/run.sh
 	ETRACE_FAILURES=1 test/e2e/causality/run.sh
 	ETRACE_REPLICATED=1 test/e2e/causality/run.sh
 

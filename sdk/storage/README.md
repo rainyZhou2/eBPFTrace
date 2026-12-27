@@ -36,6 +36,20 @@ One envelope describes one checkpoint shard and future generation. Omit all exec
 
 Use separate records for independent resource operations. One service must cover the client's complete extent. The bridge rejects disjoint or partial extents, unverified split/merge relationships, missing ACKs, duplicate winners and unsupported commit combinations. It does not infer flushes from cache hits. For unavailable request evidence, use topology-only mode and keep the upstream gap reason. The exporter allows 32 MiB of input, 256 history pages, 16,384 events per capture across hosts, and at most 4,096 facts or 8 MiB of JSON per output batch.
 
+### Delay controls and replica races
+
+For a delay assessment, attach a 64-character lowercase hex `context_digest` to the service and each control. Derive it from the same workload definition, sizes, input lengths, batch, clock frequency and throttling, cache state, concurrency, placement, rank and background load. The authorized exporter must verify these conditions and rule out a shared slowdown. Set `controls.independent` accordingly. Each of the following fields in `controls` names a different service `io_id` in the same capture.
+
+| Field | Required observation |
+| --- | --- |
+| `before` | The same device and generation before the service starts |
+| `local` | An overlapping operation on another device on the same host |
+| `peer`, `healthy_device` | Overlapping operations on distinct remote devices |
+
+Use separate successful first-attempt requests with matching operation, length, placement and context. Export every participating host. L2 requires exact clock bounds, an ALL commit, a strictly last ACK and a join that actually blocked. The interval is capped by the observed wait and competing acknowledgements. Preserve measured clock uncertainty even when that prevents L2.
+
+For a non-multipart ANY or QUORUM, `commit.replay_gate.candidates` must enumerate all service IDs of that attempt, including the non-winners, with at most 64 entries. Supply `complete`, `no_cancellation` and `equivalent` as true only when independently observed. All candidates must have succeeded and been acknowledged. Replay checks timing and dependencies before recomputing the winner or quorum. Omit the gate when proof is unavailable. Keep `accepted` tied to the actual commit in either case.
+
 ## Operations and replay
 
 Apply the additive ClickHouse migration before enabling new producers. The materialized view writes resource fingerprints, validity, receipt time and source IDs into `causality_resource_index_v1` with the raw-fact TTL. The fingerprint includes scope and generation. The query re-reads original events within the requested tenant, explicitly authorized jobs and receipt cutoff. It uses candidates to order the bounded job scans. Older facts without index rows remain eligible for a bounded scan. The immutable input includes relevant placement records and their highest observed timestamp. Replaying a revision does not consult live Sentinel or object storage.

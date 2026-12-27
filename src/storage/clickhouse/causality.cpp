@@ -1,6 +1,7 @@
 #include "storage/clickhouse/detail.h"
 
 #include <set>
+#include "core/causality/facts.h"
 #include "platform/digest.h"
 #include "platform/hex.h"
 #include "storage/clickhouse/link_index.h"
@@ -54,6 +55,7 @@ void Store::write_facts(std::string_view tenant, const causality::v1::FactBatch&
 	auto sources = std::make_shared<ch::ColumnString>();
 	auto sequences = std::make_shared<ch::ColumnUInt64>();
 	auto times = std::make_shared<ch::ColumnInt64>();
+	auto ends = std::make_shared<ch::ColumnInt64>();
 	auto normalized = std::make_shared<ch::ColumnUInt8>();
 	auto capability = std::make_shared<ch::ColumnUInt8>();
 	auto links = std::make_shared<ch::ColumnString>();
@@ -71,6 +73,9 @@ void Store::write_facts(std::string_view tenant, const causality::v1::FactBatch&
 		sources->Append(event.id().source_instance());
 		sequences->Append(event.id().sequence());
 		times->Append(event.stamp().normalized_ns());
+		const auto* finish = causality::end(event);
+		ends->Append(finish && finish->has_normalized_ns() ? finish->normalized_ns()
+		                                                   : event.stamp().normalized_ns());
 		normalized->Append(event.stamp().has_normalized_ns());
 		capability->Append(event.has_capabilities());
 		links->Append(index_keys(event));
@@ -93,6 +98,7 @@ void Store::write_facts(std::string_view tenant, const causality::v1::FactBatch&
 	block.AppendColumn("source", sources);
 	block.AppendColumn("sequence", sequences);
 	block.AppendColumn("event_time", times);
+	block.AppendColumn("event_end", ends);
 	block.AppendColumn("normalized", normalized);
 	block.AppendColumn("capability", capability);
 	block.AppendColumn("links", links);
@@ -104,12 +110,13 @@ void Store::write_facts(std::string_view tenant, const causality::v1::FactBatch&
 	block.AppendColumn("payload_kind", payload_kinds);
 	block.AppendColumn("data", data);
 	auto c = acquire();
-	std::string sql = "INSERT INTO " + table +
-	                  " (tenant, job, host, source, sequence, event_time, normalized, capability, links, "
-	                  "trace_key, context_kind, gap_start, gap_end, provider, payload_kind, data)"
-	                  " SETTINGS insert_deduplicate = 1, insert_deduplication_token = " +
-	                  sql_string(sha256_hex(std::to_string(tenant.size()) + ":" + std::string(tenant) +
-	                                        batch.SerializeAsString()));
+	std::string sql =
+	        "INSERT INTO " + table +
+	        " (tenant, job, host, source, sequence, event_time, event_end, normalized, capability, links, "
+	        "trace_key, context_kind, gap_start, gap_end, provider, payload_kind, data)"
+	        " SETTINGS insert_deduplicate = 1, insert_deduplication_token = " +
+	        sql_string(sha256_hex(std::to_string(tenant.size()) + ":" + std::string(tenant) +
+	                              batch.SerializeAsString()));
 	if (!opts_.cluster.empty()) {
 		sql += ", insert_distributed_sync = 1";
 	}
@@ -241,7 +248,7 @@ void Store::submit(std::string_view tenant, std::string_view id, const causality
 	if (!previous.empty()) {
 		throw causality::RequestConflict();
 	}
-	append_diagnosis(tenant, id, kRequest, 0, 0, data, &request);
+	append_diagnosis(tenant, id, kRequest, 0, request.impact().input_cutoff_ns(), data, &request);
 	if (command_state(tenant, id, kRequest) != data) {
 		throw causality::RequestConflict();
 	}
@@ -404,18 +411,7 @@ std::optional<causality::v1::WindowInput> Store::snapshot(std::string_view tenan
 		}
 		return {};
 	}
-	causality::Job job{
-	        .id = std::string(id),
-	        .request = decode_message<causality::v1::DiagnosisRequest>(request_data),
-	        .revision = revision,
-	        .input_cutoff = *cutoff,
-	};
-	auto input = load(tenant, job, max_events, max_bytes);
-	input.clear_revision();
-	if (input.truncated() || sha256_hex(input.SerializeAsString()) != fingerprint)
-		return std::nullopt;
-	input.set_revision(revision);
-	return input;
+	return std::nullopt;
 }
 
 std::vector<causality::v1::Event> Store::capabilities(std::string_view tenant, std::string_view node,
@@ -449,10 +445,11 @@ std::vector<causality::Job> Store::pending(std::string_view tenant, size_t limit
 	const auto facts = qualified(kFactsTable);
 	const auto sql = std::format(
 	        "WITH toUnixTimestamp64Nano(now64(9)) AS watermark "
-	        "SELECT id, request, last_revision + 1, watermark, previous_hash, "
+	        "SELECT id, request, last_revision + 1, if(fixed_cutoff>0,fixed_cutoff,watermark), previous_hash, "
 	        "if(retried_revision>last_revision,attempts,toUInt32(0)) FROM ("
 	        " SELECT id, minIf(data, kind = 1) AS request, minIf(job, kind = 1) AS job_id,"
-	        " minIf(begin_ns, kind = 1) AS window_start, minIf(end_ns, kind = 1) AS window_end,"
+	        " maxIf(cutoff,kind=1) AS fixed_cutoff, minIf(begin_ns, kind = 1) AS window_start, minIf(end_ns, kind "
+	        "= 1) AS window_end,"
 	        " maxIf(revision, kind = 2) AS last_revision, maxIf(cutoff, kind IN (2, 4)) AS previous_cutoff,"
 	        " argMaxIf(input_hash, revision, kind = 2) AS previous_hash,"
 	        " maxIf(cutoff,kind=5) AS retry_at,maxIf(revision,kind=5) AS retried_revision,"
@@ -465,7 +462,8 @@ std::vector<causality::Job> Store::pending(std::string_view tenant, size_t limit
 	        "INTERVAL 1 DAY"
 	        " GROUP BY job"
 	        ") AS changes ON tasks.job_id = changes.job"
-	        " WHERE (retried_revision<=last_revision OR retry_at<=watermark) AND (last_revision = 0 OR (window_end "
+	        " WHERE (retried_revision<=last_revision OR retry_at<=watermark) AND (last_revision = 0 OR "
+	        "(fixed_cutoff=0 AND window_end "
 	        ">= watermark - 86400000000000 AND "
 	        " (changed > previous_cutoff OR watermark - previous_cutoff >= 60000000000)))"
 	        " ORDER BY (last_revision != 0), previous_cutoff, submitted_at, id LIMIT {5} BY job_id LIMIT {3}{4}",

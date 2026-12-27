@@ -15,6 +15,7 @@ struct AccessScope {
 	std::string token;
 	std::vector<std::string> jobs;
 	bool read_only = true;
+	bool cross_job_impacts = false;
 
 	bool allows(std::string_view job) const;
 };

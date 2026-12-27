@@ -256,7 +256,8 @@ TTL toDateTime(start_time) + INTERVAL {} DAY
 			stmts.push_back(std::format("CREATE TABLE IF NOT EXISTS {}{} ({}) ENGINE = {} {} {} {}", local,
 			                            on_cluster, t.columns, engine, t.order, t.extra, settings));
 			const auto extension =
-			        facts ? " ADD COLUMN IF NOT EXISTS links String, ADD COLUMN IF NOT EXISTS trace_key "
+			        facts ? " ADD COLUMN IF NOT EXISTS event_end Int64 DEFAULT event_time, ADD COLUMN IF "
+			                "NOT EXISTS links String, ADD COLUMN IF NOT EXISTS trace_key "
 			                "String, ADD COLUMN IF NOT EXISTS context_kind UInt8, ADD COLUMN IF NOT EXISTS "
 			                "gap_start Int64, ADD COLUMN IF NOT EXISTS gap_end Int64, ADD COLUMN IF NOT "
 			                "EXISTS "

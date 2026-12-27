@@ -22,7 +22,8 @@ bool AccessScope::allows(std::string_view job) const {
 void decode_fields(config::Fields& f, AccessScope& scope) {
 	// The general decoder resets null booleans to false, which would grant writes.
 	YAML::Node read_only(true);
-	f("token", scope.token)("jobs", scope.jobs)("read_only", read_only);
+	f("token", scope.token)("jobs", scope.jobs)("read_only", read_only)("cross_job_impacts",
+	                                                                    scope.cross_job_impacts);
 	if (read_only.IsNull()) {
 		config::fail(f.path() + ".read_only", "expected a boolean");
 	}

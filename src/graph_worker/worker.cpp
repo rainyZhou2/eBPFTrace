@@ -1,6 +1,7 @@
 #include "graph_worker/worker.h"
 #include <algorithm>
 #include <format>
+#include "causality/impact.h"
 #include "causality/incremental.h"
 #include "graph_worker/heartbeat.h"
 #include "platform/backoff.h"
@@ -173,10 +174,18 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 					budget.reference_model = ref.model;
 				}
 			const auto solve_start = Clock::now();
-			diagnosis = solver.solve(input, budget);
+			if (job.request.has_impact()) {
+				if (job.input_cutoff != job.request.impact().input_cutoff_ns() || job.revision != 1)
+					throw PublicationError("invalid_impact_revision");
+				diagnosis = solve_impact(input, job.request.impact(), budget);
+			} else {
+				diagnosis = solver.solve(input, budget);
+				metrics.reused.Increment(static_cast<double>(solver.reused_nodes()));
+			}
 			metrics.solve.Observe(std::chrono::duration<double>(Clock::now() - solve_start).count());
 			if (budget.interrupted())
 				throw Error("solve interrupted");
+			diagnosis.set_snapshot_ref(fingerprint);
 			diagnosis.set_parent_id(job.request.parent_id());
 			diagnosis.set_round(job.request.round());
 			if (job.request.round() >= 3 || (job.request.trigger_deadline_ns() &&
@@ -184,7 +193,6 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 				diagnosis.clear_suggested_probe_plan();
 				diagnosis.clear_probe_plans();
 			}
-			metrics.reused.Increment(static_cast<double>(solver.reused_nodes()));
 			digest = sha256_hex(fingerprint + diagnosis.SerializeAsString());
 			if (resuming && digest != committed.digest)
 				throw PublicationError("committed_digest_mismatch");

@@ -12,6 +12,10 @@ namespace v1 = causality::v1;
 using Keys = std::set<std::string>;
 using Id = std::pair<std::string, uint64_t>;
 // Keys restrict candidate I/O only. The solver rechecks the complete protobuf identities.
+std::string membership_key(std::string_view digest) {
+	return sha256_hex(std::format("membership/{}/{}", digest.size(), digest)).substr(0, 24);
+}
+
 void index_into(Keys& keys, const v1::Event& event) {
 	auto add = [&](std::string_view raw) {
 		if (keys.size() < 256)
@@ -32,10 +36,14 @@ void index_into(Keys& keys, const v1::Event& event) {
 	for (auto& d : event.dependencies())
 		if (d.has_resource())
 			add(d.resource().SerializeAsString());
+	if (event.has_group_membership() && keys.size() < 256)
+		keys.insert(membership_key(event.group_membership().digest()));
 	if (event.has_collective()) {
 		auto& c = event.collective();
-		add(std::format("group/{}/{}/{}/{}", c.group_uuid(), c.membership_epoch(), c.sequence_namespace(),
-		                c.sequence()));
+		add(std::format("group/{}/{}/{}/{}/{}/{}", c.group_uuid().size(), c.group_uuid(), c.membership_epoch(),
+		                c.sequence_namespace().size(), c.sequence_namespace(), c.sequence()));
+		if (!c.membership_ref().empty() && keys.size() < 256)
+			keys.insert(membership_key(c.membership_ref()));
 	}
 }
 std::string csv(const Keys& keys) {
@@ -70,10 +78,13 @@ v1::WindowInput Store::load(std::string_view tenant, const causality::Job& job, 
 	        std::format("tenant={} AND job={} AND received_ns<={}", base.param("String", std::string(tenant)),
 	                    base.param("String", job.request.job_id()), job.input_cutoff);
 	const auto period = std::format(
-	        " AND ((normalized=1 AND event_time>={} AND event_time<{}) OR (normalized=0 AND received_ns>={} AND "
+	        " AND ((normalized=1 AND (event_time>={} OR event_end>{}) AND event_time<{}) OR (normalized=0 AND "
+	        "received_ns>={} AND "
 	        "received_ns-{}<=60000000000) OR (context_kind=2 AND gap_start>0 AND gap_start<{} AND gap_end>={}))",
-	        input.begin_ns(), input.end_ns(), input.begin_ns(), input.end_ns(), input.end_ns(), input.begin_ns());
+	        input.begin_ns(), input.begin_ns(), input.end_ns(), input.begin_ns(), input.end_ns(), input.end_ns(),
+	        input.begin_ns());
 	const bool target = !input.target().source_instance().empty();
+	const bool context_needed = target || job.request.has_impact();
 	const auto trace =
 	        job.trace_filter.empty() ? std::string{} : " AND trace_key=" + base.param("String", job.trace_filter);
 	size_t bytes = 0;
@@ -117,7 +128,7 @@ v1::WindowInput Store::load(std::string_view tenant, const causality::Job& job, 
 					*input.add_lifecycle_context() = std::move(e);
 					continue;
 				}
-				if (target) {
+				if (context_needed) {
 					index_into(resources, e);
 					for (auto& d : e.dependencies()) {
 						if (frontier.size() >= 256)
@@ -205,7 +216,29 @@ v1::WindowInput Store::load(std::string_view tenant, const causality::Job& job, 
 		if (left())
 			fetch(base, period, nearest, left());
 	}
-	if (target && !resources.empty()) {
+	if (context_needed) {
+		Keys snapshots;
+		for (const auto& event : input.events()) {
+			if (!event.has_collective() || event.collective().membership_ref().empty())
+				continue;
+			snapshots.insert(membership_key(event.collective().membership_ref()));
+			if (snapshots.size() > 256) {
+				input.set_truncated(true);
+				break;
+			}
+		}
+		if (!snapshots.empty()) {
+			Where w = base;
+			auto keys = w.param("String", csv(snapshots));
+			auto filter = std::format(
+			        " AND payload_kind='group_membership' AND "
+			        "hasAny(splitByChar(',',links),splitByChar(',',{}))",
+			        keys);
+			if (fetch(w, filter, "", max_events))
+				input.set_truncated(true);
+		}
+	}
+	if (context_needed && !resources.empty()) {
 		auto keys = base.param("String", csv(resources));
 		const auto lookback = std::max<int64_t>(0, input.begin_ns() - 86400000000000LL);
 		auto outside = std::format(
@@ -215,7 +248,7 @@ v1::WindowInput Store::load(std::string_view tenant, const causality::Job& job, 
 		if (fetch(base, outside, "event_time DESC", std::min<size_t>(1024, max_events), Context::lifetime))
 			input.set_truncated(true);
 	}
-	if (target && !input.truncated()) {
+	if (context_needed && !input.truncated()) {
 		// A closed interval is emitted after its completion transition, but indexed by start time.
 		std::vector<Id> ordered;
 		for (const auto& event : input.events())

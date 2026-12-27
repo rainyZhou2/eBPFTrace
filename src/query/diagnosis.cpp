@@ -1,6 +1,7 @@
 #include "query/diagnosis.h"
 
 #include "analysis/chakra.h"
+#include "query/impact.h"
 
 #include <google/protobuf/json/json.h>
 #include <nlohmann/json.hpp>
@@ -125,6 +126,13 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 				run(req, res);
 			} catch (const ClientError& error) {
 				http::write_json(res, error.status, Json{{"error", error.message}}.dump());
+			} catch (ImpactError error) {
+				if (error == ImpactError::missing)
+					http::write_json(res, 404, R"({"error":"impact not found"})");
+				else if (error == ImpactError::denied)
+					http::write_json(res, 403, R"({"error":"job access denied"})");
+				else
+					http::write_json(res, 400, R"({"error":"invalid impact request or cursor"})");
 			} catch (const causality::RequestConflict& e) {
 				http::write_json(res, 409, Json{{"error", e.what()}}.dump());
 			} catch (const std::exception& e) {
@@ -168,6 +176,48 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		           }
 		           http::write_json(res, 200, body.dump());
 	           }));
+	server.Post("/api/v1/impacts", guarded([this](const auto& req, auto& res) {
+		            if (req.body.size() > 8192)
+			            throw ClientError{413, "impact request too large"};
+		            v1::ImpactRequest command;
+		            if (!google::protobuf::json::JsonStringToMessage(req.body, &command).ok())
+			            throw ImpactError::invalid;
+		            const auto credentials = req.get_header_value("Authorization");
+		            const auto id =
+		                    ImpactService(repo_, tenant_)
+		                            .submit(std::move(command), auth_.restricted(credentials), credentials);
+		            res.set_header("Location", "/api/v1/impacts/" + id);
+		            http::write_json(res, 202, Json{{"impact_id", id}, {"status", "ACCEPTED"}}.dump());
+	            }));
+	server.Get(
+	        R"(/api/v1/impacts/([0-9a-f]{64}))", guarded([this](const auto& req, auto& res) {
+		        const auto credentials = req.get_header_value("Authorization");
+		        auto cursor = req.get_param_value("cursor");
+		        if (req.get_param_value_count("cursor") > 1 || (!cursor.empty() && !is_lower_hex(cursor, 64)))
+			        throw ImpactError::cursor;
+		        const auto id = req.matches[1].str();
+		        auto page = ImpactService(repo_, tenant_)
+		                            .read(id, auth_.restricted(credentials), credentials, cursor);
+		        auto resource = Json::parse(encode(page.request.resource()));
+		        Json body{{"impact_id", id},
+		                  {"input_cutoff_ns", std::to_string(page.request.input_cutoff_ns())},
+		                  {"status", page.status},
+		                  {"revision", "1"},
+		                  {"boundaries", page.boundaries},
+		                  {"topology_refs", page.topology},
+		                  {"next_cursor", page.next_cursor},
+		                  {"targets", Json::array()}};
+		        for (auto& match : page.targets) {
+			        auto row = Json::parse(encode(match.target));
+			        row["job_id"] = match.job;
+			        row["exposure"] = true;
+			        row["matched_resource"] = resource;
+			        row["snapshot_ref"] = match.snapshot;
+			        row["diagnosis_ref"] = "/api/v1/diagnoses/" + match.diagnosis + "?revision=1";
+			        body["targets"].push_back(std::move(row));
+		        }
+		        http::write_json(res, 200, body.dump());
+	        }));
 	server.Get("/api/v1/targets", guarded([this](const auto& req, auto& res) {
 		           const auto job_id = req.get_param_value("job_id");
 		           auto trace = req.get_param_value("trace_id");

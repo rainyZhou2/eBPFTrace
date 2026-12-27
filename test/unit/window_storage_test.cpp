@@ -8,6 +8,7 @@
 #include "platform/digest.h"
 #include "query/diagnosis.h"
 #include "query/http.h"
+#include "query/impact.h"
 #include "storage/clickhouse/clickhouse.h"
 
 namespace etrace {
@@ -70,6 +71,89 @@ protected:
 			store->execute("DROP DATABASE IF EXISTS " + storage::clickhouse::quote_ident(db));
 	}
 };
+TEST_F(WindowStorage, QueuedImpactsAreVisibleOnlyToAuthorizedSubmitter) {
+	query::ImpactService svc(*store, "tenant");
+	query::AccessScope scope{"credential", {"bounded", "other"}, false, true};
+	v1::ImpactRequest req;
+	req.set_begin_ns(job.request.begin_ns());
+	req.set_end_ns(job.request.end_ns());
+	req.set_direction("downstream");
+	req.set_max_targets(1);
+	req.add_job_ids("bounded");
+	req.add_job_ids("other");
+	auto* r = req.mutable_resource();
+	r->set_kind("nvme");
+	r->set_scope("node");
+	r->set_generation(1);
+	r->set_opaque_id("disk");
+	EXPECT_THROW(svc.submit(req, nullptr, "operator"), query::ImpactError);
+	EXPECT_TRUE(store->pending("tenant", 8).empty());
+	auto id = svc.submit(req, &scope, "principal");
+	auto page = svc.read(id, &scope, "principal", "");
+	EXPECT_EQ(page.status, "RUNNING");
+	EXPECT_TRUE(page.targets.empty());
+	auto pending = store->pending("tenant", 8);
+	ASSERT_EQ(pending.size(), 2u);
+	for (auto& item : pending) {
+		EXPECT_EQ(item.input_cutoff, page.request.input_cutoff_ns());
+		EXPECT_EQ(item.input_cutoff, item.request.impact().input_cutoff_ns());
+	}
+	EXPECT_THROW(svc.read(id, &scope, "other-principal", ""), query::ImpactError);
+	for (auto& item : pending) {
+		v1::Diagnosis out;
+		out.set_tenant("tenant");
+		out.set_job_id(item.request.job_id());
+		out.set_status("COMPLETE");
+		out.set_graph_revision(1);
+		out.set_snapshot_ref(sha256_hex(item.id));
+		auto& summary = *out.mutable_impact_summary();
+		*summary.mutable_filter() = item.request.impact();
+		for (int i = 1; i <= 2; ++i) {
+			auto& target = *summary.add_targets()->mutable_target();
+			target.set_source_instance(item.id);
+			target.set_sequence(i);
+		}
+		store->publish("tenant", item, out, out.snapshot_ref());
+	}
+	page = svc.read(id, &scope, "principal", "");
+	ASSERT_EQ(page.targets.size(), 1u);
+	ASSERT_FALSE(page.next_cursor.empty());
+	const auto next = svc.read(id, &scope, "principal", page.next_cursor);
+	ASSERT_EQ(next.targets.size(), 1u);
+	EXPECT_EQ(next.targets.front().target.target().sequence(), 2u);
+	ASSERT_TRUE(store->cancel("tenant", page.targets.front().diagnosis));
+	EXPECT_THROW(svc.read(id, &scope, "principal", page.next_cursor), query::ImpactError);
+	scope.cross_job_impacts = false;
+	EXPECT_THROW(svc.read(id, &scope, "principal", ""), query::ImpactError);
+}
+
+TEST_F(WindowStorage, OverlappingIntervalsUseHalfOpenBoundaries) {
+	*batch.add_events() = make("overlap", 1, -4);
+	*batch.add_events() = make("outside", 1, -5);
+	*batch.add_events() = make("right", 1, 10000000);
+	store->write_facts("tenant", batch);
+	auto input = store->load("tenant", job, 10, 8192);
+	ASSERT_EQ(input.events_size(), 1);
+	EXPECT_EQ(input.events(0).id().source_instance(), "overlap");
+	*input.mutable_target() = input.events(0).id();
+	auto out = causality::solve(input);
+	EXPECT_EQ(out.coverage().accepted_events(), 1u);
+	EXPECT_EQ(out.status(), "PARTIAL");
+}
+
+TEST_F(WindowStorage, MissingImmutableInputNeverFallsBackToLiveTable) {
+	store->submit("tenant", job.id, job.request);
+	*batch.add_events() = make("zz", 1);
+	store->write_facts("tenant", batch);
+	auto input = store->load("tenant", job, 10, 8192);
+	auto out = causality::solve(input);
+	input.clear_revision();
+	auto hash = sha256_hex(input.SerializeAsString());
+	out.set_snapshot_ref(hash);
+	store->publish("tenant", job, out, hash);
+	EXPECT_FALSE(store->snapshot("tenant", job.id, 1, 10, 8192));
+}
+
 TEST_F(WindowStorage, DistinguishesWindowBoundariesFromMissingSequences) {
 	*batch.add_events() = make("zz", 1, 1);
 	*batch.add_events() = make("zz", 2, 20000000);

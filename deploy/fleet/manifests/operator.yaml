@@ -1,0 +1,179 @@
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: etrace-operator
+  namespace: etrace
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: etrace-operator
+rules:
+  - apiGroups: ["fleet.etrace.io"]
+    resources: ["etraceinstrumentations", "causalitypolicies", "etraceclusters"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["fleet.etrace.io"]
+    resources: ["etraceinstrumentations/status", "causalitypolicies/status", "etraceclusters/status"]
+    verbs: ["get", "update", "patch"]
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: [""]
+    resources: ["configmaps", "secrets", "events"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "statefulsets", "daemonsets"]
+    verbs: ["get", "list", "watch", "update", "patch"]
+  - apiGroups: ["batch"]
+    resources: ["jobs"]
+    verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  - apiGroups: ["coordination.k8s.io"]
+    resources: ["leases"]
+    verbs: ["get", "list", "watch", "create", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: etrace-operator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: etrace-operator
+subjects:
+  - kind: ServiceAccount
+    name: etrace-operator
+    namespace: etrace
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: etrace-operator-webhook-cert
+  namespace: etrace
+spec:
+  secretName: etrace-operator-webhook-tls
+  duration: 2160h
+  renewBefore: 360h
+  dnsNames:
+    - etrace-operator-webhook.etrace.svc
+    - etrace-operator-webhook.etrace.svc.cluster.local
+  issuerRef:
+    name: etrace-ca-issuer
+    kind: Issuer
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: etrace-operator-webhook
+  namespace: etrace
+spec:
+  selector:
+    app.kubernetes.io/name: etrace-operator
+  ports:
+    - name: https
+      port: 443
+      targetPort: webhook
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: etrace-operator
+  namespace: etrace
+  labels:
+    app.kubernetes.io/name: etrace-operator
+    app.kubernetes.io/part-of: etrace
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: etrace-operator
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: etrace-operator
+    spec:
+      serviceAccountName: etrace-operator
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+      containers:
+        - name: operator
+          image: ghcr.io/rainyzhou2/etrace-operator:0.2.0
+          args:
+            - --leader-elect=true
+            - --enable-webhook=true
+            - --webhook-port=9443
+            - --query-url=https://etrace-query.etrace.svc.cluster.local:8443
+          ports:
+            - name: webhook
+              containerPort: 9443
+            - name: metrics
+              containerPort: 8080
+            - name: health
+              containerPort: 8081
+          env:
+            - name: ETRACE_CONTROL_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: etrace-auth
+                  key: control-token
+            - name: ETRACE_QUERY_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: etrace-auth
+                  key: query-token
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+          resources:
+            requests:
+              cpu: 100m
+              memory: 128Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: webhook-tls
+              mountPath: /tmp/k8s-webhook-server/serving-certs
+              readOnly: true
+      volumes:
+        - name: webhook-tls
+          secret:
+            secretName: etrace-operator-webhook-tls
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingWebhookConfiguration
+metadata:
+  name: etrace-pod-instrumentation
+  annotations:
+    cert-manager.io/inject-ca-from: etrace/etrace-operator-webhook-cert
+webhooks:
+  - name: mpod.fleet.etrace.io
+    admissionReviewVersions: ["v1"]
+    sideEffects: None
+    failurePolicy: Ignore
+    reinvocationPolicy: Never
+    objectSelector:
+      matchExpressions:
+        - key: etrace.io/skip-webhook
+          operator: DoesNotExist
+    clientConfig:
+      service:
+        name: etrace-operator-webhook
+        namespace: etrace
+        path: /mutate--v1-pod
+    rules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+        scope: Namespaced

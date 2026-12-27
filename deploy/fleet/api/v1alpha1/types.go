@@ -1,0 +1,161 @@
+package v1alpha1
+
+import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+// ETraceInstrumentationSpec defines cluster/namespace SDK injection defaults for
+// workloads annotated with `etrace.io/instrument: "nccl,cupti,otel"`.
+type ETraceInstrumentationSpec struct {
+	// SDKImage provides version-matched libnccl-profiler-etrace.so, libetrace-cupti.so,
+	// libetrace_ctx.so, and Python etrace_otel packages copied via InitContainer.
+	SDKImage string `json:"sdkImage"`
+	// DefaultCudaVersion selects the toolkit ABI directory (e.g. "12.8" or "13.0")
+	// when a Pod does not set `etrace.io/cuda-version`.
+	DefaultCudaVersion string `json:"defaultCudaVersion,omitempty"`
+	// HostSocketBaseDir is the host root under which UID-isolated per-job UNIX
+	// datagram socket directories are allocated.
+	HostSocketBaseDir string `json:"hostSocketBaseDir,omitempty"`
+	// ClockErrorNs configures ETRACE_CLOCK_ERROR_NS injected into target containers.
+	ClockErrorNs int64 `json:"clockErrorNs,omitempty"`
+}
+
+type ETraceInstrumentationStatus struct {
+	InjectedPods int64 `json:"injectedPods,omitempty"`
+}
+
+type ETraceInstrumentation struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec   ETraceInstrumentationSpec   `json:"spec,omitempty"`
+	Status ETraceInstrumentationStatus `json:"status,omitempty"`
+}
+
+type ETraceInstrumentationList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []ETraceInstrumentation `json:"items"`
+}
+
+// CausalityPolicySpec binds node-local Linux/GPU causality probes to scheduled Pods
+// matching PodSelector and automatically archives a terminal diagnosis on completion.
+type CausalityPolicySpec struct {
+	PodSelector     metav1.LabelSelector `json:"podSelector"`
+	ClusterTier     string               `json:"clusterTier,omitempty"`
+	AllowedProbes   []string             `json:"allowedProbes"`
+	AutoFollowups   bool                 `json:"autoFollowups,omitempty"`
+	EventsPerSecond int32                `json:"eventsPerSecond,omitempty"`
+	TriggerWaitNs   int64                `json:"triggerWaitNs,omitempty"`
+	TriggerP99Ns    int64                `json:"triggerP99Ns,omitempty"`
+	TriggerStepNs   int64                `json:"triggerStepNs,omitempty"`
+	TriggerTtftNs   int64                `json:"triggerTtftNs,omitempty"`
+	TriggerTpotNs   int64                `json:"triggerTpotNs,omitempty"`
+	// ArchiveOnTerminal triggers and stores a terminal diagnosis snapshot via etrace-query
+	// when a tracked Pod transitions to Succeeded or Failed.
+	ArchiveOnTerminal bool `json:"archiveOnTerminal,omitempty"`
+}
+
+type ActiveProbeBinding struct {
+	PodName   string      `json:"podName"`
+	NodeName  string      `json:"nodeName"`
+	JobID     string      `json:"jobId"`
+	TargetPID int32       `json:"targetPid"`
+	BoundAt   metav1.Time `json:"boundAt"`
+}
+
+type ArchivedDiagnosis struct {
+	PodName           string      `json:"podName"`
+	JobID             string      `json:"jobId"`
+	PodPhase          string      `json:"podPhase"`
+	DiagnosisID       string      `json:"diagnosisId"`
+	SnapshotConfigMap string      `json:"snapshotConfigMap"`
+	ArchivedAt        metav1.Time `json:"archivedAt"`
+}
+
+type CausalityPolicyStatus struct {
+	ActiveBindings    []ActiveProbeBinding `json:"activeBindings,omitempty"`
+	ArchivedDiagnoses []ArchivedDiagnosis  `json:"archivedDiagnoses,omitempty"`
+}
+
+type CausalityPolicy struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec   CausalityPolicySpec   `json:"spec,omitempty"`
+	Status CausalityPolicyStatus `json:"status,omitempty"`
+}
+
+type CausalityPolicyList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []CausalityPolicy `json:"items"`
+}
+
+type ClusterPhase string
+
+const (
+	ClusterPhaseIdle                     ClusterPhase = "Idle"
+	ClusterPhaseMigratingSchema          ClusterPhase = "MigratingSchema"
+	ClusterPhaseRollingGraphWorker       ClusterPhase = "RollingGraphWorker"
+	ClusterPhaseRollingControlPlane      ClusterPhase = "RollingControlPlane"
+	ClusterPhaseCanaryAgent              ClusterPhase = "CanaryAgent"
+	ClusterPhaseDisablingAdaptiveCapture ClusterPhase = "DisablingAdaptiveCapture"
+	ClusterPhaseDrainingQueues           ClusterPhase = "DrainingQueues"
+	ClusterPhaseScalingDownWorker        ClusterPhase = "ScalingDownWorker"
+	ClusterPhaseRollingBackWorkloads     ClusterPhase = "RollingBackWorkloads"
+	ClusterPhaseReady                    ClusterPhase = "Ready"
+	ClusterPhaseFailed                   ClusterPhase = "Failed"
+)
+
+type RollbackSpec struct {
+	TargetVersion       string `json:"targetVersion,omitempty"`
+	DrainTimeoutSeconds int64  `json:"drainTimeoutSeconds,omitempty"`
+}
+
+// ETraceClusterSpec codifies the production rollout & rollback state machine
+// from docs/reliability.md.
+type ETraceClusterSpec struct {
+	ImageRepository     string       `json:"imageRepository"`
+	Version             string       `json:"version"`
+	GraphWorkerReplicas int32        `json:"graphWorkerReplicas,omitempty"`
+	AgentCanarySteps    []string     `json:"agentCanarySteps,omitempty"`
+	MigrationCommand    []string     `json:"migrationCommand,omitempty"`
+	Rollback            RollbackSpec `json:"rollback,omitempty"`
+}
+
+type ETraceClusterStatus struct {
+	Phase            ClusterPhase       `json:"phase,omitempty"`
+	CurrentVersion   string             `json:"currentVersion,omitempty"`
+	TargetVersion    string             `json:"targetVersion,omitempty"`
+	CanaryStepIndex  int                `json:"canaryStepIndex,omitempty"`
+	DrainStartedAt   *metav1.Time       `json:"drainStartedAt,omitempty"`
+	MigrationJobName string             `json:"migrationJobName,omitempty"`
+	Message          string             `json:"message,omitempty"`
+	Conditions       []metav1.Condition `json:"conditions,omitempty"`
+}
+
+type ETraceCluster struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty"`
+
+	Spec   ETraceClusterSpec   `json:"spec,omitempty"`
+	Status ETraceClusterStatus `json:"status,omitempty"`
+}
+
+type ETraceClusterList struct {
+	metav1.TypeMeta `json:",inline"`
+	metav1.ListMeta `json:"metadata,omitempty"`
+	Items           []ETraceCluster `json:"items"`
+}
+
+func init() {
+	SchemeBuilder.Register(
+		&ETraceInstrumentation{},
+		&ETraceInstrumentationList{},
+		&CausalityPolicy{},
+		&CausalityPolicyList{},
+		&ETraceCluster{},
+		&ETraceClusterList{},
+	)
+}

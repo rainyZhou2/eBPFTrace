@@ -16,7 +16,7 @@ CONFIGURE = cmake -S /src -B /build -G Ninja \
 	-DVCPKG_INSTALLED_DIR=/opt/vcpkg_installed -DVCPKG_MANIFEST_INSTALL=OFF \
 	-DETRACE_VERSION=$(VERSION) $(CMAKE_FLAGS)
 
-.PHONY: all builder builder-compat build build-compat check-glibc test test-clickhouse test-kernel kernel-bin scenarios e2e e2e-scenario overhead image image-push fmt fmt-check bpf-ide-headers ide clean
+.PHONY: all builder builder-compat build build-compat check-glibc test test-clickhouse test-kernel kernel-bin scenarios e2e e2e-scenario overhead image image-push operator-build operator-image test-fleet fmt fmt-check bpf-ide-headers ide clean
 
 all: build
 
@@ -143,6 +143,17 @@ image:
 
 image-push:
 	docker buildx build --platform linux/amd64,linux/arm64 --push --build-arg VERSION=$(VERSION) -f build/Dockerfile -t $(IMAGE):$(VERSION) .
+
+operator-build:
+	@mkdir -p bin
+	cd deploy/fleet && go build -trimpath -o $(CURDIR)/bin/etrace-operator ./cmd/etrace-operator
+
+operator-image:
+	docker buildx build --platform linux/$(HOST_ARCH) --load -f deploy/fleet/Dockerfile -t $(IMAGE)-operator:$(VERSION) deploy/fleet
+
+test-fleet: operator-build
+	cd deploy/fleet && go vet ./...
+	cd test/fleet && go vet ./... && go test -race -v ./...
 
 fmt:
 	$(IN_BUILDER) sh -c 'cd /src && find src test -name "*.cpp" -o -name "*.h" | xargs clang-format -i'

@@ -17,6 +17,59 @@ env:
   BUILDER_IMAGE: etrace-cpp-builder:ci
 
 jobs:
+  fleet:
+    name: Helm chart, CRDs, and Operator (Kind smoke)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache-dependency-path: |
+            deploy/fleet/go.sum
+            test/fleet/go.sum
+
+      - name: Run Operator and Helm v3 unit & race tests
+        run: make test-fleet
+
+      - name: Install Helm, kubeconform, and Kind
+        uses: azure/setup-helm@v4
+        with:
+          version: v3.17.0
+
+      - name: Validate Helm templates with kubeconform across all tiers
+        run: |
+          curl -fsSL https://github.com/yannh/kubeconform/releases/latest/download/kubeconform-linux-amd64.tar.gz | sudo tar -xz -C /usr/local/bin kubeconform
+          helm lint --strict charts/etrace
+          for tier in small medium large; do
+            helm template etrace charts/etrace \
+              --namespace etrace \
+              --set global.clusterTier="${tier}" \
+              --set observability.serviceMonitor.enabled=true \
+              --set observability.prometheusRule.enabled=true \
+              --set observability.grafanaDashboard.enabled=true \
+              | kubeconform -strict -ignore-missing-schemas -summary
+          done
+          kubeconform -strict -ignore-missing-schemas -summary deploy/fleet/manifests/crds.yaml deploy/fleet/manifests/operator.yaml
+
+      - name: Create Kind cluster and smoke-test Chart & CRDs
+        uses: helm/kind-action@v1.11.0
+        with:
+          cluster_name: etrace-ci
+
+      - name: Install CRDs and Helm release into Kind
+        run: |
+          kubectl create namespace etrace
+          kubectl apply -f deploy/fleet/manifests/crds.yaml
+          kubectl wait --for=condition=Established --timeout=60s crd/etraceinstrumentations.fleet.etrace.io crd/causalitypolicies.fleet.etrace.io crd/etraceclusters.fleet.etrace.io
+          helm install etrace charts/etrace \
+            --namespace etrace \
+            --set global.clusterTier=small \
+            --set tls.enabled=false \
+            --set tls.allowInsecure=true
+
   # Unit tests run on both architectures natively. arm64 is the cheap way to
   # catch the aarch64 BPF target and the layout_test BTF checks; it requires
   # the arm64 hosted runner (public repositories get it for free).

@@ -28,6 +28,31 @@
 
 显式诊断或[可选的等待与应用时延触发](reliability.md)都可以产生探针建议。Linux Agent 每两秒拉取与主机、作业匹配的计划，按本地能力、白名单、依赖及事件预算重新计算。可通过 `cluster_tier: small | medium | large` 一键配置集群级预算基线（`small` 面向 ≤32 节点交互式调优，`medium` 面向 32–512 节点生产训练/推理，`large` 面向 512–10,000+ 节点常态哨兵，限制单机 2,500 events/s、最多 4 个并发深度探针、BPF CPU ≤1.5% 并强制开启 `require_bpf_measurement`），并基于主机 ID 施加确定性 FNV-1a 冷却抖动（`max_probe_jitter`）防止多节点同时触发重配惊群。历史环默认保存已采集的 Linux 证据（容量随 `cluster_tier` 在 256–1,024 之间调整，亦可由 `history_capacity` 覆盖）。未来启用的探针无法补录历史。计划失效、取消、控制通道失败、过载或 `kill_file` 出现时回到基线。深度探针最长 300 秒。静态 `startup_probes` 与自适应模式互斥。关注 `etrace_agent_fact_*`、`etrace_agent_sdk_rejected_total` 和 `etrace_agent_probe_state`。出现持续丢失、重试、应用 p99 回退或存储压力时停止扩量。
 
+### 追采成本与配额
+
+Agent 的 `causality.probe_profile_json` 可加载不超过 32 KiB 的 [ProbeProfile](../api/proto/causality/v1/events.proto) protobuf JSON 字符串。用实际测量填写 `version`、`kernel`（当前 `uname -r`）、`job_id`、`workload`、`allowance` 和最多 32 项 `sources`。每个来源需要能力目录中的 `name`、`version` 和增量 `cost`。预算和成本都须显式给出 `user_cpu_ppm`、`bpf_cpu_ppm`、`rss_bytes`、`map_bytes`、`export_bytes_per_second`、`queue_ppm`、`latency_ns`。零预算禁止该项正增量。另行执行事件率和依赖检查。内核或作业不符时启动失败。
+
+设置成本后使用 `profile-v3`。同版本来源的 `gap` 匹配且 `attempts` 至少为 30 时，使用 `resolved / attempts` 估算闭合率，否则使用启发式权重。缺少来源成本时跳过该方案。未配置成本时保留 `heuristic-v2`。Agent 重新计算授权和预算，`ACCEPTED` 表示本地策略允许，`APPLIED` 表示实际核对探针已启用。子诊断固定父版本的证据缺口与强依赖数。连续两轮无进展、达到第三轮、到达截止时间或诊断完成时停止下发。
+
+多副本 Collector 启用追采前，先为所有副本指定相同的租户、`fact_policy.evidence_grants` 和 `fact_policy.plan_host_limit`（默认 16，范围 1–256）。关闭追采，使用与 Worker 隔离的 Collector 命名空间。下列命令适用于已配置 TLS 和授权的诊断 Collector。请确认当前集群、命名空间和部署名。只在初次建账时执行 `create`，已有租约不得覆盖、重建或归零。
+
+```sh
+budget() {
+    python3 deploy/k8s/ha/plan-budget.py --tenant "${ETRACE_CAUSALITY_TENANT:?}" \
+        --namespace "${COLLECTOR_NAMESPACE:?}" --limit 16 "$1"
+}
+budget lease | kubectl create -f -
+budget rbac | kubectl apply -f -
+kubectl -n "$COLLECTOR_NAMESPACE" patch deployment etrace-collector --type strategic -p "$(budget patch)"
+kubectl -n "$COLLECTOR_NAMESPACE" rollout status deployment/etrace-collector
+```
+
+在每个 Collector 设置 `fact_policy.plan_k8s_enabled: true`，确认所有副本完成切换后再开追采。每个租户只有一个配额 Lease，专用账号只能读取和更新该对象。每台主机最多一个有效计划，每作业按授权主机数每 20 台开放一个名额，向上取整，最多 4 个。冲突、配置不一致、缺少租约或 API 不可用时不能授予新计划。预留名额保留至截止时间后两秒，节点时钟须在该裕量内。关闭 Kubernetes 协调时只有进程内限额，多副本不得使用独立限额追采。回退前停止新计划，确认已撤销并等待租约过期，保留原租约与递增序号。
+
+### Worker 接管与作业隔离
+
+Worker 的 `storage.options.worker_jobs` 可指定最多 256 个作业 ID，在公平调度和数量限制前筛选。空列表处理全部作业。同池副本使用相同列表和租约配置。独立池使用互斥列表，核对没有遗漏或仍然处理全部作业的旧实例。
+
 在已应用标准 [Worker 清单](../deploy/k8s/graph-worker.yaml) 的专用命名空间内，先开启现有单副本的 Lease 模式，确认滚动更新结束后再扩容。工作账号仅获该命名空间内 Lease 的 get、create、update 权限。Kubernetes 保存输入截止时间及结果摘要，接管者必须复用已提交的快照。定期检查已结束作业的 Lease 数量，归档清理必须在相关任务和补算窗口都结束以后进行。
 
 ```sh

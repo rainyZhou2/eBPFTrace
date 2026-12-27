@@ -1,0 +1,14 @@
+services:
+  collector:
+    environment:
+      KUBERNETES_SERVICE_HOST: ${KIND_EXPERIMENTAL_DOCKER_NETWORK:?}-control-plane
+      KUBERNETES_SERVICE_PORT: "6443"
+    volumes:
+      - ${ETRACE_LEASE_DIR:?}/collector-token:/var/run/secrets/kubernetes.io/serviceaccount/token:ro
+      - ${ETRACE_LEASE_DIR:?}/ca.pem:/var/run/secrets/kubernetes.io/serviceaccount/ca.crt:ro
+      - ${ETRACE_LEASE_DIR:?}/namespace:/var/run/secrets/kubernetes.io/serviceaccount/namespace:ro
+    networks: [default, control]
+networks:
+  control:
+    external: true
+    name: ${KIND_EXPERIMENTAL_DOCKER_NETWORK:?}

@@ -15,10 +15,17 @@ if [ "${ETRACE_REPLICATED:-0}" = 1 ]; then
     export COMPOSE_FILE=compose.yaml:replicas.yaml
 fi
 export COMPOSE_PROJECT_NAME="et-causal-$(openssl rand -hex 8)"
-if [ "${ETRACE_HA:-0}" = 1 ]; then
-    test "$COMPOSE_FILE" = compose.yaml:ha.yaml
+plan_lease=false
+if [ "${ETRACE_HA:-0}" = 1 ] || [ "${ETRACE_PLAN_LEASE:-0}" = 1 ]; then
     test "$(kubectl config current-context)" = "kind-${KIND_EXPERIMENTAL_DOCKER_NETWORK:?}"
     case "$KIND_EXPERIMENTAL_DOCKER_NETWORK" in etrace-ha-*) ;; *) exit 1 ;; esac
+    if [ "${ETRACE_PLAN_LEASE:-0}" = 1 ]; then
+        test "${ETRACE_KERNEL:-0}" = 1
+        export COMPOSE_FILE=compose.yaml:kernel.yaml:plan-lease.yaml
+        plan_lease=true
+    else
+        test "$COMPOSE_FILE" = compose.yaml:ha.yaml
+    fi
 fi
 export KEYS="$(mktemp -d)"
 export CLICKHOUSE_PASSWORD="$(openssl rand -hex 20)"
@@ -33,7 +40,7 @@ awk '/^auth:$/ {print; print "  scoped_tokens:"
 cp ../../../configs/causality/collector.yaml "$KEYS/collector.yaml"
 cp ../../../configs/causality/agent.yaml "$KEYS/agent.yaml"
 if [ "${ETRACE_KERNEL:-0}" = 1 ]; then
-    echo 'fact_policy: {auto_diagnose: true, evidence_grants: [{job: training-1, host: node-0, provider: etrace-linux, token: "${ETRACE_INGEST_TOKEN}"}]}' >> "$KEYS/collector.yaml"
+    printf 'fact_policy: {auto_diagnose: true, plan_k8s_enabled: %s, evidence_grants: [{job: training-1, host: node-0, provider: etrace-linux, token: "${ETRACE_INGEST_TOKEN}"}]}\n' "$plan_lease" >> "$KEYS/collector.yaml"
     echo "  auto_followups: true" >> "$KEYS/agent.yaml"
     echo "  trigger_ttft_ns: 10000000" >> "$KEYS/agent.yaml"
 fi

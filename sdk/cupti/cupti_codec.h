@@ -39,6 +39,8 @@ class CuptiCodec {
 public:
 	explicit CuptiCodec(std::shared_ptr<StreamOrderTracker> tracker = nullptr) : tracker_(std::move(tracker)) {}
 	void operator()(Publisher& destination, const ActivityRecord& record);
+	bool heartbeats() const { return coverage_.enabled(); }
+	void heartbeat(Publisher& out, uint64_t lost);
 	void finish(Publisher& out, uint64_t lost);
 
 private:

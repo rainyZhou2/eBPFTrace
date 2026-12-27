@@ -56,6 +56,15 @@ int main() {
 	context.contextId = 22;
 	assert(decode(&context));
 	codec(out, *decode(&context));
+	const auto pulse = receipt + ".heartbeat";
+	codec.heartbeat(out, 0);
+	{
+		std::ifstream idle(pulse);
+		auto status = Json::parse(idle);
+		assert(status.at("state") == "OPEN" && !status.contains("receipts"));
+		assert(status.at("devices").at(0).at("last_seq") == 0);
+		assert(status.at("devices").at(0).at("watermark_ns") == 0);
+	}
 	codec(out, *decode(&set));
 	ActivityRecord progress{};
 	progress.progress = true;
@@ -87,6 +96,12 @@ int main() {
 		const auto& resources = e["resources"];
 		assert(resources.at(resources.size() - 2) == identity("gpu_partition", part, 3, "node"));
 		assert(resources.back() == identity("gpu", card, 9, "node"));
+	}
+	codec.heartbeat(out, 0);
+	{
+		std::ifstream active(pulse);
+		auto device = Json::parse(active).at("devices").at(0);
+		assert(device.at("watermark_ns") == 101 && device.at("last_seq") == 2 && device.at("dropped") == 0);
 	}
 	codec.finish(out, 0);
 	std::ifstream stream(receipt);

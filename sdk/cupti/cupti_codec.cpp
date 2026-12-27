@@ -523,6 +523,9 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 			deferred_events_.erase(first, last);
 	}
 }
+void CuptiCodec::heartbeat(Publisher& out, uint64_t lost) {
+	coverage_.heartbeat(out, lost, generation_lost_);
+}
 void CuptiCodec::finish(Publisher& out, uint64_t lost) {
 	if (!deferred_events_.empty())
 		out.gap(deferred_events_.size(), "cupti_missing_time");

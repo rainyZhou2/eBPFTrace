@@ -5,13 +5,16 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include <algorithm>
+#include <cerrno>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <stdexcept>
 #include <utility>
 
 namespace etrace::sdk {
 namespace {
-void publish_receipt(const std::string& path, const Json& value) {
+void publish_receipt(const std::string& path, const Json& value, bool replace = false) {
 	const auto bytes = value.dump();
 	if (bytes.size() > 32 << 20)
 		throw std::length_error("coverage receipt too large");
@@ -21,14 +24,39 @@ void publish_receipt(const std::string& path, const Json& value) {
 		throw std::invalid_argument("unsafe receipt directory");
 	struct File {
 		int fd;
+		const char* name = nullptr;
 		~File() {
 			if (fd >= 0)
 				::close(fd);
+			if (name)
+				::unlink(name);
 		}
-	} file{::open(path.c_str(), O_WRONLY | O_CLOEXEC | O_NOFOLLOW | O_CREAT | O_EXCL, 0600)};
-	if (file.fd < 0 || ::write(file.fd, bytes.data(), bytes.size()) != static_cast<ssize_t>(bytes.size()) ||
-	    ::fsync(file.fd) || ::close(std::exchange(file.fd, -1)))
-		throw std::runtime_error("coverage receipt write failed");
+	} directory{::open(parent.c_str(), O_DIRECTORY | O_RDONLY | O_CLOEXEC | O_NOFOLLOW)};
+	if (directory.fd < 0)
+		throw std::runtime_error("invalid receipt directory");
+	auto tmp = path + ".pending.XXXXXX";
+	File file{::mkostemp(tmp.data(), O_CLOEXEC)};
+	if (file.fd < 0)
+		throw std::runtime_error("create coverage receipt failed");
+	file.name = tmp.c_str();
+	for (size_t offset = 0; offset < bytes.size();) {
+		const auto written = ::write(file.fd, bytes.data() + offset, bytes.size() - offset);
+		if (written < 0 && errno == EINTR)
+			continue;
+		if (written <= 0)
+			throw std::runtime_error("coverage receipt write failed");
+		offset += static_cast<size_t>(written);
+	}
+	if (::fsync(file.fd) || ::close(std::exchange(file.fd, -1)))
+		throw std::runtime_error("coverage receipt flush failed");
+	if (replace) {
+		if (::rename(tmp.c_str(), path.c_str()))
+			throw std::runtime_error("heartbeat publication failed");
+		file.name = nullptr;
+	} else if (::link(tmp.c_str(), path.c_str()))
+		throw std::runtime_error("receipt already exists or publication failed");
+	if (::fsync(directory.fd))
+		throw std::runtime_error("coverage directory flush failed");
 }
 }  // namespace
 
@@ -134,6 +162,36 @@ void CuptiCoverage::send(Publisher& out, uint32_t ordinal, uint32_t context, Jso
 	++recorded_;
 	if (!device.source->send(std::move(fact), ns))
 		out.gap(1, "cupti_device_activity_dropped");
+}
+
+void CuptiCoverage::heartbeat(Publisher& out, uint64_t lost, bool invalidated) const {
+	if (path_.empty() || !opened_)
+		return;
+	Json devices = Json::array();
+	std::map<uint32_t, uint64_t> watermarks;
+	for (auto& [_, ctx] : contexts_) {
+		auto [it, added] = watermarks.try_emplace(ctx.ordinal, ctx.completed);
+		if (!added)
+			it->second = std::min(it->second, ctx.completed);
+	}
+	for (auto& [ordinal, d] : devices_) {
+		if (!d.source)
+			continue;
+		devices.push_back({{"source", d.source->instance()},
+		                   {"epoch", d.epoch},
+		                   {"last_seq", d.source->sequence()},
+		                   {"watermark_ns", watermarks[ordinal]},
+		                   {"event_count", d.records.size()},
+		                   {"invalidated", invalidated || d.invalid},
+		                   {"dropped", std::max(lost, out.gaps()) + d.source->dropped()}});
+	}
+	publish_receipt(path_ + ".heartbeat",
+	                {{"state", "OPEN"},
+	                 {"host_id", out.host()},
+	                 {"job_id", out.job()},
+	                 {"observed_ns", unix_ns()},
+	                 {"devices", std::move(devices)}},
+	                true);
 }
 
 void CuptiCoverage::finish(Publisher& out, uint64_t lost, bool invalidated) {

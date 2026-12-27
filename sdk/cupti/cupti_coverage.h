@@ -18,6 +18,7 @@ public:
 	void context(Publisher& out, uint32_t ordinal, uint32_t id);
 	void synchronized(uint32_t id, uint64_t ns, uint64_t sequence);
 	void send(Publisher& out, uint32_t ordinal, uint32_t context, Json fact, uint64_t ns);
+	void heartbeat(Publisher& out, uint64_t lost, bool invalidated) const;
 	void finish(Publisher& out, uint64_t lost, bool invalidated);
 
 private:

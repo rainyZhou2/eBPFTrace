@@ -2,6 +2,7 @@
 
 #include <sys/un.h>
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <map>
@@ -104,12 +105,40 @@ public:
 
 private:
 	void run() noexcept {
+		using Clock = std::chrono::steady_clock;
+		auto due = Clock::time_point::max();
+		constexpr auto interval = std::chrono::seconds(5);
+		if constexpr (requires {
+			              codec_.heartbeats();
+			              codec_.heartbeat(destination_, dropped());
+		              })
+			if (codec_.heartbeats())
+				due = Clock::now() + interval;
 		for (;;) {
 			Record record{};
 			bool done;
 			{
 				std::unique_lock lock(mutex_);
-				ready_.wait(lock, [&] { return closing_ || count_; });
+				auto ready = [&] { return closing_ || count_; };
+				if (due == Clock::time_point::max())
+					ready_.wait(lock, ready);
+				else
+					ready_.wait_until(lock, due, ready);
+				if constexpr (requires {
+					              codec_.heartbeats();
+					              codec_.heartbeat(destination_, dropped());
+				              }) {
+					if (!closing_ && due != Clock::time_point::max() && Clock::now() >= due) {
+						lock.unlock();
+						try {
+							codec_.heartbeat(destination_, dropped());
+						} catch (...) {
+							lose(1);
+						}
+						due = Clock::now() + interval;
+						continue;
+					}
+				}
 				done = !count_;
 				if (!done) {
 					record = queue_[head_];

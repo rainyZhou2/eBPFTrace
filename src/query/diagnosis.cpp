@@ -78,7 +78,10 @@ DiagnosisRoutes::DiagnosisRoutes(causality::Repository& repo, std::string tenant
       simulations_(repo, tenant_, std::move(calibrations), persist_calibrations, std::move(policy)),
       decisions_(registry ? &registry->counter_family("etrace_simulation_decisions_total",
                                                       "Simulation publication decisions by model and reason.")
-                          : nullptr) {}
+                          : nullptr),
+      errors_(registry ? &registry->gauge_family("etrace_validation_error_ratio",
+                                                 "Last measured validation error by estimate.")
+                       : nullptr) {}
 
 const AccessScope* DiagnosisRoutes::scope(const httplib::Request& req, std::string_view job, int denial) const {
 	auto* access = auth_.restricted(req.get_header_value("Authorization"));
@@ -175,7 +178,12 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		                  {"topology_refs", page.topology},
 		                  {"next_cursor", page.next_cursor},
 		                  {"targets", Json::array()}};
+		        SolveBudget impact_budget;
+		        impact_budget.deadline = std::chrono::steady_clock::now() + 5s;
 		        for (auto& match : page.targets) {
+			        if (page.status == "COMPLETE")
+				        simulations_.validate_impact(match.diagnosis, match.job, match.snapshot,
+				                                     match.target, impact_budget);
 			        auto row = Json::parse(encode(match.target));
 			        row["job_id"] = match.job;
 			        row["exposure"] = true;
@@ -500,6 +508,13 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		        SolveBudget budget;
 		        budget.deadline = std::chrono::steady_clock::now() + 5s;
 		        const auto sim = simulations_.run(id, report, changes, budget);
+		        if (errors_ && sim.has_validation()) {
+			        errors_->Add({{"estimate", "baseline"}})
+			                .Set(sim.validation().baseline_relative_error());
+			        if (sim.has_signed_delta_ns() || sim.validation().delta_relative_error() > 0)
+				        errors_->Add({{"estimate", "delta"}})
+				                .Set(sim.validation().delta_relative_error());
+		        }
 		        if (decisions_)
 			        decisions_
 			                ->Add({{"model", sim.model().empty() ? "unknown" : sim.model()},

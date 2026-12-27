@@ -251,6 +251,61 @@ std::optional<Calibration> SimulationService::calibration(const std::string& id,
 	return active;
 }
 
+void SimulationService::validate_impact(const std::string& id, const std::string& job, const std::string& snapshot,
+                                        v1::ImpactTarget& target, const SolveBudget& budget) const {
+	if (!policy_.publish_predictions || budget.interrupted() || target.strongest_claim() != "L2" ||
+	    !target.has_delay_ns() || !target.delay_ns().has_upper_ns() || target.control_refs_size() != 4 ||
+	    target.witness_refs().empty() || !target.witness_refs(0).has_event())
+		return;
+	const Calibration* selected = nullptr;
+	for (const auto& record : calibrations_) {
+		const auto& v = record.validation;
+		if (record.model_version != 2 || record.diagnosis_id != id || record.revision != 1 ||
+		    v.tenant != tenant_ || v.job_id != job || v.target_source != target.target().source_instance() ||
+		    v.target_sequence != target.target().sequence())
+			continue;
+		if (selected)
+			return;
+		selected = &record;
+	}
+	if (!selected)
+		return;
+	const auto changes = selected->changes();
+	if (changes.size() != 1 || !changes.front().has_event() || !changes.front().reduction_ns() ||
+	    key(changes.front().event()) != key(target.witness_refs(0).event()))
+		return;
+	auto input = repo_.snapshot(tenant_, id, 1, budget.max_events, budget.max_input_bytes);
+	if (!input || input->tenant() != tenant_ || input->job_id() != job || input->revision() != 1 ||
+	    input->truncated() || input->target().ByteSizeLong() != 0)
+		return;
+	input->clear_revision();
+	if (sha256_hex(input->SerializeAsString()) != snapshot)
+		return;
+	input->set_revision(1);
+	*input->mutable_target() = target.target();
+	auto restored = budget;
+	if (!restore_solver_policy(*input, restored))
+		return;
+	const auto sim = validated_simulation(*input, id, changes, selected, policy_, unix_nano(now()), restored);
+	const auto& v = sim.validation();
+	if (!sim.has_signed_delta_ns() || sim.signed_delta_ns() <= 0 || v.ci95_lower_ns() <= 0 ||
+	    v.ci95_upper_ns() < v.ci95_lower_ns() || sim.validation_ref().empty() || budget.interrupted())
+		return;
+	auto current = repo_.diagnosis(tenant_, id);
+	if (!current || current->graph_revision() != 1 || current->status() != "COMPLETE" ||
+	    current->snapshot_ref() != snapshot ||
+	    !std::ranges::any_of(
+	            current->impact_summary().targets(),
+	            [&](const auto& match) { return match.SerializeAsString() == target.SerializeAsString(); }) ||
+	    selected->validation.expires_at_ns <= unix_nano(now()) || budget.interrupted())
+		return;
+	target.set_strongest_claim("L3");
+	target.set_validation_ref(sim.validation_ref());
+	target.mutable_benefit_ns()->set_lower_ns(v.ci95_lower_ns());
+	target.mutable_benefit_ns()->set_upper_ns(v.ci95_upper_ns());
+	target.clear_missing_evidence();
+}
+
 v1::Simulation SimulationService::run(const std::string& id, const v1::Diagnosis& report,
                                       const std::vector<v1::Intervention>& changes, const SolveBudget& budget) const {
 	const auto revision = report.graph_revision();

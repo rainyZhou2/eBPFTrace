@@ -18,6 +18,8 @@ public:
 	causality::v1::Simulation run(const std::string& id, const causality::v1::Diagnosis& report,
 	                              const std::vector<causality::v1::Intervention>& changes,
 	                              const causality::SolveBudget& budget) const;
+	void validate_impact(const std::string& id, const std::string& job, const std::string& snapshot,
+	                     causality::v1::ImpactTarget& target, const causality::SolveBudget& budget) const;
 	std::vector<HistoricalSimulation> history(const std::string& id, uint64_t revision,
 	                                          const std::string& scenario_key) const;
 

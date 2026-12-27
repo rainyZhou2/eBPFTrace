@@ -17,6 +17,7 @@ namespace {
 namespace v1 = causality::v1;
 class WindowStorage : public ::testing::Test {
 protected:
+	storage::clickhouse::Options settings;
 	std::string db;
 	std::unique_ptr<storage::clickhouse::Store> store;
 	const int64_t epoch = unix_nano(now()) - 100000000;
@@ -57,6 +58,7 @@ protected:
 		o.database = db;
 		o.max_open_conns = 1;
 		o.causality_enabled = true;
+		settings = o;
 		store = std::make_unique<storage::clickhouse::Store>(o);
 		job.id = std::string(64, 'a');
 		job.revision = 1;
@@ -125,6 +127,21 @@ TEST_F(WindowStorage, HistoricalTopologyCandidatesRequireExactGenerationScopeAnd
 	request.mutable_resource()->set_generation(9);
 	request.set_begin_ns(epoch + 500);
 	EXPECT_TRUE(store->candidates("tenant", request).jobs.empty());
+}
+
+TEST_F(WindowStorage, ScopedWorkerFiltersBeforeFairQueueLimit) {
+	for (auto name : {"a", "b", "c"}) {
+		job.request.set_job_id(name);
+		store->submit("tenant", std::string(64, *name), job.request);
+	}
+	settings.worker_jobs = {"c"};
+	settings.auto_migrate = false;
+	storage::clickhouse::Store scoped(settings);
+	auto pending = scoped.pending("tenant", 1);
+	ASSERT_EQ(pending.size(), 1u);
+	EXPECT_EQ(pending.front().request.job_id(), "c");
+	EXPECT_GT(pending.front().oldest_pending_ns, 0);
+	EXPECT_EQ(store->pending("tenant", 8).size(), 3u);
 }
 
 TEST_F(WindowStorage, QueuedImpactsAreVisibleOnlyToAuthorizedSubmitter) {
@@ -278,6 +295,58 @@ TEST_F(WindowStorage, TenantBacklogCannotStarveOrPopulateAnotherTenantsWindow) {
 	EXPECT_EQ(store->pending("quiet", 4).size(), 1u);
 	EXPECT_TRUE(store->pending("absent", 4).empty());
 	EXPECT_FALSE(store->diagnosis("absent", job.id, {}));
+}
+TEST_F(WindowStorage, ImpactBenefitRequiresMatchingValidationAndLivePinnedPublication) {
+	job.request.clear_target();
+	auto* filter = job.request.mutable_impact();
+	filter->set_input_cutoff_ns(job.input_cutoff);
+	auto& device = *filter->mutable_resource();
+	device.set_kind("nvme");
+	device.set_generation(1);
+	device.set_scope("node");
+	device.set_opaque_id("disk");
+	store->submit("tenant", job.id, job.request);
+	*batch.add_events() = make("zz", 1);
+	store->write_facts("tenant", batch);
+	auto input = store->load("tenant", job, 10, 8192);
+	input.clear_revision();
+	const auto data = input.SerializeAsString(), hash = sha256_hex(data);
+	store->save_artifact("tenant", job.id, 1, job.input_cutoff, causality::ArtifactKind::input, {hash, data});
+	input.set_revision(1);
+	*input.mutable_target() = input.events(0).id();
+	auto record = query::testing::approved(input, {"zz", 1, 2}, 5, 3);
+	v1::Diagnosis out;
+	out.set_snapshot_ref(hash);
+	out.set_job_id("bounded");
+	out.set_tenant("tenant");
+	out.set_status("COMPLETE");
+	out.set_graph_revision(1);
+	*out.mutable_impact_summary()->mutable_filter() = *filter;
+	auto& target = *out.mutable_impact_summary()->add_targets();
+	target.set_strongest_claim("L2");
+	*target.mutable_target() = input.target();
+	*target.add_witness_refs()->mutable_event() = input.target();
+	target.mutable_delay_ns()->set_lower_ns(2);
+	target.mutable_delay_ns()->set_upper_ns(3);
+	for (int i = 1; i <= 4; ++i)
+		*target.add_control_refs() = make("control", i).id();
+	store->publish("tenant", job, out, hash);
+	auto validate = [&](const std::string& ref) {
+		auto result = target;
+		query::SimulationService service(*store, "tenant", {record}, false, query::testing::publication());
+		service.validate_impact(job.id, "bounded", ref, result, {});
+		return result;
+	};
+	EXPECT_FALSE(validate(std::string(64, '0')).has_benefit_ns());
+	auto validated = validate(hash);
+	ASSERT_EQ(validated.strongest_claim(), "L3") << validated.DebugString();
+	EXPECT_EQ(validated.benefit_ns().lower_ns(), 2);
+	EXPECT_FALSE(validated.validation_ref().empty());
+	record.validation.revoked = true;
+	EXPECT_FALSE(validate(hash).has_benefit_ns());
+	record.validation.revoked = false;
+	ASSERT_TRUE(store->cancel("tenant", job.id));
+	EXPECT_FALSE(validate(hash).has_benefit_ns());
 }
 TEST_F(WindowStorage, CalibrationRemainsBoundAfterQueryRestart) {
 	store->submit("tenant", job.id, job.request);

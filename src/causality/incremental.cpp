@@ -19,6 +19,7 @@ IncrementalDag::IncrementalDag(std::vector<DagNode> graph, size_t target)
 	for (size_t node = 0; node < graph_.size(); ++node) {
 		if (!graph_[node].duration)
 			return;
+		baseline_[node] = graph_[node].release_ns;
 		pending[node] = graph_[node].prerequisites.size();
 		if (!pending[node])
 			ready.push_back(node);
@@ -61,7 +62,7 @@ std::optional<uint64_t> IncrementalDag::replay(const std::map<size_t, uint64_t>&
 		const auto node = pending.begin()->second;
 		pending.erase(pending.begin());
 		++recomputed_;
-		uint64_t start = 0;
+		uint64_t start = graph_[node].release_ns;
 		for (size_t parent : graph_[node].prerequisites) {
 			const auto found = changed.find(parent);
 			start = std::max(start, found == changed.end() ? baseline_[parent] : found->second);
@@ -103,7 +104,8 @@ struct Changes {
 		for (const auto& resource : event.resources())
 			resources.insert(key(resource));
 		// These facts can affect a third event through group membership, a gate or a lifetime.
-		global |= event.has_collective() || event.has_lifecycle() ||
+		global |= event.has_storage_io() || event.has_transfer_segment() || event.has_collective() ||
+		          event.has_group_membership() || event.has_lifecycle() ||
 		          event.synchronization().action() == v1::Synchronization::CUDA_EVENT_COMPLETE ||
 		          event.synchronization().action() == v1::Synchronization::CUDA_EVENT_GATE;
 	}

@@ -18,6 +18,7 @@ Path critical_path(const std::vector<DagNode>& graph, size_t target, const std::
 	std::vector<uint64_t> weights(graph.size());
 	for (size_t node = 0; node < graph.size(); ++node) {
 		const auto& activity = graph[node];
+		longest[node] = activity.release_ns;
 		pending[node] = activity.prerequisites.size();
 		if (pending[node] == 0) {
 			ready.push_back(node);
@@ -86,7 +87,7 @@ Path critical_path(const std::vector<DagNode>& graph, size_t target, const std::
 			continue;
 		}
 		path.critical.push_back(*i);
-		if (weights[*i] > 0 && weights[*i] == longest[*i]) {
+		if (weights[*i] > 0 && weights[*i] + graph[*i].release_ns == longest[*i]) {
 			path.first_work.insert(*i);
 		}
 		for (auto parent : graph[*i].prerequisites) {

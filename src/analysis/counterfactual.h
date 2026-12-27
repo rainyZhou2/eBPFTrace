@@ -19,6 +19,9 @@ struct SimTask {
 	std::string resource_pool;  // empty means unconstrained
 	uint32_t priority = 0;
 	std::vector<size_t> prerequisites;
+	uint64_t release_ns = 0;
+	std::string source;
+	uint64_t sequence = 0;
 };
 
 struct SimResult {
@@ -37,6 +40,7 @@ struct CalibrationScope {
 	uint64_t revision = 0;
 	std::string scenario_key;
 	bool holdout = false;
+	bool require_complete_model = false;
 };
 
 struct CalibrationCheck {

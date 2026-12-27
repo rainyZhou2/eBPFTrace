@@ -1100,7 +1100,6 @@ void nccl_kernel_bridge_cross_stream_stall_and_calibrated_replay() {
 	require(diag.has_peer_gpu_impact_ns() && diag.peer_gpu_impact_ns() == 820,
 	        "peer_gpu_impact_ns must use conservative inner bound without rejecting cuda_nccl_kernel");
 
-	// External scoped calibration unlocks fixed-DAG counterfactual prediction while window-only remains rejected.
 	v1::Intervention fix;
 	*fix.mutable_event() = gemm.id();
 	fix.set_reduction_ns(500);
@@ -1115,8 +1114,8 @@ void nccl_kernel_bridge_cross_stream_stall_and_calibrated_replay() {
 	                                scenario_key({fix}),
 	                                false};
 	const auto sim = simulate(input, {fix}, scoped);
-	require(sim.status() == "fixed_dag_prediction" && sim.benefit_ns() == 500,
-	        "externally calibrated DAG simulation must predict exact straggler reduction benefit");
+	require(sim.status() == "unmodeled_service" && !sim.has_benefit_ns() && !sim.has_signed_delta_ns(),
+	        "calibration cannot recover unmodeled NCCL service demand");
 
 	// Overlapping non-collective compute work within clock uncertainty on victim GPU must still reject stall loss.
 	auto& busy1 = event(input, 3, 200, "cupti1");

@@ -12,6 +12,7 @@ namespace etrace::causality {
 struct DagNode {
 	std::optional<uint64_t> duration;
 	std::vector<size_t> prerequisites;
+	uint64_t release_ns = 0;
 };
 
 struct Path {

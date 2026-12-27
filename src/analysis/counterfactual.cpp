@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <cmath>
 #include <queue>
+#include <string_view>
+#include <tuple>
 
 #include "core/causality/facts.h"
 
@@ -54,11 +56,12 @@ SimResult simulate_discrete_events(const std::vector<SimTask>& tasks, const std:
 	out.finish_ns.assign(tasks.size(), 0);
 	std::vector<uint64_t> ready_at(tasks.size(), 0);
 
-	// Min-heap by (ready_time, -priority, task_index) for deterministic FIFO/priority tie-breaking.
 	struct ReadyItem {
 		uint64_t ready_ns;
 		uint32_t priority;
 		size_t id;
+		std::string_view source;
+		uint64_t sequence;
 		bool operator>(const ReadyItem& o) const {
 			if (ready_ns != o.ready_ns) {
 				return ready_ns > o.ready_ns;
@@ -66,13 +69,17 @@ SimResult simulate_discrete_events(const std::vector<SimTask>& tasks, const std:
 			if (priority != o.priority) {
 				return priority < o.priority;
 			}
-			return id > o.id;
+			return std::tie(source, sequence, id) > std::tie(o.source, o.sequence, o.id);
 		}
 	};
 	std::priority_queue<ReadyItem, std::vector<ReadyItem>, std::greater<>> pq;
+	auto enqueue = [&](size_t i) {
+		const auto& task = tasks[i];
+		pq.push({std::max(ready_at[i], task.release_ns), task.priority, i, task.source, task.sequence});
+	};
 	for (size_t i = 0; i < tasks.size(); ++i) {
 		if (pending[i] == 0) {
-			pq.push({0, tasks[i].priority, i});
+			enqueue(i);
 		}
 	}
 
@@ -114,7 +121,7 @@ SimResult simulate_discrete_events(const std::vector<SimTask>& tasks, const std:
 		for (auto child : dependents[u]) {
 			ready_at[child] = std::max(ready_at[child], finish);
 			if (--pending[child] == 0) {
-				pq.push({ready_at[child], tasks[child].priority, child});
+				enqueue(child);
 			}
 		}
 	}

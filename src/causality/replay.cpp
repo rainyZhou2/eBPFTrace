@@ -1,4 +1,4 @@
-#include "causality/solved.h"
+#include "causality/replay.h"
 
 #include <algorithm>
 #include <format>
@@ -6,8 +6,31 @@
 
 #include "causality/incremental.h"
 #include "causality/interval_bounds.h"
+#include "causality/solved.h"
+#include "platform/digest.h"
 
 namespace etrace::causality {
+
+bool valid_intervention(const v1::Intervention& change) {
+	const bool range = change.has_minimum_reduction_ns() || change.has_maximum_reduction_ns();
+	if (change.has_speedup_percent()) {
+		const auto bounded = [](std::string_view value) { return !value.empty() && value.size() <= 256; };
+		return change.speedup_percent() > 0 && change.speedup_percent() <= 100 && !change.has_event() &&
+		       !change.has_capacity() && !change.reduction_ns() && !range &&
+		       (change.has_match_operation() || change.has_match_resource_kind()) &&
+		       (!change.has_match_operation() || bounded(change.match_operation())) &&
+		       (!change.has_match_resource_kind() || bounded(change.match_resource_kind())) &&
+		       (!change.has_match_resource_id() ||
+		        (change.has_match_resource_kind() && bounded(change.match_resource_id())));
+	}
+	if (!valid(change.event()) || change.has_match_operation() || change.has_match_resource_kind() ||
+	    change.has_match_resource_id())
+		return false;
+	if (change.has_capacity())
+		return change.capacity() > 0 && !change.reduction_ns() && !range;
+	return change.reduction_ns() && change.minimum_reduction_ns() <= change.reduction_ns() &&
+	       (!change.has_maximum_reduction_ns() || change.maximum_reduction_ns() >= change.reduction_ns());
+}
 
 std::string scenario_key(const std::vector<v1::Intervention>& changes, bool holdout) {
 	std::vector<std::string> steps;
@@ -24,6 +47,10 @@ std::string scenario_key(const std::vector<v1::Intervention>& changes, bool hold
 		steps.push_back(std::format(
 		        "{}:{}:{}:{}:{}:{}", event.source_instance().size(), event.source_instance(), event.sequence(),
 		        holdout ? 0 : change.reduction_ns(), change.has_capacity(), change.capacity()));
+		if (change.has_minimum_reduction_ns())
+			steps.back().append(std::format(":min:{}", change.minimum_reduction_ns()));
+		if (change.has_maximum_reduction_ns())
+			steps.back().append(std::format(":max:{}", change.maximum_reduction_ns()));
 	}
 	std::ranges::sort(steps);
 	std::string key;
@@ -51,7 +78,7 @@ struct Model {
 	std::optional<IncrementalDag> dag;
 	int64_t earliest = INT64_MAX;
 
-	std::string prepare(detail::Solved& result, const v1::WindowInput& input) {
+	std::string prepare(detail::Solved& result, const v1::WindowInput& input, bool strict) {
 		node_durations.reserve(result.graph.size());
 		node_has_duration.reserve(result.graph.size());
 		for (const auto& n : result.graph) {
@@ -61,6 +88,9 @@ struct Model {
 		std::map<Pool, size_t> pool_index;
 		for (size_t i = 0; i < result.events.size(); ++i) {
 			const auto& e = *result.events[i];
+			if (e.replay_release_ns() > distance(input.begin_ns(), input.end_ns()))
+				return "invalid_release";
+			result.graph[i].release_ns = e.replay_release_ns();
 			earliest = std::min(earliest, e.stamp().normalized_ns());
 			if (!e.has_replay_resource())
 				continue;
@@ -68,6 +98,11 @@ struct Model {
 			if (spec.discipline() != v1::ReplayResource::FIFO_PRIORITY || !spec.capacity() ||
 			    !has_resource(e, spec.pool()) || e.execution().kind() == v1::TARGET_BOUNDARY)
 				return "unknown_resource_discipline";
+			if (strict && (spec.pool().scope() != e.host_id() || !spec.members_complete() ||
+			               !spec.no_external_occupancy() || !spec.initially_empty() ||
+			               !spec.service_excludes_queueing() || !spec.non_preemptive() ||
+			               !e.has_replay_release_ns() || input.targeted_slice()))
+				return "incomplete_resource_pool";
 			auto [it, inserted] = pool_index.emplace(Pool{e.host_id(), key(spec.pool())}, pools.size());
 			if (inserted)
 				pools.push_back({std::to_string(it->second), spec.capacity()});
@@ -78,14 +113,28 @@ struct Model {
 		if (pools.empty()) {
 			dag.emplace(std::move(result.graph), 0);
 		} else {
+			if (result.graph.size() != result.events.size())
+				return "incomplete_resource_pool";
 			for (const auto& other : input.events()) {
-				if (other.has_replay_resource() && !result.positions.contains(key(other.id())) &&
-				    pool_index.contains({other.host_id(), key(other.replay_resource().pool())}))
+				auto unmodeled = [&](const v1::Identity& id) {
+					return pool_index.contains({other.host_id(), key(id)}) &&
+					       (!result.positions.contains(key(other.id())) ||
+					        !other.has_replay_resource() ||
+					        key(id) != key(other.replay_resource().pool()));
+				};
+				if ((other.has_replay_resource() && unmodeled(other.replay_resource().pool())) ||
+				    (other.has_actor() && unmodeled(other.actor())) ||
+				    std::ranges::any_of(other.resources(), unmodeled))
 					return "incomplete_resource_pool";
 			}
 			for (size_t i = 0; i < result.events.size(); ++i) {
 				auto& task = tasks.emplace_back();
 				task.duration_ns = result.graph[i].duration.value();
+				task.release_ns = result.graph[i].release_ns;
+				task.source = result.events[i]->id().source_instance();
+				task.sequence = result.events[i]->id().sequence();
+				if (strict && task.duration_ns && !result.events[i]->has_replay_release_ns())
+					return "unknown_release";
 				task.prerequisites = std::move(result.graph[i].prerequisites);
 				if (auto pool = pool_of.find(i); pool != pool_of.end()) {
 					task.resource_pool = pools[pool->second].name;
@@ -151,7 +200,7 @@ bool matches_class(const v1::Event& event, const v1::Intervention& change) {
 	}
 	if (change.has_match_resource_kind() && !change.match_resource_kind().empty()) {
 		const bool ok = std::ranges::any_of(event.resources(), [&](const auto& r) {
-			if (r.kind() != change.match_resource_kind()) {
+			if (!stable(r) || r.kind() != change.match_resource_kind()) {
 				return false;
 			}
 			return !change.has_match_resource_id() || change.match_resource_id().empty() ||
@@ -173,19 +222,31 @@ struct Interventions {
 	std::set<std::string> assumptions;
 	bool sensitivity = false;
 
+	std::string digest(const detail::Solved& result, const Model& model) const {
+		std::vector<std::string> targets;
+		auto include = [&](size_t node, char mode, uint64_t amount) {
+			const auto& id = result.events[node]->id();
+			targets.push_back(std::format("{}:{}:{}:{}:{};", mode, id.source_instance().size(),
+			                              id.source_instance(), id.sequence(), amount));
+		};
+		for (auto [node, reduction] : joint.reductions)
+			include(node, 'r', reduction);
+		for (auto [node, pool] : model.pool_of) {
+			if (const auto it = joint.capacities.find(pool); it != joint.capacities.end())
+				include(node, 'c', it->second);
+		}
+		std::ranges::sort(targets);
+		std::string bytes;
+		for (const auto& target : targets)
+			bytes.append(target);
+		return sha256_hex(bytes);
+	}
+
 	bool parse(const detail::Solved& result, const Model& model, const std::vector<v1::Intervention>& changes) {
 		std::set<size_t> seen;
 		for (const auto& change : changes) {
 			if (change.has_speedup_percent()) {
 				const uint32_t pct = change.speedup_percent();
-				const bool has_op = change.has_match_operation() && !change.match_operation().empty();
-				const bool has_res =
-				        change.has_match_resource_kind() && !change.match_resource_kind().empty();
-				if (pct == 0 || pct > 100 || (!has_op && !has_res) || change.has_event() ||
-				    change.has_capacity() || change.reduction_ns() ||
-				    change.has_minimum_reduction_ns() || change.has_maximum_reduction_ns()) {
-					return false;
-				}
 				std::vector<std::pair<size_t, uint64_t>> group;
 				for (size_t idx = 0; idx < result.events.size(); ++idx) {
 					const auto& event = *result.events[idx];
@@ -270,38 +331,56 @@ struct Interventions {
 
 bool effects(Model& model, const Interventions& interventions, const std::vector<v1::Intervention>& changes,
              uint64_t baseline, uint64_t joint, v1::Simulation& output, const SolveBudget& budget) {
+	const __int128 delta = static_cast<__int128>(baseline) - joint;
+	__int128 interaction = delta;
+	auto fits = [&](const __int128 value) {
+		if (value >= INT64_MIN && value <= INT64_MAX)
+			return true;
+		output.set_status("duration_overflow");
+		return false;
+	};
+	if (!fits(delta))
+		return false;
 	for (size_t i = 0; i < changes.size(); ++i) {
 		auto& effect = *output.add_effects();
-		if (changes[i].has_event()) {
+		effect.set_intervention_key(sha256_hex(scenario_key({changes[i]})));
+		if (changes[i].has_event())
 			*effect.mutable_event() = changes[i].event();
-		}
-		if (changes.size() == 1) {
-			effect.set_standalone_benefit_ns(baseline - joint);
-			effect.set_marginal_benefit_ns(baseline - joint);
-			continue;
-		}
-		const auto node = interventions.indices[i];
-		Scenario standalone;
-		auto rest = interventions.joint;
-		if (changes[i].has_capacity()) {
-			const auto pool = model.pool_of.at(node);
-			standalone.capacities.emplace(pool, changes[i].capacity());
-			rest.capacities.erase(pool);
-		} else {
-			for (auto [idx, red] : interventions.matched[i]) {
-				standalone.reductions.emplace(idx, red);
-				rest.reductions.erase(idx);
+		__int128 standalone = delta, marginal = delta;
+		if (changes.size() > 1) {
+			Scenario item;
+			auto rest = interventions.joint;
+			if (changes[i].has_capacity()) {
+				const auto pool = model.pool_of.at(interventions.indices[i]);
+				item.capacities.emplace(pool, changes[i].capacity());
+				rest.capacities.erase(pool);
+			} else {
+				for (auto [idx, red] : interventions.matched[i]) {
+					item.reductions.emplace(idx, red);
+					rest.reductions.erase(idx);
+				}
 			}
+			const auto single = model.run(item, budget, output);
+			const auto others = model.run(rest, budget, output);
+			if (!single || !others)
+				return false;
+			standalone = static_cast<__int128>(baseline) - *single;
+			marginal = static_cast<__int128>(*others) - joint;
 		}
-		const auto single = model.run(standalone, budget, output);
-		const auto others = model.run(rest, budget, output);
-		if (!single || !others)
+		if (!fits(standalone) || !fits(marginal))
 			return false;
-		if (*single <= baseline)
-			effect.set_standalone_benefit_ns(baseline - *single);
-		if (joint <= *others)
-			effect.set_marginal_benefit_ns(*others - joint);
+		interaction -= standalone;
+		effect.set_standalone_delta_ns(standalone);
+		effect.set_marginal_delta_ns(marginal);
+		if (standalone >= 0)
+			effect.set_standalone_benefit_ns(standalone);
+		if (marginal >= 0)
+			effect.set_marginal_benefit_ns(marginal);
 	}
+	if (!fits(interaction))
+		return false;
+	output.set_signed_delta_ns(delta);
+	output.set_interaction_ns(interaction);
 	return true;
 }
 
@@ -310,7 +389,7 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 	v1::Simulation simulation;
 	simulation.set_graph_revision(input.revision());
 	simulation.set_status("model_unvalidated");
-	if (changes.empty() || changes.size() > 128) {
+	if (changes.empty() || changes.size() > 128 || !std::ranges::all_of(changes, valid_intervention)) {
 		simulation.set_status("invalid_intervention");
 		return simulation;
 	}
@@ -318,20 +397,35 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 		return simulation;
 	auto result = detail::build(input, budget);
 	const bool externally_calibrated = !use_window_measurement && calibration.scope.has_value();
-	const bool bounded_clock_only = externally_calibrated && !result.diagnosis.truncated() &&
+	const bool strict = externally_calibrated && calibration.scope->require_complete_model;
+	for (const auto* event : result.events) {
+		if (event->activity().activity_kind() == "cuda_nccl_kernel" ||
+		    (strict && event->has_collective() &&
+		     (event->collective().phase() == v1::DEVICE_COMPLETE ||
+		      event->collective().phase() == v1::TRANSFER))) {
+			simulation.set_status("unmodeled_service");
+			return simulation;
+		}
+		if (event->has_wait() && (event->wait().mode() == v1::ANY || event->wait().mode() == v1::QUORUM)) {
+			simulation.set_status("unsupported_winner_change");
+			return simulation;
+		}
+	}
+	const bool bounded_clock_only = externally_calibrated && !strict && !result.diagnosis.truncated() &&
 	                                result.diagnosis.unknown_reasons_size() == 1 &&
 	                                result.diagnosis.unknown_reasons(0) == "uncertain_clock_duration";
 	const bool model_complete = (result.diagnosis.status() == "COMPLETE" || bounded_clock_only) &&
 	                            (result.replayable || (externally_calibrated && result.calibrated_dag_replayable));
-	if (!model_complete) {
+	if (!model_complete || result.diagnosis.truncated()) {
 		simulation.set_status("incomplete_execution_model");
 		return simulation;
 	}
 	Model model;
-	if (auto error = model.prepare(result, input); !error.empty()) {
+	if (auto error = model.prepare(result, input, strict); !error.empty()) {
 		simulation.set_status(error);
 		return simulation;
 	}
+	simulation.set_model(model.dag ? "fixed_dag" : "resource_constrained");
 	Interventions interventions;
 	if (!interventions.parse(result, model, changes)) {
 		simulation.set_status("invalid_intervention");
@@ -341,6 +435,7 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 		simulation.set_status("unsupported_resource_sensitivity");
 		return simulation;
 	}
+	simulation.set_expanded_targets_digest(interventions.digest(result, model));
 	if (use_window_measurement) {
 		const auto finish = end(*result.events.front())->normalized_ns();
 		if (finish < model.earliest)
@@ -352,16 +447,14 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 	if (!baseline)
 		return simulation;
 	simulation.set_predicted_baseline_ns(*baseline);
-	if (!validate_baseline_calibration(*baseline, calibration))
+	if (!validate_baseline_calibration(*baseline, calibration)) {
+		simulation.add_rejection_reasons("baseline_error");
 		return simulation;
+	}
 	const auto scenario = model.run(interventions.joint, budget, simulation);
 	if (!scenario)
 		return simulation;
 	simulation.set_scenario_ns(*scenario);
-	if (*scenario > *baseline) {
-		simulation.set_status("predicted_regression");
-		return simulation;
-	}
 	const auto slow = interventions.sensitivity ? model.run(interventions.minimum, budget, simulation) : scenario;
 	const auto fast = interventions.sensitivity ? model.run(interventions.maximum, budget, simulation) : scenario;
 	if (!slow || !fast || !effects(model, interventions, changes, *baseline, *scenario, simulation, budget)) {
@@ -370,6 +463,9 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 		return simulation;
 	}
 	simulation.set_status(model.dag ? "fixed_dag_prediction" : "resource_constrained_prediction");
+	if (*scenario > *baseline)
+		simulation.set_status("predicted_regression");
+	simulation.set_sensitivity_kind(interventions.sensitivity ? "monotone_input_range" : "scenario_point");
 	simulation.add_assumptions("fixed_dependencies_and_workload");
 	if (!model.dag)
 		simulation.add_assumptions("non_preemptive_fifo_priority_tie_break");
@@ -385,9 +481,12 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 	else
 		simulation.set_calibration_scope(use_window_measurement ? "window_replay_only"
 		                                                        : "external_baseline_only");
-	simulation.mutable_benefit_bounds()->set_lower_ns(*baseline - *slow);
-	simulation.mutable_benefit_bounds()->set_upper_ns(*baseline - *fast);
-	simulation.set_benefit_ns(*baseline - *scenario);
+	if (model.dag) {
+		simulation.mutable_benefit_bounds()->set_lower_ns(*baseline - *slow);
+		simulation.mutable_benefit_bounds()->set_upper_ns(*baseline - *fast);
+	}
+	if (*baseline >= *scenario)
+		simulation.set_benefit_ns(*baseline - *scenario);
 	return simulation;
 }
 
@@ -399,6 +498,11 @@ v1::Simulation checked_replay(const v1::WindowInput& input, const std::vector<v1
 		result.set_graph_revision(input.revision());
 		result.set_status(budget.stop.stop_requested() ? "cancelled" : "deadline_exceeded");
 	}
+	if (!result.has_signed_delta_ns() && result.rejection_reasons().empty())
+		result.add_rejection_reasons(result.status() == "model_unvalidated" ? "missing_independent_holdout"
+		                                                                    : result.status());
+	if (changes.size() <= 128)
+		result.set_scenario_key(sha256_hex(scenario_key(changes)));
 	return result;
 }
 

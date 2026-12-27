@@ -20,13 +20,47 @@ public:
 	DuplicateError() : Error("batch already stored") {}
 };
 
-// Writer persists batches. Implementations must be idempotent on Batch.id
-// so that agents can retry safely; a repeated ID throws DuplicateError or
-// succeeds without storing twice.
+struct TraceSpan {
+	std::string trace_id;
+	std::string span_id;
+	std::string parent_id;
+	std::string service;
+	std::string name;
+	Time start{};
+	Time end{};
+	std::map<std::string, std::string> attrs;
+};
+
+struct TraceSearch {
+	Time from{};
+	Time to{};
+	std::string service;
+	std::string operation;
+	Duration min_duration{0};
+	Duration max_duration{0};
+	int limit = 20;
+};
+
+struct TraceRecord {
+	std::string trace_id;
+	std::string root_service;
+	std::string root_name;
+	Time start{};
+	uint64_t duration_ns = 0;
+	uint32_t span_count = 0;
+};
+
+// Writer persists batches and OTLP spans. Implementations must be idempotent
+// on Batch.id / batch_id so that callers can retry safely; a repeated batch ID
+// throws DuplicateError or succeeds without storing twice.
 class Writer {
 public:
 	virtual ~Writer() = default;
 	virtual void write_batch(const model::Batch& b) = 0;
+	virtual void write_spans(std::string_view batch_id, const std::vector<TraceSpan>& spans) {
+		(void)batch_id;
+		(void)spans;
+	}
 };
 
 struct Filter {
@@ -109,6 +143,14 @@ public:
 	virtual std::vector<Event> events(const EventQuery& q) = 0;
 	// Visit matching events in start-time order. A zero limit visits all matches.
 	virtual void visit_events(const EventQuery& q, const EventVisitor& visit) = 0;
+	virtual std::vector<TraceSpan> trace_spans(std::string_view trace_id) {
+		(void)trace_id;
+		return {};
+	}
+	virtual std::vector<TraceRecord> search_traces(const TraceSearch& q) {
+		(void)q;
+		return {};
+	}
 };
 
 class Store : public Writer, public Reader {

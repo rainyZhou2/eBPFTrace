@@ -31,7 +31,8 @@ std::string read_pem(const std::string& path, std::string_view what) {
 void decode_fields(config::Fields& f, Config& c) {
 	f("enabled", c.enabled)("cert_file", c.cert_file)("key_file", c.key_file)("ca_file", c.ca_file)(
 	        "server_name", c.server_name)("require_client_cert", c.require_client_cert)(
-	        "insecure_skip_verify", c.insecure_skip_verify)("allow_insecure", c.allow_insecure);
+	        "insecure_skip_verify", c.insecure_skip_verify)("allow_insecure", c.allow_insecure)("reload_interval",
+	                                                                                            c.reload_interval);
 }
 
 void validate_server(const Config& c) {

@@ -5,6 +5,7 @@
 #include <grpcpp/security/tls_certificate_provider.h>
 #include <grpcpp/security/tls_credentials_options.h>
 
+#include <algorithm>
 #include <condition_variable>
 #include <format>
 
@@ -23,6 +24,14 @@ std::string grpc_listen_addr(const std::string& listen) {
 		return "[::]" + listen;
 	}
 	return listen;
+}
+
+unsigned int refresh_seconds(Duration d) {
+	if (d <= Duration(0)) {
+		return 60;
+	}
+	auto secs = std::chrono::ceil<std::chrono::seconds>(d).count();
+	return static_cast<unsigned int>(std::clamp<int64_t>(secs, 1, 86400));
 }
 
 }  // namespace
@@ -85,13 +94,25 @@ void Server::run(std::stop_token st) {
 	grpc::ServerBuilder b;
 	std::shared_ptr<grpc::ServerCredentials> creds;
 	if (cfg_.tls.enabled) {
-		auto m = tls::server_material(cfg_.tls);
-		grpc::SslServerCredentialsOptions opts(
-		        cfg_.tls.require_client_cert ? GRPC_SSL_REQUEST_AND_REQUIRE_CLIENT_CERTIFICATE_AND_VERIFY
-		                                     : GRPC_SSL_DONT_REQUEST_CLIENT_CERTIFICATE);
-		opts.pem_root_certs = m.ca;
-		opts.pem_key_cert_pairs.push_back({m.key, m.cert});
-		creds = grpc::SslServerCredentials(opts);
+		// Validate PEM files upfront so misconfiguration fails immediately at startup.
+		tls::server_material(cfg_.tls);
+		auto provider = std::make_shared<grpc::experimental::FileWatcherCertificateProvider>(
+		        cfg_.tls.key_file, cfg_.tls.cert_file, cfg_.tls.ca_file,
+		        refresh_seconds(cfg_.tls.reload_interval));
+		if (auto st_val = provider->ValidateCredentials(); !st_val.ok()) {
+			throw Error(std::format("tls: server credentials: {}", st_val.ToString()));
+		}
+		auto opts_or = grpc::experimental::TlsServerCredentialsOptions::Create(provider);
+		if (!opts_or.ok()) {
+			throw Error(std::format("tls: server options: {}", opts_or.status().ToString()));
+		}
+		if (!cfg_.tls.ca_file.empty()) {
+			opts_or->set_root_certificate_provider(provider);
+		}
+		opts_or->set_cert_request_type(cfg_.tls.require_client_cert
+		                                       ? GRPC_SSL_REQUEST_AND_REQUIRE_CLIENT_CERTIFICATE_AND_VERIFY
+		                                       : GRPC_SSL_DONT_REQUEST_CLIENT_CERTIFICATE);
+		creds = grpc::experimental::TlsServerCredentials(*opts_or);
 	} else {
 		creds = grpc::InsecureServerCredentials();
 	}
@@ -151,31 +172,31 @@ std::shared_ptr<grpc::Channel> dial(const ClientConfig& c) {
 	if (!c.tls.enabled) {
 		creds = grpc::InsecureChannelCredentials();
 	} else {
-		auto m = tls::client_material(c.tls);
+		// Validate client PEM files upfront before starting the background watcher.
+		tls::client_material(c.tls);
+		grpc::experimental::TlsChannelCredentialsOptions o;
 		if (!c.tls.server_name.empty()) {
 			args.SetSslTargetNameOverride(c.tls.server_name);
+			o.set_sni_override(c.tls.server_name);
+		}
+		const std::string root_path = c.tls.insecure_skip_verify ? "" : c.tls.ca_file;
+		if (!c.tls.cert_file.empty() || !root_path.empty()) {
+			auto provider = std::make_shared<grpc::experimental::FileWatcherCertificateProvider>(
+			        c.tls.key_file, c.tls.cert_file, root_path, refresh_seconds(c.tls.reload_interval));
+			if (auto st_val = provider->ValidateCredentials(); !st_val.ok()) {
+				throw Error(std::format("tls: client credentials: {}", st_val.ToString()));
+			}
+			if (!root_path.empty()) {
+				o.set_root_certificate_provider(provider);
+			}
+			if (!c.tls.cert_file.empty()) {
+				o.set_identity_certificate_provider(provider);
+			}
 		}
 		if (c.tls.insecure_skip_verify) {
-			// Without verification the CA is unused; only a client
-			// certificate, when configured, is presented.
-			grpc::experimental::TlsChannelCredentialsOptions o;
-			if (!m.cert.empty()) {
-				auto p = std::make_shared<grpc::experimental::InMemoryCertificateProvider>();
-				std::vector<grpc::experimental::IdentityKeyOrSignerCertPair> pairs{{m.key, m.cert}};
-				if (auto st = p->UpdateIdentityKeyCertPair(pairs); !st.ok()) {
-					throw Error(std::format("tls: client key pair: {}", st.ToString()));
-				}
-				o.set_identity_certificate_provider(p);
-			}
 			o.set_verify_server_certs(false);
-			creds = grpc::experimental::TlsCredentials(o);
-		} else {
-			grpc::SslCredentialsOptions o;
-			o.pem_root_certs = m.ca;
-			o.pem_private_key = m.key;
-			o.pem_cert_chain = m.cert;
-			creds = grpc::SslCredentials(o);
 		}
+		creds = grpc::experimental::TlsCredentials(o);
 	}
 	return grpc::CreateCustomChannel(c.target, creds, args);
 }

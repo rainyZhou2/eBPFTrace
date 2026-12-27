@@ -214,6 +214,8 @@ constexpr const char* kEventColumns =
         "container_id, reason, stack, chain_comm, chain_pid, chain_wake_stack, chain_wait_stack, chain_wait_ns, "
         "chain_trace_id, chain_span_id, chain_wake_evidence, chain_wait_evidence, pod_uid, pod, namespace, "
         "container, gpu_stream, gpu_launches";
+constexpr const char* kSpanColumns =
+        "batch_id, trace_id, span_id, parent_id, service, name, start_time, end_time, duration_ns, attrs";
 
 }  // namespace
 
@@ -221,6 +223,7 @@ Store::Store(Options o) : opts_(std::move(o)) {
 	auto db = quote_ident(opts_.database) + ".";
 	samples_ = db + quote_ident(opts_.samples_table);
 	events_ = db + quote_ident(opts_.events_table);
+	spans_ = db + quote_ident(opts_.spans_table);
 	if (opts_.auto_migrate) {
 		migrate();
 	}
@@ -596,6 +599,182 @@ FROM {} {} ORDER BY start_time)",
 		throw Error(std::format("query events: {}", e.what()));
 	}
 	c.done();
+}
+
+void Store::write_spans(std::string_view batch_id, const std::vector<TraceSpan>& spans) {
+	if (spans.empty()) {
+		return;
+	}
+	ch::Block block;
+	auto bid = std::make_shared<ch::ColumnString>();
+	auto tid = std::make_shared<ch::ColumnString>();
+	auto sid = std::make_shared<ch::ColumnString>();
+	auto pid = std::make_shared<ch::ColumnString>();
+	auto svc = std::make_shared<LcString>();
+	auto name = std::make_shared<LcString>();
+	auto start = std::make_shared<ch::ColumnDateTime64>(9, "UTC");
+	auto end = std::make_shared<ch::ColumnDateTime64>(9, "UTC");
+	auto dur = std::make_shared<ch::ColumnUInt64>();
+	auto attrs = std::make_shared<ch::ColumnMapT<LcString, ch::ColumnString>>(std::make_shared<LcString>(),
+	                                                                          std::make_shared<ch::ColumnString>());
+	const std::string token_id = batch_id.empty() ? "otlp-spans" : std::string(batch_id);
+	for (const auto& sp : spans) {
+		bid->Append(token_id);
+		tid->Append(sp.trace_id);
+		sid->Append(sp.span_id);
+		pid->Append(sp.parent_id);
+		svc->Append(sp.service);
+		name->Append(sp.name);
+		const int64_t s_ns = unix_nano(sp.start);
+		const int64_t e_ns = std::max(s_ns, unix_nano(sp.end));
+		start->Append(s_ns);
+		end->Append(e_ns);
+		dur->Append(static_cast<uint64_t>(e_ns - s_ns));
+		attrs->Append(sp.attrs);
+	}
+	block.AppendColumn("batch_id", bid);
+	block.AppendColumn("trace_id", tid);
+	block.AppendColumn("span_id", sid);
+	block.AppendColumn("parent_id", pid);
+	block.AppendColumn("service", svc);
+	block.AppendColumn("name", name);
+	block.AppendColumn("start_time", start);
+	block.AppendColumn("end_time", end);
+	block.AppendColumn("duration_ns", dur);
+	block.AppendColumn("attrs", attrs);
+
+	std::string sql =
+	        std::format("INSERT INTO {} ({}) SETTINGS insert_deduplicate = 1, insert_deduplication_token = {}",
+	                    spans_, kSpanColumns, sql_string(token_id + ":spans"));
+	if (!opts_.cluster.empty()) {
+		sql += ", insert_distributed_sync = 1";
+	}
+	sql += " VALUES";
+	auto c = acquire();
+	try {
+		c->BeginInsert(sql);
+		c->SendInsertBlock(block);
+		c->EndInsert();
+	} catch (const std::exception& e) {
+		throw Error(std::format("send {}: {}", spans_, e.what()));
+	}
+	c.done();
+}
+
+std::vector<TraceSpan> Store::trace_spans(std::string_view trace_id) {
+	Where w;
+	w.conds.push_back("trace_id = " + w.param("String", std::string(trace_id)));
+	auto sql = std::format(
+	        R"(SELECT trace_id, span_id, parent_id, toString(service), toString(name),
+	toUnixTimestamp64Nano(start_time), toUnixTimestamp64Nano(end_time),
+	CAST(mapKeys(attrs) AS Array(String)), mapValues(attrs)
+FROM {} {} ORDER BY start_time, span_id LIMIT 10000)",
+	        spans_, w.sql());
+	sql += query_settings();
+
+	std::vector<TraceSpan> out;
+	std::map<std::string, size_t> seen;
+	ch::Query query(sql);
+	query.SetParams(w.params);
+	query.OnData([&](const ch::Block& b) {
+		for (size_t r = 0; r < b.GetRowCount(); r++) {
+			TraceSpan sp;
+			sp.trace_id = string_at(b[0], r);
+			sp.span_id = string_at(b[1], r);
+			if (seen.contains(sp.span_id)) {
+				continue;
+			}
+			seen.emplace(sp.span_id, out.size());
+			sp.parent_id = string_at(b[2], r);
+			sp.service = string_at(b[3], r);
+			sp.name = string_at(b[4], r);
+			sp.start = from_unix_nano(number_at<int64_t>(b[5], r));
+			sp.end = from_unix_nano(number_at<int64_t>(b[6], r));
+			auto keys = strings_at(b[7], r);
+			auto vals = strings_at(b[8], r);
+			for (size_t i = 0; i < keys.size() && i < vals.size(); ++i) {
+				sp.attrs[std::move(keys[i])] = std::move(vals[i]);
+			}
+			out.push_back(std::move(sp));
+		}
+	});
+	auto c = acquire();
+	try {
+		c->Select(query);
+	} catch (const std::exception& e) {
+		throw Error(std::format("query trace spans: {}", e.what()));
+	}
+	c.done();
+	return out;
+}
+
+std::vector<TraceRecord> Store::search_traces(const TraceSearch& q) {
+	Where w;
+	if (!is_zero(q.from)) {
+		w.conds.push_back(std::format("end_time >= fromUnixTimestamp64Nano({}, 'UTC')",
+		                              w.param("Int64", std::to_string(unix_nano(q.from)))));
+	}
+	if (!is_zero(q.to)) {
+		w.conds.push_back(std::format("start_time <= fromUnixTimestamp64Nano({}, 'UTC')",
+		                              w.param("Int64", std::to_string(unix_nano(q.to)))));
+	}
+	std::vector<std::string> having;
+	if (!q.service.empty()) {
+		having.push_back(std::format("countIf(service = {}) > 0", w.param("String", q.service)));
+	}
+	if (!q.operation.empty()) {
+		having.push_back(std::format("countIf(name = {}) > 0", w.param("String", q.operation)));
+	}
+	if (q.min_duration > Duration(0)) {
+		having.push_back(
+		        std::format("dur_ns >= {}", w.param("UInt64", std::to_string(q.min_duration.count()))));
+	}
+	if (q.max_duration > Duration(0)) {
+		having.push_back(
+		        std::format("dur_ns <= {}", w.param("UInt64", std::to_string(q.max_duration.count()))));
+	}
+	std::string having_sql;
+	for (size_t i = 0; i < having.size(); ++i) {
+		having_sql += (i == 0 ? " HAVING " : " AND ") + having[i];
+	}
+	const int lim = std::clamp(q.limit > 0 ? q.limit : 20, 1, 1000);
+	auto sql = std::format(
+	        R"(SELECT trace_id,
+	argMin(toString(service), tuple(parent_id != '', start_time)) AS root_svc,
+	argMin(toString(name), tuple(parent_id != '', start_time)) AS root_op,
+	min(toUnixTimestamp64Nano(start_time)) AS min_start_ns,
+	toUInt64(greatest(max(toUnixTimestamp64Nano(end_time)) - min(toUnixTimestamp64Nano(start_time)), 0)) AS dur_ns,
+	toUInt32(uniqExact(span_id)) AS spans_n
+FROM {} {}
+GROUP BY trace_id{}
+ORDER BY min_start_ns DESC, trace_id ASC
+LIMIT {})",
+	        spans_, w.sql(), having_sql, lim);
+	sql += query_settings();
+
+	std::vector<TraceRecord> out;
+	ch::Query query(sql);
+	query.SetParams(w.params);
+	query.OnData([&](const ch::Block& b) {
+		for (size_t r = 0; r < b.GetRowCount(); r++) {
+			TraceRecord rec;
+			rec.trace_id = string_at(b[0], r);
+			rec.root_service = string_at(b[1], r);
+			rec.root_name = string_at(b[2], r);
+			rec.start = from_unix_nano(number_at<int64_t>(b[3], r));
+			rec.duration_ns = number_at<uint64_t>(b[4], r);
+			rec.span_count = number_at<uint32_t>(b[5], r);
+			out.push_back(std::move(rec));
+		}
+	});
+	auto c = acquire();
+	try {
+		c->Select(query);
+	} catch (const std::exception& e) {
+		throw Error(std::format("search traces: {}", e.what()));
+	}
+	c.done();
+	return out;
 }
 
 void Store::ping(Duration timeout) {

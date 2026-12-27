@@ -17,6 +17,9 @@ struct Config {
 	// allow_insecure permits credentials over a plaintext channel. It must
 	// be set explicitly for deployments that terminate TLS elsewhere.
 	bool allow_insecure = false;
+	// Interval at which gRPC file-backed certificate providers poll PEM files
+	// for cert-manager hot rotation.
+	Duration reload_interval = 60s;
 };
 
 void decode_fields(config::Fields& f, Config& c);

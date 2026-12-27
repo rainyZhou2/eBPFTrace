@@ -211,14 +211,14 @@ etrace_library(etrace_storage_clickhouse
   SOURCES src/storage/clickhouse/clickhouse.cpp src/storage/clickhouse/schema.cpp src/storage/clickhouse/causality.cpp src/storage/clickhouse/window.cpp
   DEPS etrace_storage etrace_clickhouse_cpp etrace_causality_proto)
 etrace_library(etrace_storage_drivers SOURCES src/storage/drivers.cpp DEPS etrace_storage etrace_storage_clickhouse)
-etrace_library(etrace_tracing SOURCES src/tracing/tracing.cpp src/tracing/jaeger.cpp src/tracing/tempo.cpp DEPS etrace_platform etrace_otlp_proto)
+etrace_library(etrace_tracing SOURCES src/tracing/tracing.cpp src/tracing/jaeger.cpp src/tracing/tempo.cpp src/tracing/storage_backend.cpp DEPS etrace_platform etrace_storage etrace_otlp_proto)
 etrace_library(etrace_query
   SOURCES src/query/flame.cpp src/query/pprof.cpp src/query/json.cpp src/query/service.cpp src/query/http.cpp
           src/query/auth.cpp src/query/calibration.cpp src/query/diagnosis.cpp src/query/ui.cpp ${UI_INDEX} ${UI_JS} ${CAUSE_JS} ${UI_CSS}
   DEPS etrace_storage etrace_tracing etrace_causality)
 etrace_library(etrace_collector
-  SOURCES src/collector/service.cpp src/collector/grpc.cpp src/collector/auth.cpp src/collector/causality/legacy.cpp src/collector/causality/capture.cpp
-  DEPS etrace_storage etrace_wire etrace_causality)
+  SOURCES src/collector/service.cpp src/collector/grpc.cpp src/collector/otlp.cpp src/collector/auth.cpp src/collector/causality/legacy.cpp src/collector/causality/capture.cpp
+  DEPS etrace_storage etrace_wire etrace_causality etrace_otlp_proto)
 etrace_library(etrace_symbol
   SOURCES src/symbol/elf.cpp src/symbol/table.cpp src/symbol/resolver.cpp src/symbol/debuginfod.cpp
   DEPS etrace_platform)

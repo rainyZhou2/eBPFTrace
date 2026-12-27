@@ -51,7 +51,7 @@ void run(std::stop_token st, const Config& cfg) {
 	auto log = log::make(cfg.common.log, "etrace-query");
 	telemetry::Registry reg;
 	auto store = storage::open(cfg.storage);
-	auto backend = tracing::open(cfg.trace_backend);
+	auto backend = tracing::open(cfg.trace_backend, store.get());
 
 	etrace::query::Service svc(*store);
 	auto auth_config = cfg.auth;

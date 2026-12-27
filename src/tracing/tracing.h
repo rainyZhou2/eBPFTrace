@@ -9,6 +9,10 @@
 #include "platform/error.h"
 #include "platform/time.h"
 
+namespace etrace::storage {
+class Reader;
+}
+
 namespace etrace::tracing {
 
 class NotFound : public Error {
@@ -67,7 +71,7 @@ public:
 };
 
 // open returns nullptr when no driver is configured. Supported drivers:
-// "jaeger" and "tempo".
-std::unique_ptr<Backend> open(const config::Plugin& cfg);
+// "jaeger", "tempo", and "storage" (when reader != nullptr).
+std::unique_ptr<Backend> open(const config::Plugin& cfg, storage::Reader* reader = nullptr);
 
 }  // namespace etrace::tracing

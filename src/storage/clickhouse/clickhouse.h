@@ -21,6 +21,7 @@ struct Options {
 	std::string database = "etrace";
 	std::string samples_table = "offcpu_samples";
 	std::string events_table = "offcpu_events";
+	std::string spans_table = "otel_spans";
 	std::string cluster;
 	std::string username;
 	std::string password;
@@ -64,9 +65,12 @@ public:
 	// token, so a retry after a partial failure only fills in what is
 	// missing.
 	void write_batch(const model::Batch& b) override;
+	void write_spans(std::string_view batch_id, const std::vector<TraceSpan>& spans) override;
 	std::vector<ChainValue> offcpu_chains(const ChainQuery& q) override;
 	std::vector<Event> events(const EventQuery& q) override;
 	void visit_events(const EventQuery& q, const EventVisitor& visit) override;
+	std::vector<TraceSpan> trace_spans(std::string_view trace_id) override;
+	std::vector<TraceRecord> search_traces(const TraceSearch& q) override;
 	void ping(Duration timeout) override;
 	void close() override;
 
@@ -119,6 +123,7 @@ private:
 	Options opts_;
 	std::string samples_;
 	std::string events_;
+	std::string spans_;
 	std::mutex mu_;
 	std::condition_variable cv_;
 	std::vector<std::unique_ptr<::clickhouse::Client>> idle_;

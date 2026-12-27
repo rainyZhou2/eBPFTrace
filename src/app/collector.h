@@ -10,12 +10,14 @@
 #include "collector/service.h"
 #include "platform/config.h"
 #include "platform/grpc.h"
+#include "platform/http.h"
 
 namespace etrace::app::collector {
 
 struct Config {
 	Common common;
 	grpcx::ServerConfig grpc;
+	http::ServerConfig otlp_http;
 	std::vector<std::string> tokens;
 	bool allow_unauthenticated = false;
 	etrace::collector::DedupConfig dedup;
@@ -24,7 +26,10 @@ struct Config {
 	std::string causality_tenant;
 	etrace::collector::FactPolicy fact_policy;
 
-	Config() { common.admin.listen = ":9432"; }
+	Config() {
+		common.admin.listen = ":9432";
+		otlp_http.listen.clear();
+	}
 	void validate() const;
 	etrace::collector::AuthConfig auth_config() const;
 };

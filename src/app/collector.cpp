@@ -4,6 +4,7 @@
 #include <utility>
 
 #include "collector/grpc.h"
+#include "collector/otlp.h"
 #include "platform/lifecycle.h"
 #include "platform/sync.h"
 #include "storage/drivers.h"
@@ -13,9 +14,9 @@ namespace etrace::app::collector {
 
 void decode_fields(config::Fields& f, Config& c) {
 	decode_common(f, c.common);
-	f("grpc", c.grpc)("tokens", c.tokens)("allow_unauthenticated", c.allow_unauthenticated)("dedup", c.dedup)(
-	        "limits", c.limits)("storage", c.storage)("causality_tenant", c.causality_tenant)("fact_policy",
-	                                                                                          c.fact_policy);
+	f("grpc", c.grpc)("otlp_http", c.otlp_http)("tokens", c.tokens)(
+	        "allow_unauthenticated", c.allow_unauthenticated)("dedup", c.dedup)("limits", c.limits)(
+	        "storage", c.storage)("causality_tenant", c.causality_tenant)("fact_policy", c.fact_policy);
 }
 
 etrace::collector::AuthConfig Config::auth_config() const {
@@ -28,6 +29,9 @@ void Config::validate() const {
 		throw Error("storage.driver is required");
 	}
 	grpc.validate();
+	if (!otlp_http.listen.empty()) {
+		tls::validate_server(otlp_http.tls);
+	}
 	auth_config().validate();
 	fact_policy.validate();
 	if ((fact_policy.auto_diagnose || !fact_policy.coverage_tokens.empty()) && causality_tenant.empty())
@@ -58,12 +62,21 @@ void run(std::stop_token st, const Config& cfg) {
 	wire::Limits wire_limits{to_limit(cfg.limits.max_samples_per_batch), to_limit(cfg.limits.max_events_per_batch),
 	                         to_limit(cfg.limits.max_frames_per_stack), to_limit(cfg.limits.max_chain_hops)};
 	etrace::collector::GrpcHandler handler(
-	        svc, std::move(auth), wire_limits, log,
+	        svc, auth, wire_limits, log,
 	        cfg.causality_tenant.empty() ? nullptr : dynamic_cast<causality::FactWriter*>(store.get()),
 	        cfg.causality_tenant, cfg.fact_policy, &reg);
+	etrace::collector::OtlpTraceHandler otlp_handler(*store, std::move(auth),
+	                                                 to_limit(cfg.limits.max_spans_per_batch), reg, log);
 
 	grpcx::Server srv(cfg.grpc, log);
 	srv.register_service(&handler);
+	srv.register_service(&otlp_handler);
+
+	std::unique_ptr<http::Server> http_srv;
+	if (!cfg.otlp_http.listen.empty()) {
+		http_srv = std::make_unique<http::Server>("collector-otlp-http", cfg.otlp_http, log);
+		otlp_handler.routes(http_srv->server());
+	}
 
 	telemetry::Admin admin(cfg.common.admin, reg, log);
 	admin.add_readiness_check("storage", [&](Duration timeout) { store->ping(timeout); });
@@ -84,9 +97,14 @@ void run(std::stop_token st, const Config& cfg) {
 	});
 	lifecycle::FuncComponent admin_c("admin", [&](std::stop_token s) { admin.run(s); });
 	lifecycle::FuncComponent grpc_c("grpc", [&](std::stop_token s) { srv.run(s); });
+	lifecycle::FuncComponent otlp_http_c("otlp-http", [&](std::stop_token s) { http_srv->run(s); });
+	std::vector<lifecycle::Component*> components{&admin_c, &grpc_c, &health};
+	if (http_srv) {
+		components.push_back(&otlp_http_c);
+	}
 
 	log.info("collector starting", {{"storage", cfg.storage.driver}, {"version", version}});
-	lifecycle::run(st, cfg.common.shutdown_timeout, {&admin_c, &grpc_c, &health}, {[&] { store->close(); }});
+	lifecycle::run(st, cfg.common.shutdown_timeout, components, {[&] { store->close(); }});
 }
 
 }  // namespace etrace::app::collector

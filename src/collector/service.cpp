@@ -10,11 +10,13 @@ void decode_fields(config::Fields& f, DedupConfig& c) {
 
 void decode_fields(config::Fields& f, Limits& l) {
 	f("max_samples_per_batch", l.max_samples_per_batch)("max_events_per_batch", l.max_events_per_batch)(
-	        "max_frames_per_stack", l.max_frames_per_stack)("max_chain_hops", l.max_chain_hops);
+	        "max_frames_per_stack", l.max_frames_per_stack)("max_chain_hops", l.max_chain_hops)(
+	        "max_spans_per_batch", l.max_spans_per_batch);
 }
 
 void Limits::validate() const {
-	if (max_samples_per_batch < 0 || max_events_per_batch < 0 || max_frames_per_stack < 0 || max_chain_hops < 0) {
+	if (max_samples_per_batch < 0 || max_events_per_batch < 0 || max_frames_per_stack < 0 || max_chain_hops < 0 ||
+	    max_spans_per_batch < 0) {
 		throw Error("collector limits must not be negative");
 	}
 }

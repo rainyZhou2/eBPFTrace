@@ -110,7 +110,7 @@ void Options::validate() const {
 			throw Error("addrs must not contain empty entries");
 		}
 	}
-	for (const auto* id : {&database, &samples_table, &events_table}) {
+	for (const auto* id : {&database, &samples_table, &events_table, &spans_table}) {
 		if (!ident(*id)) {
 			throw Error(std::format("invalid identifier \"{}\"", *id));
 		}
@@ -139,8 +139,8 @@ void Options::validate() const {
 
 void decode_fields(config::Fields& f, Options& o) {
 	f("addrs", o.addrs)("database", o.database)("samples_table", o.samples_table)("events_table", o.events_table)(
-	        "cluster", o.cluster)("username", o.username)("password", o.password)("ttl_days", o.ttl_days)(
-	        "dial_timeout", o.dial_timeout)("query_timeout", o.query_timeout)(
+	        "spans_table", o.spans_table)("cluster", o.cluster)("username", o.username)("password", o.password)(
+	        "ttl_days", o.ttl_days)("dial_timeout", o.dial_timeout)("query_timeout", o.query_timeout)(
 	        "max_execution_time", o.max_execution_time)("max_memory_usage", o.max_memory_usage)(
 	        "max_rows_to_group_by", o.max_rows_to_group_by)("max_open_conns", o.max_open_conns)(
 	        "auto_migrate", o.auto_migrate)("causality_enabled", o.causality_enabled)(
@@ -176,6 +176,34 @@ std::vector<std::string> schema_statements(const Options& o) {
 		if (!o.cluster.empty()) {
 			stmts.push_back(
 			        std::format("ALTER TABLE {}.{}{} {}", db, quote_ident(t.name), on_cluster, add));
+		}
+	}
+	{
+		auto spans_local = db + "." + quote_ident(o.local_name(o.spans_table));
+		stmts.push_back(std::format(
+		        R"(CREATE TABLE IF NOT EXISTS {}{} (
+	batch_id String,
+	trace_id String,
+	span_id String,
+	parent_id String,
+	service LowCardinality(String),
+	name LowCardinality(String),
+	start_time DateTime64(9, 'UTC'),
+	end_time DateTime64(9, 'UTC'),
+	duration_ns UInt64,
+	attrs Map(LowCardinality(String), String),
+	INDEX idx_trace trace_id TYPE bloom_filter(0.01) GRANULARITY 4
+) ENGINE = {}
+PARTITION BY toDate(start_time) ORDER BY (trace_id, start_time, span_id)
+TTL toDateTime(start_time) + INTERVAL {} DAY
+{})",
+		        spans_local, on_cluster, engine, o.ttl_days, settings));
+		if (!o.cluster.empty()) {
+			stmts.push_back(
+			        std::format("CREATE TABLE IF NOT EXISTS {}.{}{} AS {} ENGINE = Distributed({}, {}, {}, "
+			                    "cityHash64(trace_id))",
+			                    db, quote_ident(o.spans_table), on_cluster, spans_local,
+			                    quote_ident(o.cluster), db, quote_ident(o.local_name(o.spans_table))));
 		}
 	}
 	if (o.causality_enabled) {

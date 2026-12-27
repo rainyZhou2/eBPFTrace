@@ -42,6 +42,7 @@ struct Options {
 	int max_open_conns = 16;
 	bool auto_migrate = true;
 	bool causality_enabled = false;
+	std::vector<std::string> worker_jobs;
 
 	void validate() const;
 	std::string local_name(const std::string& t) const { return cluster.empty() ? t : t + "_local"; }

@@ -23,6 +23,7 @@ struct Job {
 	std::string previous_input_hash;
 	uint32_t attempts = 0;
 	std::string trace_filter;
+	int64_t oldest_pending_ns = 0;
 };
 
 struct Followup {

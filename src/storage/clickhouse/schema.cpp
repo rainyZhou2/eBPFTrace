@@ -102,6 +102,13 @@ std::string quote_ident(const std::string& s) {
 }
 
 void Options::validate() const {
+	if (worker_jobs.size() > 256)
+		throw Error("too many worker job scopes");
+	for (const auto& job : worker_jobs)
+		if (job.empty() || job.size() > 128 ||
+		    job.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") !=
+		            std::string::npos)
+			throw Error("invalid worker job scope");
 	if (addrs.empty()) {
 		throw Error("addrs is required");
 	}
@@ -143,7 +150,7 @@ void decode_fields(config::Fields& f, Options& o) {
 	        "ttl_days", o.ttl_days)("dial_timeout", o.dial_timeout)("query_timeout", o.query_timeout)(
 	        "max_execution_time", o.max_execution_time)("max_memory_usage", o.max_memory_usage)(
 	        "max_rows_to_group_by", o.max_rows_to_group_by)("max_open_conns", o.max_open_conns)(
-	        "auto_migrate", o.auto_migrate)("causality_enabled", o.causality_enabled)(
+	        "auto_migrate", o.auto_migrate)("causality_enabled", o.causality_enabled)("worker_jobs", o.worker_jobs)(
 	        "fact_ttl_days", o.fact_ttl_days)("diagnosis_ttl_days", o.diagnosis_ttl_days)("update_causal_ttl",
 	                                                                                      o.update_causal_ttl);
 }

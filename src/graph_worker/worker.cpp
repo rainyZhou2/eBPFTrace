@@ -24,6 +24,33 @@ struct Metrics {
 	prometheus::Histogram& load;
 	prometheus::Histogram& solve;
 	prometheus::Histogram& publish;
+	prometheus::Histogram& diagnosis_seconds;
+	prometheus::Gauge& oldest;
+	prometheus::Family<prometheus::Counter>& gaps;
+	prometheus::Family<prometheus::Counter>& coverage;
+	prometheus::Family<prometheus::Counter>& closure;
+	void observe(const v1::Diagnosis& d) {
+		for (auto& g : d.evidence_gaps()) {
+			auto provider = g.required_providers().empty()              ? "unknown"
+			                : g.required_providers(0) == "etrace-linux" ? "linux"
+			                                                            : "other";
+			auto reason = g.code().starts_with("missing_")                 ? "missing"
+			              : g.code().find("budget") != std::string::npos   ? "budget"
+			              : g.code().find("clock") != std::string::npos    ? "clock"
+			              : g.code().find("conflict") != std::string::npos ? "conflict"
+			                                                               : "unverified";
+			gaps.Add({{"provider", provider}, {"reason", reason}}).Increment();
+		}
+		for (auto& c : d.coverage_assessments())
+			coverage.Add({{"activity_class", "device"}, {"state", c.state()}}).Increment();
+		for (auto& c : d.collectives()) {
+			auto count = c.phases_size() + c.missing_ranks_size();
+			closure.Add({{"state",
+			              c.descriptor_conflict() ? "conflict" : (c.incomplete() ? "partial" : "closed")},
+			             {"size_bucket", count <= 16 ? "small" : (count <= 256 ? "medium" : "large")}})
+			        .Increment();
+		}
+	}
 	explicit Metrics(telemetry::Registry& reg)
 	    : failures(reg.counter("etrace_worker_failures_total")),
 	      lost(reg.counter("etrace_worker_lost_leases_total")),
@@ -37,7 +64,12 @@ struct Metrics {
 	                            {.005, .01, .025, .05, .1, .25, .5, 1, 2, 5, 10, 30, 60})),
 	      load(reg.histogram("etrace_worker_input_seconds", {.001, .005, .025, .1, .5, 1, 5, 10, 30})),
 	      solve(reg.histogram("etrace_worker_solver_seconds", {.001, .005, .025, .1, .5, 1, 5, 10, 30})),
-	      publish(reg.histogram("etrace_worker_persist_seconds", {.001, .005, .025, .1, .5, 1, 5, 10, 30})) {}
+	      publish(reg.histogram("etrace_worker_persist_seconds", {.001, .005, .025, .1, .5, 1, 5, 10, 30})),
+	      diagnosis_seconds(reg.histogram("etrace_diagnosis_seconds", {.005, .025, .1, .5, 1, 5, 10, 30, 60, 300})),
+	      oldest(reg.gauge("etrace_oldest_pending_seconds")),
+	      gaps(reg.counter_family("etrace_evidence_gaps_total")),
+	      coverage(reg.counter_family("etrace_coverage_windows_total")),
+	      closure(reg.counter_family("etrace_collective_closure_total")) {}
 };
 
 uint32_t verified_edges(const v1::Diagnosis& d) {
@@ -59,17 +91,19 @@ void pin_feedback(v1::SolverPolicy& policy, const v1::Diagnosis& parent) {
 }
 
 void apply_feedback(v1::Diagnosis& result, const v1::SolverPolicy& policy) {
-	if (!policy.feedback_available() || result.status() == "COMPLETE")
+	if (!policy.feedback_available())
 		return;
 	bool improved = false;
 	if (!result.truncated() && verified_edges(result) > policy.previous_semantic_edges()) {
 		for (const auto& gap : policy.previous_gaps())
 			if (std::ranges::find(result.unknown_reasons(), gap) == result.unknown_reasons().end()) {
 				improved = true;
-				break;
+				result.set_closed_gaps(result.closed_gaps() + 1);
 			}
 	}
-	result.set_unproductive_rounds(improved ? 0 : std::min(2u, policy.previous_unproductive_rounds() + 1));
+	result.set_unproductive_rounds(improved || result.status() == "COMPLETE"
+	                                       ? 0
+	                                       : std::min(2u, policy.previous_unproductive_rounds() + 1));
 }
 
 std::string partition_key(std::string_view tenant, const Job& job) {
@@ -302,6 +336,7 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 			throw PublicationError("publication_unconfirmed", true);
 		if (state == Visibility::confirmed) {
 			metrics.commits.Increment();
+			metrics.observe(diagnosis);
 			metrics.publish.Observe(std::chrono::duration<double>(Clock::now() - persist_start).count());
 		}
 		if (state != Visibility::deferred)
@@ -333,6 +368,9 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 		try {
 			auto jobs = repository.pending(tenant, opts.batch_limit);
 			metrics.pending.Set(static_cast<double>(jobs.size()));
+			const auto oldest = jobs.empty() ? 0 : jobs.front().oldest_pending_ns;
+			metrics.oldest.Set(
+			        oldest > 0 ? std::max(0., static_cast<double>(unix_nano(now()) - oldest) / 1e9) : 0.);
 			size_t confirmed = 0;
 			for (auto& job : jobs) {
 				if (stop.stop_requested())
@@ -345,6 +383,8 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 					metrics.failures.Increment();
 					log.warn("worker coordination failed", {{"diagnosis", job.id}, {"err", e}});
 				}
+				metrics.diagnosis_seconds.Observe(
+				        std::chrono::duration<double>(Clock::now() - started).count());
 				metrics.latency.Observe(std::chrono::duration<double>(Clock::now() - started).count());
 			}
 			// ClickHouse caps a single job at half the requested batch.

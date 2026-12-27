@@ -446,12 +446,21 @@ std::vector<causality::v1::Event> Store::capabilities(std::string_view tenant, s
 std::vector<causality::Job> Store::pending(std::string_view tenant, size_t limit) {
 	Where w;
 	const auto tenant_arg = w.param("String", std::string(tenant));
+	std::string scope;
+	for (const auto& job : opts_.worker_jobs) {
+		scope += scope.empty() ? " AND job_id IN (" : ",";
+		scope += w.param("String", job);
+	}
+	if (!scope.empty())
+		scope += ")";
 	const auto diagnostics = qualified(kDiagnosesTable);
 	const auto facts = qualified(kFactsTable);
 	const auto sql = std::format(
 	        "WITH toUnixTimestamp64Nano(now64(9)) AS watermark "
 	        "SELECT id, request, last_revision + 1, if(fixed_cutoff>0,fixed_cutoff,watermark), previous_hash, "
-	        "if(retried_revision>last_revision,attempts,toUInt32(0)) FROM ("
+	        "if(retried_revision>last_revision,attempts,toUInt32(0)),"
+	        "min(if(last_revision=0,toInt64(toUnixTimestamp(submitted_at))*1000000000,previous_cutoff)) OVER () "
+	        "FROM ("
 	        " SELECT id, minIf(data, kind = 1) AS request, minIf(job, kind = 1) AS job_id,"
 	        " maxIf(cutoff,kind=1) AS fixed_cutoff, minIf(begin_ns, kind = 1) AS window_start, minIf(end_ns, kind "
 	        "= 1) AS window_end,"
@@ -461,7 +470,7 @@ std::vector<causality::Job> Store::pending(std::string_view tenant, size_t limit
 	        " argMaxIf(toUInt32OrZero(input_hash),tuple(revision,toUInt32OrZero(input_hash)),kind=5) AS attempts,"
 	        " min(stored_at) AS submitted_at FROM {0} WHERE tenant = {1}"
 	        " GROUP BY id HAVING uniqExactIf(data, kind = 1) = 1 AND countIf(kind=3) = 0"
-	        " AND maxIf(revision,kind=6)<=last_revision"
+	        " AND maxIf(revision,kind=6)<=last_revision{6}"
 	        ") AS tasks GLOBAL LEFT JOIN ("
 	        " SELECT job, max(received_ns) AS changed FROM {2} WHERE tenant = {1} AND stored_at >= now() - "
 	        "INTERVAL 1 DAY"
@@ -472,7 +481,7 @@ std::vector<causality::Job> Store::pending(std::string_view tenant, size_t limit
 	        ">= watermark - 86400000000000 AND "
 	        " (changed > previous_cutoff OR watermark - previous_cutoff >= 60000000000)))"
 	        " ORDER BY (last_revision != 0), previous_cutoff, submitted_at, id LIMIT {5} BY job_id LIMIT {3}{4}",
-	        diagnostics, tenant_arg, facts, limit, query_settings(), std::max<size_t>(1, limit / 2));
+	        diagnostics, tenant_arg, facts, limit, query_settings(), std::max<size_t>(1, limit / 2), scope);
 	ch::Query query(sql);
 	query.SetParams(w.params);
 	std::vector<causality::Job> out;
@@ -484,7 +493,8 @@ std::vector<causality::Job> Store::pending(std::string_view tenant, size_t limit
 			               number_at<int64_t>(b[3], i),
 			               string_at(b[4], i),
 			               number_at<uint32_t>(b[5], i),
-			               {}});
+			               {},
+			               number_at<int64_t>(b[6], i)});
 		}
 	});
 	auto c = acquire();

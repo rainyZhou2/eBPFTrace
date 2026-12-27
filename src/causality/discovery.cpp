@@ -495,7 +495,14 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 		} else if (r.kind() == "cuda_stream" &&
 		           e.synchronization().action() == v1::Synchronization::CUDA_EVENT_COMPLETE &&
 		           e.synchronization().stream_prefix() > 0) {
-			if (!find(r, v1::CUDA_STREAM_ORDER, {}, e.synchronization().stream_prefix())) {
+			const auto prefix = e.synchronization().stream_prefix();
+			const auto* drained = local_resource(e, "cuda_stream_drained");
+			const bool drained_before_window =
+			        drained && stable(*drained) && drained->generation() == r.generation() &&
+			        drained->opaque_id() == std::to_string(prefix) &&
+			        !window_.gaps.contains(e.id().source_instance()) &&
+			        preceding(stream_order_, e, r, start(e).normalized_ns()) == nullptr;
+			if (!find(r, v1::CUDA_STREAM_ORDER, {}, prefix) && !drained_before_window) {
 				reasons.insert("missing_cuda_stream_order");
 			}
 		} else if (r.kind() == "cuda_stream" && device_work(e)) {
@@ -509,8 +516,14 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 					*result.back().mutable_via_gate() = gate.event->id();
 				}
 			}
+			const auto* drained = local_resource(e, "cuda_stream_drained");
+			const bool drained_before_window =
+			        seq > 1 && drained && stable(*drained) && drained->generation() == r.generation() &&
+			        drained->opaque_id() == std::to_string(seq - 1) &&
+			        !window_.gaps.contains(e.id().source_instance()) &&
+			        preceding(stream_order_, e, r, start(e).normalized_ns()) == nullptr;
 			if (!e.activity().has_stream_sequence() ||
-			    (seq > 1 && !find(r, v1::CUDA_STREAM_ORDER, {}, seq - 1))) {
+			    (seq > 1 && !find(r, v1::CUDA_STREAM_ORDER, {}, seq - 1) && !drained_before_window)) {
 				if (const auto* match = preceding(stream_order_, e, r, start(e).normalized_ns())) {
 					use(*match, r, v1::OBSERVED_ASSOCIATION);
 				}
@@ -547,8 +560,14 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 	});
 	if (group) {
 		bool truncated = false;
+		const auto barrier_reqs = window_.collectives.barrier_evidence(e);
+		const bool clean_barrier =
+		        !barrier_reqs.empty() && std::ranges::none_of(barrier_reqs, [&](const auto* ev) {
+			        return window_.gaps.contains(ev->id().source_instance());
+		        });
 		for (const auto* parent : window_.collectives.predecessors(e, !peer_binding, truncated)) {
-			if (parent->collective().rank() == e.collective().rank()) {
+			if (parent->collective().rank() == e.collective().rank() ||
+			    (clean_barrier && window_.collectives.barrier_binds(*parent, e))) {
 				append(parent, *group, v1::COLLECTIVE_PHASE);
 			} else {
 				append(parent, *group, v1::OBSERVED_ASSOCIATION);

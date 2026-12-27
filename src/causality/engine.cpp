@@ -97,7 +97,8 @@ std::optional<uint64_t> duration(const v1::Event& event, std::set<std::string>& 
 			reasons.insert("clock_order_conflict");
 			return {};
 		}
-		if (event.has_wait() || event.activity().activity_kind() == "cuda_api") {
+		if (event.has_wait() || event.activity().activity_kind() == "cuda_api" ||
+		    event.activity().activity_kind() == "cuda_nccl_kernel") {
 			return 0;
 		}
 		if (a->earliest != a->latest || b->earliest != b->latest) {
@@ -278,9 +279,15 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 			reasons.insert("unverified_resource_lifetime");
 		}
 		if (event.has_wait() || event.activity().activity_kind() == "cuda_api" ||
+		    event.activity().activity_kind() == "cuda_nccl_kernel" ||
 		    (!event.has_execution() && !event.has_activity()) ||
 		    (event.has_execution() && event.execution().kind() == v1::TARGET_BOUNDARY && i != 0)) {
 			result.replayable = false;
+		}
+		if (!length || !complete_predecessors(event) || event.has_wait() || event.has_observation() ||
+		    event.has_capabilities() || event.has_gap() || event.has_device_stall() || event.has_lifecycle() ||
+		    (event.has_execution() && event.execution().kind() == v1::TARGET_BOUNDARY && i != 0)) {
+			result.calibrated_dag_replayable = false;
 		}
 		const auto remaining = budget.max_edges - static_cast<size_t>(out.edges_size());
 		const auto* cached = cache ? cache->lookup(event) : nullptr;

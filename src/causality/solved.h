@@ -12,6 +12,7 @@ struct Solved {
 	absl::flat_hash_map<EventKey, size_t> positions;
 	std::map<std::string, std::set<std::string>> probe_gaps;
 	bool replayable = true;
+	bool calibrated_dag_replayable = true;
 };
 
 struct NodeBindings {

@@ -17,6 +17,8 @@ public:
 	void add(const v1::Event& event);
 	std::vector<const v1::Event*> predecessors(const v1::Event& event, bool include_peers, bool& truncated) const;
 	bool binds(const v1::Event& before, const v1::Event& after, const v1::Identity& resource) const;
+	bool barrier_binds(const v1::Event& before, const v1::Event& after) const;
+	std::vector<const v1::Event*> barrier_evidence(const v1::Event& after) const;
 	void report(v1::Diagnosis& diagnosis, const std::set<const v1::Event*>& reached,
 	            const std::map<std::pair<std::string_view, uint64_t>, const v1::Event*>& events) const;
 

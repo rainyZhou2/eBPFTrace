@@ -45,11 +45,19 @@ struct Scenario {
 struct Model {
 	std::vector<ResourcePoolSpec> pools;
 	std::vector<SimTask> tasks;
+	std::vector<uint64_t> node_durations;
+	std::vector<uint8_t> node_has_duration;
 	std::map<size_t, size_t> pool_of;
 	std::optional<IncrementalDag> dag;
 	int64_t earliest = INT64_MAX;
 
 	std::string prepare(detail::Solved& result, const v1::WindowInput& input) {
+		node_durations.reserve(result.graph.size());
+		node_has_duration.reserve(result.graph.size());
+		for (const auto& n : result.graph) {
+			node_has_duration.push_back(n.duration.has_value() ? 1 : 0);
+			node_durations.push_back(n.duration.value_or(0));
+		}
 		std::map<Pool, size_t> pool_index;
 		for (size_t i = 0; i < result.events.size(); ++i) {
 			const auto& e = *result.events[i];
@@ -185,14 +193,18 @@ struct Interventions {
 						continue;
 					}
 					const auto upper = event_duration_bounds(event).upper_ns;
-					if (!upper || *upper == 0) {
+					const bool has_dur = idx < model.node_has_duration.size() &&
+					                     model.node_has_duration[idx] != 0;
+					const uint64_t node_dur = has_dur ? model.node_durations[idx] : 0;
+					if (!upper || *upper == 0 || !has_dur || node_dur == 0) {
 						continue;
 					}
 					if (!seen.insert(idx).second) {
 						return false;
 					}
+					const uint64_t cap = std::min(*upper, node_dur);
 					const uint64_t red = static_cast<uint64_t>(
-					        (static_cast<unsigned __int128>(*upper) * pct) / 100u);
+					        (static_cast<unsigned __int128>(cap) * pct) / 100u);
 					if (red == 0) {
 						continue;
 					}
@@ -230,7 +242,11 @@ struct Interventions {
 			const auto high = change.has_maximum_reduction_ns() ? change.maximum_reduction_ns() : reduction;
 			const auto& event = *result.events[index];
 			const auto upper = event_duration_bounds(event).upper_ns;
-			if (!reduction || low > reduction || reduction > high || !upper || high > *upper)
+			const bool has_dur =
+			        index < model.node_has_duration.size() && model.node_has_duration[index] != 0;
+			const uint64_t node_dur = has_dur ? model.node_durations[index] : 0;
+			if (!reduction || low > reduction || reduction > high || !upper || !has_dur ||
+			    high > std::min(*upper, node_dur))
 				return false;
 			sensitivity |= range;
 			joint.reductions.emplace(index, reduction);
@@ -301,7 +317,13 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 	if (!matches(calibration, input, changes) || (!use_window_measurement && !calibration.observed_baseline_ns))
 		return simulation;
 	auto result = detail::build(input, budget);
-	if (result.diagnosis.status() != "COMPLETE" || !result.replayable) {
+	const bool externally_calibrated = !use_window_measurement && calibration.scope.has_value();
+	const bool bounded_clock_only = externally_calibrated && !result.diagnosis.truncated() &&
+	                                result.diagnosis.unknown_reasons_size() == 1 &&
+	                                result.diagnosis.unknown_reasons(0) == "uncertain_clock_duration";
+	const bool model_complete = (result.diagnosis.status() == "COMPLETE" || bounded_clock_only) &&
+	                            (result.replayable || (externally_calibrated && result.calibrated_dag_replayable));
+	if (!model_complete) {
 		simulation.set_status("incomplete_execution_model");
 		return simulation;
 	}

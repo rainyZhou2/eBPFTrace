@@ -80,8 +80,12 @@ bool check_time(const v1::Event& a, const v1::Event& b, v1::DependencyEdge& edge
 	    b.synchronization().action() == v1::Synchronization::CUDA_EVENT_GATE) {
 		return true;
 	}
-	// The device can start before the host API returns.
-	const auto& finish = edge.relation() == v1::CUDA_SUBMISSION ? start(a) : dependency_time(a, true);
+	// The device can start before the host API returns, and an NCCL collective
+	// device kernel starts once all prior stream prerequisites have completed.
+	const bool use_start =
+	        edge.relation() == v1::CUDA_SUBMISSION ||
+	        (edge.relation() == v1::CUDA_COLLECTIVE && a.activity().activity_kind() == "cuda_nccl_kernel");
+	const auto& finish = use_start ? start(a) : dependency_time(a, true);
 	const auto& begin = dependency_time(b, false);
 	auto valid_interval = [](const v1::Event& e) {
 		if (e.activity().activity_kind().ends_with("_error") || e.activity().activity_kind() == "cuda_sync") {
@@ -638,6 +642,22 @@ v1::DependencyEdge evaluate(const Window& window, const v1::Event& dependent, co
 		VectorEdgeSink sink;
 		(void)rule->evaluate(dependent, binding, window, sink);
 		if (sink.accepted) {
+			if (binding.relation() == v1::COLLECTIVE_PHASE &&
+			    binding.resource().kind() == "collective_group" && prerequisite.has_collective() &&
+			    dependent.has_collective() &&
+			    prerequisite.collective().rank() != dependent.collective().rank() &&
+			    dependent.collective().phase() == v1::DEVICE_COMPLETE &&
+			    window.collectives.barrier_binds(prerequisite, dependent)) {
+				const auto reqs = window.collectives.barrier_evidence(dependent);
+				if (std::ranges::any_of(reqs, [&](const auto* ev) {
+					    return window.gaps.contains(ev->id().source_instance());
+				    })) {
+					return classify_edge(std::move(sink.out), v1::UNKNOWN_EVIDENCE, "coverage_gap");
+				}
+				if (sink.out.grade() == v1::SEMANTIC) {
+					sink.out.set_rule("R-NCCL-02/1");
+				}
+			}
 			return std::move(sink.out);
 		}
 	}

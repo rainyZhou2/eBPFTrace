@@ -1,6 +1,7 @@
 #include "analysis/collective.h"
 
 #include <algorithm>
+#include <cctype>
 #include <optional>
 #include <ranges>
 #include <string>
@@ -11,7 +12,32 @@ namespace etrace::causality {
 namespace {
 
 bool point_to_point(const v1::CollectiveActivity& c) {
-	return c.sequence_namespace().starts_with("nccl_v5:p2p:");
+	return c.sequence_namespace().starts_with("nccl_v5:p2p:") ||
+	       c.sequence_namespace().starts_with("torch_pg:p2p:");
+}
+
+std::string canonical_collective_op(std::string_view raw) {
+	std::string out;
+	out.reserve(raw.size());
+	for (unsigned char ch : raw) {
+		if (ch == '_' || ch == '-')
+			continue;
+		out.push_back(static_cast<char>(std::tolower(ch)));
+	}
+	return out;
+}
+
+bool all_contributors_barrier_op(std::string_view op) {
+	return op == "allreduce" || op == "allgather" || op == "allgatherbase" || op == "reducescatter" ||
+	       op == "reducescatterbase" || op == "alltoall" || op == "alltoallv" || op == "barrier";
+}
+
+bool root_to_all_barrier_op(std::string_view op) {
+	return op == "broadcast" || op == "scatter";
+}
+
+bool all_to_root_barrier_op(std::string_view op) {
+	return op == "reduce" || op == "gather";
 }
 
 bool valid_direction(const v1::CollectiveActivity& c, const std::set<uint32_t>& members) {
@@ -112,6 +138,82 @@ void Collectives::add(const v1::Event& event) {
 	}
 }
 
+std::vector<const v1::Event*> Collectives::barrier_evidence(const v1::Event& after) const {
+	if (!after.has_collective()) {
+		return {};
+	}
+	const auto& b = after.collective();
+	if (b.phase() != v1::DEVICE_COMPLETE || b.outcome() != v1::SATISFIED || point_to_point(b)) {
+		return {};
+	}
+	const auto it = groups_.find(key(b));
+	if (it == groups_.end() || it->second.conflict || it->second.incomplete || !it->second.descriptor ||
+	    it->second.members.size() < 2 || !it->second.members.contains(b.rank())) {
+		return {};
+	}
+	const auto& group = it->second;
+	const auto op = canonical_collective_op(b.operation().name());
+	std::vector<const v1::Event*> required;
+	auto require_ready = [&](uint32_t rank) -> bool {
+		const auto found = group.phases.find({rank, v1::DEVICE_READY});
+		if (found == group.phases.end()) {
+			return false;
+		}
+		required.push_back(found->second);
+		return true;
+	};
+	if (all_contributors_barrier_op(op)) {
+		required.reserve(group.members.size());
+		for (uint32_t member : group.members) {
+			if (!require_ready(member)) {
+				return {};
+			}
+		}
+		return required;
+	}
+	if (root_to_all_barrier_op(op)) {
+		if (!b.operation().has_root()) {
+			return {};
+		}
+		const uint32_t root = b.operation().root();
+		if (b.rank() == root) {
+			return {};
+		}
+		if (!require_ready(b.rank()) || !require_ready(root)) {
+			return {};
+		}
+		return required;
+	}
+	if (all_to_root_barrier_op(op)) {
+		if (!b.operation().has_root() || b.rank() != b.operation().root()) {
+			return {};
+		}
+		required.reserve(group.members.size());
+		for (uint32_t member : group.members) {
+			if (!require_ready(member)) {
+				return {};
+			}
+		}
+		return required;
+	}
+	return {};
+}
+
+bool Collectives::barrier_binds(const v1::Event& before, const v1::Event& after) const {
+	if (!before.has_collective() || !after.has_collective()) {
+		return false;
+	}
+	const auto& a = before.collective();
+	const auto& b = after.collective();
+	if (a.rank() == b.rank() || a.phase() != v1::DEVICE_READY || key(a) != key(b)) {
+		return false;
+	}
+	const auto required = barrier_evidence(after);
+	return std::ranges::any_of(required, [&](const v1::Event* ev) {
+		return ev == &before || causality::key(ev->id()) == causality::key(before.id());
+	});
+}
+
 std::vector<const v1::Event*> Collectives::predecessors(const v1::Event& event, bool include_peers,
                                                         bool& truncated) const {
 	const auto& c = event.collective();
@@ -132,6 +234,20 @@ std::vector<const v1::Event*> Collectives::predecessors(const v1::Event& event, 
 		}
 	}
 	if (include_peers && c.phase() >= v1::TRANSFER) {
+		const auto required = barrier_evidence(event);
+		if (!required.empty()) {
+			for (const auto* ready : required) {
+				if (ready->collective().rank() == c.rank()) {
+					continue;
+				}
+				if (result.size() >= 16) {
+					truncated = true;
+					break;
+				}
+				result.push_back(ready);
+			}
+			return result;
+		}
 		for (const auto& [rank, arrival] : group->second.arrivals) {
 			if (rank == c.rank()) {
 				continue;
@@ -167,6 +283,9 @@ bool Collectives::binds(const v1::Event& before, const v1::Event& after, const v
 	}
 	if (a.rank() == b.rank()) {
 		return before.host_id() == after.host_id() && a.phase() != v1::ENQUEUED;
+	}
+	if (b.phase() == v1::DEVICE_COMPLETE) {
+		return barrier_binds(before, after);
 	}
 	return a.phase() >= v1::DEVICE_READY && b.phase() >= v1::TRANSFER;
 }

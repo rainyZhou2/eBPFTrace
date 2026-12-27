@@ -26,6 +26,53 @@ std::optional<Interval> measured_interval(const v1::Event& event, const v1::Wind
 	return Interval{a->earliest, b->latest};
 }
 
+// Conservative outer envelope [earliest, latest] for busy GPU compute/transfer activity:
+// any uncertain overlap with a DeviceStall claim still contradicts and rejects idle loss.
+std::optional<Interval> outer_activity_interval(const v1::Event& event, const v1::WindowInput& input) {
+	const auto* finish = end(event);
+	if (!finish || !elapsed(start(event), *finish)) {
+		return {};
+	}
+	const auto& s = start(event);
+	if (!s.has_normalized_ns() || !finish->has_normalized_ns() || s.normalized_ns() < input.begin_ns() ||
+	    finish->normalized_ns() > input.end_ns()) {
+		return {};
+	}
+	auto a = time_range(s);
+	auto b = time_range(*finish);
+	if (!a || !b || a->earliest > b->latest) {
+		return {};
+	}
+	const int64_t lo = std::max(a->earliest, input.begin_ns());
+	const int64_t hi = std::min(b->latest, input.end_ns());
+	if (lo > hi) {
+		return {};
+	}
+	return Interval{lo, hi};
+}
+
+struct BoundedStall {
+	Interval outer;
+	Interval inner;
+};
+
+// Conservative DeviceStall bounds: outer [a->earliest, b->latest] is checked against window,
+// blocked boundary, and busy GPU work overlap; inner [a->latest, b->earliest] is summed as
+// the proven lower bound on wasted GPU time. When uncertainty_ns == 0, outer == inner.
+std::optional<BoundedStall> proven_stall_interval(const v1::Event& event, const v1::WindowInput& input) {
+	const auto* finish = end(event);
+	if (!finish || !elapsed(start(event), *finish)) {
+		return {};
+	}
+	auto a = time_range(start(event));
+	auto b = time_range(*finish);
+	if (!a || !b || a->earliest > b->latest || a->latest > b->earliest || a->earliest < input.begin_ns() ||
+	    b->latest > input.end_ns()) {
+		return {};
+	}
+	return BoundedStall{Interval{a->earliest, b->latest}, Interval{a->latest, b->earliest}};
+}
+
 void merge(Intervals& intervals) {
 	std::ranges::sort(intervals);
 	size_t count = 0;
@@ -123,10 +170,14 @@ void gpu_loss(v1::Diagnosis& out, const v1::WindowInput& input, const std::map<E
 		if (!event->has_activity()) {
 			continue;
 		}
+		const auto& kind = event->activity().activity_kind();
+		if (kind == "cuda_nccl_kernel" || kind == "cuda_api" || kind == "cuda_sync") {
+			continue;
+		}
 		for (const auto& resource : event->resources()) {
 			if (stable(resource) && (resource.kind() == "gpu" || resource.kind() == "gpu_partition")) {
 				auto device = DeviceKey{event->host_id(), key(resource)};
-				if (auto interval = measured_interval(*event, input)) {
+				if (auto interval = outer_activity_interval(*event, input)) {
 					work[device].push_back(*interval);
 				} else {
 					unknown_work.insert(device);
@@ -172,16 +223,16 @@ void gpu_loss(v1::Diagnosis& out, const v1::WindowInput& input, const std::map<E
 		if (physical_parents.emplace(device, physical).first->second != physical)
 			return;
 		auto [mode, inserted] = physical_modes.emplace(physical, partition);
-		const auto interval = measured_interval(*event, input);
+		const auto stall_bounds = proven_stall_interval(*event, input);
 		const auto boundary = time_range(start(blocked));
-		if ((!inserted && mode->second != partition) || !interval || !boundary ||
-		    interval->second > boundary->earliest || unknown_work.contains(device) ||
+		if ((!inserted && mode->second != partition) || !stall_bounds || !boundary ||
+		    stall_bounds->outer.second > boundary->earliest || unknown_work.contains(device) ||
 		    (partition && unknown_work.contains(physical)) ||
-		    (work.contains(device) && overlaps(work.at(device), *interval)) ||
-		    (partition && work.contains(physical) && overlaps(work.at(physical), *interval))) {
+		    (work.contains(device) && overlaps(work.at(device), stall_bounds->outer)) ||
+		    (partition && work.contains(physical) && overlaps(work.at(physical), stall_bounds->outer))) {
 			return;
 		}
-		idle[device].push_back(*interval);
+		idle[device].push_back(stall_bounds->inner);
 		covered.insert(link);
 		supports.insert(id);
 	}

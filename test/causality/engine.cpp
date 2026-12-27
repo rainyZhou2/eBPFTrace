@@ -790,6 +790,346 @@ void probe_plan_includes_the_required_closure() {
 	        "cyclic probe dependencies must be rejected");
 }
 
+void collective_barrier_closes_allreduce_and_broadcast_to_upstream_root() {
+	auto input = window();
+	input.set_end_ns(200);
+	auto make_member = [&](const char* host, uint64_t seq, uint64_t time, uint32_t rank, v1::Phase ph,
+	                       const char* op_name, std::optional<uint32_t> root = std::nullopt) -> v1::Event& {
+		auto& e = event(input, seq, time, host);
+		e.set_point_predecessors_complete(true);
+		*e.add_resources() = resource("collective_group", "world", "attempt");
+		auto* c = e.mutable_collective();
+		c->set_group_uuid("world");
+		c->set_membership_epoch(1);
+		c->set_sequence_namespace("torch_pg:all_reduce");
+		for (uint32_t m = 0; m < 4; ++m)
+			c->add_members(m);
+		c->set_rank(rank);
+		c->set_phase(ph);
+		c->set_outcome(v1::SATISFIED);
+		c->mutable_operation()->set_name(op_name);
+		c->mutable_operation()->set_dtype("float32");
+		c->mutable_operation()->set_count(64);
+		if (root)
+			c->mutable_operation()->set_root(*root);
+		return e;
+	};
+
+	// Rank 0 on node0 has 35ns CPU runnable delay -> CUDA launch -> 10ns GPU kernel (seq=5, drained seq=4) ->
+	// DEVICE_READY at 50ns.
+	auto th0 = resource("thread", "rank0-main", "node0");
+	auto cmd0 = resource("cuda_command", "cupti0:11", "node0");
+	auto ext0 = resource("cuda_external", "tok0", "node0");
+	auto st0 = resource("cuda_stream", "cupti0:1:7", "node0");
+	auto drained0 = resource("cuda_stream_drained", "4", "node0");
+
+	auto& runnable0 = event(input, 1, 5, "node0");
+	*runnable0.mutable_actor() = th0;
+	runnable0.mutable_execution()->set_kind(v1::CPU_RUNNABLE);
+	runnable0.mutable_execution()->set_predecessors_complete(true);
+	stamp(runnable0.mutable_execution()->mutable_end(), 40);
+
+	auto& api0 = event(input, 2, 40, "node0");
+	*api0.mutable_actor() = th0;
+	*api0.add_resources() = cmd0;
+	api0.mutable_activity()->set_activity_kind("cuda_api");
+	api0.mutable_activity()->set_predecessors_complete(true);
+	stamp(api0.mutable_activity()->mutable_end(), 42);
+
+	auto& kern0 = event(input, 3, 40, "node0");
+	*kern0.mutable_actor() = st0;
+	*kern0.add_resources() = st0;
+	*kern0.add_resources() = cmd0;
+	*kern0.add_resources() = ext0;
+	*kern0.add_resources() = drained0;
+	kern0.mutable_activity()->set_activity_kind("cuda_kernel");
+	kern0.mutable_activity()->set_stream_sequence(5);
+	kern0.mutable_activity()->set_predecessors_complete(true);
+	stamp(kern0.mutable_activity()->mutable_end(), 50);
+
+	auto& ready0 = make_member("node0", 4, 50, 0, v1::DEVICE_READY, "all_reduce");
+	*ready0.add_resources() = ext0;
+	auto& ready1 = make_member("node1", 1, 12, 1, v1::DEVICE_READY, "all_reduce");
+	auto& ready2 = make_member("node2", 1, 14, 2, v1::DEVICE_READY, "all_reduce");
+	auto& ready3 = make_member("node3", 1, 16, 3, v1::DEVICE_READY, "all_reduce");
+	auto& done1 = make_member("node1", 2, 60, 1, v1::DEVICE_COMPLETE, "all_reduce");
+	(void)ready1;
+	(void)ready2;
+	(void)ready3;
+
+	*input.mutable_target() = done1.id();
+	auto diag = solve(input);
+	require(diag.status() == "COMPLETE",
+	        "complete 4-rank AllReduce with drained stream prefix must reach COMPLETE");
+	require(has_edge(diag, ready0, done1, v1::SEMANTIC) && diag.collectives(0).propagation_size() == 3,
+	        "R-NCCL-02/1 must link all three peer DEVICE_READY events to target DEVICE_COMPLETE");
+	bool saw_r_nccl_02 = false;
+	for (const auto& edge : diag.collectives(0).propagation()) {
+		saw_r_nccl_02 |= edge.rule() == "R-NCCL-02/1";
+	}
+	require(saw_r_nccl_02, "cross-rank collective barrier edges must report rule R-NCCL-02/1");
+	require(diag.root_candidates_size() == 1 &&
+	                diag.root_candidates(0).SerializeAsString() == runnable0.id().SerializeAsString(),
+	        "victim Rank 1 completion must attribute root cause to slow Rank 0 CPU runnable slice");
+	require(diag.critical_path().duration().lower_ns() == 45 && diag.critical_path().duration().upper_ns() == 45,
+	        "critical path must sum 35ns CPU runnable + 10ns pre-collective GPU kernel");
+
+	// Negative check 1: an in-window preceding kernel (seq=3) before seq=5 invalidates cuda_stream_drained("4").
+	auto& in_win_k3 = event(input, 5, 2, "node0");
+	*in_win_k3.mutable_actor() = st0;
+	*in_win_k3.add_resources() = st0;
+	in_win_k3.mutable_activity()->set_activity_kind("cuda_kernel");
+	in_win_k3.mutable_activity()->set_stream_sequence(3);
+	in_win_k3.mutable_activity()->set_predecessors_complete(true);
+	stamp(in_win_k3.mutable_activity()->mutable_end(), 4);
+	require(solve(input).status() == "PARTIAL",
+	        "in-window stream activity must reject drained-before-window bypass for missing seq 4");
+	input.mutable_events()->RemoveLast();
+
+	// Negative check 2: Broadcast(root=2) only binds root=2 -> receiver=1, NOT sibling Rank 0 or Rank 3.
+	auto bcast = window();
+	bcast.set_end_ns(200);
+	auto add_bcast = [&](const char* host, uint64_t seq, uint64_t t, uint32_t rank, v1::Phase ph) -> v1::Event& {
+		auto& e = event(bcast, seq, t, host);
+		e.set_point_predecessors_complete(true);
+		*e.add_resources() = resource("collective_group", "bgrp", "attempt");
+		auto* c = e.mutable_collective();
+		c->set_group_uuid("bgrp");
+		c->set_membership_epoch(1);
+		c->set_sequence_namespace("nccl_v5:Broadcast");
+		for (uint32_t m = 0; m < 4; ++m)
+			c->add_members(m);
+		c->set_rank(rank);
+		c->set_phase(ph);
+		c->set_outcome(v1::SATISFIED);
+		c->mutable_operation()->set_name("Broadcast");
+		c->mutable_operation()->set_dtype("ncclFloat32");
+		c->mutable_operation()->set_count(64);
+		c->mutable_operation()->set_root(2);
+		return e;
+	};
+	auto& b0 = add_bcast("n0", 1, 45, 0, v1::DEVICE_READY);
+	auto& b1_r = add_bcast("n1", 1, 10, 1, v1::DEVICE_READY);
+	auto& b2_r = add_bcast("n2", 1, 30, 2, v1::DEVICE_READY);
+	auto& b3_r = add_bcast("n3", 1, 48, 3, v1::DEVICE_READY);
+	auto& b1_c = add_bcast("n1", 2, 55, 1, v1::DEVICE_COMPLETE);
+	(void)b1_r;
+	*bcast.mutable_target() = b1_c.id();
+	auto bdiag = solve(bcast);
+	require(bdiag.status() == "COMPLETE" && has_edge(bdiag, b2_r, b1_c, v1::SEMANTIC) &&
+	                !has_edge(bdiag, b0, b1_c, v1::SEMANTIC) && !has_edge(bdiag, b3_r, b1_c, v1::SEMANTIC) &&
+	                bdiag.collectives(0).propagation_size() == 1,
+	        "Broadcast must bind only root DEVICE_READY to non-root DEVICE_COMPLETE");
+
+	// Negative check 3: CoverageGap on any contributor source prevents R-NCCL-02/1 confirmation.
+	auto& gap = event(input, 2, 55, "node3");
+	gap.mutable_gap()->set_reason("ringbuf_drop");
+	gap.mutable_gap()->set_affected_source("node3");
+	auto gapped = solve(input);
+	require(gapped.status() == "PARTIAL" && !has_edge(gapped, ready0, done1, v1::SEMANTIC),
+	        "a gap on any required contributor rank must block R-NCCL-02/1 confirmation");
+}
+
+void nccl_kernel_bridge_cross_stream_stall_and_calibrated_replay() {
+	auto input = window();
+	input.set_begin_ns(0);
+	input.set_end_ns(2000);
+
+	auto set_uncertain = [](v1::ClockStamp* s, uint64_t t, uint64_t u, const char* dom = "unix") {
+		s->set_domain(dom);
+		s->set_raw_ns(t);
+		s->set_normalized_ns(static_cast<int64_t>(t));
+		s->set_uncertainty_ns(u);
+		s->set_calibration_epoch(1);
+	};
+
+	auto gpu0 = resource("gpu", "gpu-0", "node0");
+	auto gpu1 = resource("gpu", "gpu-1", "node1");
+	auto comp_stream = resource("cuda_stream", "ctx:compute", "node0");
+	auto comm_stream0 = resource("cuda_stream", "ctx:comm0", "node0");
+	auto comm_stream1 = resource("cuda_stream", "ctx:comm1", "node1");
+	auto ev_rec = resource("cuda_event_record", "ctx:ev5", "node0");
+	auto ext0 = resource("cuda_external", "tok0", "node0");
+	auto ext1 = resource("cuda_external", "tok1", "node1");
+	auto cmd_gemm = resource("cuda_command", "cmd1", "node0");
+	auto cmd_nccl0 = resource("cuda_command", "cmd2", "node0");
+	auto cmd_nccl1 = resource("cuda_command", "cmd3", "node1");
+
+	// Node 0 (straggler): cuda_api -> slow GEMM [100, 900] on compute_stream -> CUDA_EVENT_COMPLETE
+	// -> CUDA_EVENT_GATE on comm_stream0 -> cuda_nccl_kernel [905, 960] -> DEVICE_READY [906].
+	auto& api_gemm = event(input, 1, 90, "cupti0");
+	api_gemm.set_host_id("node0");
+	*api_gemm.add_resources() = cmd_gemm;
+	api_gemm.mutable_activity()->set_activity_kind("cuda_api");
+	api_gemm.mutable_activity()->set_correlation_id(1);
+	api_gemm.mutable_activity()->set_predecessors_complete(true);
+	set_uncertain(api_gemm.mutable_stamp(), 90, 5);
+	set_uncertain(api_gemm.mutable_activity()->mutable_end(), 95, 5);
+
+	auto& gemm = event(input, 2, 100, "cupti0");
+	gemm.set_host_id("node0");
+	*gemm.mutable_actor() = comp_stream;
+	*gemm.add_resources() = cmd_gemm;
+	*gemm.add_resources() = comp_stream;
+	*gemm.add_resources() = gpu0;
+	gemm.mutable_activity()->set_activity_kind("cuda_kernel");
+	gemm.mutable_activity()->set_correlation_id(1);
+	gemm.mutable_activity()->set_stream_sequence(1);
+	gemm.mutable_activity()->set_predecessors_complete(true);
+	set_uncertain(gemm.mutable_stamp(), 100, 5);
+	set_uncertain(gemm.mutable_activity()->mutable_end(), 900, 5);
+
+	auto& ev_done = event(input, 3, 900, "cupti0");
+	ev_done.set_host_id("node0");
+	ev_done.set_point_predecessors_complete(true);
+	*ev_done.mutable_actor() = comp_stream;
+	*ev_done.add_resources() = ev_rec;
+	ev_done.mutable_synchronization()->set_action(v1::Synchronization::CUDA_EVENT_COMPLETE);
+	ev_done.mutable_synchronization()->set_outcome(v1::SATISFIED);
+	ev_done.mutable_synchronization()->set_stream_prefix(1);
+	set_uncertain(ev_done.mutable_stamp(), 900, 5);
+
+	auto& ev_gate = event(input, 4, 96, "cupti0");
+	ev_gate.set_host_id("node0");
+	ev_gate.set_point_predecessors_complete(true);
+	*ev_gate.mutable_actor() = comm_stream0;
+	*ev_gate.add_resources() = ev_rec;
+	*ev_gate.add_resources() = comm_stream0;
+	ev_gate.mutable_synchronization()->set_action(v1::Synchronization::CUDA_EVENT_GATE);
+	ev_gate.mutable_synchronization()->set_outcome(v1::SATISFIED);
+	ev_gate.mutable_synchronization()->set_stream_prefix(0);
+	set_uncertain(ev_gate.mutable_stamp(), 96, 5);
+
+	auto& api_nccl0 = event(input, 5, 97, "cupti0");
+	api_nccl0.set_host_id("node0");
+	*api_nccl0.add_resources() = cmd_nccl0;
+	api_nccl0.mutable_activity()->set_activity_kind("cuda_api");
+	api_nccl0.mutable_activity()->set_correlation_id(2);
+	api_nccl0.mutable_activity()->set_predecessors_complete(true);
+	set_uncertain(api_nccl0.mutable_stamp(), 97, 5);
+	set_uncertain(api_nccl0.mutable_activity()->mutable_end(), 99, 5);
+
+	auto& nccl_k0 = event(input, 6, 905, "cupti0");
+	nccl_k0.set_host_id("node0");
+	*nccl_k0.mutable_actor() = comm_stream0;
+	*nccl_k0.add_resources() = cmd_nccl0;
+	*nccl_k0.add_resources() = comm_stream0;
+	*nccl_k0.add_resources() = gpu0;
+	*nccl_k0.add_resources() = ext0;
+	nccl_k0.mutable_activity()->set_activity_kind("cuda_nccl_kernel");
+	nccl_k0.mutable_activity()->set_correlation_id(2);
+	nccl_k0.mutable_activity()->set_stream_sequence(1);
+	nccl_k0.mutable_activity()->set_predecessors_complete(true);
+	set_uncertain(nccl_k0.mutable_stamp(), 905, 5);
+	set_uncertain(nccl_k0.mutable_activity()->mutable_end(), 960, 5);
+
+	// Node 1 (victim): its NCCL collective kernel runs [110, 960] (850ns spin-wait!),
+	// longer than Straggler Rank 0's 800ns GEMM, yet must NOT be blamed as pre-ready compute.
+	auto& api_nccl1 = event(input, 1, 100, "cupti1");
+	api_nccl1.set_host_id("node1");
+	*api_nccl1.add_resources() = cmd_nccl1;
+	api_nccl1.mutable_activity()->set_activity_kind("cuda_api");
+	api_nccl1.mutable_activity()->set_correlation_id(3);
+	api_nccl1.mutable_activity()->set_predecessors_complete(true);
+	set_uncertain(api_nccl1.mutable_stamp(), 100, 5);
+	set_uncertain(api_nccl1.mutable_activity()->mutable_end(), 105, 5);
+
+	auto& nccl_k1 = event(input, 2, 110, "cupti1");
+	nccl_k1.set_host_id("node1");
+	*nccl_k1.mutable_actor() = comm_stream1;
+	*nccl_k1.add_resources() = cmd_nccl1;
+	*nccl_k1.add_resources() = comm_stream1;
+	*nccl_k1.add_resources() = gpu1;
+	*nccl_k1.add_resources() = ext1;
+	nccl_k1.mutable_activity()->set_activity_kind("cuda_nccl_kernel");
+	nccl_k1.mutable_activity()->set_correlation_id(3);
+	nccl_k1.mutable_activity()->set_stream_sequence(1);
+	nccl_k1.mutable_activity()->set_predecessors_complete(true);
+	set_uncertain(nccl_k1.mutable_stamp(), 110, 5);
+	set_uncertain(nccl_k1.mutable_activity()->mutable_end(), 960, 5);
+
+	auto add_coll = [&](const char* src, const char* host, uint64_t seq, uint64_t t, uint32_t rank, v1::Phase ph,
+	                    const v1::Identity& dev, const v1::Identity* ext) -> v1::Event& {
+		auto& e = event(input, seq, t, src);
+		e.set_host_id(host);
+		e.set_point_predecessors_complete(true);
+		*e.add_resources() = resource("collective_group", "grp-bridge", "attempt");
+		if (ext)
+			*e.add_resources() = *ext;
+		auto* c = e.mutable_collective();
+		c->set_group_uuid("grp-bridge");
+		c->set_membership_epoch(1);
+		c->set_sequence_namespace("nccl_v5:AllReduce");
+		c->add_members(0);
+		c->add_members(1);
+		c->set_rank(rank);
+		c->set_phase(ph);
+		c->set_outcome(v1::SATISFIED);
+		c->mutable_operation()->set_name("AllReduce");
+		c->mutable_operation()->set_dtype("ncclFloat32");
+		c->mutable_operation()->set_count(1024);
+		*c->mutable_device() = dev;
+		set_uncertain(e.mutable_stamp(), t, 5, "unix_proxy");
+		return e;
+	};
+
+	auto& rdy0 = add_coll("nccl0", "node0", 1, 904, 0, v1::DEVICE_READY, gpu0, &ext0);
+	auto& rdy1 = add_coll("nccl1", "node1", 1, 111, 1, v1::DEVICE_READY, gpu1, &ext1);
+	auto& done1 = add_coll("nccl1", "node1", 2, 970, 1, v1::DEVICE_COMPLETE, gpu1, nullptr);
+	(void)rdy1;
+
+	auto& stall_ev = event(input, 1, 120, "cov1");
+	stall_ev.set_host_id("node1");
+	stall_ev.set_provider("etrace-device-coverage");
+	set_uncertain(stall_ev.mutable_stamp(), 120, 5);
+	auto* ds = stall_ev.mutable_device_stall();
+	*ds->mutable_device() = gpu1;
+	*ds->mutable_physical_device() = gpu1;
+	*ds->mutable_upstream_phase() = rdy0.id();
+	*ds->mutable_blocked_phase() = done1.id();
+	ds->set_activity_coverage_complete(true);
+	set_uncertain(ds->mutable_end(), 950, 5);
+
+	*input.mutable_target() = done1.id();
+	const auto diag = solve(input);
+	require(has_edge(diag, gemm, ev_done, v1::SEMANTIC) && has_edge(diag, ev_done, nccl_k0, v1::SEMANTIC) &&
+	                has_edge(diag, nccl_k0, rdy0, v1::SEMANTIC) && has_edge(diag, rdy0, done1, v1::SEMANTIC),
+	        "zero-intrusion bridge and cross-stream event gate must close all edges semantically");
+	require(diag.root_candidates_size() == 1 && key(diag.root_candidates(0)) == key(gemm.id()),
+	        "victim NCCL spin kernel must not steal root attribution from straggler compute kernel");
+	require(diag.has_peer_gpu_impact_ns() && diag.peer_gpu_impact_ns() == 820,
+	        "peer_gpu_impact_ns must use conservative inner bound without rejecting cuda_nccl_kernel");
+
+	// External scoped calibration unlocks fixed-DAG counterfactual prediction while window-only remains rejected.
+	v1::Intervention fix;
+	*fix.mutable_event() = gemm.id();
+	fix.set_reduction_ns(500);
+	require(!simulate(input, {fix}, true).has_benefit_ns(),
+	        "window-only replay without external scoped calibration must fail closed on uncertain/point graphs");
+	CalibrationCheck scoped{.calibrated = true, .max_relative_error = 0.10, .observed_baseline_ns = 810};
+	scoped.scope = CalibrationScope{input.tenant(),
+	                                input.job_id(),
+	                                input.target().source_instance(),
+	                                input.target().sequence(),
+	                                input.revision(),
+	                                scenario_key({fix}),
+	                                false};
+	const auto sim = simulate(input, {fix}, scoped);
+	require(sim.status() == "fixed_dag_prediction" && sim.benefit_ns() == 500,
+	        "externally calibrated DAG simulation must predict exact straggler reduction benefit");
+
+	// Overlapping non-collective compute work within clock uncertainty on victim GPU must still reject stall loss.
+	auto& busy1 = event(input, 3, 200, "cupti1");
+	busy1.set_host_id("node1");
+	*busy1.mutable_actor() = comm_stream1;
+	*busy1.add_resources() = gpu1;
+	busy1.mutable_activity()->set_activity_kind("cuda_kernel");
+	set_uncertain(busy1.mutable_stamp(), 200, 5);
+	set_uncertain(busy1.mutable_activity()->mutable_end(), 220, 5);
+	require(!solve(input).has_peer_gpu_impact_ns(),
+	        "overlapping compute kernel on victim GPU must contradict DeviceStall coverage");
+}
+
 }  // namespace
 
 int main() {
@@ -821,4 +1161,6 @@ int main() {
 	rejects_outside_wait_and_missing_clock();
 	peer_idle_intervals_are_unioned();
 	probe_plan_includes_the_required_closure();
+	collective_barrier_closes_allreduce_and_broadcast_to_upstream_root();
+	nccl_kernel_bridge_cross_stream_stall_and_calibrated_replay();
 }

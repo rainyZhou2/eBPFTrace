@@ -21,6 +21,10 @@ void index_into(Keys& keys, const v1::Event& event) {
 		add(event.actor().SerializeAsString());
 	if (event.has_lifecycle())
 		add(event.lifecycle().resource().SerializeAsString());
+	if (event.has_device_stall()) {
+		add(event.device_stall().device().SerializeAsString());
+		add(event.device_stall().physical_device().SerializeAsString());
+	}
 	for (auto& r : event.resources())
 		add(r.SerializeAsString());
 	for (auto& r : event.wait().prerequisites())

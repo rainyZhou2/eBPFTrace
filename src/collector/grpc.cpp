@@ -1,5 +1,6 @@
 #include "collector/grpc.h"
 
+#include <set>
 #include <string_view>
 #include <utility>
 
@@ -22,10 +23,13 @@ void decode_fields(config::Fields& f, EvidenceGrant& g) {
 
 void decode_fields(config::Fields& f, FactPolicy& p) {
 	f("max_inflight", p.max_inflight)("auto_diagnose", p.auto_diagnose)("job_rate", p.job_rate)(
-	        "tenant_rate", p.tenant_rate)("coverage_tokens", p.coverage_tokens)("evidence_grants",
-	                                                                            p.evidence_grants);
+	        "tenant_rate", p.tenant_rate)("coverage_tokens", p.coverage_tokens)(
+	        "evidence_grants", p.evidence_grants)("plan_host_limit", p.plan_host_limit)("plan_k8s_enabled",
+	                                                                                    p.plan_k8s_enabled);
 }
 void FactPolicy::validate() const {
+	if (!plan_host_limit || plan_host_limit > 256)
+		throw Error("invalid tenant plan budget");
 	if (evidence_grants.size() > 256)
 		throw Error("too many evidence grants");
 	for (const auto& g : evidence_grants)
@@ -41,7 +45,8 @@ void FactPolicy::validate() const {
 }
 
 GrpcHandler::GrpcHandler(Ingester& ing, Auth auth, wire::Limits limits, log::Logger log, causality::FactWriter* facts,
-                         std::string tenant, FactPolicy policy, telemetry::Registry* reg)
+                         std::string tenant, FactPolicy policy, telemetry::Registry* reg,
+                         causality::LeaseHttpClient* leases, std::string ns)
     : ingester_(ing),
       auth_(std::move(auth)),
       limits_(limits),
@@ -55,7 +60,13 @@ GrpcHandler::GrpcHandler(Ingester& ing, Auth auth, wire::Limits limits, log::Log
       triggers_({true, 1, 8}),
       coverage_(std::move(policy.coverage_tokens)),
       grants_(std::move(policy.evidence_grants)),
-      throttled_(reg ? &reg->counter("etrace_collector_fact_throttled_total") : nullptr) {}
+      throttled_(reg ? &reg->counter("etrace_collector_fact_throttled_total") : nullptr),
+      quota_(policy.plan_host_limit, leases, std::move(ns)),
+      decisions_(reg ? &reg->counter_family("etrace_plan_decisions_total", "Plan grants and admission rejections")
+                     : nullptr) {
+	if (policy.plan_k8s_enabled && !leases)
+		throw Error("missing distributed budget coordinator");
+}
 
 bool GrpcHandler::authorized(const grpc::ServerContext& ctx) const {
 	if (auth_.anonymous()) {
@@ -164,12 +175,49 @@ grpc::Status GrpcHandler::PollPlan(grpc::ServerContext* ctx, const causality::v1
 	if (req->job_id().empty() || req->job_id().size() > 128 || req->host_id().empty() ||
 	    req->host_id().size() > 256)
 		return {grpc::StatusCode::INVALID_ARGUMENT, "invalid probe scope"};
+	std::set<std::string_view> hosts;
+	bool authorized_host = false;
+	std::optional<std::string> token;
+	if (ctx->client_metadata().count("authorization") == 1) {
+		auto raw = ctx->client_metadata().find("authorization")->second;
+		token = auth::bearer_token({raw.data(), raw.size()});
+	}
+	for (const auto& grant : grants_) {
+		if (grant.provider != "etrace-linux" || grant.job != req->job_id())
+			continue;
+		hosts.insert(grant.host);
+		if (token && grant.host == req->host_id() && auth::constant_time_equal(*token, grant.token))
+			authorized_host = true;
+	}
+	if (!authorized_host)
+		return {grpc::StatusCode::PERMISSION_DENIED, "unassigned probe scope"};
+	if (!tenant_rate_.allow(tenant_) || !jobs_.allow(req->job_id()))
+		return {grpc::StatusCode::RESOURCE_EXHAUSTED, "plan poll budget"};
 	try {
 		*resp = repository->probe_plan(tenant_, *req);
 		if (resp->has_plan() && !resp->plan().planner_version().empty()) {
 			resp->set_policy_epoch(resp->revision());
 			resp->set_plan_id(
 			        causality::plan_identifier(resp->diagnosis_id(), resp->revision(), resp->plan()));
+		}
+		if (resp->has_plan()) {
+			auto id = resp->plan_id().empty() ? causality::plan_identifier(resp->diagnosis_id(),
+			                                                               resp->revision(), resp->plan())
+			                                  : resp->plan_id();
+			auto token_id = quota_.reserve(tenant_, req->job_id(), req->host_id(), id,
+			                               static_cast<uint32_t>(hosts.size()), unix_nano(now()),
+			                               resp->expires_ns());
+			if (decisions_)
+				decisions_
+				        ->Add({{"decision", token_id ? "granted" : "rejected"},
+				               {"reason", token_id ? "eligible" : "budget_or_conflict"},
+				               {"planner_version",
+				                resp->plan().planner_version().empty() ? "v1" : "v2"}})
+				        .Increment();
+			if (!token_id || repository->cancelled(tenant_, resp->diagnosis_id()))
+				resp->Clear();
+			else
+				resp->set_fence(token_id);
 		}
 		return grpc::Status::OK;
 	} catch (const std::exception& e) {

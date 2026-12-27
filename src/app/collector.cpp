@@ -1,4 +1,5 @@
 #include "app/collector.h"
+#include "graph_worker/k8s_lease.h"
 
 #include <algorithm>
 #include <utility>
@@ -66,10 +67,14 @@ void run(std::stop_token st, const Config& cfg) {
 	auto to_limit = [](int n) { return n > 0 ? static_cast<size_t>(n) : size_t{0}; };
 	wire::Limits wire_limits{to_limit(cfg.limits.max_samples_per_batch), to_limit(cfg.limits.max_events_per_batch),
 	                         to_limit(cfg.limits.max_frames_per_stack), to_limit(cfg.limits.max_chain_hops)};
+	std::unique_ptr<causality::InClusterLeaseHttpClient> leases;
+	if (cfg.fact_policy.plan_k8s_enabled)
+		leases = std::make_unique<causality::InClusterLeaseHttpClient>(
+		        causality::K8sClientConfig{.timeout = 750ms});
 	etrace::collector::GrpcHandler handler(
 	        svc, auth, wire_limits, log,
 	        cfg.causality_tenant.empty() ? nullptr : dynamic_cast<causality::FactWriter*>(store.get()),
-	        cfg.causality_tenant, cfg.fact_policy, &reg);
+	        cfg.causality_tenant, cfg.fact_policy, &reg, leases.get(), leases ? leases->ns() : std::string{});
 	etrace::collector::OtlpTraceHandler otlp_handler(*store, std::move(auth),
 	                                                 to_limit(cfg.limits.max_spans_per_batch), reg, log);
 

@@ -5,6 +5,7 @@
 #include "platform/ratelimit.h"
 
 #include "collector/auth.h"
+#include "collector/causality/plan_quota.h"
 #include "collector/service.h"
 #include "core/causality/ingest.h"
 #include "etrace/v1/ingest.grpc.pb.h"
@@ -28,6 +29,8 @@ struct FactPolicy {
 	ratelimit::Policy tenant_rate{true, 500, 1000};
 	std::vector<std::string> coverage_tokens;
 	std::vector<EvidenceGrant> evidence_grants;
+	uint32_t plan_host_limit = 16;
+	bool plan_k8s_enabled = false;
 	void validate() const;
 };
 void decode_fields(config::Fields& f, FactPolicy& policy);
@@ -38,7 +41,8 @@ class GrpcHandler final : public etrace::v1::IngestService::Service {
 public:
 	GrpcHandler(Ingester& ing, Auth auth, wire::Limits limits, log::Logger log,
 	            causality::FactWriter* facts = nullptr, std::string tenant = {}, FactPolicy policy = {},
-	            telemetry::Registry* reg = nullptr);
+	            telemetry::Registry* reg = nullptr, causality::LeaseHttpClient* leases = nullptr,
+	            std::string ns = {});
 
 	grpc::Status Push(grpc::ServerContext* ctx, const etrace::v1::PushRequest* req,
 	                  etrace::v1::PushResponse* resp) override;
@@ -67,6 +71,8 @@ private:
 	auth::TokenSet coverage_;
 	std::vector<EvidenceGrant> grants_;
 	prometheus::Counter* throttled_;
+	PlanQuota quota_;
+	prometheus::Family<prometheus::Counter>* decisions_;
 };
 
 }  // namespace etrace::collector

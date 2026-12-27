@@ -28,7 +28,7 @@ sdk/python/.pytest_cache/
 # etrace doctor output
 etrace-report*.html
 *.pprof
-profiles/
+/profiles/
 
 # Go-era backup and other local archives
 *.tar.gz

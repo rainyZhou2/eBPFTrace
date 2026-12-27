@@ -104,6 +104,47 @@ add_library(etrace_proto STATIC ${PROTO_SRCS})
 target_include_directories(etrace_proto PUBLIC ${PROTO_OUT})
 target_link_libraries(etrace_proto PUBLIC etrace_causality_proto protobuf::libprotobuf gRPC::grpc++)
 
+set(OTLP_MSG_PROTOS
+  opentelemetry/proto/common/v1/common.proto
+  opentelemetry/proto/resource/v1/resource.proto
+  opentelemetry/proto/trace/v1/trace.proto
+  opentelemetry/proto/profiles/v1development/profiles.proto)
+set(OTLP_SVC_PROTOS
+  opentelemetry/proto/collector/trace/v1/trace_service.proto
+  opentelemetry/proto/collector/profiles/v1development/profiles_service.proto)
+set(OTLP_PROTO_INPUTS)
+set(OTLP_PROTO_SRCS)
+set(OTLP_PROTO_HEADERS)
+foreach(rel ${OTLP_MSG_PROTOS})
+  string(REGEX REPLACE "\\.proto$" "" stem ${rel})
+  list(APPEND OTLP_PROTO_INPUTS ${PROTO_DIR}/${rel})
+  list(APPEND OTLP_PROTO_SRCS ${PROTO_OUT}/${stem}.pb.cc)
+  list(APPEND OTLP_PROTO_HEADERS ${PROTO_OUT}/${stem}.pb.h)
+endforeach()
+set(OTLP_SVC_INPUTS)
+set(OTLP_SVC_SRCS)
+set(OTLP_SVC_HEADERS)
+foreach(rel ${OTLP_SVC_PROTOS})
+  string(REGEX REPLACE "\\.proto$" "" stem ${rel})
+  list(APPEND OTLP_SVC_INPUTS ${PROTO_DIR}/${rel})
+  list(APPEND OTLP_SVC_SRCS ${PROTO_OUT}/${stem}.pb.cc ${PROTO_OUT}/${stem}.grpc.pb.cc)
+  list(APPEND OTLP_SVC_HEADERS ${PROTO_OUT}/${stem}.pb.h ${PROTO_OUT}/${stem}.grpc.pb.h)
+endforeach()
+add_custom_command(
+  OUTPUT ${OTLP_PROTO_SRCS} ${OTLP_PROTO_HEADERS}
+  COMMAND $<TARGET_FILE:protobuf::protoc> -I ${PROTO_DIR} --cpp_out=${PROTO_OUT} ${OTLP_PROTO_INPUTS}
+  DEPENDS ${OTLP_PROTO_INPUTS}
+  VERBATIM)
+add_custom_command(
+  OUTPUT ${OTLP_SVC_SRCS} ${OTLP_SVC_HEADERS}
+  COMMAND $<TARGET_FILE:protobuf::protoc> -I ${PROTO_DIR} --cpp_out=${PROTO_OUT} --grpc_out=${PROTO_OUT}
+          --plugin=protoc-gen-grpc=$<TARGET_FILE:gRPC::grpc_cpp_plugin> ${OTLP_SVC_INPUTS}
+  DEPENDS ${OTLP_SVC_INPUTS} ${OTLP_PROTO_INPUTS}
+  VERBATIM)
+add_library(etrace_otlp_proto STATIC ${OTLP_PROTO_SRCS} ${OTLP_SVC_SRCS})
+target_include_directories(etrace_otlp_proto PUBLIC ${PROTO_OUT})
+target_link_libraries(etrace_otlp_proto PUBLIC protobuf::libprotobuf gRPC::grpc++)
+
 # BPF programs, compiled for the build host's architecture and embedded.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
   set(BPF_ARCH arm64)
@@ -170,7 +211,7 @@ etrace_library(etrace_storage_clickhouse
   SOURCES src/storage/clickhouse/clickhouse.cpp src/storage/clickhouse/schema.cpp src/storage/clickhouse/causality.cpp src/storage/clickhouse/window.cpp
   DEPS etrace_storage etrace_clickhouse_cpp etrace_causality_proto)
 etrace_library(etrace_storage_drivers SOURCES src/storage/drivers.cpp DEPS etrace_storage etrace_storage_clickhouse)
-etrace_library(etrace_tracing SOURCES src/tracing/tracing.cpp src/tracing/jaeger.cpp DEPS etrace_platform)
+etrace_library(etrace_tracing SOURCES src/tracing/tracing.cpp src/tracing/jaeger.cpp src/tracing/tempo.cpp DEPS etrace_platform etrace_otlp_proto)
 etrace_library(etrace_query
   SOURCES src/query/flame.cpp src/query/pprof.cpp src/query/json.cpp src/query/service.cpp src/query/http.cpp
           src/query/auth.cpp src/query/calibration.cpp src/query/diagnosis.cpp src/query/ui.cpp ${UI_INDEX} ${UI_JS} ${CAUSE_JS} ${UI_CSS}

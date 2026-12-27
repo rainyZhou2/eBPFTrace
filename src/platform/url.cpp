@@ -78,4 +78,43 @@ std::string base64_encode(std::string_view in) {
 	return out;
 }
 
+std::optional<std::string> base64_decode(std::string_view in) {
+	while (!in.empty() && (in.back() == '=' || in.back() == '\r' || in.back() == '\n')) {
+		in.remove_suffix(1);
+	}
+	auto decode_char = [](unsigned char c) -> int {
+		if (c >= 'A' && c <= 'Z')
+			return c - 'A';
+		if (c >= 'a' && c <= 'z')
+			return c - 'a' + 26;
+		if (c >= '0' && c <= '9')
+			return c - '0' + 52;
+		if (c == '+' || c == '-')
+			return 62;
+		if (c == '/' || c == '_')
+			return 63;
+		return -1;
+	};
+	if (in.size() % 4 == 1) {
+		return std::nullopt;
+	}
+	std::string out;
+	out.reserve(in.size() * 3 / 4);
+	uint32_t acc = 0;
+	int bits = 0;
+	for (unsigned char c : in) {
+		int v = decode_char(c);
+		if (v < 0) {
+			return std::nullopt;
+		}
+		acc = (acc << 6) | static_cast<uint32_t>(v);
+		bits += 6;
+		if (bits >= 8) {
+			bits -= 8;
+			out += static_cast<char>((acc >> bits) & 0xffU);
+		}
+	}
+	return out;
+}
+
 }  // namespace etrace

@@ -16,6 +16,11 @@ public:
 	NotFound() : Error("trace not found") {}
 };
 
+class Unsupported : public Error {
+public:
+	explicit Unsupported(const std::string& msg) : Error(msg) {}
+};
+
 struct Span {
 	std::string span_id;
 	std::string parent_id;
@@ -28,17 +33,41 @@ struct Span {
 	Duration duration() const { return end - start; }
 };
 
-// Backend fetches spans of a trace from an external tracing system so that
-// off-CPU intervals can be placed on the request's span tree.
+struct SearchQuery {
+	std::string query;  // TraceQL query (for Tempo) or service/operation filter
+	std::string service;
+	std::string operation;
+	Time start{};
+	Time end{};
+	Duration min_duration{0};
+	Duration max_duration{0};
+	int limit = 20;
+};
+
+struct TraceSummary {
+	std::string trace_id;
+	std::string root_service;
+	std::string root_name;
+	Time start{};
+	uint64_t duration_ns = 0;
+	uint32_t span_count = 0;
+};
+
+// Backend fetches spans of a trace from an external or internal tracing system
+// so that off-CPU intervals can be placed on the request's span tree.
 class Backend {
 public:
 	virtual ~Backend() = default;
 	// trace throws NotFound for unknown traces and Error otherwise.
 	virtual std::vector<Span> trace(const std::string& trace_id) = 0;
+	virtual bool supports_search() const noexcept { return false; }
+	virtual std::vector<TraceSummary> search(const SearchQuery&) {
+		throw Unsupported("trace search is not supported by the configured trace backend");
+	}
 };
 
-// open returns nullptr when no driver is configured; "jaeger" is the only
-// driver.
+// open returns nullptr when no driver is configured. Supported drivers:
+// "jaeger" and "tempo".
 std::unique_ptr<Backend> open(const config::Plugin& cfg);
 
 }  // namespace etrace::tracing

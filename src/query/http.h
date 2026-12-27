@@ -44,6 +44,7 @@ public:
 	void flamegraph(const httplib::Request& req, httplib::Response& res);
 	void causes(const httplib::Request& req, httplib::Response& res);
 	void events(const httplib::Request& req, httplib::Response& res);
+	void search_traces(const httplib::Request& req, httplib::Response& res);
 	void trace(const httplib::Request& req, httplib::Response& res, const std::string& trace_id);
 
 private:

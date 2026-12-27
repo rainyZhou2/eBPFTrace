@@ -1,2 +1,6 @@
 eTrace
 Copyright 2026 rainyZhou2
+
+This product bundles OpenTelemetry Protocol (OTLP) protobuf definitions
+(api/proto/opentelemetry/proto/), Copyright 2019-2025 OpenTelemetry Authors
+and Copyright 2016 Google Inc., licensed under the Apache License, Version 2.0.

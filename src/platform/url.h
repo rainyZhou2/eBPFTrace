@@ -23,5 +23,6 @@ std::optional<HttpUrl> parse_http_url(std::string_view raw);
 std::string path_escape(std::string_view s);
 
 std::string base64_encode(std::string_view in);
+std::optional<std::string> base64_decode(std::string_view in);
 
 }  // namespace etrace

@@ -152,6 +152,7 @@ void Handler::routes(httplib::Server& srv) {
 	srv.Get("/api/v1/offcpu/flamegraph", [this](const auto& req, auto& res) { flamegraph(req, res); });
 	srv.Get("/api/v1/offcpu/causes", [this](const auto& req, auto& res) { causes(req, res); });
 	srv.Get("/api/v1/offcpu/events", [this](const auto& req, auto& res) { events(req, res); });
+	srv.Get("/api/v1/traces/search", [this](const auto& req, auto& res) { search_traces(req, res); });
 	srv.Get(R"(/api/v1/traces/([^/]+)/offcpu)",
 	        [this](const auto& req, auto& res) { trace(req, res, req.matches[1].str()); });
 }
@@ -294,6 +295,73 @@ void Handler::events(const httplib::Request& req, httplib::Response& res) {
 		Json j;
 		j["events"] = to_json(svc_.reader().events(eq));
 		write_json(req, res, 200, j);
+	} catch (const std::exception& e) {
+		internal(req, res, e);
+	}
+}
+
+void Handler::search_traces(const httplib::Request& req, httplib::Response& res) {
+	if (!backend_) {
+		return write_error(req, res, 501, "no trace backend configured");
+	}
+	if (!backend_->supports_search()) {
+		return write_error(req, res, 501, "trace search is not supported by the configured trace backend");
+	}
+	tracing::SearchQuery sq;
+	try {
+		sq.query = req.get_param_value("q");
+		sq.service = req.get_param_value("service");
+		sq.operation = req.get_param_value("operation");
+		sq.limit = std::clamp(atoi_default(req.get_param_value("limit"), 20), 1, 200);
+		if (auto v = req.get_param_value("from"); !v.empty()) {
+			sq.start = parse_time(v, Time{});
+		}
+		if (auto v = req.get_param_value("to"); !v.empty()) {
+			sq.end = parse_time(v, Time{});
+		}
+		if (sq.start != Time{} && sq.end != Time{}) {
+			if (!(sq.start < sq.end)) {
+				throw BadRequest("from must precede to");
+			}
+			if (cfg_.max_range > Duration(0) && sq.end - sq.start > cfg_.max_range) {
+				throw BadRequest(std::format("time range exceeds {}", format_duration(cfg_.max_range)));
+			}
+		}
+		auto parse_opt_dur = [&](const char* param, Duration& dst) {
+			if (auto v = req.get_param_value(param); !v.empty()) {
+				try {
+					dst = parse_duration(v);
+				} catch (const Error&) {
+					throw BadRequest(std::format("{} must be a non-negative duration", param));
+				}
+				if (dst < Duration(0)) {
+					throw BadRequest(std::format("{} must be a non-negative duration", param));
+				}
+			}
+		};
+		parse_opt_dur("min_duration", sq.min_duration);
+		parse_opt_dur("max_duration", sq.max_duration);
+	} catch (const BadRequest& e) {
+		return write_error(req, res, 400, e.what());
+	}
+	try {
+		auto found = backend_->search(sq);
+		Json arr = Json::array();
+		for (const auto& t : found) {
+			Json item;
+			item["trace_id"] = t.trace_id;
+			item["root_service"] = t.root_service;
+			item["root_name"] = t.root_name;
+			if (t.start != Time{}) {
+				item["start"] = format_rfc3339nano(t.start);
+			}
+			item["duration_ns"] = t.duration_ns;
+			item["span_count"] = t.span_count;
+			arr.push_back(std::move(item));
+		}
+		Json out;
+		out["traces"] = std::move(arr);
+		write_json(req, res, 200, out);
 	} catch (const std::exception& e) {
 		internal(req, res, e);
 	}

@@ -1,4 +1,5 @@
 #include "app/causality.h"
+#include "causality/solver_policy.h"
 
 #include <google/protobuf/json/json.h>
 
@@ -77,8 +78,10 @@ int replay(const std::vector<std::string>& args, std::ostream& out, std::ostream
 	parser.boolean("json", json_input, "read WindowInput as protobuf JSON");
 	try {
 		parser.parse(args);
-		const SolveBudget budget;
+		SolveBudget budget;
 		auto input = read_input<facts::WindowInput>(path, budget.max_input_bytes, json_input);
+		if (!restore_solver_policy(input, budget))
+			throw Error("unsupported solver policy or budget");
 		const auto result = solve(input, budget);
 		std::string json;
 		google::protobuf::json::PrintOptions options;

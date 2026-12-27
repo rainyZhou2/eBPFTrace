@@ -1,0 +1,80 @@
+#include "causality/solver_policy.h"
+#include <algorithm>
+#include <set>
+#include <tuple>
+
+namespace etrace::causality {
+namespace {
+constexpr char kAlgorithm[] = "graph-v3";
+}
+void pin_solver_policy(v1::WindowInput& input, const SolveBudget& b) {
+	auto& p = *input.mutable_solver_policy();
+	p.Clear();
+	p.set_rule_version(kExecutionRules);
+	p.set_algorithm_version(kAlgorithm);
+	p.set_max_events(b.max_events);
+	p.set_max_edges(b.max_edges);
+	p.set_max_input_bytes(b.max_input_bytes);
+	p.set_max_result_bytes(b.max_result_bytes);
+	p.set_max_branches(b.max_branches);
+	p.set_max_ranked_causes(b.max_ranked_causes);
+	if (b.reference_baseline_ns)
+		p.set_reference_baseline_ns(*b.reference_baseline_ns);
+	p.set_reference_model(b.reference_model);
+	for (const auto& d : b.device_sources) {
+		if (d.job != input.job_id())
+			continue;
+		auto* item = p.add_devices();
+		item->set_host(d.host);
+		item->set_device(d.device);
+		item->set_generation(d.generation);
+		item->set_source(d.source);
+		item->set_epoch(d.epoch);
+		item->set_attestor(d.attestor);
+		item->set_physical_device(d.physical_device);
+		item->set_physical_generation(d.physical_generation);
+	}
+	std::sort(p.mutable_devices()->begin(), p.mutable_devices()->end(), [](const auto& lhs, const auto& rhs) {
+		return std::tie(lhs.host(), lhs.device()) < std::tie(rhs.host(), rhs.device());
+	});
+}
+bool restore_solver_policy(const v1::WindowInput& input, SolveBudget& budget) {
+	if (!input.has_solver_policy())
+		return true;
+	const auto& p = input.solver_policy();
+	if (p.rule_version() != kExecutionRules || p.algorithm_version() != kAlgorithm || !p.max_events() ||
+	    p.max_events() > budget.max_events || !p.max_edges() || p.max_edges() > budget.max_edges ||
+	    !p.max_input_bytes() || p.max_input_bytes() > budget.max_input_bytes || !p.max_result_bytes() ||
+	    p.max_result_bytes() > budget.max_result_bytes || !p.max_branches() ||
+	    p.max_branches() > budget.max_branches || !p.max_ranked_causes() ||
+	    p.max_ranked_causes() > budget.max_ranked_causes || p.reference_model().size() > 128 ||
+	    p.devices_size() > 256)
+		return false;
+	auto b = budget;
+	b.max_events = p.max_events();
+	b.max_edges = p.max_edges();
+	b.max_input_bytes = p.max_input_bytes();
+	b.max_result_bytes = p.max_result_bytes();
+	b.max_branches = p.max_branches();
+	b.max_ranked_causes = p.max_ranked_causes();
+	b.reference_baseline_ns.reset();
+	if (p.has_reference_baseline_ns())
+		b.reference_baseline_ns = p.reference_baseline_ns();
+	b.reference_model = p.reference_model();
+	b.device_sources.clear();
+	std::set<std::pair<std::string_view, std::string_view>> seen;
+	for (const auto& d : p.devices()) {
+		if (!d.generation() || !d.epoch() || d.source() == d.attestor() ||
+		    d.physical_device().empty() != (d.physical_generation() == 0) || d.physical_device().size() > 256 ||
+		    !seen.emplace(d.host(), d.device()).second)
+			return false;
+		for (auto* field : {&d.host(), &d.device(), &d.source(), &d.attestor()})
+			if (field->empty() || field->size() > 256)
+				return false;
+		b.device_sources.push_back({input.job_id(), d.host(), d.device(), d.generation(), d.source(), d.epoch(),
+		                            d.attestor(), d.physical_device(), d.physical_generation()});
+	}
+	budget = std::move(b);
+	return true;
+}
+}  // namespace etrace::causality

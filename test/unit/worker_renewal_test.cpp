@@ -219,6 +219,17 @@ TEST_F(WorkerRenewal, MatchesLostAcknowledgementAndSkipsVisibleReplay) {
 	EXPECT_EQ(successes, 0);
 	EXPECT_TRUE(failure.empty());
 }
+TEST_F(WorkerRenewal, PinsSolverInputsAcrossTakeover) {
+	attempt(Fault::hidden);
+	ASSERT_EQ(saved.size(), 1u);
+	v1::WindowInput pinned;
+	ASSERT_TRUE(pinned.ParseFromString(saved.front().data));
+	ASSERT_TRUE(pinned.has_solver_policy());
+	EXPECT_EQ(pinned.solver_policy().max_edges(), SolveBudget{}.max_edges);
+	EXPECT_FALSE(pinned.solver_policy().rule_version().empty());
+	EXPECT_FALSE(pinned.solver_policy().algorithm_version().empty());
+}
+
 TEST_F(WorkerRenewal, CommittedSnapshotMustArriveBeforeRecovery) {
 	attempt(Fault::hidden);
 	ASSERT_EQ(saved.size(), 1u);

@@ -1,4 +1,5 @@
 #include "query/simulation.h"
+#include "causality/solver_policy.h"
 
 #include <google/protobuf/io/coded_stream.h>
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
@@ -22,7 +23,7 @@ using Json = nlohmann::json;
 
 constexpr size_t kMinRuns = 5;
 constexpr size_t kBootstrapSamples = 2000;
-constexpr char kRuleVersion[] = "execution-v2";
+constexpr auto kRuleVersion = causality::kExecutionRules;
 
 std::string simulation_slot(const std::string& id, const std::string& scenario) {
 	return sha256_hex("simulation:v2:" + id + ":" + scenario);
@@ -278,7 +279,10 @@ v1::Simulation SimulationService::run(const std::string& id, const v1::Diagnosis
 	if (!input || input->tenant() != tenant_ || input->job_id() != report.job_id() ||
 	    input->revision() != revision || key(input->target()) != key(report.target()))
 		return reject("missing_snapshot");
-	auto sim = validated_simulation(*input, id, changes, &*record, policy_, unix_nano(now()), budget);
+	auto restored = budget;
+	if (!restore_solver_policy(*input, restored))
+		return reject("snapshot_policy_mismatch");
+	auto sim = validated_simulation(*input, id, changes, &*record, policy_, unix_nano(now()), restored);
 	if (!sim.has_signed_delta_ns())
 		return sim;
 	const auto slot = simulation_slot(id, scenario);

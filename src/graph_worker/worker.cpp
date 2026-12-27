@@ -3,6 +3,7 @@
 #include <format>
 #include "causality/impact.h"
 #include "causality/incremental.h"
+#include "causality/solver_policy.h"
 #include "graph_worker/heartbeat.h"
 #include "platform/backoff.h"
 #include "platform/digest.h"
@@ -155,6 +156,17 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 		if (recovery_expired(now()))
 			throw PublicationError("committed_recovery_timeout");
 		metrics.load.Observe(std::chrono::duration<double>(Clock::now() - load_start).count());
+		if (resuming) {
+			if (!restore_solver_policy(input, budget))
+				throw InvalidSnapshot();
+		} else {
+			for (const auto& ref : opts.references)
+				if (ref.diagnosis_id == job.id && ref.revision == job.revision) {
+					budget.reference_baseline_ns = ref.baseline_ns;
+					budget.reference_model = ref.model;
+				}
+			pin_solver_policy(input, budget);
+		}
 		input.clear_revision();
 		auto bytes = input.SerializeAsString();
 		auto fingerprint = sha256_hex(bytes);
@@ -168,11 +180,6 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 		std::string digest;
 		Clock::time_point persist_start;
 		if (changed) {
-			for (const auto& ref : opts.references)
-				if (ref.diagnosis_id == job.id && ref.revision == job.revision) {
-					budget.reference_baseline_ns = ref.baseline_ns;
-					budget.reference_model = ref.model;
-				}
 			const auto solve_start = Clock::now();
 			if (job.request.has_impact()) {
 				if (job.input_cutoff != job.request.impact().input_cutoff_ns() || job.revision != 1)

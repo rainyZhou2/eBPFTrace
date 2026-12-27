@@ -494,3 +494,22 @@ test("coverage slices preserve nanoseconds and gate members stay pinned across p
   assert.deepEqual(requests.filter(r => r.endpoint === id).map(r => [r.params.offset, r.params.revision]),
     [["0", revision], ["100", revision]]);
 });
+
+test("cross-job lookup accepts explicit job IDs and separates delay from validated benefit", async t => {
+  const id = "a".repeat(64);
+  const { page, click, requests } = await inspect(t, { respond: req => {
+    if (req.endpoint === "impacts") return { status: 202, json: { impact_id: id } };
+    if (req.endpoint === id) return { json: { impact_id: id, status: "COMPLETE", input_cutoff_ns: String(start),
+      topology_refs: ["topology-7"], targets: [{ strongest_claim: "L3", job_id: "job-b", target,
+        delay_ns: { lower_ns: "27", upper_ns: "38" }, benefit_ns: { lower_ns: "10", upper_ns: "20" },
+        validation_ref: "validation-5", witness_refs: [{ event }] }] } };
+  } });
+  await click("Timeline");
+  await page.locator("#diag-timeline button").filter({ hasText: "CPU_RUNNABLE" }).click();
+  await page.getByLabel("Additional authorized jobs").fill("job-b, job-b", { timeout: 2000 });
+  await click("Find downstream targets");
+  await page.locator("#diag-inspector").getByText(/validation-5/).waitFor({ timeout: 2000 });
+  assert.deepEqual(requests.find(r => r.endpoint === "impacts").body.job_ids, ["job-a", "job-b"]);
+  const text = await page.locator("#diag-inspector").innerText();
+  for (const part of ["topology-7", "27 ns", "38 ns", "10 ns", "20 ns"]) assert.ok(text.includes(part), text);
+});

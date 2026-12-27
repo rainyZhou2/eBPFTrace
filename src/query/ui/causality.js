@@ -289,6 +289,8 @@ function prediction(result) {
   box.append(facts([["Predicted benefit", ns(result.benefit_ns)], ["Benefit bounds", bounds(result.benefit_bounds)],
     ["Predicted baseline", ns(result.predicted_baseline_ns)], ["Observed baseline", ns(result.observed_baseline_ns)],
     ["Scenario", ns(result.scenario_ns)], ["Calibration scope", result.calibration_scope || unknown]]));
+  if (result.gpu_busy_delta_ns != null)
+    box.append(facts([["Modeled GPU busy time change", result.gpu_busy_delta_ns + " GPU·ns"]]));
   if (result.signed_delta_ns != null) box.append(facts([["Signed change", ns(result.signed_delta_ns)],
     ["Validation", result.validation_ref], ["Model", result.model_digest]]));
   for (const reason of result.rejection_reasons || []) box.append(element("p", reason, "warning"));
@@ -482,7 +484,10 @@ export function installCausality({ refresh, saveState }) {
     const resources = (node.resources || []).filter(r => !r.partial && r.opaque_id && r.scope && r.generation !== "0");
     const panel = element("div", null, "boundary");
     if (readOnly || !resources.length || node.begin?.normalized_ns == null) return panel;
-    const picker = element("select"), output = element("div");
+    const picker = element("select"), output = element("div"), jobs = element("input");
+    jobs.setAttribute("aria-label", "Additional authorized jobs");
+    jobs.placeholder = "Additional job IDs, comma separated";
+    jobs.maxLength = 2048;
     picker.setAttribute("aria-label", "Stable resource");
     picker.replaceChildren(...resources.map((r, i) => new Option(identity(r), i)));
     output.setAttribute("role", "status");
@@ -494,12 +499,14 @@ export function installCausality({ refresh, saveState }) {
     let id, cutoff;
     const find = button("Find downstream targets", () => { id = cutoff = null; read(); });
     function read(cursor) {
-      find.disabled = picker.disabled = true;
+      find.disabled = picker.disabled = jobs.disabled = true;
       task("downstream", async signal => {
         output.textContent = "Looking up downstream targets…";
         if (!id) {
+          const job_ids = [...new Set([job, ...jobs.value.split(",").map(s => s.trim()).filter(Boolean)])];
+          if (job_ids.length > 8) throw new Error("Select up to eight jobs including the current job.");
           const result = await request(signal, "/api/v1/impacts", {}, {
-            job_ids: [job], resource: resources[picker.selectedIndex], direction: "downstream",
+            job_ids, resource: resources[picker.selectedIndex], direction: "downstream",
             include_exposures: true, max_targets: 20, begin_ns: String(windowStart), end_ns: String(windowEnd)
           });
           if (!/^[0-9a-f]{64}$/.test(result.impact_id)) throw new Error("Invalid impact ID.");
@@ -510,6 +517,7 @@ export function installCausality({ refresh, saveState }) {
           throw new Error("Impact snapshot changed. Start a new lookup.");
         cutoff = page.input_cutoff_ns;
         output.replaceChildren(facts([["Status", page.status], ["Cutoff", ns(cutoff)]]));
+        if (page.topology_refs?.length) output.append(facts([["Topology", page.topology_refs.join(", ")]]));
         if (["ACCEPTED", "RUNNING", "RETRYING"].includes(page.status)) {
           output.append(button("Check progress", () => read()));
           return;
@@ -519,16 +527,19 @@ export function installCausality({ refresh, saveState }) {
           item.append(element("strong", row.strongest_claim + " · " + row.job_id),
             element("p", eventName(row.target)), element("p", (row.witness_refs || []).map(
               ref => ref.event ? eventName(ref.event) : "Gate " + ref.aggregate_id).join(" → "), "mono"));
+          if (row.delay_ns) item.append(facts([["Attributable delay", bounds(row.delay_ns)]]));
+          if (row.benefit_ns && row.validation_ref) item.append(facts([
+            ["Validated benefit", bounds(row.benefit_ns)], ["Validation", row.validation_ref]]));
           if (row.missing_evidence?.length) item.append(element("p", row.missing_evidence.join(", "), "meta"));
           return item;
         }, "No verified targets in this window.", 5));
         if (page.boundaries?.length) output.append(element("p", page.boundaries.join(", "), "warning"));
         if (page.next_cursor) output.append(button("Next targets", () => read(page.next_cursor)));
-      }, output).finally(() => { find.disabled = picker.disabled = false; });
+      }, output).finally(() => { find.disabled = picker.disabled = jobs.disabled = false; });
     }
-    picker.onchange = () => { output.replaceChildren(); };
-    panel.append(element("h3", "Resource exposure"), picker,
-      element("p", "Same job, from 1 s before this event to 60 s after it or now. L0 marks exposure. L1 requires a dependency.", "meta"),
+    jobs.oninput = picker.onchange = () => { id = cutoff = null; output.replaceChildren(); };
+    panel.append(element("h3", "Resource exposure"), picker, jobs,
+      element("p", "Current job and selected jobs, from 1 s before this event to 60 s after it or now. L0 marks exposure. L1 requires a dependency.", "meta"),
       find, output);
     return panel;
   }
@@ -787,7 +798,8 @@ export function installCausality({ refresh, saveState }) {
       const box = diag("outcomes");
       box.append(limited(data.outcomes, entry => facts([["Host", entry.host], ["State", entry.state],
         ["Reason", entry.reason], ["Probes", entry.active_probes?.join(", ") || "—"],
-        ["Observed", ns(entry.observed_ns)], ["Losses", entry.losses], ["Plan ID", entry.plan_id]]),
+        ["Observed", ns(entry.observed_ns)], ["Duration", ns(entry.duration_ns)], ["Fence", entry.fence],
+        ["Events", entry.event_count], ["Exported bytes", entry.exported_bytes], ["Losses", entry.losses], ["Plan ID", entry.plan_id]]),
         "No confirmed outcomes for this revision.", 5));
       if (data.outcomes_truncated) box.append(element("p", "Outcome list truncated.", "warning"));
     }, "outcomes");

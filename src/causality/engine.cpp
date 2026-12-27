@@ -219,8 +219,8 @@ static NodeBindings resolve(const Window& window, const DependencyIndex& index, 
 	return resolved;
 }
 
-Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache* cache,
-             const v1::ImpactFilter* impact) {
+static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budget, GraphCache* cache,
+                          const v1::ImpactFilter* impact) {
 	Solved result;
 	auto& out = result.diagnosis;
 	out.set_status("PARTIAL");
@@ -550,6 +550,49 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 		out.clear_peer_gpu_impact_ns();
 	finish_report(result, window, path, evidence, reasons, budget);
 	return result;
+}
+
+Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache* cache,
+             const v1::ImpactFilter* impact) {
+	auto solved = build_graph(input, budget, cache, impact);
+	auto& out = solved.diagnosis;
+	if (budget.interrupted() || out.unknown_reasons().empty())
+		return solved;
+	size_t remaining = budget.max_result_bytes - std::min(budget.max_result_bytes, out.ByteSizeLong());
+	for (const auto& reason : out.unknown_reasons()) {
+		if (out.evidence_gaps_size() >= 64 || reason.size() > 128)
+			break;
+		v1::EvidenceGap gap;
+		gap.set_code(reason);
+		gap.set_affected_claim(impact ? "downstream_impact" : "critical_path");
+		gap.set_begin_ns(input.begin_ns());
+		gap.set_end_ns(input.end_ns());
+		if (impact)
+			*gap.mutable_scope() = impact->resource();
+		const auto& id = input.target();
+		if (valid(id))
+			*gap.add_evidence_refs() = id;
+		gap.set_recoverability("historical_evidence_required");
+		if (reason.find("budget") != std::string::npos)
+			gap.set_recoverability("requery_within_retention");
+		else if (reason.find("conflict") != std::string::npos ||
+		         reason.find("unsupported") != std::string::npos)
+			gap.set_recoverability("requires_correction");
+		for (const auto& plan : out.probe_plans()) {
+			if (std::ranges::find(plan.covered_gaps(), reason) == plan.covered_gaps().end())
+				continue;
+			gap.set_recoverability("future_capture");
+			gap.add_required_providers(plan.provider());
+			*gap.add_evidence_refs() = plan.capability_evidence();
+			break;
+		}
+		const auto size = gap.ByteSizeLong() + 8;
+		if (remaining < size)
+			break;
+		remaining -= size;
+		*out.add_evidence_gaps() = std::move(gap);
+	}
+	return solved;
 }
 
 }  // namespace detail

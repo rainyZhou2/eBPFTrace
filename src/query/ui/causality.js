@@ -647,6 +647,10 @@ export function installCausality({ refresh, saveState }) {
     }, "No root cause reported."));
     const gaps = diag("unknowns");
     gaps.replaceChildren(limited(report.unknown_reasons, reason => element("span", reason, "badge candidate")));
+    if (report.evidence_gaps?.length) gaps.append(limited(report.evidence_gaps, gap => facts([
+      ["Evidence gap", gap.code], ["Recovery", gap.recoverability],
+      ["Providers", gap.required_providers?.join(", ") || unknown]
+    ])));
     if (report.boundaries?.length) gaps.append(limited(report.boundaries, item => {
       const row = element("div", null, "boundary");
       row.append(reference(item.event), " · " + item.reason);
@@ -808,7 +812,8 @@ export function installCausality({ refresh, saveState }) {
       row.append(facts([["Host", plan.host], ["Provider", plan.provider], ["Sources", plan.sources?.join(", ")],
         ["Covered gaps", plan.covered_gaps?.join(", ")], ["Events / s", plan.estimated_events_per_second],
         ["TTL", plan.ttl_seconds + " s"], ["Planner", plan.planner_version || "v1"],
-        ["Decision", plan.decision_reasons?.join(", ") || unknown]]));
+        ["Cost profile", plan.cost_version || "Heuristic"], ["Gaps closed", report.closed_gaps],
+        ["Rounds without progress", report.unproductive_rounds], ["Decision", plan.decision_reasons?.join(", ") || unknown]]));
       if (plan.capability_evidence) row.append(reference(plan.capability_evidence));
       return row;
     }, "No additional probes suggested."));

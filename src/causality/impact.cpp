@@ -12,6 +12,10 @@ constexpr size_t kTargetLimit = 512;
 constexpr size_t kPathLimit = 64;
 
 bool seed(const v1::Event& e, const v1::Identity& resource) {
+	if (e.has_topology_binding()) {
+		auto& binding = e.topology_binding();
+		return key(binding.resource_a()) == key(resource) || key(binding.resource_b()) == key(resource);
+	}
 	if (e.has_transfer_segment() && resource.kind() == "rdma_qp") {
 		const auto& t = e.transfer_segment();
 		return (t.stage() == v1::TransferSegment::LOCAL_POST && key(t.src()) == key(resource)) ||
@@ -30,7 +34,8 @@ bool strong_seed(const v1::Event& e, const Window& window, const v1::Identity& r
 	if (!window.contains_interval(e) || !window.lifecycle_allows(e, resource))
 		return false;
 	if (e.has_storage_io())
-		return e.storage_io().actual_hit() && e.storage_io().outcome() == v1::SATISFIED;
+		return window.topology.check(e) == TopologyStatus::verified && e.storage_io().actual_hit() &&
+		       e.storage_io().outcome() == v1::SATISFIED;
 	if (e.has_transfer_segment())
 		return e.transfer_segment().outcome() == v1::SATISFIED &&
 		       (key(e.transfer_segment().src()) == key(resource) ||
@@ -118,7 +123,9 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 			return;
 		}
 		consumed.insert(path.back());
-		const auto& snapshot = result.events[path.back()]->storage_io().snapshot_ref();
+		const auto& source = *result.events[path.back()];
+		const auto& snapshot = source.has_topology_binding() ? source.topology_binding().snapshot_id()
+		                                                     : source.storage_io().snapshot_ref();
 		if (!snapshot.empty())
 			topology.insert(snapshot);
 		*summary.add_targets() = std::move(match);

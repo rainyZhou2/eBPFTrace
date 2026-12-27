@@ -16,6 +16,7 @@
 #include "causality/rules.h"
 #include "causality/solved.h"
 #include "causality/window.h"
+#include "causality/workload_graph.h"
 
 namespace etrace::causality {
 namespace {
@@ -79,9 +80,10 @@ std::optional<uint64_t> duration(const v1::Event& event, std::set<std::string>& 
 		reasons.insert("failed_device_operation");
 		return {};
 	}
-	if (event.has_workload_phase() || event.has_batch_membership() || event.has_observation() ||
-	    event.has_capabilities() || event.has_coverage_manifest() || event.has_group_membership() ||
-	    event.has_device_stall()) {
+	if (event.has_workload_phase() || event.has_topology_binding())
+		return 0;
+	if (event.has_batch_membership() || event.has_observation() || event.has_capabilities() ||
+	    event.has_coverage_manifest() || event.has_group_membership() || event.has_device_stall()) {
 		return {};
 	}
 	if (event.has_storage_io() && event.storage_io().phase() != v1::StorageIO::DEVICE_SERVICE)
@@ -126,8 +128,8 @@ bool complete_predecessors(const v1::Event& event) {
 	if (event.has_activity()) {
 		return event.activity().predecessors_complete();
 	}
-	return event.has_transfer_segment() || event.has_storage_io() || event.has_wait() ||
-	       event.point_predecessors_complete();
+	return event.has_workload_phase() || event.has_topology_binding() || event.has_transfer_segment() ||
+	       event.has_storage_io() || event.has_wait() || event.point_predecessors_complete();
 }
 
 void quarantine(v1::DependencyEdge& edge, const char* reason) {
@@ -263,6 +265,7 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 	if (cache && !cache->prepare(input, window, budget))
 		cache = nullptr;
 	const DependencyIndex index(window);
+	const WorkloadIndex workloads(window);
 	auto& queue = result.events;
 	std::set<const v1::Event*> reached;
 	std::set<EventKey> evidence;
@@ -274,7 +277,8 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 	};
 	if (impact) {
 		for (const auto& [_, event] : window.events)
-			if (impact_target(*event) || has_resource(*event, impact->resource()))
+			if (impact_target(*event) || event->has_topology_binding() ||
+			    has_resource(*event, impact->resource()))
 				enqueue(event);
 	} else {
 		enqueue(target->second);
@@ -318,11 +322,12 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 		}
 		const bool gated = aggregates.discover(i);
 		const auto remaining = aggregates.remaining_edges();
-		const auto* cached = cache ? cache->lookup(event) : nullptr;
+		const auto* cached = cache && !event.has_workload_phase() ? cache->lookup(event) : nullptr;
 		NodeBindings fresh;
 		if (!cached || cached->edges.size() > remaining) {
-			fresh = resolve(window, index, event, remaining, out, gated);
-			if (cache && !out.truncated())
+			fresh = event.has_workload_phase() ? workloads.resolve(event, remaining)
+			                                   : resolve(window, index, event, remaining, out, gated);
+			if (cache && !event.has_workload_phase() && !out.truncated())
 				cache->remember(event, fresh, budget.max_result_bytes);
 			cached = &fresh;
 		}
@@ -530,7 +535,6 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 		out.clear_root_candidates();
 	if (target->second->has_workload_phase()) {
 		measure_workload(out, *target->second, window.events, evidence);
-		reasons.insert("unbound_workload_boundary");
 	}
 	if (!out.truncated())
 		measure_stalls(out, input, window.events, evidence, budget);

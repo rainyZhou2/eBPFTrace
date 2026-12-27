@@ -6,12 +6,14 @@
 namespace etrace::sdk {
 class VerbsTracker {
 public:
-	VerbsTracker(Publisher& out, std::string device, uint8_t port, uint32_t qp, uint64_t lifetime);
-	bool post(uint64_t id, uint64_t when);
-	bool complete(uint32_t qp, uint64_t id, bool success, uint64_t when);
+	VerbsTracker(Publisher& out, std::string device, uint8_t port, uint32_t qp, uint64_t lifetime,
+	             bool receive = false);
+	bool post(uint64_t id, uint64_t when, uint64_t* accepted = nullptr);
+	bool complete(uint32_t qp, uint64_t id, bool success, uint64_t when, uint64_t* completed = nullptr);
+	bool resume(uint64_t generation, uint64_t when);
 
 private:
-	bool publish(uint64_t generation, uint64_t when, bool post, bool success);
+	bool publish(uint64_t generation, uint64_t when, std::string_view action, bool success);
 	Publisher& out_;
 	std::string key_;
 	uint32_t qp_;

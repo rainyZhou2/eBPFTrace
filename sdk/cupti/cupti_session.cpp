@@ -23,6 +23,7 @@ using Queue = AsyncPublisher<ActivityRecord, CuptiCodec>;
 constexpr size_t kActivityQueueCapacity = 16384;
 constexpr std::array kinds = {CUPTI_ACTIVITY_KIND_DEVICE, CUPTI_ACTIVITY_KIND_DRIVER, CUPTI_ACTIVITY_KIND_RUNTIME,
                               CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL, CUPTI_ACTIVITY_KIND_MEMCPY,
+                              CUPTI_ACTIVITY_KIND_MEMSET, CUPTI_ACTIVITY_KIND_MEMCPY2, CUPTI_ACTIVITY_KIND_CONTEXT,
                               CUPTI_ACTIVITY_KIND_SYNCHRONIZATION,
 #if CUPTI_API_VERSION == 130001
                               // In 12.8 SYNCHRONIZATION controls CUDA_EVENT and direct enable/disable is invalid.
@@ -699,6 +700,10 @@ extern "C" int etrace_activity_start() {
 		}
 		if (std::atexit([] { etrace_activity_stop(); }) != 0)
 			return fail("cupti_shutdown_registration_error");
+		ActivityRecord open{};
+		open.coverage_opened = true;
+		open.start = unix_ns();
+		queue->push(open);
 		report(true, "");
 		return 0;
 	} catch (...) {
@@ -748,6 +753,20 @@ extern "C" int etrace_activity_enable_uvm(uint32_t seconds) {
 		return -1;
 	}
 	return 0;
+}
+
+extern "C" int etrace_activity_communication_progress(uint32_t device, uint32_t context, uint64_t begin_ns,
+                                                      uint64_t end_ns) {
+	auto q = session().queue.load();
+	if (!q || !context || !begin_ns || begin_ns >= end_ns || end_ns > INT64_MAX)
+		return -1;
+	ActivityRecord progress{};
+	progress.progress = true;
+	progress.device = device;
+	progress.context = context;
+	progress.start = begin_ns;
+	progress.end = end_ns;
+	return q->push(progress) ? 0 : -1;
 }
 
 extern "C" int etrace_activity_flush() {

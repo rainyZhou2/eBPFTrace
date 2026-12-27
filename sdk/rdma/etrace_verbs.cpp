@@ -1,20 +1,21 @@
 #include "etrace_verbs.h"
+#include <cstring>
 #include <memory>
-#include "verbs_tracker.h"
+#include "queue_pair.h"
 
 using namespace etrace::sdk;
-struct etrace_qp {
-	ibv_qp* qp;
-	Publisher out{"etrace-rdma"};
-	VerbsTracker tracker;
-	etrace_qp(ibv_qp* q, uint8_t port, uint64_t lifetime)
-	    : qp(q), tracker(out, q->context->device->name, port, q->qp_num, lifetime) {}
-	uint64_t unknown = 0;
-	void lost() noexcept {
-		++unknown;
-		out.gap(1, "rdma_unmatched_or_unsupported");
-	}
-};
+etrace_qp::etrace_qp(ibv_qp* q, uint8_t port, uint64_t lifetime)
+    : qp(q),
+      tracker(out, q->context->device->name, port, q->qp_num, lifetime),
+      receiver(out, q->context->device->name, port, q->qp_num, lifetime, true) {
+	if (out.host().size() < sizeof(local.host))
+		std::memcpy(local.host, out.host().data(), out.host().size());
+	if (out.instance().size() < sizeof(local.instance))
+		std::memcpy(local.instance, out.instance().data(), out.instance().size());
+	local.lifetime = lifetime;
+	local.port = port;
+	local.qp = q->qp_num;
+}
 extern "C" etrace_qp* etrace_qp_open(ibv_qp* qp, uint8_t port, uint64_t lifetime) {
 	if (!qp || !qp->send_cq || !qp->context || !qp->context->device)
 		return nullptr;
@@ -67,8 +68,16 @@ extern "C" int etrace_poll_send(etrace_qp* state, int count, ibv_wc* wc) {
 		state->lost();
 	for (int i = 0; i < n; ++i) {
 		try {
-			if (!state->tracker.complete(wc[i].qp_num, wc[i].wr_id, wc[i].status == IBV_WC_SUCCESS, when))
+			uint64_t generation = 0;
+			if (!state->tracker.complete(wc[i].qp_num, wc[i].wr_id, wc[i].status == IBV_WC_SUCCESS, when,
+			                             &generation)) {
 				state->lost();
+			} else if (state->epoch && generation) {
+				auto& completed = state->completed_sends;
+				completed.emplace(generation, wc[i].wr_id);
+				if (completed.size() > etrace_qp::capacity)
+					completed.erase(completed.begin());
+			}
 		} catch (...) {
 			state->lost();
 		}
@@ -77,4 +86,68 @@ extern "C" int etrace_poll_send(etrace_qp* state, int count, ibv_wc* wc) {
 }
 extern "C" uint64_t etrace_qp_dropped(const etrace_qp* state) {
 	return state ? state->unknown + state->out.dropped() : 0;
+}
+
+extern "C" int etrace_post_recv(etrace_qp* state, ibv_recv_wr* wr, ibv_recv_wr** bad) {
+	if (!state || !wr || !bad || !state->qp->recv_cq)
+		return EINVAL;
+	auto when = unix_ns();
+	ibv_recv_wr* failed = nullptr;
+	int rc = ibv_post_recv(state->qp, wr, &failed);
+	if (rc)
+		*bad = failed;
+	if (!state->epoch || (rc && !failed)) {
+		state->lost();
+		return rc;
+	}
+	try {
+		size_t count = 0;
+		while (wr && (!rc || wr != failed) && count++ < etrace_qp::capacity) {
+			if (!state->receiver.post(wr->wr_id, when))
+				state->lost();
+			wr = wr->next;
+		}
+		if (wr != (rc ? failed : nullptr))
+			state->lost();
+	} catch (...) {
+		state->lost();
+	}
+	return rc;
+}
+
+extern "C" int etrace_poll_recv(etrace_qp* state, int count, ibv_wc* wc, uint64_t* generations) {
+	if (!state || !wc || !generations || count < 1 || !state->qp->recv_cq)
+		return -EINVAL;
+	int n = ibv_poll_cq(state->qp->recv_cq, count, wc);
+	const auto when = unix_ns();
+	if (n < 0)
+		state->lost();
+	for (int i = 0; i < n; ++i) {
+		generations[i] = 0;
+		try {
+			auto& c = wc[i];
+			uint64_t generation = 0;
+			if (!state->receiver.complete(c.qp_num, c.wr_id, c.status == IBV_WC_SUCCESS, when,
+			                              &generation)) {
+				state->lost();
+				continue;
+			}
+			// Error CQEs only guarantee status, QP number, WR ID and vendor error.
+			if (!generation)
+				continue;
+			bool immediate = c.opcode == IBV_WC_RECV_RDMA_WITH_IMM && (c.wc_flags & IBV_WC_WITH_IMM);
+			if ((!immediate && (c.opcode != IBV_WC_RECV || (c.wc_flags & IBV_WC_WITH_IMM))) ||
+			    state->received.size() >= etrace_qp::capacity) {
+				state->lost();
+				continue;
+			}
+			state->received.emplace(
+			        generation, etrace_qp::Received{c.byte_len, immediate ? c.imm_data : 0, when,
+			                                        immediate ? ETRACE_IMMEDIATE_CQE : ETRACE_RECV_CQE});
+			generations[i] = generation;
+		} catch (...) {
+			state->lost();
+		}
+	}
+	return n;
 }

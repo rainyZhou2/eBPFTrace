@@ -1,0 +1,35 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+#include <map>
+#include <unordered_map>
+#include "etrace_verbs.h"
+#include "verbs_tracker.h"
+
+struct etrace_qp {
+	struct Received {
+		uint32_t bytes;
+		uint32_t immediate;
+		uint64_t at;
+		etrace_visibility proof;
+	};
+	struct Visible {
+		etrace_post_receipt post;
+		uint64_t generation;
+	};
+	static constexpr size_t capacity = 16384;
+	ibv_qp* qp;
+	etrace::sdk::Publisher out{"etrace-rdma"};
+	etrace::sdk::VerbsTracker tracker, receiver;
+	etrace_endpoint local{}, peer{};
+	uint64_t epoch = 0, sequence = 0, unknown = 0;
+	std::unordered_map<uint64_t, Received> received;
+	std::unordered_map<uint64_t, Visible> pending;
+	std::map<uint64_t, uint64_t> peer_posts, completed_sends;
+	uint64_t retired_through = 0;
+
+	etrace_qp(ibv_qp* q, uint8_t port, uint64_t lifetime);
+	void lost() noexcept {
+		++unknown;
+		out.gap(1, "rdma_unmatched_or_unsupported");
+	}
+};

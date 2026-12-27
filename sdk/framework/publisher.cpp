@@ -2,14 +2,15 @@
 
 #include <fcntl.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #include <array>
 #include <charconv>
 #include <chrono>
 #include <cstring>
 #include <format>
-#include <map>
 #include <random>
+#include <set>
 #include <stdexcept>
 
 namespace etrace::sdk {
@@ -57,7 +58,106 @@ uint64_t setting(const char* key) {
 	return result;
 }
 
-Publisher::Publisher(std::string provider, bool background_yield)
+Json sdk_document(const char* name, size_t limit, std::string fallback) {
+	const auto path = std::getenv(name) ? env(name) : std::move(fallback);
+	if (path.empty())
+		return {};
+	if (path.front() != '/')
+		throw std::invalid_argument(name);
+	struct File {
+		int fd;
+		~File() {
+			if (fd >= 0)
+				::close(fd);
+		}
+	} file{::open(path.c_str(), O_RDONLY | O_NONBLOCK | O_NOFOLLOW | O_CLOEXEC)};
+	struct stat st{};
+	if (file.fd < 0 || fstat(file.fd, &st) || !S_ISREG(st.st_mode) || (st.st_mode & 0022) ||
+	    (st.st_uid && st.st_uid != geteuid()) || st.st_size <= 0 || static_cast<uint64_t>(st.st_size) > limit)
+		throw std::invalid_argument(name);
+	std::string data(static_cast<size_t>(st.st_size), '\0');
+	for (size_t pos = 0; pos < data.size();) {
+		const auto n = ::read(file.fd, data.data() + pos, data.size() - pos);
+		if (n <= 0)
+			throw std::invalid_argument(name);
+		pos += static_cast<size_t>(n);
+	}
+	return Json::parse(data, [](int depth, Json::parse_event_t, Json&) {
+		if (depth > 16)
+			throw std::invalid_argument("SDK configuration nesting");
+		return true;
+	});
+}
+
+uint64_t json_uint(const Json& field) {
+	if (field.is_number_unsigned())
+		return field.get<uint64_t>();
+	const auto& value = field.get_ref<const std::string&>();
+	uint64_t result = 0;
+	const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), result);
+	if (error != std::errc{} || end != value.data() + value.size())
+		throw std::invalid_argument("invalid unsigned SDK field");
+	return result;
+}
+
+bool supports(unsigned tag) noexcept {
+	try {
+		const auto* name = tag == 32 && std::getenv("ETRACE_COVERAGE_CAPABILITIES_FILE")
+		                           ? "ETRACE_COVERAGE_CAPABILITIES_FILE"
+		                           : "ETRACE_CAPABILITIES_FILE";
+		const auto doc = sdk_document(name, 65536, env("ETRACE_FACT_SOCKET") + ".capabilities");
+		const auto& tags = doc.at("payload_tags");
+		if (!doc.at("contract_revision").is_number_unsigned() || doc.at("contract_revision") != 1 ||
+		    !tags.is_array() || tags.size() > 64)
+			return false;
+		bool found = false;
+		for (const auto& item : tags) {
+			if (!item.is_number_unsigned())
+				return false;
+			found |= item == tag;
+		}
+		return found;
+	} catch (...) {
+		return false;
+	}
+}
+
+DeviceCatalog load_device_catalog() {
+	const auto doc = sdk_document("ETRACE_DEVICE_MAP_FILE", 1 << 20);
+	if (doc.is_null())
+		return {};
+	const auto& devices = doc.at("devices");
+	if (doc.at("job_id") != env("ETRACE_JOB_ID") || doc.at("host_id") != env("ETRACE_HOST_ID") ||
+	    env("ETRACE_HOST_ID").empty() || !devices.is_array() || devices.size() > 1024)
+		throw std::invalid_argument("invalid device catalog");
+	auto valid = [](const std::string& value) {
+		return value.size() == 32 && value.find_first_not_of('0') != std::string::npos &&
+		       value.find_first_not_of("0123456789abcdef") == std::string::npos;
+	};
+	DeviceCatalog result;
+	std::set<std::string> sources;
+	for (const auto& row : devices) {
+		const auto uuid = row.at("uuid").get<std::string>();
+		DeviceRegistration entry;
+		entry.physical_uuid = row.value("physical_uuid", uuid);
+		entry.generation = json_uint(row.at("generation"));
+		entry.physical_generation =
+		        uuid == entry.physical_uuid ? entry.generation : json_uint(row.at("physical_generation"));
+		if (row.contains("source")) {
+			entry.source = row.at("source").get<std::string>();
+			entry.epoch = json_uint(row.at("epoch"));
+			if (!entry.epoch || entry.source.empty() || entry.source.size() > 256 ||
+			    !sources.insert(entry.source).second)
+				throw std::invalid_argument("invalid device source");
+		}
+		if (!valid(uuid) || !valid(entry.physical_uuid) || !entry.generation || !entry.physical_generation ||
+		    !result.emplace(uuid, std::move(entry)).second)
+			throw std::invalid_argument("invalid device registration");
+	}
+	return result;
+}
+
+Publisher::Publisher(std::string provider, bool background_yield, std::string instance)
     : provider_(std::move(provider)),
       host_(env("ETRACE_HOST_ID")),
       job_(env("ETRACE_JOB_ID")),
@@ -68,8 +168,13 @@ Publisher::Publisher(std::string provider, bool background_yield)
 	if (path.empty() || path.front() != '/' || path.size() >= sizeof(address_.sun_path) || job_.empty() ||
 	    error_ > INT64_MAX - unix_ns())
 		throw std::invalid_argument("invalid fact socket configuration");
-	std::random_device random;
-	instance_ = std::format("{:08x}{:08x}{:08x}{:08x}", random(), random(), random(), random());
+	if (instance.empty()) {
+		std::random_device random;
+		instance = std::format("{:08x}{:08x}{:08x}{:08x}", random(), random(), random(), random());
+	}
+	if (instance.size() > 256)
+		throw std::invalid_argument("invalid source instance");
+	instance_ = std::move(instance);
 	address_.sun_family = AF_UNIX;
 	std::memcpy(address_.sun_path, path.c_str(), path.size() + 1);
 	fd_ = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -91,61 +196,42 @@ Json identity(std::string_view kind, std::string_view value, uint64_t generation
 	        {"partial", generation == 0}};
 }
 Json Publisher::thread(uint32_t pid, uint32_t tid) const {
-	static std::mutex cache_mu;
-	static std::map<std::pair<uint32_t, uint32_t>, uint64_t> start_cache;
+	// TIDs can be reused after thread exit, even while the same process is still publishing.
 	uint64_t start = 0;
-	bool cached = false;
-	{
-		std::lock_guard lock(cache_mu);
-		if (auto it = start_cache.find({pid, tid}); it != start_cache.end()) {
-			start = it->second;
-			cached = true;
-		}
-	}
-	if (!cached) {
-		const auto path = std::format("/proc/{}/task/{}/stat", pid, tid);
-		const int sfd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-		if (sfd >= 0) {
-			std::array<char, 1024> buf{};
-			const ssize_t n = ::read(sfd, buf.data(), buf.size());
-			::close(sfd);
-			if (n > 0) {
-				std::string_view view(buf.data(), static_cast<size_t>(n));
-				if (const auto pos = view.rfind(')'); pos != std::string_view::npos) {
-					view.remove_prefix(pos + 1);
-					uint64_t ticks = 0;
-					bool ok = false;
-					for (int field = 3; field <= 22; ++field) {
-						while (!view.empty() && (view.front() == ' ' || view.front() == '\t'))
-							view.remove_prefix(1);
-						size_t end = 0;
-						while (end < view.size() && view[end] != ' ' && view[end] != '\t' &&
-						       view[end] != '\n')
-							++end;
-						if (end == 0)
-							break;
-						if (field == 22) {
-							auto [ptr, ec] = std::from_chars(view.data(), view.data() + end,
-							                                 ticks);
-							ok = (ec == std::errc{} && ptr == view.data() + end);
-							break;
-						}
-						view.remove_prefix(end);
+	const auto path = std::format("/proc/{}/task/{}/stat", pid, tid);
+	const int sfd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+	if (sfd >= 0) {
+		std::array<char, 1024> buf{};
+		const ssize_t n = ::read(sfd, buf.data(), buf.size());
+		::close(sfd);
+		if (n > 0) {
+			std::string_view view(buf.data(), static_cast<size_t>(n));
+			if (const auto pos = view.rfind(')'); pos != std::string_view::npos) {
+				view.remove_prefix(pos + 1);
+				uint64_t ticks = 0;
+				bool ok = false;
+				for (int field = 3; field <= 22; ++field) {
+					while (!view.empty() && (view.front() == ' ' || view.front() == '\t'))
+						view.remove_prefix(1);
+					size_t end = 0;
+					while (end < view.size() && view[end] != ' ' && view[end] != '\t' &&
+					       view[end] != '\n')
+						++end;
+					if (end == 0)
+						break;
+					if (field == 22) {
+						auto [ptr, ec] = std::from_chars(view.data(), view.data() + end, ticks);
+						ok = (ec == std::errc{} && ptr == view.data() + end);
+						break;
 					}
-					const long hz = sysconf(_SC_CLK_TCK);
-					if (ok && hz > 0) {
-						const auto uhz = static_cast<uint64_t>(hz);
-						start = (ticks / uhz) * 1000000000ull +
-						        ((ticks % uhz) * 1000000000ull) / uhz;
-					}
+					view.remove_prefix(end);
+				}
+				const long hz = sysconf(_SC_CLK_TCK);
+				if (ok && hz > 0) {
+					const auto uhz = static_cast<uint64_t>(hz);
+					start = (ticks / uhz) * 1000000000ull + ((ticks % uhz) * 1000000000ull) / uhz;
 				}
 			}
-		}
-		if (start > 0) {
-			std::lock_guard lock(cache_mu);
-			if (start_cache.size() >= 4096)
-				start_cache.clear();
-			start_cache[{pid, tid}] = start;
 		}
 	}
 	return identity("thread", std::format("{}:{}", pid, tid), start, host_);
@@ -176,8 +262,9 @@ bool Publisher::send(Json event, uint64_t ns) noexcept {
 		if (pid_ == getpid() && bytes.size() <= 65536) {
 			const int max_attempts = background_yield_ ? 33 : 1;
 			for (int attempt = 0; attempt < max_attempts; ++attempt) {
-				const ssize_t rc = sendto(fd_, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL,
-				                          reinterpret_cast<const sockaddr*>(&address_), sizeof(address_));
+				const ssize_t rc =
+				        sendto(fd_, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL,
+				               reinterpret_cast<const sockaddr*>(&address_), sizeof(address_));
 				if (rc == static_cast<ssize_t>(bytes.size()))
 					return true;
 				if (rc < 0 && errno == EINTR)
@@ -198,6 +285,7 @@ bool Publisher::send(Json event, uint64_t ns) noexcept {
 void Publisher::gap(uint64_t count, std::string_view reason) noexcept {
 	if (!count)
 		return;
+	gaps_ += count;
 	auto first = sequence_ + 1;
 	sequence_ += count;
 	try {

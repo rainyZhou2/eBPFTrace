@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 
+#include "cupti_coverage.h"
 #include "publisher.h"
 #include "stream_order.h"
 
@@ -29,7 +30,8 @@ struct ActivityRecord {
 	const char* uvm_kind = nullptr;
 	bool stream_destroyed = false;
 	bool is_nccl_external = false;
-	CUuuid uuid{};
+	bool coverage_opened = false, progress = false;
+	CUuuid uuid{}, physical_uuid{};
 };
 
 std::optional<ActivityRecord> decode(const void* source) noexcept;
@@ -37,6 +39,7 @@ class CuptiCodec {
 public:
 	explicit CuptiCodec(std::shared_ptr<StreamOrderTracker> tracker = nullptr) : tracker_(std::move(tracker)) {}
 	void operator()(Publisher& destination, const ActivityRecord& record);
+	void finish(Publisher& out, uint64_t lost);
 
 private:
 	struct CompletedCommand {
@@ -58,7 +61,8 @@ private:
 	std::unordered_map<uint32_t, uint64_t> nccl_correlations_;
 	std::unordered_set<uint64_t> emitted_nccl_tokens_;
 	std::deque<uint64_t> emitted_nccl_ring_;
-	std::unordered_map<uint32_t, std::string> devices_;
+	CuptiCoverage coverage_;
+	bool generation_lost_ = false;
 	std::unordered_map<uint32_t, uint64_t> api_starts_;
 	std::deque<uint32_t> api_ring_;
 	std::map<StreamGenKey, CompletedCommand> completed_;

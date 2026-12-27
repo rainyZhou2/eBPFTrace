@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import errno
 import hashlib
 import json
@@ -13,6 +14,7 @@ import socket
 import time
 from typing import Any
 
+from etrace_capabilities import read_document, supports
 from etrace_phases import phase_name
 
 
@@ -162,7 +164,7 @@ def coverage_manifests(activities, *, job_id, host_id, device, source, attestor,
     first_seq = _integer(first_seq, minimum=1)
     last_seq, count = _integer(last_seq), _integer(event_count)
     if (not all(isinstance(s, str) and 0 < len(s.encode()) <= 256 for s in (source, attestor, host_id, job_id))
-            or source == attestor or scope["kind"] != "gpu" or len(activities) != count or count > 50000
+            or source == attestor or len(activities) != count or count > 50000
             or last_seq != first_seq - 1 + count or type(sampled) is not bool or type(exclusive) is not bool
             or not isinstance(classes, (list, tuple)) or len(classes) > 32
             or any(not isinstance(s, str) or not 0 < len(s) <= 64 for s in classes)):
@@ -181,7 +183,7 @@ def coverage_manifests(activities, *, job_id, host_id, device, source, attestor,
     for i, event in enumerate(activities, first_seq):
         if (_id(event) != dict(source_instance=source, sequence=i) or event["provider"] != "etrace-cupti"
                 or event["job_id"] != job_id or event["host_id"] != host_id
-                or not any(_gpu(r, host_id) == scope for r in event["resources"] if r.get("kind") == "gpu")):
+                or not any(_gpu(r, host_id) == scope for r in event["resources"] if r.get("kind") == scope["kind"])):
             raise ValueError("activity stream mismatch")
         field(source)
         field(i)
@@ -200,6 +202,121 @@ def coverage_manifests(activities, *, job_id, host_id, device, source, attestor,
                coverage_manifest=dict(**header, close_kind="NATURAL_COMPLETION", last_seq=last_seq,
                                       event_count=count, watermark=dict(watermark), digest=digest.hexdigest()))
     return [begin, end]
+
+
+def _event_key(ref):
+    event_id = _id({"id": ref})
+    return event_id["source_instance"], event_id["sequence"]
+
+
+def _receipt_time(stamp):
+    _bounds({"stamp": stamp})
+    ns = _integer(stamp["raw_ns"], 63, 1)
+    if stamp["domain"] != "unix" or ns != _integer(stamp["normalized_ns"]):
+        raise ValueError("unmapped receipt clock")
+    return ns
+
+
+def attest(policy, receipt, captured, blocked):
+    """Check producer receipts against persisted facts, using an independent per-device policy."""
+    for key in ("host_id", "job_id", "source"):
+        if receipt[key] != policy[key]:
+            raise ValueError("receipt outside registered scope")
+    host, job, source = policy["host_id"], policy["job_id"], policy["source"]
+    device = _gpu(policy["device"], host)
+    parent = _gpu(policy["physical_device"], host)
+    if (parent["kind"] != "gpu" or (device["kind"] == "gpu" and device != parent)
+            or (device["kind"] == "gpu_partition" and device["opaque_id"] == parent["opaque_id"])
+            or device != _gpu(receipt["device"], host) or parent != _gpu(receipt["physical_device"], host)
+            or _integer(receipt["epoch"], minimum=1) != _integer(policy["epoch"], minimum=1)
+            or _integer(receipt["first_seq"]) != 1 or policy["exclusive"] is not True or receipt["sampled"] is not False or _integer(receipt["dropped"])
+            or sorted(receipt["classes"]) != ["communication", "compute", "copy"]):
+        raise ValueError("unverified device coverage")
+    if (not isinstance(captured, list) or len(captured) > 50000 or not isinstance(blocked, list)
+            or len(blocked) > 50000 or not isinstance(receipt["records"], list)):
+        raise ValueError("attestation budget exceeded")
+    opened = _receipt_time(receipt["opened"])
+    watermark = _receipt_time(receipt["watermark"])
+    closed = _receipt_time(receipt["closed"])
+    syncs = receipt["sync_contexts"]
+    if (not opened < watermark <= closed or not isinstance(syncs, list) or not 1 <= len(syncs) <= 4096
+            or len({_integer(r["context"], 32, 1) for r in syncs}) != len(syncs)
+            or sorted(_integer(c, 32, 1) for c in policy["contexts"]) != sorted(_integer(r["context"]) for r in syncs)
+            or min(_integer(r["completed_ns"], 63) for r in syncs) != watermark
+            or any(_integer(r["completed_ns"], 63) > closed for r in syncs)):
+        raise ValueError("missing or inconsistent natural completion")
+    observed = {}
+    for event in captured:
+        if event.get("job_id") != job:
+            continue
+        key = _event_key(event["id"])
+        if key in observed and observed[key] != event:
+            raise ValueError("conflicting event identity")
+        observed[key] = event
+    sessions = set()
+    for sync in syncs:
+        ref = _event_key(sync["event"])
+        event = observed.get(ref)
+        sessions.add(ref[0])
+        token = base64.b64encode(f"{ref[0]}:{_integer(sync['context'])}".encode()).decode()
+        if (not event or event["provider"] != "etrace-cupti" or event["host_id"] != host
+                or event.get("activity", {}).get("activity_kind") != "cuda_sync"
+                or event["activity"]["end"]["domain"] != "unix"
+                or _integer(event["activity"]["end"]["raw_ns"]) != _integer(sync["completed_ns"])
+                or not any(r.get("kind") == "cuda_context" and r.get("scope") == host and not r.get("partial")
+                           and _integer(r["generation"]) == 1 and r["opaque_id"] == token for r in event["resources"])):
+            raise ValueError("missing persisted context completion")
+    if len(sessions) != 1:
+        raise ValueError("mixed CUPTI sessions")
+    activities = [e for (src, _), e in sorted(observed.items()) if src == source]
+    if len(activities) != len(receipt["records"]):
+        raise ValueError("incomplete activity capture")
+    for event, row in zip(activities, receipt["records"]):
+        kind, begin, end = row
+        begin, end = _integer(begin, 63), _integer(end, 63)
+        activity = event["activity"]
+        if (kind not in ("cuda_kernel", "cuda_nccl_kernel", "cuda_memcpy", "cuda_memset", "communication_progress")
+                or kind != activity["activity_kind"] or not opened <= begin <= end <= watermark
+                or _integer(event["stamp"]["raw_ns"]) != begin or _integer(activity["end"]["raw_ns"]) != end
+                or any(stamp["domain"] != "unix" for stamp in (event["stamp"], activity["end"]))
+                or not any(_gpu(r, host) == parent for r in event["resources"] if r.get("kind") == "gpu")):
+            raise ValueError("mismatched activity receipt")
+    scope = {k: receipt[k] for k in ("source", "job_id", "host_id", "epoch", "first_seq", "last_seq",
+                                      "event_count", "classes", "sampled", "dropped", "opened", "closed", "watermark")}
+    attestor = policy["attestor"]
+    proofs = coverage_manifests(activities, **scope, device=device, attestor=attestor, exclusive=True)
+    if device != parent:
+        for proof in proofs:
+            proof["resources"] = [device, parent]
+    refs = [p["id"] for p in proofs]
+    seen = set()
+    for item in blocked:
+        evidence = item["evidence_id"]
+        start, stop = item["begin"], item["end"]
+        if (not isinstance(evidence, str) or not evidence.isprintable() or not 0 < len(evidence.encode()) <= 256
+                or evidence in seen or item["kind"] != "PROTOCOL_BLOCKED" or _gpu(item["device"], host) != device
+                or not opened <= _receipt_time(start) < _receipt_time(stop) <= watermark
+                or _integer(start["calibration_epoch"]) != _integer(stop["calibration_epoch"])
+                or _bounds({"stamp": start})[1] >= _bounds({"stamp": stop})[0]):
+            raise ValueError("invalid protocol interval")
+        seen.add(evidence)
+        peer = observed.get(_event_key(item["upstream_phase"]))
+        done = observed.get(_event_key(item["blocked_phase"]))
+        if (not peer or not done or _collective_key(peer) != _collective_key(done) or done["host_id"] != host
+                or phase_name(peer["collective"]["phase"]) != "DEVICE_READY"
+                or phase_name(done["collective"]["phase"]) != "DEVICE_COMPLETE"
+                or done["collective"].get("outcome") not in (1, "SATISFIED")
+                or _gpu(done["collective"]["device"], host) != device
+                or _gpu(peer["collective"]["device"], peer["host_id"]) in (device, parent)
+                or _integer(peer["collective"].get("rank", 0), 32) == _integer(done["collective"].get("rank", 0), 32)):
+            raise ValueError("protocol interval has no matching phases")
+        stall = dict(end=stop, device=device, physical_device=parent, upstream_phase=_id(peer), blocked_phase=_id(done),
+                     coverage_refs=refs, blocker_refs=[_id(peer), _id(done)], interval_kind="PROTOCOL_BLOCKED",
+                     activity_coverage_complete=False, evidence_version=1)
+        proofs.append(dict(schema_version=1, contract_revision=1, provider="etrace-device-coverage",
+                           job_id=job, host_id=host, id=dict(source_instance=attestor, sequence=len(proofs)+1),
+                           stamp=start, capture_ref=evidence, resources=[device], device_stall=stall))
+    return proofs
 
 
 class TrustedStallPublisher:
@@ -251,7 +368,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host-id", default=os.environ.get("ETRACE_HOST_ID", ""))
     parser.add_argument("--job-id", default=os.environ.get("ETRACE_JOB_ID", ""))
     parser.add_argument("--uncertainty-ns", type=int, default=int(os.environ.get("ETRACE_CLOCK_ERROR_NS", "0")))
+    parser.add_argument("--receipt", help="CUPTI producer receipt, requires --policy")
+    parser.add_argument("--policy", help="Independent attestor registration for one device")
+    parser.add_argument("--protocol", help="Trusted measured protocol intervals for this registration")
     args = parser.parse_args(argv)
+    if args.receipt or args.policy or args.protocol:
+        if not args.receipt or not args.policy or not supports(32, args.socket):
+            parser.error("attestation requires --receipt, --policy and capability 32")
+        policy = read_document(args.policy, 65536)
+        receipts = read_document(args.receipt, 32 << 20)["receipts"]
+        matches = [r for r in receipts if r["source"] == policy["source"]]
+        if len(matches) != 1:
+            raise ValueError("missing or duplicate device receipt")
+        blocked = read_document(args.protocol, 32 << 20)["intervals"] if args.protocol else []
+        captured = read_document(args.input, 32 << 20)["events"]
+        proofs = attest(policy, matches[0], captured, blocked)
+        with TrustedStallPublisher(args.socket) as pub:
+            pub.publish(proofs)
+        return 0
 
     with open(args.input, "r", encoding="utf-8") as fh:
         raw = fh.read().strip()

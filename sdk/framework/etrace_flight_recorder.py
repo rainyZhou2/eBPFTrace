@@ -13,6 +13,8 @@ from collections import OrderedDict
 from dataclasses import dataclass
 from typing import Optional, Tuple
 
+from etrace_capabilities import read_document, supports
+from etrace_membership import MAX_RANKS, load_groups, rank_digest
 from etrace_phases import phase_name
 
 _TYPES = {"Float": ("float32", 4), "Double": ("float64", 8), "BFloat16": ("bfloat16", 2),
@@ -36,6 +38,33 @@ def _label(value, limit=128):
 def _identity(kind, value, generation, scope):
     return dict(kind=kind, opaque_id=base64.b64encode(value.encode()).decode("ascii"),
                 generation=generation, scope=scope, partial=not generation)
+
+
+def _device_catalog(job, host):
+    path = os.environ.get("ETRACE_DEVICE_MAP_FILE")
+    if not path:
+        return {}
+    doc = read_document(path, 1 << 20)
+    if (not host or doc["job_id"] != job or doc["host_id"] != host or not isinstance(doc["devices"], list)
+            or len(doc["devices"]) > 1024):
+        raise ValueError("invalid device inventory")
+    catalog = {}
+    for row in doc["devices"]:
+        uuid = row["uuid"]
+        parent = row.get("physical_uuid", uuid)
+        for value in (uuid, parent):
+            if (not isinstance(value, str) or len(value) != 32 or value == "0"*32
+                    or any(ch not in "0123456789abcdef" for ch in value)):
+                raise ValueError("invalid CUDA device UUID")
+        identity = _identity("gpu_partition" if uuid != parent else "gpu", uuid,
+                             _number(row["generation"], minimum=1), host)
+        if uuid != parent:
+            _number(row["physical_generation"], minimum=1)
+        key = identity["opaque_id"]
+        if key in catalog:
+            raise ValueError("duplicate device registration")
+        catalog[key] = identity
+    return catalog
 
 
 def _thread(host):
@@ -84,7 +113,7 @@ class Collective:
         _number(self.sequence)
         _number(self.count)
         _number(self.nbytes)
-        if not isinstance(self.members, (tuple, list)) or not 1 <= len(self.members) <= 4096:
+        if not isinstance(self.members, (tuple, list)) or not 1 <= len(self.members) <= MAX_RANKS:
             raise ValueError("invalid group size")
         object.__setattr__(self, "members", tuple(_number(m, 32) for m in self.members))
         if len(set(self.members)) != len(self.members) or _number(self.rank, 32) not in self.members:
@@ -105,7 +134,7 @@ class Collective:
                 raise ValueError("unknown outcome")
             result["outcome"] = outcome
         if self.device_uuid:
-            result["device"] = _identity("gpu", self.device_uuid, 1, host)
+            result["device"] = _identity("gpu", self.device_uuid, 0, host)
         return result
 
 
@@ -202,13 +231,20 @@ class EventSender:
         self._seen = OrderedDict()
         self._sources = {}
         self._pid = os.getpid()
-        self.sequence = self.dropped = self.invalid = 0
+        self.sequence = self.dropped = self.invalid = self.unsupported_contract = 0
+        self._extended = supports(33, self.path)
+        self._devices = _device_catalog(self.job, self.host)
+        self._groups = load_groups(self.job) if self._extended else {}
+        self._membership_lock = threading.Lock()
+        self._published = {}
         self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         self._socket.setblocking(False)
         try:
             self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
         except OSError:
-            pass
+            # Some kernels cap the local datagram buffer below the burst target.
+            if self._socket.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) < 65536:
+                self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
 
     def __enter__(self):
         return self
@@ -256,9 +292,74 @@ class EventSender:
             self.dropped += 1
             return False
 
+    def _publish_group(self, fact, group):
+        header = {k: group[k] for k in ("group_uuid", "epoch", "rank_space", "count", "digest")}
+        chunks = group.get("chunks", ())
+        with self._membership_lock:
+            # A failed datagram does not invalidate chunks already accepted by the socket.
+            for index in range(self._published.get(group["digest"], 0), len(chunks)):
+                chunk = dict(**header, chunk_index=index, chunk_count=len(chunks), mappings=chunks[index])
+                event = dict(schema_version=1, contract_revision=1, provider=fact["provider"],
+                             job_id=self.job, host_id=self.host, stamp=fact["stamp"], group_membership=chunk)
+                if not self._send(event, allow_yield=True):
+                    return False
+                self._published[group["digest"]] = index + 1
+        return True
+
+    def _send_collective(self, fact, key=None, *, allow_yield=False):
+        c = fact["collective"]
+        members = c["members"]
+        if "device" in c:
+            c["device"] = self._devices.get(c["device"]["opaque_id"], c["device"])
+        if not self._extended:
+            if len(members) > 4096:
+                self.unsupported_contract += 1
+                return False
+            return self._send(fact, key, allow_yield=allow_yield)
+        fact["contract_revision"] = 1
+        c["rank_space"] = "RANK_GLOBAL"
+        c["phase_origin"] = "flight_recorder" if fact["provider"] == "etrace-pytorch-fr" else "framework"
+        if c["sequence_namespace"].startswith("torch_pg:p2p:"):
+            try:
+                src, dst = (int(n) for n in c["sequence_namespace"].split(":")[2:])
+            except ValueError:
+                self.invalid += 1
+                return False
+            if (c["sequence_namespace"] != f"torch_pg:p2p:{src}:{dst}" or sorted((src, dst)) != members or src == dst or c["operation"]["direction"] != f"{src}->{dst}"):
+                self.invalid += 1
+                return False
+            send = c["rank"] == src
+            c.update(src_rank=src, dst_rank=dst, role="SEND" if send else "RECV", peer_rank=dst if send else src)
+        elif len(members) > 4096:
+            group = self._groups.get((c["group_uuid"], c["membership_epoch"], c["rank_space"]))
+            if not group or group["count"] != len(members) or group["rank_digest"] != rank_digest(members):
+                self.invalid += 1
+                return False
+            row = group["binding"]
+            stamp = fact["stamp"]
+            ns, error = stamp["normalized_ns"], stamp["uncertainty_ns"]
+            if (row["global_rank"] != c["rank"] or row["process"]["scope"] != self.host
+                    or ("device" in c and c["device"]["opaque_id"] != row["device"]["opaque_id"])
+                    or ("device" in c and not c["device"]["partial"]
+                        and (c["device"]["kind"] != row["device"]["kind"]
+                             or c["device"]["generation"] != int(row["device"]["generation"])))
+                    or int(row["valid_from_ns"]) > ns - error or ns + error >= int(row["valid_until_ns"])):
+                self.invalid += 1
+                return False
+            if not self._publish_group(fact, group):
+                return False
+            del c["members"]
+            c.update(device=row["device"], membership_ref=group["digest"])
+            fact["resources"].append(row["process"])
+        return self._send(fact, key, allow_yield=allow_yield)
+
     def emit(self, op, phase, timestamp_ns=None, *, outcome=None, uncertainty_ns=0, external_id=None,
              transfer_id=None):
-        phase = phase_name(phase)
+        try:
+            phase = phase_name(phase)
+        except ValueError:
+            self.invalid += 1
+            raise
         local = self.host_monotonic and timestamp_ns is None and phase == "HOST_ARRIVAL"
         before = time.time_ns() if local else 0
         raw = time.monotonic_ns() if local else 0
@@ -282,7 +383,7 @@ class EventSender:
             if phase not in ("DEVICE_READY", "TRANSFER", "DEVICE_COMPLETE") or outcome in ("CANCELLED", "ERROR", "TIMED_OUT"):
                 raise ValueError("transfer binding requires a successful protocol phase")
             fact["resources"].append(_identity("collective_transfer", _label(transfer_id), op.membership_epoch, self.job))
-        return self._send(fact)
+        return self._send_collective(fact)
 
     def emit_latency(self, kind, begin_ns, end_ns):
         if kind not in ("STEP", "TTFT", "TPOT"):
@@ -310,7 +411,7 @@ class EventSender:
                 group = _group(entry)
                 members = config[group]["ranks"]
                 if isinstance(members, str):
-                    if len(members) > 65536:
+                    if len(members) > MAX_RANKS * 12:
                         raise ValueError("oversized membership")
                     members = json.loads(members)
                 row = dict(entry, members=members, rank=rank)
@@ -321,7 +422,7 @@ class EventSender:
             for fact in facts:
                 c = fact["collective"]
                 key = (group, membership_epoch, c["sequence"], rank, c["phase"])
-                sent += self._send(fact, key, allow_yield=True)
+                sent += self._send_collective(fact, key, allow_yield=True)
         return sent
 
     def capture(self, *, membership_epoch):

@@ -139,7 +139,7 @@ class ProcessGroupTrace:
         if not tensor.is_cuda:
             raise ValueError("expected CUDA tensor")
         device = self.cuda.get_device_properties(tensor.device)
-        uuid = str(getattr(device, "uuid", "") or "").lower().removeprefix("gpu-").replace("-", "")
+        uuid = str(getattr(device, "uuid", "") or "").lower().removeprefix("gpu-").removeprefix("mig-").replace("-", "")
         if len(uuid) != 32 or any(c not in "0123456789abcdef" for c in uuid):
             uuid = ""
         members = self.members

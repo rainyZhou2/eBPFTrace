@@ -4,6 +4,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <map>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -16,12 +17,24 @@ namespace etrace::sdk {
 using Json = nlohmann::json;
 uint64_t unix_ns() noexcept;
 uint64_t setting(const char* name);
+Json sdk_document(const char* name, size_t limit, std::string fallback = {});
+uint64_t json_uint(const Json& field);
+bool supports(unsigned tag) noexcept;
 Json identity(std::string_view kind, std::string_view value, uint64_t generation, std::string_view scope);
+
+struct DeviceRegistration {
+	std::string physical_uuid;
+	uint64_t generation = 0, physical_generation = 0;
+	std::string source;
+	uint64_t epoch = 0;
+};
+using DeviceCatalog = std::map<std::string, DeviceRegistration, std::less<>>;
+DeviceCatalog load_device_catalog();
 
 // One writer per source. Failed sends consume sequence numbers.
 class Publisher {
 public:
-	explicit Publisher(std::string provider, bool background_yield = false);
+	explicit Publisher(std::string provider, bool background_yield = false, std::string instance = {});
 	~Publisher();
 	Publisher(const Publisher&) = delete;
 	Publisher& operator=(const Publisher&) = delete;
@@ -35,10 +48,12 @@ public:
 	bool send(Json event, uint64_t ns) noexcept;
 	void gap(uint64_t count, std::string_view reason) noexcept;
 	uint64_t dropped() const { return dropped_.load(); }
+	uint64_t gaps() const { return gaps_; }
+	uint64_t sequence() const { return sequence_; }
 
 private:
 	std::string provider_, instance_, host_, job_;
-	uint64_t error_, sequence_ = 0;
+	uint64_t error_, sequence_ = 0, gaps_ = 0;
 	std::atomic<uint64_t> dropped_{0};
 	sockaddr_un address_{};
 	int fd_ = -1;
@@ -61,16 +76,25 @@ public:
 		}
 		ready_.notify_one();
 		worker_.join();
+		if constexpr (requires { codec_.finish(destination_, dropped()); }) {
+			try {
+				codec_.finish(destination_, dropped());
+			} catch (...) {
+				++lost_;
+				destination_.gap(1, "provider_finish_failed");
+			}
+		}
 	}
-	void push(const Record& record) noexcept {
+	bool push(const Record& record) noexcept {
 		std::lock_guard guard(mutex_);
 		if (closing_ || count_ == queue_.size()) {
 			lose(1);
-			return;
+			return false;
 		}
 		queue_[(head_ + count_) % queue_.size()] = record;
 		++count_;
 		ready_.notify_one();
+		return true;
 	}
 	void lose(uint64_t count) noexcept {
 		pending_.fetch_add(count);

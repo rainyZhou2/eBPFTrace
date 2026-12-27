@@ -11,6 +11,47 @@ void etrace_qp_close(struct etrace_qp* tracker);
 int etrace_post_send(struct etrace_qp* tracker, struct ibv_send_wr* wr, struct ibv_send_wr** bad);
 int etrace_poll_send(struct etrace_qp* tracker, int count, struct ibv_wc* completions);
 uint64_t etrace_qp_dropped(const struct etrace_qp* tracker);
+
+// Exchange fields over the authenticated control plane, never the native struct representation.
+struct etrace_endpoint {
+	char host[65];
+	char instance[33];
+	uint64_t lifetime;
+	uint32_t qp;
+	uint8_t port;
+};
+struct etrace_segment {
+	char transfer_id[65];
+	uint32_t channel, segment, bytes;
+};
+enum etrace_visibility { ETRACE_RECV_CQE = 1, ETRACE_IMMEDIATE_CQE, ETRACE_WRITE_ACK, ETRACE_READ_OBSERVED };
+struct etrace_post_receipt {
+	char source[33], destination[33];
+	struct etrace_segment segment;
+	uint64_t connection_epoch, sequence, wr_id, wr_generation;
+	uint32_t required_proof;
+};
+// One local FactBatch for a separately authorized uploader. Zero sequence means no exportable fact.
+struct etrace_transport_fact {
+	uint64_t sequence;
+	char json[4096];
+};
+int etrace_qp_endpoint(const struct etrace_qp* tracker, struct etrace_endpoint* local);
+int etrace_qp_connect(struct etrace_qp* tracker, const struct etrace_endpoint* peer, uint64_t epoch, int exclusive_cqs);
+// Verbs wrappers return the original provider status. Only single, signaled requests produce a receipt.
+int etrace_post_segment(struct etrace_qp* tracker, struct ibv_send_wr* wr, struct ibv_send_wr** bad,
+                        const struct etrace_segment* segment, struct etrace_post_receipt* receipt,
+                        struct etrace_transport_fact* post);
+// Call only when the waiting application has observed successful local completion.
+int etrace_send_resume(struct etrace_qp* tracker, const struct etrace_post_receipt* receipt);
+int etrace_post_recv(struct etrace_qp* tracker, struct ibv_recv_wr* wr, struct ibv_recv_wr** bad);
+// generations has count elements. A zero entry means this CQE cannot establish visibility.
+int etrace_poll_recv(struct etrace_qp* tracker, int count, struct ibv_wc* completions, uint64_t* generations);
+// expected is independently decoded from the receiving protocol, generation is zero for one-sided ACKs.
+int etrace_remote_visible(struct etrace_qp* tracker, const struct etrace_segment* expected,
+                          const struct etrace_post_receipt* receipt, enum etrace_visibility proof, uint64_t generation,
+                          struct etrace_transport_fact* visible);
+int etrace_remote_consume(struct etrace_qp* tracker, uint64_t visible_sequence, struct etrace_transport_fact* consumed);
 #ifdef __cplusplus
 }
 #endif

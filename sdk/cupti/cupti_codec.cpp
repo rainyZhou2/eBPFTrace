@@ -18,6 +18,27 @@ void device_interval(ActivityRecord& r, const T& s) noexcept {
 	r.end = s.end;
 }
 
+std::string uuid_string(const CUuuid& uuid) {
+	CUuuid empty{};
+	if (!std::memcmp(&uuid, &empty, sizeof(empty)))
+		return {};
+	std::string value;
+	for (unsigned char byte : uuid.bytes)
+		value += std::format("{:02x}", byte);
+	return value;
+}
+
+bool ends_context_generation(const ActivityRecord& r) noexcept {
+	if (r.status)
+		return false;
+	if (r.kind == CUPTI_ACTIVITY_KIND_RUNTIME)
+		return r.cbid == CUPTI_RUNTIME_TRACE_CBID_cudaDeviceReset_v3020;
+	return r.kind == CUPTI_ACTIVITY_KIND_DRIVER &&
+	       (r.cbid == CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxReset ||
+	        r.cbid == CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxReset_v2 ||
+	        r.cbid == CUPTI_DRIVER_TRACE_CBID_cuCtxDestroy || r.cbid == CUPTI_DRIVER_TRACE_CBID_cuCtxDestroy_v2);
+}
+
 bool is_sync_or_event_cbid(CUpti_ActivityKind kind, uint32_t cbid) noexcept {
 	if (kind == CUPTI_ACTIVITY_KIND_RUNTIME) {
 		switch (cbid) {
@@ -113,6 +134,7 @@ std::optional<ActivityRecord> decode(const void* activity) noexcept {
 			const auto& d = *static_cast<const CUpti_ActivityDevice5*>(activity);
 			r.device = d.id;
 			r.uuid = d.isMigEnabled ? d.migUuid : d.uuid;
+			r.physical_uuid = d.uuid;
 			break;
 		}
 		case CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION: {
@@ -139,6 +161,18 @@ std::optional<ActivityRecord> decode(const void* activity) noexcept {
 		}
 		case CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL:
 			device_interval(r, *static_cast<const KernelActivity*>(activity));
+			break;
+		case CUPTI_ACTIVITY_KIND_CONTEXT: {
+			const auto& c = *static_cast<const CUpti_ActivityContext3*>(activity);
+			r.device = c.deviceId;
+			r.context = c.contextId;
+			break;
+		}
+		case CUPTI_ACTIVITY_KIND_MEMSET:
+			device_interval(r, *static_cast<const CUpti_ActivityMemset4*>(activity));
+			break;
+		case CUPTI_ACTIVITY_KIND_MEMCPY2:
+			device_interval(r, *static_cast<const CUpti_ActivityMemcpyPtoP4*>(activity));
 			break;
 		case CUPTI_ACTIVITY_KIND_MEMCPY:
 			device_interval(r, *static_cast<const CUpti_ActivityMemcpy6*>(activity));
@@ -206,8 +240,8 @@ void CuptiCodec::emit_cuda_event(Publisher& out, const ActivityRecord& r,
 			}
 		}
 		if (drained) {
-			resources.push_back(identity("cuda_stream_drained", std::to_string(prefix), marker.generation,
-			                             out.host()));
+			resources.push_back(
+			        identity("cuda_stream_drained", std::to_string(prefix), marker.generation, out.host()));
 		}
 	}
 	if (tracker_ && marker.prefix && generation)
@@ -216,6 +250,14 @@ void CuptiCodec::emit_cuda_event(Publisher& out, const ActivityRecord& r,
 }
 
 void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
+	// ActivityAPI lacks the reset target. The source generation ends because an ordinal cannot disambiguate reuse.
+	if (generation_lost_)
+		return;
+	if (ends_context_generation(r)) {
+		generation_lost_ = true;
+		out.gap(1, "cupti_context_generation_ended");
+		return;
+	}
 	if (tracker_) {
 		if (const auto lost = tracker_->take_lost())
 			out.gap(lost, "cupti_order_incomplete");
@@ -244,22 +286,16 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 		}
 		return;
 	}
+	if (r.coverage_opened) {
+		coverage_.open(out, r.start);
+		return;
+	}
 	if (r.kind == CUPTI_ACTIVITY_KIND_DEVICE) {
-		CUuuid empty{};
-		if (devices_.size() < 1024 && std::memcmp(&r.uuid, &empty, sizeof(empty))) {
-			std::string uuid;
-			for (unsigned char byte : r.uuid.bytes)
-				uuid += std::format("{:02x}", byte);
-			const auto [it, added] = devices_.try_emplace(r.device, uuid);
-			if (!added && it->second != uuid) {
-				it->second.clear();
-				out.gap(1, "cupti_device_identity_changed");
-			}
-		} else {
-			if (auto it = devices_.find(r.device); it != devices_.end())
-				it->second.clear();
-			out.gap(1, "cupti_missing_device_uuid");
-		}
+		coverage_.device(out, r.device, uuid_string(r.uuid), uuid_string(r.physical_uuid));
+		return;
+	}
+	if (r.kind == CUPTI_ACTIVITY_KIND_CONTEXT) {
+		coverage_.context(out, r.device, r.context);
 		return;
 	}
 	if (r.kind == CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION) {
@@ -294,13 +330,12 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 		out.gap(1, "cupti_missing_time");
 		return;
 	}
-	if (r.uvm_kind) {
+	if (r.uvm_kind || r.progress) {
 		Json fact;
-		fact["activity"] = {{"activity_kind", r.uvm_kind}, {"end", out.stamp(r.end)}};
+		fact["activity"] = {{"activity_kind", r.progress ? "communication_progress" : r.uvm_kind},
+		                    {"end", out.stamp(r.end)}};
 		fact["actor"] = identity("cuda_session", out.instance(), 1, out.host());
-		if (auto it = devices_.find(r.device); it != devices_.end() && !it->second.empty())
-			fact["resources"] = Json::array({identity("gpu", it->second, 1, out.host())});
-		out.send(std::move(fact), r.start);
+		coverage_.send(out, r.device, r.context, std::move(fact), r.start);
 		return;
 	}
 	const bool valid_stream = r.context && r.stream != CUPTI_SYNCHRONIZATION_INVALID_VALUE;
@@ -351,9 +386,9 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 		    generation != 0 && r.status == 0) {
 			const auto marker = tracker_->resolve_marker(r.correlation, r.context, r.stream);
 			if (marker.prefix) {
-				auto gate_stream = identity("cuda_stream",
-				                            std::format("{}:{}:{}", out.instance(), r.context, r.stream),
-				                            marker.generation, out.host());
+				auto gate_stream = identity(
+				        "cuda_stream", std::format("{}:{}:{}", out.instance(), r.context, r.stream),
+				        marker.generation, out.host());
 				fact["actor"] = gate_stream;
 				resources.push_back(gate_stream);
 				fact["synchronization"] = {{"action", "CUDA_EVENT_GATE"},
@@ -397,17 +432,26 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 	fact["actor"] = stream;
 	resources.push_back(stream);
 	if (sync) {
+		const bool context_sync =
+		        !r.status && r.context && r.sync == CUPTI_ACTIVITY_SYNCHRONIZATION_TYPE_CONTEXT_SYNCHRONIZE;
+		if (context_sync)
+			resources.push_back(identity("cuda_context", std::format("{}:{}", out.instance(), r.context), 1,
+			                             out.host()));
 		activity["activity_kind"] = r.status ? "cuda_sync_error" : "cuda_sync";
-		out.send(std::move(fact), r.start);
+		if (out.send(std::move(fact), r.start) && context_sync)
+			coverage_.synchronized(r.context, r.end, out.sequence());
 		return;
 	}
 	const auto nccl_it = nccl_correlations_.find(r.correlation);
 	const bool is_nccl_device_op = (nccl_it != nccl_correlations_.end());
-	activity["activity_kind"] =
-	        is_graph_trace ? "cuda_graph"
-	                       : (r.kind == CUPTI_ACTIVITY_KIND_MEMCPY
-	                                  ? "cuda_memcpy"
-	                                  : (is_nccl_device_op ? "cuda_nccl_kernel" : "cuda_kernel"));
+	if (is_graph_trace)
+		activity["activity_kind"] = "cuda_graph";
+	else if (r.kind == CUPTI_ACTIVITY_KIND_MEMSET)
+		activity["activity_kind"] = "cuda_memset";
+	else if (r.kind == CUPTI_ACTIVITY_KIND_MEMCPY || r.kind == CUPTI_ACTIVITY_KIND_MEMCPY2)
+		activity["activity_kind"] = "cuda_memcpy";
+	else
+		activity["activity_kind"] = is_nccl_device_op ? "cuda_nccl_kernel" : "cuda_kernel";
 	if (r.graph && r.correlation)
 		activity["launch_instance"] = r.correlation;
 	if (resolved.sequence) {
@@ -421,8 +465,7 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 			const auto comp_it = completed_.find(sg_key);
 			const uint64_t margin = out.clock_error_ns() * 2;
 			if (api_it != api_starts_.end() && comp_it != completed_.end() &&
-			    comp_it->second.sequence == seq - 1 &&
-			    comp_it->second.end_ns <= UINT64_MAX - margin &&
+			    comp_it->second.sequence == seq - 1 && comp_it->second.end_ns <= UINT64_MAX - margin &&
 			    comp_it->second.end_ns + margin <= api_it->second) {
 				drained = true;
 			}
@@ -436,7 +479,8 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 		}
 		const StreamSeqKey sseq_key{r.context, r.stream, resolved.generation, seq};
 		if (!seq_end_times_.contains(sseq_key)) {
-			while (seq_end_times_.size() >= StreamOrderTracker::kMaxCorrelations && !seq_end_ring_.empty()) {
+			while (seq_end_times_.size() >= StreamOrderTracker::kMaxCorrelations &&
+			       !seq_end_ring_.empty()) {
 				seq_end_times_.erase(seq_end_ring_.front());
 				seq_end_ring_.pop_front();
 			}
@@ -444,12 +488,11 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 		}
 		seq_end_times_[sseq_key] = r.end;
 	}
-	if (auto it = devices_.find(r.device); it != devices_.end() && !it->second.empty())
-		resources.push_back(identity("gpu", it->second, 1, out.host()));
 	if (auto it = correlations_.find(r.correlation); it != correlations_.end())
 		resources.push_back(identity("cuda_external", std::to_string(it->second), 1, out.host()));
 	if (is_nccl_device_op) {
-		std::vector<uint64_t> tokens = tracker_ ? tracker_->nccl_tokens(nccl_it->second) : std::vector<uint64_t>{};
+		std::vector<uint64_t> tokens =
+		        tracker_ ? tracker_->nccl_tokens(nccl_it->second) : std::vector<uint64_t>{};
 		if (tokens.empty() && nccl_it->second != 0)
 			tokens.push_back(nccl_it->second);
 		for (uint64_t tok : tokens) {
@@ -465,7 +508,9 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 			resources.push_back(identity("cuda_external", std::to_string(tok), 1, out.host()));
 		}
 	}
-	out.send(std::move(fact), r.start);
+	if (r.kind == CUPTI_ACTIVITY_KIND_MEMCPY2 && coverage_.enabled())
+		out.gap(1, "cupti_peer_copy_scope_incomplete");
+	coverage_.send(out, r.device, r.context, std::move(fact), r.start);
 	if (resolved.sequence) {
 		const StreamSeqKey sseq_key{r.context, r.stream, resolved.generation, *resolved.sequence};
 		auto [first, last] = deferred_events_.equal_range(sseq_key);
@@ -477,5 +522,10 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 		if (first != last)
 			deferred_events_.erase(first, last);
 	}
+}
+void CuptiCodec::finish(Publisher& out, uint64_t lost) {
+	if (!deferred_events_.empty())
+		out.gap(deferred_events_.size(), "cupti_missing_time");
+	coverage_.finish(out, lost, generation_lost_);
 }
 }  // namespace etrace::sdk

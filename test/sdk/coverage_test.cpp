@@ -1,0 +1,148 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "cupti_codec.h"
+
+#include <sys/socket.h>
+#include <unistd.h>
+#include <cassert>
+#include <cstring>
+#include <fstream>
+
+using namespace etrace::sdk;
+
+int main() {
+	const std::string socket_path(std::getenv("ETRACE_FACT_SOCKET"));
+	const std::string config = socket_path + ".gpu";
+	const std::string receipt = socket_path + ".receipt";
+	const std::string part(32, '2');
+	const std::string card(32, '1');
+	std::ofstream(socket_path + ".capabilities") << R"({"contract_revision":1,"payload_tags":[32]})";
+	Json policy = {{"job_id", "job"},
+	               {"host_id", "node"},
+	               {"devices", Json::array({{{"uuid", part},
+	                                         {"physical_uuid", card},
+	                                         {"generation", 3},
+	                                         {"physical_generation", 9},
+	                                         {"source", "dedicated"},
+	                                         {"epoch", 4}}})}};
+	std::ofstream(config) << policy.dump();
+	assert(!setenv("ETRACE_DEVICE_MAP_FILE", config.c_str(), 1));
+	assert(!setenv("ETRACE_COVERAGE_RECEIPT", receipt.c_str(), 1));
+	sockaddr_un address{};
+	address.sun_family = AF_UNIX;
+	assert(socket_path.size() < sizeof(address.sun_path));
+	std::memcpy(address.sun_path, socket_path.c_str(), socket_path.size() + 1);
+	const int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+	assert(fd >= 0 && !bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)));
+	Publisher out("etrace-cupti");
+	CuptiCodec codec;
+	CUpti_ActivityDevice5 device{};
+	device.kind = CUPTI_ACTIVITY_KIND_DEVICE;
+	device.isMigEnabled = 1;
+	std::memset(device.uuid.bytes, 0x11, 16);
+	std::memset(device.migUuid.bytes, 0x22, 16);
+	CUpti_ActivityMemset4 set{};
+	set.kind = CUPTI_ACTIVITY_KIND_MEMSET;
+	set.contextId = 22;
+	set.start = 25;
+	set.end = 35;
+	assert(decode(&set).has_value());
+	codec(out, *decode(&device));
+	ActivityRecord start{};
+	start.coverage_opened = true;
+	start.start = 1;
+	codec(out, start);
+	CUpti_ActivityContext3 context{};
+	context.kind = CUPTI_ACTIVITY_KIND_CONTEXT;
+	context.contextId = 22;
+	assert(decode(&context));
+	codec(out, *decode(&context));
+	codec(out, *decode(&set));
+	ActivityRecord progress{};
+	progress.progress = true;
+	progress.context = 22;
+	progress.start = 50;
+	progress.end = 60;
+	codec(out, progress);
+	CUpti_ActivitySynchronization2 sync{};
+	sync.kind = CUPTI_ACTIVITY_KIND_SYNCHRONIZATION;
+	sync.type = CUPTI_ACTIVITY_SYNCHRONIZATION_TYPE_CONTEXT_SYNCHRONIZE;
+	sync.contextId = 22;
+	sync.start = 80;
+	sync.end = 101;
+	codec(out, *decode(&sync));
+	Json captured = Json::array();
+	for (unsigned seq = 1; seq <= 3; ++seq) {
+		char bytes[65536];
+		const auto n = recv(fd, bytes, sizeof(bytes), MSG_DONTWAIT);
+		assert(n > 0);
+		const auto e = Json::parse(bytes, bytes + n);
+		captured.push_back(e);
+		if (seq == 3) {
+			assert(e["activity"]["activity_kind"] == "cuda_sync");
+			assert(e["resources"].back()["kind"] == "cuda_context");
+			continue;
+		}
+		assert(e["id"]["source_instance"] == "dedicated" && e["id"]["sequence"] == seq);
+		assert(e["activity"]["activity_kind"] == (seq == 1 ? "cuda_memset" : "communication_progress"));
+		const auto& resources = e["resources"];
+		assert(resources.at(resources.size() - 2) == identity("gpu_partition", part, 3, "node"));
+		assert(resources.back() == identity("gpu", card, 9, "node"));
+	}
+	codec.finish(out, 0);
+	std::ifstream stream(receipt);
+	auto registration = Json::parse(stream).at("receipts").at(0);
+	assert(registration["source"] == "dedicated" && registration["epoch"] == 4);
+	assert(registration["records"] == Json::array({{"cuda_memset", 25, 35}, {"communication_progress", 50, 60}}));
+	assert(registration["last_seq"] == 2 && registration["dropped"] == 0);
+	assert(registration["watermark"]["raw_ns"] == 101);
+	assert(registration["physical_device"] == identity("gpu", card, 9, "node"));
+	assert(registration["device"] == identity("gpu_partition", part, 3, "node"));
+	assert(registration["sync_contexts"][0]["event"] == captured.back()["id"]);
+	std::ofstream(socket_path + ".captured") << captured.dump();
+	const std::string second = socket_path + ".incomplete";
+	assert(!setenv("ETRACE_COVERAGE_RECEIPT", second.c_str(), 1));
+	CuptiCodec incomplete;
+	incomplete(out, start);
+	incomplete(out, *decode(&device));
+	incomplete(out, *decode(&context));
+	sync.returnValue = 1;
+	incomplete(out, *decode(&sync));
+	incomplete.finish(out, 0);
+	std::ifstream failure(second);
+	assert(Json::parse(failure).at("receipts").empty());
+	const std::string stale = socket_path + ".stale";
+	assert(!setenv("ETRACE_COVERAGE_RECEIPT", stale.c_str(), 1));
+	CuptiCodec reset;
+	reset(out, start);
+	reset(out, *decode(&device));
+	reset(out, *decode(&context));
+	sync.returnValue = 0;
+	reset(out, *decode(&sync));
+	CUpti_ActivityAPI api{};
+	api.kind = CUPTI_ACTIVITY_KIND_RUNTIME;
+	api.cbid = CUPTI_RUNTIME_TRACE_CBID_cudaDeviceReset_v3020;
+	api.start = 110;
+	api.end = 115;
+	reset(out, *decode(&api));
+	reset.finish(out, 0);
+	std::ifstream expired(stale);
+	assert(Json::parse(expired).at("receipts").empty());
+	assert(out.gaps() > 0);
+	assert(!setenv("ETRACE_COVERAGE_CAPABILITIES_FILE", "/missing", 1));
+	CuptiCodec old;
+	old(out, start);
+	const auto rejected = out.gaps();
+	assert(rejected >= 2);
+	uint32_t retired_tid = 0;
+	std::jthread thread([&] {
+		retired_tid = gettid();
+		assert(out.thread(getpid(), retired_tid).at("partial") == false);
+	});
+	thread.join();
+	const auto path = "/proc/self/task/" + std::to_string(retired_tid);
+	for (int retry = 0; retry < 100 && !access(path.c_str(), F_OK); ++retry)
+		std::this_thread::sleep_for(std::chrono::milliseconds(1));
+	assert(access(path.c_str(), F_OK) == -1);
+	assert(out.thread(getpid(), retired_tid).at("partial") == true);
+	close(fd);
+}

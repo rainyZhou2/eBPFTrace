@@ -74,9 +74,31 @@ def run(args, torch, dist, sender, activity, epoch):
             raise RuntimeError("collective marker incomplete after synchronization")
         if tensor[0].item() != world * (world + 1) // 2:
             raise RuntimeError("all-reduce mismatch")
-        print(json.dumps(dict(rank=rank, step=step, group=index, host_before_ns=before,
-                              host_after_ns=after, injected_ms=args.delay_ms if delayed else 0,
+        print(json.dumps(dict(rank=rank, step=step, group=index, op="all_reduce",
+                              host_before_ns=before, host_after_ns=after,
+                              injected_ms=args.delay_ms if delayed else 0,
                               mode=args.mode)), flush=True)
+        if args.include_broadcast:
+            bcast_delayed = bool(step % 4 >= 2 and rank == 0)
+            if bcast_delayed:
+                time.sleep(args.delay_ms / 1000)
+            with activity.prerequisite() if activity else contextlib.nullcontext() as btoken:
+                tensor.fill_(100 + step if rank == 0 else 0)
+            b_before = time.time_ns()
+            if sender:
+                bpending = traces[index].broadcast(tensor, src=0, sequence=step, external_id=btoken)
+            else:
+                dist.broadcast(tensor, src=0, group=groups[index])
+            torch.cuda.synchronize()
+            b_after = time.time_ns()
+            if sender and not bpending.poll():
+                raise RuntimeError("broadcast marker incomplete after synchronization")
+            if tensor[0].item() != 100 + step:
+                raise RuntimeError("broadcast mismatch")
+            print(json.dumps(dict(rank=rank, step=step, group=index, op="broadcast",
+                                  host_before_ns=b_before, host_after_ns=b_after,
+                                  injected_ms=args.delay_ms if bcast_delayed else 0,
+                                  mode=args.mode)), flush=True)
         if rank in (0, 1):
             tensor.fill_(step + 1 if rank == 0 else -1)
             if sender:
@@ -107,6 +129,7 @@ def main():
     parser.add_argument("--steps", type=int, default=20)
     parser.add_argument("--delay-ms", type=int, default=40)
     parser.add_argument("--flight-recorder", action="store_true")
+    parser.add_argument("--include-broadcast", action="store_true")
     args = parser.parse_args()
     if not 0 <= args.delay_ms <= 2000 or not 4 <= args.steps <= 10000:
         parser.error("--delay-ms must be 0..2000 and --steps must be 4..10000")

@@ -18,7 +18,7 @@ ETRACE_API void etrace_set_context(const uint8_t trace_id[16], const uint8_t spa
 ETRACE_API void etrace_clear_context(void);
 
 /* Uprobe attach point used by the agent. Not intended to be called directly. */
-ETRACE_API void etrace_register_tls(void *tls);
+ETRACE_API void etrace_register_tls(void* tls);
 
 #ifdef __cplusplus
 }

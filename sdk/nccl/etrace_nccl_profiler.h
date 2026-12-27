@@ -29,10 +29,10 @@ typedef struct etrace_nccl_event {
 	uint64_t ts_ns;
 } etrace_nccl_event_t;
 
-typedef void (*etrace_nccl_emit_fn)(const etrace_nccl_event_t *ev, void *ctx);
+typedef void (*etrace_nccl_emit_fn)(const etrace_nccl_event_t* ev, void* ctx);
 
-int etrace_nccl_profiler_init(etrace_nccl_emit_fn emit, void *ctx);
-int etrace_nccl_profiler_record(const etrace_nccl_event_t *ev);
+int etrace_nccl_profiler_init(etrace_nccl_emit_fn emit, void* ctx);
+int etrace_nccl_profiler_record(const etrace_nccl_event_t* ev);
 void etrace_nccl_profiler_shutdown(void);
 
 #ifdef __cplusplus

@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "etrace_activity.h"
 
+#include <dlfcn.h>
+#include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <memory>
+#include <new>
+#include <thread>
+#include <vector>
 #include "cupti_codec.h"
 
 #if CUPTI_API_VERSION != 26 && CUPTI_API_VERSION != 130001
@@ -23,16 +29,22 @@ constexpr std::array kinds = {CUPTI_ACTIVITY_KIND_DEVICE, CUPTI_ACTIVITY_KIND_DR
                               CUPTI_ACTIVITY_KIND_CUDA_EVENT,
 #endif
                               CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION, CUPTI_ACTIVITY_KIND_GRAPH_TRACE};
+constexpr size_t kBufferBytes = 256 * 1024;
+constexpr size_t kShedBufferBytes = 4096;
+constexpr size_t kMaxHeapBuffers = 64;
+
 struct Buffer {
 	std::atomic_flag busy{};
-	alignas(16) std::array<uint8_t, 256 * 1024> data;
+	alignas(16) std::array<uint8_t, kBufferBytes> data;
 };
 
 // The legacy CUPTI buffer ABI has no user-data argument or unregister operation.
 struct Session {
 	std::array<Buffer, 16> buffers{};
+	std::atomic<size_t> heap_buffers{0};
 	std::mutex control;
 	std::atomic<std::shared_ptr<Queue>> queue;
+	std::atomic<std::shared_ptr<StreamOrderTracker>> tracker;
 	std::atomic<uint64_t> dropped{0};
 	CUpti_SubscriberHandle subscriber = nullptr;
 	size_t enabled = 0;
@@ -44,27 +56,63 @@ Session& session() {
 	return state;
 }
 
+// CUPTI writes an internal header into *buffer without checking for nullptr,
+// so this callback must always hand back a 16-byte-aligned non-null buffer.
 void CUPTIAPI request(uint8_t** buffer, size_t* size, size_t* limit) noexcept {
-	*buffer = nullptr;
-	*limit = *size = 0;
-	if (auto q = session().queue.load()) {
+	*limit = 0;
+	auto q = session().queue.load();
+	if (q) {
 		for (auto& slot : session().buffers) {
-			if (!slot.busy.test_and_set()) {
+			if (!slot.busy.test_and_set(std::memory_order_acquire)) {
 				*buffer = slot.data.data();
 				*size = slot.data.size();
 				return;
 			}
 		}
+		size_t cur = session().heap_buffers.load(std::memory_order_relaxed);
+		while (cur < kMaxHeapBuffers) {
+			if (session().heap_buffers.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel,
+			                                                 std::memory_order_relaxed)) {
+				auto* mem = static_cast<uint8_t*>(
+				        ::operator new[](kBufferBytes, std::align_val_t{16}, std::nothrow));
+				if (mem) {
+					*buffer = mem;
+					*size = kBufferBytes;
+					return;
+				}
+				session().heap_buffers.fetch_sub(1, std::memory_order_acq_rel);
+				break;
+			}
+		}
 		q->lose(1);
+	}
+	if (auto* shed =
+	            static_cast<uint8_t*>(::operator new[](kShedBufferBytes, std::align_val_t{16}, std::nothrow))) {
+		*buffer = shed;
+		*size = kShedBufferBytes;
+		*limit = 1;
+		return;
+	}
+	for (;;) {
+		for (auto& slot : session().buffers) {
+			if (!slot.busy.test_and_set(std::memory_order_acquire)) {
+				*buffer = slot.data.data();
+				*size = kShedBufferBytes;
+				*limit = 1;
+				return;
+			}
+		}
+		std::this_thread::yield();
 	}
 }
 
 void CUPTIAPI complete(CUcontext context, uint32_t stream, uint8_t* buffer, size_t size, size_t valid) noexcept {
+	const bool is_shed = (size == kShedBufferBytes);
 	if (auto q = session().queue.load()) {
 		CUpti_Activity* activity = nullptr;
-		if (valid > size)
+		if (valid > size) {
 			q->lose(1);
-		else
+		} else if (!is_shed) {
 			while (valid) {
 				auto rc = cuptiActivityGetNextRecord(buffer, valid, &activity);
 				if (rc == CUPTI_ERROR_MAX_LIMIT_REACHED)
@@ -76,6 +124,7 @@ void CUPTIAPI complete(CUcontext context, uint32_t stream, uint8_t* buffer, size
 				if (auto r = decode(activity))
 					q->push(*r);
 			}
+		}
 		size_t count = 0;
 		if (cuptiActivityGetNumDroppedRecords(context, stream, &count) != CUPTI_SUCCESS)
 			q->lose(1);
@@ -84,12 +133,378 @@ void CUPTIAPI complete(CUcontext context, uint32_t stream, uint8_t* buffer, size
 	}
 	for (auto& slot : session().buffers) {
 		if (slot.data.data() == buffer) {
-			slot.busy.clear();
-			break;
+			slot.busy.clear(std::memory_order_release);
+			return;
 		}
 	}
+	if (buffer) {
+		if (size == kBufferBytes)
+			session().heap_buffers.fetch_sub(1, std::memory_order_acq_rel);
+		::operator delete[](buffer, std::align_val_t{16});
+	}
 }
-void CUPTIAPI subscriber(void*, CUpti_CallbackDomain, CUpti_CallbackId, const void*) noexcept {}
+enum class CallbackAction : uint8_t {
+	none = 0,
+	launch,
+	graph_launch,
+	stream_marker,
+	capture_begin,
+	capture_end,
+	stream_sync,
+	context_sync,
+	stream_destroy,
+};
+
+struct ParsedCallback {
+	CallbackAction action = CallbackAction::none;
+	CUstream stream = nullptr;
+	uint8_t per_thread = 0;
+	bool ok = false;
+};
+
+ParsedCallback parse_driver_callback(CUpti_CallbackId cbid, const CUpti_CallbackData* info) noexcept {
+	ParsedCallback out;
+	if (!info)
+		return out;
+	if (info->callbackSite == CUPTI_API_EXIT && info->functionReturnValue)
+		out.ok = (*static_cast<const CUresult*>(info->functionReturnValue) == CUDA_SUCCESS);
+	const void* p = info->functionParams;
+	switch (cbid) {
+		case CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel:
+		case CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz:
+			out.action = CallbackAction::launch;
+			out.per_thread = (cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz);
+			if (p)
+				out.stream = static_cast<const cuLaunchKernel_params*>(p)->hStream;
+			break;
+		case CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx:
+		case CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz:
+			out.action = CallbackAction::launch;
+			out.per_thread = (cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz);
+			if (p && static_cast<const cuLaunchKernelEx_params*>(p)->config)
+				out.stream = static_cast<const cuLaunchKernelEx_params*>(p)->config->hStream;
+			break;
+		case CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel:
+		case CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel_ptsz:
+			out.action = CallbackAction::launch;
+			out.per_thread = (cbid == CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel_ptsz);
+			if (p)
+				out.stream = static_cast<const cuLaunchCooperativeKernel_params*>(p)->hStream;
+			break;
+		case CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch:
+		case CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz:
+			out.action = CallbackAction::graph_launch;
+			out.per_thread = (cbid == CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz);
+			if (p)
+				out.stream = static_cast<const cuGraphLaunch_params*>(p)->hStream;
+			break;
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyAsync:
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyAsync_ptsz:
+			out.action = CallbackAction::launch;
+			out.per_thread = (cbid == CUPTI_DRIVER_TRACE_CBID_cuMemcpyAsync_ptsz);
+			if (p)
+				out.stream = static_cast<const cuMemcpyAsync_params*>(p)->hStream;
+			break;
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyHtoDAsync_v2:
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyHtoDAsync_v2_ptsz:
+			out.action = CallbackAction::launch;
+			out.per_thread = (cbid == CUPTI_DRIVER_TRACE_CBID_cuMemcpyHtoDAsync_v2_ptsz);
+			if (p)
+				out.stream = static_cast<const cuMemcpyHtoDAsync_v2_params*>(p)->hStream;
+			break;
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoHAsync_v2:
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoHAsync_v2_ptsz:
+			out.action = CallbackAction::launch;
+			out.per_thread = (cbid == CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoHAsync_v2_ptsz);
+			if (p)
+				out.stream = static_cast<const cuMemcpyDtoHAsync_v2_params*>(p)->hStream;
+			break;
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoDAsync_v2:
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoDAsync_v2_ptsz:
+			out.action = CallbackAction::launch;
+			out.per_thread = (cbid == CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoDAsync_v2_ptsz);
+			if (p)
+				out.stream = static_cast<const cuMemcpyDtoDAsync_v2_params*>(p)->hStream;
+			break;
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpy:
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpy_v2:
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyHtoD_v2:
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoH_v2:
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoD_v2:
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyPeer:
+			out.action = CallbackAction::launch;
+			break;
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpy_ptds:
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyHtoD_v2_ptds:
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoH_v2_ptds:
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoD_v2_ptds:
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyPeer_ptds:
+			out.action = CallbackAction::launch;
+			out.per_thread = 1;
+			break;
+		case CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCapture:
+		case CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCapture_ptsz:
+		case CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCapture_v2:
+		case CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCapture_v2_ptsz:
+			out.action = CallbackAction::capture_begin;
+			out.per_thread = (cbid == CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCapture_ptsz ||
+			                  cbid == CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCapture_v2_ptsz);
+			if (p)
+				out.stream = static_cast<const cuStreamDestroy_v2_params*>(p)->hStream;
+			break;
+		case CUPTI_DRIVER_TRACE_CBID_cuStreamEndCapture:
+		case CUPTI_DRIVER_TRACE_CBID_cuStreamEndCapture_ptsz:
+			out.action = CallbackAction::capture_end;
+			out.per_thread = (cbid == CUPTI_DRIVER_TRACE_CBID_cuStreamEndCapture_ptsz);
+			if (p)
+				out.stream = static_cast<const cuStreamDestroy_v2_params*>(p)->hStream;
+			break;
+		case CUPTI_DRIVER_TRACE_CBID_cuStreamSynchronize:
+		case CUPTI_DRIVER_TRACE_CBID_cuStreamSynchronize_ptsz:
+			out.action = CallbackAction::stream_sync;
+			out.per_thread = (cbid == CUPTI_DRIVER_TRACE_CBID_cuStreamSynchronize_ptsz);
+			if (p)
+				out.stream = static_cast<const cuStreamDestroy_v2_params*>(p)->hStream;
+			break;
+		case CUPTI_DRIVER_TRACE_CBID_cuCtxSynchronize:
+			out.action = CallbackAction::context_sync;
+			break;
+		case CUPTI_DRIVER_TRACE_CBID_cuEventRecord:
+		case CUPTI_DRIVER_TRACE_CBID_cuEventRecord_ptsz:
+			out.action = CallbackAction::stream_marker;
+			out.per_thread = (cbid == CUPTI_DRIVER_TRACE_CBID_cuEventRecord_ptsz);
+			if (p)
+				out.stream = static_cast<const cuEventRecord_params*>(p)->hStream;
+			break;
+		case CUPTI_DRIVER_TRACE_CBID_cuEventRecordWithFlags:
+		case CUPTI_DRIVER_TRACE_CBID_cuEventRecordWithFlags_ptsz:
+			out.action = CallbackAction::stream_marker;
+			out.per_thread = (cbid == CUPTI_DRIVER_TRACE_CBID_cuEventRecordWithFlags_ptsz);
+			if (p)
+				out.stream = static_cast<const cuEventRecordWithFlags_params*>(p)->hStream;
+			break;
+		case CUPTI_DRIVER_TRACE_CBID_cuStreamWaitEvent:
+		case CUPTI_DRIVER_TRACE_CBID_cuStreamWaitEvent_ptsz:
+			out.action = CallbackAction::stream_marker;
+			out.per_thread = (cbid == CUPTI_DRIVER_TRACE_CBID_cuStreamWaitEvent_ptsz);
+			if (p)
+				out.stream = static_cast<const cuStreamWaitEvent_params*>(p)->hStream;
+			break;
+		case CUPTI_DRIVER_TRACE_CBID_cuStreamDestroy:
+		case CUPTI_DRIVER_TRACE_CBID_cuStreamDestroy_v2:
+			out.action = CallbackAction::stream_destroy;
+			if (p)
+				out.stream = static_cast<const cuStreamDestroy_v2_params*>(p)->hStream;
+			break;
+		default:
+			break;
+	}
+	return out;
+}
+
+ParsedCallback parse_runtime_callback(CUpti_CallbackId cbid, const CUpti_CallbackData* info) noexcept {
+	ParsedCallback out;
+	if (!info)
+		return out;
+	if (info->callbackSite == CUPTI_API_EXIT && info->functionReturnValue)
+		out.ok = (*static_cast<const cudaError_t*>(info->functionReturnValue) == cudaSuccess);
+	const void* p = info->functionParams;
+	switch (cbid) {
+		case CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_v7000:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_ptsz_v7000:
+			out.action = CallbackAction::launch;
+			out.per_thread = (cbid == CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_ptsz_v7000);
+			if (p)
+				out.stream = static_cast<CUstream>(
+				        static_cast<const cudaLaunchKernel_v7000_params*>(p)->stream);
+			break;
+		case CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernelExC_v11060:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernelExC_ptsz_v11060:
+			out.action = CallbackAction::launch;
+			out.per_thread = (cbid == CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernelExC_ptsz_v11060);
+			if (p && static_cast<const cudaLaunchKernelExC_v11060_params*>(p)->config)
+				out.stream = static_cast<CUstream>(
+				        static_cast<const cudaLaunchKernelExC_v11060_params*>(p)->config->stream);
+			break;
+		case CUPTI_RUNTIME_TRACE_CBID_cudaLaunchCooperativeKernel_v9000:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaLaunchCooperativeKernel_ptsz_v9000:
+			out.action = CallbackAction::launch;
+			out.per_thread = (cbid == CUPTI_RUNTIME_TRACE_CBID_cudaLaunchCooperativeKernel_ptsz_v9000);
+			if (p)
+				out.stream = static_cast<CUstream>(
+				        static_cast<const cudaLaunchCooperativeKernel_v9000_params*>(p)->stream);
+			break;
+		case CUPTI_RUNTIME_TRACE_CBID_cudaGraphLaunch_v10000:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaGraphLaunch_ptsz_v10000:
+			out.action = CallbackAction::graph_launch;
+			out.per_thread = (cbid == CUPTI_RUNTIME_TRACE_CBID_cudaGraphLaunch_ptsz_v10000);
+			if (p)
+				out.stream = static_cast<CUstream>(
+				        static_cast<const cudaGraphLaunch_v10000_params*>(p)->stream);
+			break;
+		case CUPTI_RUNTIME_TRACE_CBID_cudaMemcpyAsync_v3020:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaMemcpyAsync_ptsz_v7000:
+			out.action = CallbackAction::launch;
+			out.per_thread = (cbid == CUPTI_RUNTIME_TRACE_CBID_cudaMemcpyAsync_ptsz_v7000);
+			if (p)
+				out.stream = static_cast<CUstream>(
+				        static_cast<const cudaMemcpyAsync_v3020_params*>(p)->stream);
+			break;
+		case CUPTI_RUNTIME_TRACE_CBID_cudaMemcpy_v3020:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaMemcpyPeer_v4000:
+			out.action = CallbackAction::launch;
+			break;
+		case CUPTI_RUNTIME_TRACE_CBID_cudaMemcpy_ptds_v7000:
+			out.action = CallbackAction::launch;
+			out.per_thread = 1;
+			break;
+		case CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCapture_v10000:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCapture_ptsz_v10000:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCaptureToGraph_v12030:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCaptureToGraph_ptsz_v12030:
+			out.action = CallbackAction::capture_begin;
+			out.per_thread = (cbid == CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCapture_ptsz_v10000 ||
+			                  cbid == CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCaptureToGraph_ptsz_v12030);
+			if (p)
+				out.stream = static_cast<CUstream>(
+				        static_cast<const cudaStreamBeginCapture_v10000_params*>(p)->stream);
+			break;
+		case CUPTI_RUNTIME_TRACE_CBID_cudaStreamEndCapture_v10000:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaStreamEndCapture_ptsz_v10000:
+			out.action = CallbackAction::capture_end;
+			out.per_thread = (cbid == CUPTI_RUNTIME_TRACE_CBID_cudaStreamEndCapture_ptsz_v10000);
+			if (p)
+				out.stream = static_cast<CUstream>(
+				        static_cast<const cudaStreamDestroy_v5050_params*>(p)->stream);
+			break;
+		case CUPTI_RUNTIME_TRACE_CBID_cudaStreamSynchronize_v3020:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaStreamSynchronize_ptsz_v7000:
+			out.action = CallbackAction::stream_sync;
+			out.per_thread = (cbid == CUPTI_RUNTIME_TRACE_CBID_cudaStreamSynchronize_ptsz_v7000);
+			if (p)
+				out.stream = static_cast<CUstream>(
+				        static_cast<const cudaStreamDestroy_v5050_params*>(p)->stream);
+			break;
+		case CUPTI_RUNTIME_TRACE_CBID_cudaDeviceSynchronize_v3020:
+			out.action = CallbackAction::context_sync;
+			break;
+		case CUPTI_RUNTIME_TRACE_CBID_cudaEventRecord_v3020:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaEventRecord_ptsz_v7000:
+			out.action = CallbackAction::stream_marker;
+			out.per_thread = (cbid == CUPTI_RUNTIME_TRACE_CBID_cudaEventRecord_ptsz_v7000);
+			if (p)
+				out.stream = static_cast<CUstream>(
+				        static_cast<const cudaEventRecord_v3020_params*>(p)->stream);
+			break;
+		case CUPTI_RUNTIME_TRACE_CBID_cudaEventRecordWithFlags_v11010:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaEventRecordWithFlags_ptsz_v11010:
+			out.action = CallbackAction::stream_marker;
+			out.per_thread = (cbid == CUPTI_RUNTIME_TRACE_CBID_cudaEventRecordWithFlags_ptsz_v11010);
+			if (p)
+				out.stream = static_cast<CUstream>(
+				        static_cast<const cudaEventRecordWithFlags_v11010_params*>(p)->stream);
+			break;
+		case CUPTI_RUNTIME_TRACE_CBID_cudaStreamWaitEvent_v3020:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaStreamWaitEvent_ptsz_v7000:
+			out.action = CallbackAction::stream_marker;
+			out.per_thread = (cbid == CUPTI_RUNTIME_TRACE_CBID_cudaStreamWaitEvent_ptsz_v7000);
+			if (p)
+				out.stream = static_cast<CUstream>(
+				        static_cast<const cudaStreamWaitEvent_v3020_params*>(p)->stream);
+			break;
+		case CUPTI_RUNTIME_TRACE_CBID_cudaStreamDestroy_v3020:
+		case CUPTI_RUNTIME_TRACE_CBID_cudaStreamDestroy_v5050:
+			out.action = CallbackAction::stream_destroy;
+			if (p)
+				out.stream = static_cast<CUstream>(
+				        static_cast<const cudaStreamDestroy_v5050_params*>(p)->stream);
+			break;
+		default:
+			break;
+	}
+	return out;
+}
+
+void CUPTIAPI subscriber(void*, CUpti_CallbackDomain domain, CUpti_CallbackId cbid, const void* cbdata) noexcept {
+	if (domain != CUPTI_CB_DOMAIN_DRIVER_API && domain != CUPTI_CB_DOMAIN_RUNTIME_API)
+		return;
+	auto tracker = session().tracker.load();
+	if (!tracker || !cbdata)
+		return;
+	const auto* info = static_cast<const CUpti_CallbackData*>(cbdata);
+	const auto parsed = domain == CUPTI_CB_DOMAIN_DRIVER_API ? parse_driver_callback(cbid, info)
+	                                                         : parse_runtime_callback(cbid, info);
+	if (parsed.action == CallbackAction::none)
+		return;
+	if (parsed.action == CallbackAction::context_sync) {
+		if (info->callbackSite == CUPTI_API_EXIT && parsed.ok)
+			tracker->on_context_sync(info->contextUid);
+		return;
+	}
+	uint32_t stream_id = CUPTI_SYNCHRONIZATION_INVALID_VALUE;
+	if (parsed.action == CallbackAction::stream_destroy && info->callbackSite == CUPTI_API_EXIT) {
+		if (info->correlationData && *info->correlationData != 0)
+			stream_id = static_cast<uint32_t>(*info->correlationData - 1);
+	} else if (info->context) {
+		if (cuptiGetStreamIdEx(info->context, parsed.stream, parsed.per_thread, &stream_id) != CUPTI_SUCCESS)
+			stream_id = CUPTI_SYNCHRONIZATION_INVALID_VALUE;
+	}
+	const bool is_graph = parsed.action == CallbackAction::graph_launch;
+	switch (parsed.action) {
+		case CallbackAction::launch:
+		case CallbackAction::graph_launch:
+			if (info->callbackSite == CUPTI_API_ENTER)
+				tracker->on_enqueue_enter(info->correlationId, info->contextUid, stream_id, is_graph);
+			else if (info->callbackSite == CUPTI_API_EXIT)
+				tracker->on_enqueue_exit(info->correlationId, parsed.ok, info->contextUid, stream_id,
+				                         is_graph);
+			break;
+		case CallbackAction::stream_marker:
+			if (info->callbackSite == CUPTI_API_ENTER)
+				tracker->on_marker_enter(info->correlationId, info->contextUid, stream_id);
+			else if (info->callbackSite == CUPTI_API_EXIT)
+				tracker->on_marker_exit(info->correlationId, parsed.ok, info->contextUid, stream_id);
+			break;
+		case CallbackAction::capture_begin:
+			if (info->callbackSite == CUPTI_API_ENTER && stream_id != CUPTI_SYNCHRONIZATION_INVALID_VALUE)
+				tracker->on_capture_begin(info->contextUid, stream_id);
+			else if (info->callbackSite == CUPTI_API_EXIT && !parsed.ok &&
+			         stream_id != CUPTI_SYNCHRONIZATION_INVALID_VALUE)
+				tracker->on_capture_end(info->contextUid, stream_id);
+			break;
+		case CallbackAction::capture_end:
+			if (info->callbackSite == CUPTI_API_EXIT && stream_id != CUPTI_SYNCHRONIZATION_INVALID_VALUE)
+				tracker->on_capture_end(info->contextUid, stream_id);
+			break;
+		case CallbackAction::stream_sync:
+			if (info->callbackSite == CUPTI_API_EXIT && parsed.ok &&
+			    stream_id != CUPTI_SYNCHRONIZATION_INVALID_VALUE)
+				tracker->on_stream_sync(info->contextUid, stream_id);
+			break;
+		case CallbackAction::stream_destroy:
+			if (info->callbackSite == CUPTI_API_ENTER) {
+				if (info->correlationData && stream_id != CUPTI_SYNCHRONIZATION_INVALID_VALUE)
+					*info->correlationData = static_cast<uint64_t>(stream_id) + 1;
+			} else if (info->callbackSite == CUPTI_API_EXIT && parsed.ok &&
+			           stream_id != CUPTI_SYNCHRONIZATION_INVALID_VALUE) {
+				const uint64_t gen = tracker->on_stream_destroy(info->contextUid, stream_id);
+				if (gen) {
+					if (auto q = session().queue.load()) {
+						ActivityRecord destroy{};
+						destroy.start = destroy.end = unix_ns();
+						destroy.context = info->contextUid;
+						destroy.stream = stream_id;
+						destroy.stream_generation = gen;
+						destroy.stream_destroyed = true;
+						q->push(destroy);
+					}
+				}
+			}
+			break;
+		default:
+			break;
+	}
+}
 uint64_t CUPTIAPI timestamp() noexcept {
 	return unix_ns();
 }
@@ -114,14 +529,22 @@ int close_session(Session& state) noexcept {
 		state.uvm.join();
 	}
 	while (state.enabled) {
-		if (cuptiActivityDisable(kinds[--state.enabled]) != CUPTI_SUCCESS)
+		const auto rc = cuptiActivityDisable(kinds[--state.enabled]);
+		if (rc != CUPTI_SUCCESS && rc != CUPTI_ERROR_NOT_INITIALIZED)
 			failed = true;
 	}
-	if (state.registered && cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED) != CUPTI_SUCCESS)
-		failed = true;
-	if (state.subscriber && cuptiUnsubscribe(state.subscriber) != CUPTI_SUCCESS)
-		failed = true;
+	if (state.registered) {
+		const auto rc = cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
+		if (rc != CUPTI_SUCCESS && rc != CUPTI_ERROR_NOT_INITIALIZED)
+			failed = true;
+	}
+	if (state.subscriber) {
+		const auto rc = cuptiUnsubscribe(state.subscriber);
+		if (rc != CUPTI_SUCCESS && rc != CUPTI_ERROR_NOT_INITIALIZED)
+			failed = true;
+	}
 	state.subscriber = nullptr;
+	state.tracker.exchange(nullptr);
 	if (auto q = state.queue.exchange(nullptr)) {
 		if (failed)
 			q->lose(1);
@@ -138,7 +561,8 @@ extern "C" int etrace_activity_start() {
 	if (state.registered || state.queue.load())
 		return -1;
 	try {
-		auto queue = std::make_shared<Queue>("etrace-cupti", kActivityQueueCapacity);
+		auto tracker = std::make_shared<StreamOrderTracker>();
+		auto queue = std::make_shared<Queue>("etrace-cupti", kActivityQueueCapacity, CuptiCodec(tracker));
 		uint32_t version = 0;
 		if (cuptiGetVersion(&version) != CUPTI_SUCCESS || version != CUPTI_API_VERSION) {
 			report(false, "cupti_abi_mismatch");
@@ -151,12 +575,99 @@ extern "C" int etrace_activity_start() {
 			state.subscriber = nullptr;
 			return -1;
 		}
+		state.tracker.store(tracker);
 		state.queue.store(queue);
 		auto fail = [&](const char* why) {
 			int status = close_session(state);
 			report(false, status ? "cupti_cleanup_error" : why);
 			return -1;
 		};
+		constexpr std::array driver_cbids = {
+		        CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel,
+		        CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz,
+		        CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx,
+		        CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx_ptsz,
+		        CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel,
+		        CUPTI_DRIVER_TRACE_CBID_cuLaunchCooperativeKernel_ptsz,
+		        CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch,
+		        CUPTI_DRIVER_TRACE_CBID_cuGraphLaunch_ptsz,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpy,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpy_ptds,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpy_v2,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyAsync,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyAsync_ptsz,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyHtoD_v2,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyHtoD_v2_ptds,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyHtoDAsync_v2,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyHtoDAsync_v2_ptsz,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoH_v2,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoH_v2_ptds,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoHAsync_v2,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoHAsync_v2_ptsz,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoD_v2,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoD_v2_ptds,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoDAsync_v2,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoDAsync_v2_ptsz,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyPeer,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyPeer_ptds,
+		        CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCapture,
+		        CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCapture_ptsz,
+		        CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCapture_v2,
+		        CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCapture_v2_ptsz,
+		        CUPTI_DRIVER_TRACE_CBID_cuStreamEndCapture,
+		        CUPTI_DRIVER_TRACE_CBID_cuStreamEndCapture_ptsz,
+		        CUPTI_DRIVER_TRACE_CBID_cuEventRecord,
+		        CUPTI_DRIVER_TRACE_CBID_cuEventRecord_ptsz,
+		        CUPTI_DRIVER_TRACE_CBID_cuEventRecordWithFlags,
+		        CUPTI_DRIVER_TRACE_CBID_cuEventRecordWithFlags_ptsz,
+		        CUPTI_DRIVER_TRACE_CBID_cuStreamWaitEvent,
+		        CUPTI_DRIVER_TRACE_CBID_cuStreamWaitEvent_ptsz,
+		        CUPTI_DRIVER_TRACE_CBID_cuStreamSynchronize,
+		        CUPTI_DRIVER_TRACE_CBID_cuStreamSynchronize_ptsz,
+		        CUPTI_DRIVER_TRACE_CBID_cuCtxSynchronize,
+		        CUPTI_DRIVER_TRACE_CBID_cuStreamDestroy,
+		        CUPTI_DRIVER_TRACE_CBID_cuStreamDestroy_v2,
+		};
+		constexpr std::array runtime_cbids = {
+		        CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_v7000,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_ptsz_v7000,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernelExC_v11060,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernelExC_ptsz_v11060,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaLaunchCooperativeKernel_v9000,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaLaunchCooperativeKernel_ptsz_v9000,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaGraphLaunch_v10000,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaGraphLaunch_ptsz_v10000,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaMemcpy_v3020,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaMemcpy_ptds_v7000,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaMemcpyAsync_v3020,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaMemcpyAsync_ptsz_v7000,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaMemcpyPeer_v4000,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCapture_v10000,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCapture_ptsz_v10000,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCaptureToGraph_v12030,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCaptureToGraph_ptsz_v12030,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaStreamEndCapture_v10000,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaStreamEndCapture_ptsz_v10000,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaEventRecord_v3020,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaEventRecord_ptsz_v7000,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaEventRecordWithFlags_v11010,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaEventRecordWithFlags_ptsz_v11010,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaStreamWaitEvent_v3020,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaStreamWaitEvent_ptsz_v7000,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaStreamSynchronize_v3020,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaStreamSynchronize_ptsz_v7000,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaDeviceSynchronize_v3020,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaStreamDestroy_v3020,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaStreamDestroy_v5050,
+		};
+		for (auto id : driver_cbids) {
+			if (cuptiEnableCallback(1, state.subscriber, CUPTI_CB_DOMAIN_DRIVER_API, id) != CUPTI_SUCCESS)
+				return fail("cupti_callback_enable_error");
+		}
+		for (auto id : runtime_cbids) {
+			if (cuptiEnableCallback(1, state.subscriber, CUPTI_CB_DOMAIN_RUNTIME_API, id) != CUPTI_SUCCESS)
+				return fail("cupti_callback_enable_error");
+		}
 		if (cuptiSetThreadIdType(CUPTI_ACTIVITY_THREAD_ID_TYPE_SYSTEM) != CUPTI_SUCCESS ||
 		    cuptiActivityRegisterTimestampCallback(timestamp) != CUPTI_SUCCESS ||
 		    cuptiActivityRegisterCallbacks(request, complete) != CUPTI_SUCCESS)
@@ -165,6 +676,11 @@ extern "C" int etrace_activity_start() {
 #if CUPTI_API_VERSION == 130001
 		if (cuptiActivityEnableCudaEventDeviceTimestamps(1) != CUPTI_SUCCESS)
 			return fail("cupti_event_timing_error");
+#else
+		if (auto fn = reinterpret_cast<CUptiResult(CUPTIAPI*)(uint8_t)>(
+		            dlsym(RTLD_DEFAULT, "cuptiActivityEnableCudaEventDeviceTimestamps"))) {
+			(void)fn(1);
+		}
 #endif
 		if (cuptiActivityFlushPeriod(100) != CUPTI_SUCCESS)
 			return fail("cupti_flush_period_error");
@@ -268,6 +784,110 @@ extern "C" int etrace_activity_pop(uint64_t id) {
 	               ? 0
 	               : -1;
 }
+
+namespace {
+struct ThreadNcclScopes {
+	std::vector<uint64_t> tokens;
+	uint64_t pushed_scope = 0;
+};
+ThreadNcclScopes& thread_nccl_scopes() noexcept {
+	thread_local ThreadNcclScopes state;
+	return state;
+}
+std::atomic<uint64_t>& nccl_scope_counter() noexcept {
+	static std::atomic<uint64_t> seq{1};
+	return seq;
+}
+}  // namespace
+
+extern "C" __attribute__((visibility("default"))) int etrace_activity_nccl_enter(uint64_t id) {
+	if (!id || !session().queue.load())
+		return -1;
+	auto tracker = session().tracker.load();
+	if (!tracker)
+		return -1;
+	auto& tl = thread_nccl_scopes();
+	if (tl.tokens.size() >= 64)
+		return -1;
+	try {
+		tl.tokens.push_back(id);
+	} catch (...) {
+		return -1;
+	}
+	if (tl.pushed_scope != 0) {
+		uint64_t popped = 0;
+		(void)cuptiActivityPopExternalCorrelationId(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM1, &popped);
+		tl.pushed_scope = 0;
+	}
+	const uint64_t scope = nccl_scope_counter().fetch_add(1, std::memory_order_relaxed);
+	tracker->register_nccl_scope(scope, tl.tokens.data(), tl.tokens.size());
+	if (cuptiActivityPushExternalCorrelationId(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM1, scope) != CUPTI_SUCCESS) {
+		tl.tokens.pop_back();
+		return -1;
+	}
+	tl.pushed_scope = scope;
+	return 0;
+}
+
+extern "C" __attribute__((visibility("default"))) int etrace_activity_nccl_exit(uint64_t id) {
+	if (!id)
+		return -1;
+	auto& tl = thread_nccl_scopes();
+	const auto it = std::find(tl.tokens.begin(), tl.tokens.end(), id);
+	if (it == tl.tokens.end())
+		return -1;
+	tl.tokens.erase(it);
+	if (tl.pushed_scope != 0) {
+		uint64_t popped = 0;
+		(void)cuptiActivityPopExternalCorrelationId(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM1, &popped);
+		tl.pushed_scope = 0;
+	}
+	if (!tl.tokens.empty() && session().queue.load()) {
+		if (auto tracker = session().tracker.load()) {
+			const uint64_t scope = nccl_scope_counter().fetch_add(1, std::memory_order_relaxed);
+			tracker->register_nccl_scope(scope, tl.tokens.data(), tl.tokens.size());
+			if (cuptiActivityPushExternalCorrelationId(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM1, scope) ==
+			    CUPTI_SUCCESS) {
+				tl.pushed_scope = scope;
+			}
+		}
+	}
+	return 0;
+}
+
+extern "C" __attribute__((visibility("default"))) int etrace_activity_current_device_uuid(char out_hex33[33]) {
+	if (!out_hex33)
+		return -1;
+	out_hex33[0] = '\0';
+	using CuCtxGetDeviceFn = CUresult (*)(CUdevice*);
+	using CuDeviceGetUuidFn = CUresult (*)(CUuuid*, CUdevice);
+	void* cuda_lib = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
+	void* scope = cuda_lib ? cuda_lib : RTLD_DEFAULT;
+	auto get_dev = reinterpret_cast<CuCtxGetDeviceFn>(dlsym(scope, "cuCtxGetDevice"));
+	void* uuid_sym = dlsym(scope, "cuDeviceGetUuid_v2");
+	if (!uuid_sym)
+		uuid_sym = dlsym(scope, "cuDeviceGetUuid");
+	auto get_uuid = reinterpret_cast<CuDeviceGetUuidFn>(uuid_sym);
+	if (cuda_lib)
+		dlclose(cuda_lib);
+	if (!get_dev || !get_uuid)
+		return -1;
+	CUdevice dev = 0;
+	CUuuid uuid{};
+	CUuuid empty{};
+	if (get_dev(&dev) != CUDA_SUCCESS || get_uuid(&uuid, dev) != CUDA_SUCCESS ||
+	    std::memcmp(&uuid, &empty, sizeof(empty)) == 0)
+		return -1;
+	static constexpr char kHex[] = "0123456789abcdef";
+	for (size_t i = 0; i < 16; ++i) {
+		const auto b = static_cast<unsigned char>(uuid.bytes[i]);
+		out_hex33[i * 2] = kHex[b >> 4];
+		out_hex33[i * 2 + 1] = kHex[b & 0x0f];
+	}
+	out_hex33[32] = '\0';
+	return 0;
+}
+
 extern "C" int InitializeInjection() {
 	return etrace_activity_start() == 0 ? 1 : 0;
 }

@@ -1,6 +1,7 @@
 """Opt-in collective facts. Only the in-process PyTorch API may supply pickle data."""
 
 import base64
+import errno
 import json
 import math
 import os
@@ -108,16 +109,19 @@ class Collective:
         return result
 
 
-def _fact(op, phase, timestamp, error, host, job, provider, outcome=None):
+def _fact(op, phase, timestamp, error, host, job, provider, outcome=None, domain="unix"):
     timestamp = _number(timestamp, 63, 1)
     error = _number(error, 63)
     if timestamp + error >= 1 << 63:
         raise ValueError("clock interval overflow")
-    return dict(schema_version=1, job_id=job, host_id=host, provider=provider,
-                stamp=dict(domain="unix", raw_ns=timestamp, normalized_ns=timestamp,
+    fact = dict(schema_version=1, job_id=job, host_id=host, provider=provider,
+                stamp=dict(domain=domain, raw_ns=timestamp, normalized_ns=timestamp,
                            uncertainty_ns=error, calibration_epoch=1),
                 resources=[_identity("collective_group", op.group_uuid, op.membership_epoch, job)],
                 collective=op.payload(phase, host, outcome))
+    if outcome not in ("ERROR", "CANCELLED", "TIMED_OUT"):
+        fact["point_predecessors_complete"] = True
+    return fact
 
 
 def _group(row):
@@ -163,7 +167,8 @@ def _translate(row, job, host, attempt, epoch, namespace, error):
         # A discovery timestamp only bounds the device event from above.
         radius = (observed - created + 1) // 2
         facts.append(_fact(op, phase, observed - radius, error + radius, host, job, "etrace-pytorch-fr",
-                           "SATISFIED" if phase == "DEVICE_COMPLETE" else None))
+                           "SATISFIED" if phase == "DEVICE_COMPLETE" else None,
+                           domain="unix_bracket" if radius > 0 else "unix"))
     return facts
 
 
@@ -200,6 +205,10 @@ class EventSender:
         self.sequence = self.dropped = self.invalid = 0
         self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
         self._socket.setblocking(False)
+        try:
+            self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
+        except OSError:
+            pass
 
     def __enter__(self):
         return self
@@ -211,7 +220,7 @@ class EventSender:
         with self._lock:
             self._socket.close()
 
-    def _send(self, fact, key=None):
+    def _send(self, fact, key=None, *, allow_yield=False):
         if self._pid != os.getpid():
             raise RuntimeError("re-open EventSender after fork")
         with self._lock:
@@ -226,16 +235,24 @@ class EventSender:
             self.sequence += 1
             fact["id"] = dict(source_instance=source, sequence=previous + 1)
             payload = json.dumps(fact, separators=(",", ":"), ensure_ascii=False).encode()
-            try:
-                if len(payload) <= 65536 and self._socket.sendto(payload, self.path) == len(payload):
-                    if key is not None:
-                        self._seen[key] = None
-                        if len(self._seen) > 65536:
-                            self._seen.popitem(last=False)
-                    return True
-            except OSError:
-                self.dropped += 1
-                return False
+            if len(payload) <= 65536:
+                attempts = 26 if allow_yield else 1
+                for attempt in range(attempts):
+                    try:
+                        if self._socket.sendto(payload, self.path) == len(payload):
+                            if key is not None:
+                                self._seen[key] = None
+                                if len(self._seen) > 65536:
+                                    self._seen.popitem(last=False)
+                            return True
+                        break
+                    except OSError as exc:
+                        if allow_yield and attempt + 1 < attempts and exc.errno in (
+                                errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS):
+                            time.sleep(0.0002)
+                            continue
+                        self.dropped += 1
+                        return False
             self.dropped += 1
             return False
 
@@ -245,10 +262,12 @@ class EventSender:
         before = time.time_ns() if local else 0
         raw = time.monotonic_ns() if local else 0
         stamp = time.time_ns() if timestamp_ns is None else timestamp_ns
-        error = self.error + _number(uncertainty_ns, 63)
+        extra = _number(uncertainty_ns, 63)
+        error = self.error + extra
         if local:
             error += abs(stamp - before)
-        fact = _fact(op, phase, stamp, error, self.host, self.job, "etrace-pytorch", outcome)
+        domain = "unix_bracket" if (extra > 0 and not local) else "unix"
+        fact = _fact(op, phase, stamp, error, self.host, self.job, "etrace-pytorch", outcome, domain=domain)
         if local:
             fact["stamp"].update(domain="monotonic", raw_ns=raw)
         if phase == "HOST_ARRIVAL":
@@ -301,7 +320,7 @@ class EventSender:
             for fact in facts:
                 c = fact["collective"]
                 key = (group, membership_epoch, c["sequence"], rank, c["phase"])
-                sent += self._send(fact, key)
+                sent += self._send(fact, key, allow_yield=True)
         return sent
 
     def capture(self, *, membership_epoch):

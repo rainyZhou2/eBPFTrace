@@ -53,27 +53,62 @@ class ActivitySession:
 class Observation:
     """Poll from the owning thread. No implicit CUDA synchronization or polling thread."""
 
-    def __init__(self, sender, op, ready, complete, start, external_id, sends, receives):
+    def __init__(self, sender, op, ready, complete, ready_earliest, complete_earliest, external_id, sends, receives):
         self.sender = sender
         self.op = op
+        self._ready_marker = ready
+        self._complete_marker = complete
         self._markers = [("DEVICE_READY", ready, external_id, sends),
                          ("DEVICE_COMPLETE", complete, None, receives)]
-        self._earliest = start
+        self._ready_earliest = ready_earliest
+        self._complete_earliest = max(complete_earliest, ready_earliest)
 
     def poll(self):
+        if len(self._markers) == 2 and hasattr(self._ready_marker, "elapsed_time"):
+            before = time.time_ns()
+            if self._ready_marker.query() and self._complete_marker.query():
+                end = time.time_ns()
+                if end < self._complete_earliest:
+                    raise RuntimeError("wall clock moved backwards")
+                gpu_ms = max(0.0, float(self._ready_marker.elapsed_time(self._complete_marker)))
+                gpu_ns = int(gpu_ms * 1_000_000)
+                tol_ns = gpu_ns // 10_000 + 2_000
+                min_gpu_ns = max(0, gpu_ns - tol_ns)
+                ready_high = min(end, max(self._ready_earliest, end - min_gpu_ns))
+                ready_radius = (ready_high - self._ready_earliest + 1) // 2
+                _, _, external, sends = self._markers[0]
+                self.sender.emit(self.op, "DEVICE_READY", ready_high - ready_radius,
+                                 uncertainty_ns=ready_radius, external_id=external, transfer_id=sends)
+                comp_low = min(end, max(self._complete_earliest, self._ready_earliest + min_gpu_ns))
+                comp_radius = (end - comp_low + 1) // 2
+                _, _, _, receives = self._markers[1]
+                self.sender.emit(self.op, "DEVICE_COMPLETE", end - comp_radius, outcome="SATISFIED",
+                                 uncertainty_ns=comp_radius, transfer_id=receives)
+                self._markers.clear()
+                return True
+            if not self._ready_marker.query():
+                self._ready_earliest = before
+                self._complete_earliest = max(self._complete_earliest, before)
+                return False
+
         while self._markers:
             phase, marker, external, transfer = self._markers[0]
+            earliest = self._ready_earliest if phase == "DEVICE_READY" else self._complete_earliest
             before = time.time_ns()
             if not marker.query():
-                self._earliest = before
+                if phase == "DEVICE_READY":
+                    self._ready_earliest = before
+                self._complete_earliest = max(self._complete_earliest, before)
                 return False
             end = time.time_ns()
-            if end < self._earliest:
+            if end < earliest:
                 raise RuntimeError("wall clock moved backwards")
-            radius = (end - self._earliest + 1) // 2
+            radius = (end - earliest + 1) // 2
             outcome = "SATISFIED" if phase == "DEVICE_COMPLETE" else None
             self.sender.emit(self.op, phase, end - radius, outcome=outcome, uncertainty_ns=radius,
                              external_id=external, transfer_id=transfer)
+            if phase == "DEVICE_READY":
+                self._complete_earliest = max(self._complete_earliest, before)
             self._markers.pop(0)
         return True
 
@@ -94,7 +129,13 @@ class ProcessGroupTrace:
         self.epoch = membership_epoch
         self.sender = sender
 
-    def _submit(self, tensor, sequence, name, invoke, external_id, pair=None):
+    def _new_event(self):
+        try:
+            return self.cuda.Event(enable_timing=True)
+        except TypeError:
+            return self.cuda.Event()
+
+    def _submit(self, tensor, sequence, name, invoke, external_id, pair=None, root=None, count_override=None):
         if not tensor.is_cuda:
             raise ValueError("expected CUDA tensor")
         device = self.cuda.get_device_properties(tensor.device)
@@ -102,7 +143,7 @@ class ProcessGroupTrace:
         if len(uuid) != 32 or any(c not in "0123456789abcdef" for c in uuid):
             uuid = ""
         members = self.members
-        namespace = "torch_pg:all_reduce"
+        namespace = f"torch_pg:{name}"
         direction = ""
         sends = receives = None
         if pair:
@@ -116,28 +157,54 @@ class ProcessGroupTrace:
                 sends = token
             else:
                 receives = token
-        count = tensor.numel()
+        count = tensor.numel() if count_override is None else count_override
         op = Collective(self.uuid, self.epoch, sequence, self.rank, members, name, count,
                         str(tensor.dtype).removeprefix("torch."), tensor.element_size() * count,
-                        sequence_namespace=namespace, device_uuid=uuid, direction=direction)
+                        sequence_namespace=namespace, root=root, device_uuid=uuid, direction=direction)
         stream = self.cuda.current_stream(tensor.device)
-        ready = self.cuda.Event()
-        complete = self.cuda.Event()
-        start = time.time_ns()
+        ready = self._new_event()
+        complete = self._new_event()
         self.sender.emit(op, "HOST_ARRIVAL")
+        ready_earliest = time.time_ns()
         ready.record(stream)
         try:
             invoke()
         except Exception:
             self.sender.emit(op, "ENQUEUED", outcome="ERROR")
             raise
+        complete_earliest = time.time_ns()
         self.sender.emit(op, "ENQUEUED")
         complete.record(stream)
-        return Observation(self.sender, op, ready, complete, start, external_id, sends, receives)
+        return Observation(self.sender, op, ready, complete, ready_earliest, complete_earliest,
+                           external_id, sends, receives)
 
     def all_reduce(self, tensor, *, sequence, external_id=None):
         return self._submit(tensor, sequence, "all_reduce",
                             lambda: self.dist.all_reduce(tensor, group=self.group), external_id)
+
+    def broadcast(self, tensor, *, src, sequence, external_id=None):
+        if src not in self.members:
+            raise ValueError("broadcast root outside group")
+        return self._submit(tensor, sequence, "broadcast",
+                            lambda: self.dist.broadcast(tensor, src=src, group=self.group),
+                            external_id, root=src)
+
+    def reduce(self, tensor, *, dst, sequence, external_id=None):
+        if dst not in self.members:
+            raise ValueError("reduce root outside group")
+        return self._submit(tensor, sequence, "reduce",
+                            lambda: self.dist.reduce(tensor, dst=dst, group=self.group),
+                            external_id, root=dst)
+
+    def all_gather_into_tensor(self, output_tensor, input_tensor, *, sequence, external_id=None):
+        return self._submit(input_tensor, sequence, "all_gather",
+                            lambda: self.dist.all_gather_into_tensor(output_tensor, input_tensor, group=self.group),
+                            external_id)
+
+    def reduce_scatter_tensor(self, output_tensor, input_tensor, *, sequence, external_id=None):
+        return self._submit(output_tensor, sequence, "reduce_scatter",
+                            lambda: self.dist.reduce_scatter_tensor(output_tensor, input_tensor, group=self.group),
+                            external_id)
 
     def point_to_point(self, tensor, *, sequence, src, dst, external_id=None):
         if src == dst or src not in self.members or dst not in self.members or self.rank not in (src, dst):

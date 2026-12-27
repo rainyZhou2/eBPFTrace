@@ -1,14 +1,15 @@
 #include "publisher.h"
 
+#include <fcntl.h>
 #include <sys/socket.h>
 #include <unistd.h>
+#include <array>
 #include <charconv>
 #include <chrono>
 #include <cstring>
 #include <format>
-#include <fstream>
+#include <map>
 #include <random>
-#include <sstream>
 #include <stdexcept>
 
 namespace etrace::sdk {
@@ -56,12 +57,13 @@ uint64_t setting(const char* key) {
 	return result;
 }
 
-Publisher::Publisher(std::string provider)
+Publisher::Publisher(std::string provider, bool background_yield)
     : provider_(std::move(provider)),
       host_(env("ETRACE_HOST_ID")),
       job_(env("ETRACE_JOB_ID")),
       error_(setting("ETRACE_CLOCK_ERROR_NS")),
-      pid_(getpid()) {
+      pid_(getpid()),
+      background_yield_(background_yield) {
 	auto path = env("ETRACE_FACT_SOCKET");
 	if (path.empty() || path.front() != '/' || path.size() >= sizeof(address_.sun_path) || job_.empty() ||
 	    error_ > INT64_MAX - unix_ns())
@@ -73,6 +75,8 @@ Publisher::Publisher(std::string provider)
 	fd_ = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
 	if (fd_ < 0)
 		throw std::system_error(errno, std::generic_category(), "fact socket");
+	const int sndbuf = 4 * 1024 * 1024;
+	(void)setsockopt(fd_, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
 }
 Publisher::~Publisher() {
 	if (fd_ >= 0)
@@ -87,48 +91,103 @@ Json identity(std::string_view kind, std::string_view value, uint64_t generation
 	        {"partial", generation == 0}};
 }
 Json Publisher::thread(uint32_t pid, uint32_t tid) const {
+	static std::mutex cache_mu;
+	static std::map<std::pair<uint32_t, uint32_t>, uint64_t> start_cache;
 	uint64_t start = 0;
-	std::ifstream file(std::format("/proc/{}/task/{}/stat", pid, tid));
-	std::string row;
-	if (std::getline(file, row)) {
-		auto pos = row.rfind(')');
-		if (pos != std::string::npos) {
-			std::istringstream fields(row.substr(pos + 1));
-			std::string ignored;
-			for (int i = 3; i < 22; ++i)
-				fields >> ignored;
-			uint64_t ticks;
-			const long hz = sysconf(_SC_CLK_TCK);
-			if ((fields >> ticks) && hz > 0)
-				start = ticks / hz * 1000000000ull + (ticks % hz) * 1000000000ull / hz;
+	bool cached = false;
+	{
+		std::lock_guard lock(cache_mu);
+		if (auto it = start_cache.find({pid, tid}); it != start_cache.end()) {
+			start = it->second;
+			cached = true;
+		}
+	}
+	if (!cached) {
+		const auto path = std::format("/proc/{}/task/{}/stat", pid, tid);
+		const int sfd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
+		if (sfd >= 0) {
+			std::array<char, 1024> buf{};
+			const ssize_t n = ::read(sfd, buf.data(), buf.size());
+			::close(sfd);
+			if (n > 0) {
+				std::string_view view(buf.data(), static_cast<size_t>(n));
+				if (const auto pos = view.rfind(')'); pos != std::string_view::npos) {
+					view.remove_prefix(pos + 1);
+					uint64_t ticks = 0;
+					bool ok = false;
+					for (int field = 3; field <= 22; ++field) {
+						while (!view.empty() && (view.front() == ' ' || view.front() == '\t'))
+							view.remove_prefix(1);
+						size_t end = 0;
+						while (end < view.size() && view[end] != ' ' && view[end] != '\t' &&
+						       view[end] != '\n')
+							++end;
+						if (end == 0)
+							break;
+						if (field == 22) {
+							auto [ptr, ec] = std::from_chars(view.data(), view.data() + end,
+							                                 ticks);
+							ok = (ec == std::errc{} && ptr == view.data() + end);
+							break;
+						}
+						view.remove_prefix(end);
+					}
+					const long hz = sysconf(_SC_CLK_TCK);
+					if (ok && hz > 0) {
+						const auto uhz = static_cast<uint64_t>(hz);
+						start = (ticks / uhz) * 1000000000ull +
+						        ((ticks % uhz) * 1000000000ull) / uhz;
+					}
+				}
+			}
+		}
+		if (start > 0) {
+			std::lock_guard lock(cache_mu);
+			if (start_cache.size() >= 4096)
+				start_cache.clear();
+			start_cache[{pid, tid}] = start;
 		}
 	}
 	return identity("thread", std::format("{}:{}", pid, tid), start, host_);
 }
 Json Publisher::stamp(uint64_t ns) const {
-	if (!ns || ns > INT64_MAX - error_)
+	return stamp(ns, "unix", error_);
+}
+Json Publisher::stamp(uint64_t ns, std::string_view domain, uint64_t uncertainty_ns) const {
+	if (!ns || uncertainty_ns > INT64_MAX || ns > INT64_MAX - uncertainty_ns)
 		throw std::invalid_argument("invalid provider timestamp");
 	return {{"raw_ns", ns},
-	        {"domain", "unix"},
+	        {"domain", domain},
 	        {"normalized_ns", ns},
-	        {"uncertainty_ns", error_},
+	        {"uncertainty_ns", uncertainty_ns},
 	        {"calibration_epoch", 1}};
 }
 bool Publisher::send(Json event, uint64_t ns) noexcept {
 	++sequence_;
 	try {
 		event["id"] = {{"source_instance", instance_}, {"sequence", sequence_}};
-		event["stamp"] = stamp(ns);
+		if (!event.contains("stamp"))
+			event["stamp"] = stamp(ns);
 		event["host_id"] = host_;
 		event["job_id"] = job_;
 		event["schema_version"] = 1;
 		event["provider"] = provider_;
 		auto bytes = event.dump();
-		if (pid_ == getpid() && bytes.size() <= 65536 &&
-		    sendto(fd_, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL,
-		           reinterpret_cast<const sockaddr*>(&address_),
-		           sizeof(address_)) == static_cast<ssize_t>(bytes.size()))
-			return true;
+		if (pid_ == getpid() && bytes.size() <= 65536) {
+			const int max_attempts = background_yield_ ? 33 : 1;
+			for (int attempt = 0; attempt < max_attempts; ++attempt) {
+				const ssize_t rc = sendto(fd_, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL,
+				                          reinterpret_cast<const sockaddr*>(&address_), sizeof(address_));
+				if (rc == static_cast<ssize_t>(bytes.size()))
+					return true;
+				if (rc < 0 && errno == EINTR)
+					continue;
+				if (!background_yield_ || attempt + 1 >= max_attempts ||
+				    (errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOBUFS))
+					break;
+				std::this_thread::sleep_for(std::chrono::microseconds(200));
+			}
+		}
 	} catch (...) {
 		++dropped_;
 		return false;

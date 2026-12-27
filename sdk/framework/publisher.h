@@ -21,15 +21,17 @@ Json identity(std::string_view kind, std::string_view value, uint64_t generation
 // One writer per source. Failed sends consume sequence numbers.
 class Publisher {
 public:
-	explicit Publisher(std::string provider);
+	explicit Publisher(std::string provider, bool background_yield = false);
 	~Publisher();
 	Publisher(const Publisher&) = delete;
 	Publisher& operator=(const Publisher&) = delete;
 	const std::string& instance() const { return instance_; }
 	const std::string& host() const { return host_; }
 	const std::string& job() const { return job_; }
+	uint64_t clock_error_ns() const noexcept { return error_; }
 	Json thread(uint32_t pid, uint32_t tid) const;
 	Json stamp(uint64_t ns) const;
+	Json stamp(uint64_t ns, std::string_view domain, uint64_t uncertainty_ns) const;
 	bool send(Json event, uint64_t ns) noexcept;
 	void gap(uint64_t count, std::string_view reason) noexcept;
 	uint64_t dropped() const { return dropped_.load(); }
@@ -41,13 +43,14 @@ private:
 	sockaddr_un address_{};
 	int fd_ = -1;
 	pid_t pid_;
+	bool background_yield_ = false;
 };
 
 template <class Record, class Codec>
 class AsyncPublisher {
 public:
-	explicit AsyncPublisher(const char* provider, size_t capacity = 4096)
-	    : destination_(provider), queue_(capacity), worker_([this] { run(); }) {}
+	explicit AsyncPublisher(const char* provider, size_t capacity = 4096, Codec codec = Codec{})
+	    : destination_(provider, true), codec_(std::move(codec)), queue_(capacity), worker_([this] { run(); }) {}
 	~AsyncPublisher() { finish(); }
 	void finish() noexcept {
 		if (!worker_.joinable())

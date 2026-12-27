@@ -27,13 +27,13 @@ $(OUT)/verbs_tracker.o: ../rdma/verbs_tracker.cpp ../rdma/verbs_tracker.h publis
 $(OUT)/verbs.o: ../rdma/etrace_verbs.cpp ../rdma/etrace_verbs.h ../rdma/verbs_tracker.h publisher.h | $(OUT)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 $(OUT)/libnccl-profiler-etrace.so: $(OUT)/publisher.o $(OUT)/nccl.o
-	$(CXX) -shared -Wl,-z,defs $(LDFLAGS) $^ -o $@
+	$(CXX) -shared -Wl,-z,defs,--exclude-libs,ALL $(LDFLAGS) $^ -ldl -o $@
 $(OUT)/libetrace-cupti.so: $(OUT)/publisher.o $(OUT)/cupti_codec.o $(OUT)/cupti_session.o
-	$(CXX) -shared -Wl,-z,defs,-z,nodelete $(LDFLAGS) $^ $(CUPTI_LIB) -o $@
+	$(CXX) -shared -Wl,-z,defs,-z,nodelete,--exclude-libs,ALL $(LDFLAGS) $^ $(CUPTI_LIB) -ldl -o $@
 $(OUT)/libetrace-verbs.so: $(OUT)/publisher.o $(OUT)/verbs.o $(OUT)/verbs_tracker.o
-	$(CXX) -shared -Wl,-z,defs $(LDFLAGS) $^ $(VERBS_LIB) -o $@
+	$(CXX) -shared -Wl,-z,defs,--exclude-libs,ALL $(LDFLAGS) $^ $(VERBS_LIB) -o $@
 $(OUT)/native_test: ../../test/sdk/native_test.cpp $(OUT)/publisher.o $(OUT)/cupti_codec.o $(OUT)/nccl.o $(OUT)/verbs_tracker.o
-	$(CXX) $(CPPFLAGS) -isystem $(CUDA_HOME)/include -isystem $(CUPTI_HOME)/include -isystem $(NCCL_HEADERS) $(CXXFLAGS) -UNDEBUG $(LDFLAGS) $^ -o $@
+	$(CXX) $(CPPFLAGS) -isystem $(CUDA_HOME)/include -isystem $(CUPTI_HOME)/include -isystem $(NCCL_HEADERS) $(CXXFLAGS) -UNDEBUG $(LDFLAGS) $^ -ldl -o $@
 test: $(OUT)/native_test
 test-rdma: $(OUT)/verbs_test
 test test-rdma:

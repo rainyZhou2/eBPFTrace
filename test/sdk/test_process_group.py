@@ -2,6 +2,7 @@ import json
 import os
 import socket
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 from types import SimpleNamespace
@@ -17,6 +18,8 @@ class Boundary:
                                     get_device_properties=lambda device: SimpleNamespace(uuid="GPU-abcd"))
         self.distributed = SimpleNamespace(get_rank=lambda: 0, get_process_group_ranks=lambda group: [0, 2],
                                            get_backend=lambda group: "nccl", all_reduce=lambda value, group: None,
+                                           broadcast=lambda value, src, group: None,
+                                           reduce=lambda value, dst, group: None,
                                            send=lambda value, dst, group: None)
 
     def record(self, stream):
@@ -84,3 +87,28 @@ class GroupTests(unittest.TestCase):
         self.assertEqual(arrival["collective"]["phase"], "HOST_ARRIVAL")
         self.assertEqual(arrival["stamp"]["domain"], "monotonic")
         self.assertEqual(self.read()["collective"]["outcome"], "ERROR")
+
+    def test_broadcast_and_hardware_elapsed_time_tighten_bounds(self):
+        class TimedEvent:
+            def record(self, stream):
+                pass
+
+            def query(self):
+                return True
+
+            def elapsed_time(self, other):
+                return 40.0
+
+        self.torch.cuda.Event = lambda enable_timing=False: TimedEvent()
+        pending = self.trace.broadcast(self.tensor, src=2, sequence=5)
+        time.sleep(0.045)
+        self.assertTrue(pending.poll())
+        arrival, enqueue, ready, complete = [self.read() for _ in range(4)]
+        self.assertTrue(ready["point_predecessors_complete"])
+        self.assertTrue(complete["point_predecessors_complete"])
+        self.assertEqual(complete["collective"]["operation"]["name"], "broadcast")
+        self.assertEqual(complete["collective"]["operation"]["root"], 2)
+        self.assertEqual(complete["collective"]["sequence_namespace"], "torch_pg:broadcast")
+        self.assertLess(ready["stamp"]["uncertainty_ns"], 10_000_000)
+        self.assertLess(complete["stamp"]["uncertainty_ns"], 10_000_000)
+        self.assertGreaterEqual(complete["stamp"]["normalized_ns"] - ready["stamp"]["normalized_ns"], 35_000_000)

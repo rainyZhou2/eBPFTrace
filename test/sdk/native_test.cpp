@@ -78,6 +78,148 @@ int main() {
 	assert(send["collective"]["group_uuid"] != arrival["collective"]["group_uuid"]);
 	assert(receive()["collective"]["phase"] == "ENQUEUED");
 
+	// Full hierarchy: GroupApi -> CollApi -> Coll -> KernelCh + ProxyOp + ProxyStep
+	// aggregates multiple steps per neighbor into one TRANSFER and closes DEVICE_COMPLETE.
+	assert(ncclProfiler_v5.init(&ctx, 81, &mask, nullptr, 2, 4, 1, nullptr) == ncclSuccess);
+	assert((mask & ncclProfileProxyStep) && (mask & ncclProfileKernelCh) && (mask & ncclProfileCollApi));
+	void *grp_api = nullptr, *coll_api = nullptr, *coll_h = nullptr, *kch_h = nullptr;
+	void *send_op = nullptr, *recv_op = nullptr, *step_h = nullptr;
+	ncclProfilerEventDescr_v5_t d{};
+	d.type = ncclProfileGroupApi;
+	assert(ncclProfiler_v5.startEvent(ctx, &grp_api, &d) == ncclSuccess && grp_api);
+	d = {};
+	d.type = ncclProfileCollApi;
+	d.parentObj = grp_api;
+	d.collApi.func = "AllReduce";
+	d.collApi.count = 256;
+	d.collApi.datatype = "ncclFloat32";
+	assert(ncclProfiler_v5.startEvent(ctx, &coll_api, &d) == ncclSuccess && coll_api);
+	d = {};
+	d.type = ncclProfileColl;
+	d.parentObj = coll_api;
+	d.rank = 1;
+	d.coll.seqNumber = 3;
+	d.coll.func = "AllReduce";
+	d.coll.count = 256;
+	d.coll.datatype = "ncclFloat32";
+	assert(ncclProfiler_v5.startEvent(ctx, &coll_h, &d) == ncclSuccess && coll_h);
+	d = {};
+	d.type = ncclProfileKernelCh;
+	d.parentObj = coll_h;
+	d.kernelCh.channelId = 0;
+	assert(ncclProfiler_v5.startEvent(ctx, &kch_h, &d) == ncclSuccess && kch_h);
+	d = {};
+	d.type = ncclProfileProxyOp;
+	d.parentObj = coll_h;
+	d.rank = 1;
+	d.proxyOp.pid = getpid();
+	d.proxyOp.channelId = 0;
+	d.proxyOp.peer = 2;
+	d.proxyOp.nSteps = 4;
+	d.proxyOp.isSend = 1;
+	assert(ncclProfiler_v5.startEvent(ctx, &send_op, &d) == ncclSuccess && send_op);
+	d.proxyOp.peer = 0;
+	d.proxyOp.isSend = 0;
+	assert(ncclProfiler_v5.startEvent(ctx, &recv_op, &d) == ncclSuccess && recv_op);
+	// Host enqueue completes before background proxy steps and kernel channel complete.
+	assert(ncclProfiler_v5.stopEvent(coll_h) == ncclSuccess);
+	assert(ncclProfiler_v5.stopEvent(coll_api) == ncclSuccess);
+	assert(ncclProfiler_v5.stopEvent(grp_api) == ncclSuccess);
+	for (int s = 0; s < 4; ++s) {
+		ncclProfilerEventDescr_v5_t sd{};
+		sd.type = ncclProfileProxyStep;
+		sd.parentObj = send_op;
+		sd.proxyStep.step = s;
+		assert(ncclProfiler_v5.startEvent(ctx, &step_h, &sd) == ncclSuccess && step_h);
+		ncclProfilerEventStateArgs_v5_t sa{};
+		sa.proxyStep.transSize = 256;
+		assert(ncclProfiler_v5.recordEventState(step_h, ncclProfilerProxyStepSendWait, &sa) == ncclSuccess);
+		assert(ncclProfiler_v5.stopEvent(step_h) == ncclSuccess);
+
+		sd.parentObj = recv_op;
+		assert(ncclProfiler_v5.startEvent(ctx, &step_h, &sd) == ncclSuccess && step_h);
+		assert(ncclProfiler_v5.recordEventState(step_h, ncclProfilerProxyStepRecvWait, nullptr) == ncclSuccess);
+		assert(ncclProfiler_v5.recordEventState(step_h, ncclProfilerProxyStepRecvFlushWait, &sa) ==
+		       ncclSuccess);
+		assert(ncclProfiler_v5.stopEvent(step_h) == ncclSuccess);
+	}
+	assert(ncclProfiler_v5.stopEvent(send_op) == ncclSuccess);
+	assert(ncclProfiler_v5.stopEvent(recv_op) == ncclSuccess);
+	assert(ncclProfiler_v5.recordEventState(kch_h, ncclProfilerKernelChStop, nullptr) == ncclSuccess);
+	assert(ncclProfiler_v5.stopEvent(kch_h) == ncclSuccess);
+
+	// CE fallback: CollApi without Coll child still emits HOST_ARRIVAL + ENQUEUED.
+	d = {};
+	d.type = ncclProfileCollApi;
+	d.collApi.func = "Broadcast";
+	d.collApi.count = 64;
+	d.collApi.datatype = "ncclFloat16";
+	d.collApi.root = 0;
+	assert(ncclProfiler_v5.startEvent(ctx, &coll_api, &d) == ncclSuccess && coll_api);
+	assert(ncclProfiler_v5.stopEvent(coll_api) == ncclSuccess);
+
+	// Real NCCL 2.27+ ordering: CollApi stops before ncclGroupEnd starts Coll,
+	// and Coll stops on host before proxy thread starts KernelCh and ProxyOp.
+	d = {};
+	d.type = ncclProfileGroupApi;
+	assert(ncclProfiler_v5.startEvent(ctx, &grp_api, &d) == ncclSuccess && grp_api);
+	d = {};
+	d.type = ncclProfileCollApi;
+	d.parentObj = grp_api;
+	d.collApi.func = "Broadcast";
+	d.collApi.count = 128;
+	d.collApi.datatype = "ncclFloat32";
+	assert(ncclProfiler_v5.startEvent(ctx, &coll_api, &d) == ncclSuccess && coll_api);
+	assert(ncclProfiler_v5.stopEvent(coll_api) == ncclSuccess);
+	d = {};
+	d.type = ncclProfileColl;
+	d.parentObj = coll_api;
+	d.rank = 1;
+	d.coll.seqNumber = 4;
+	d.coll.func = "Broadcast";
+	d.coll.count = 128;
+	d.coll.datatype = "ncclFloat32";
+	d.coll.nChannels = 1;
+	assert(ncclProfiler_v5.startEvent(ctx, &coll_h, &d) == ncclSuccess && coll_h);
+	assert(ncclProfiler_v5.stopEvent(coll_h) == ncclSuccess);
+	assert(ncclProfiler_v5.stopEvent(grp_api) == ncclSuccess);
+	d = {};
+	d.type = ncclProfileKernelCh;
+	d.parentObj = coll_h;
+	d.kernelCh.channelId = 0;
+	assert(ncclProfiler_v5.startEvent(ctx, &kch_h, &d) == ncclSuccess && kch_h);
+	assert(ncclProfiler_v5.recordEventState(kch_h, ncclProfilerKernelChStop, nullptr) == ncclSuccess);
+	assert(ncclProfiler_v5.stopEvent(kch_h) == ncclSuccess);
+	assert(ncclProfiler_v5.finalize(ctx) == ncclSuccess);
+
+	auto h_arr = receive();
+	auto h_enq = receive();
+	auto h_rdy = receive();
+	auto h_xfr = receive();
+	auto h_cmp = receive();
+	auto ce_arr = receive();
+	auto ce_enq = receive();
+	auto async_arr = receive();
+	auto async_enq = receive();
+	auto async_rdy = receive();
+	auto async_cmp = receive();
+	assert(h_arr["collective"]["phase"] == "HOST_ARRIVAL" && h_arr["point_predecessors_complete"] == true);
+	assert(h_enq["collective"]["phase"] == "ENQUEUED");
+	assert(h_rdy["collective"]["phase"] == "DEVICE_READY" && h_rdy["resources"].size() == 2 &&
+	       h_rdy["resources"][1]["kind"] == "collective_transfer");
+	assert(h_xfr["collective"]["phase"] == "TRANSFER" && h_xfr["resources"].size() == 2 &&
+	       h_xfr["resources"][1]["kind"] == "collective_transfer");
+	assert(h_cmp["collective"]["phase"] == "DEVICE_COMPLETE" && h_cmp["collective"]["outcome"] == "SATISFIED");
+	assert(ce_arr["collective"]["sequence_namespace"] == "nccl_v5_api:Broadcast" &&
+	       ce_arr["collective"]["operation"]["root"] == 0);
+	assert(ce_enq["collective"]["phase"] == "ENQUEUED");
+	assert(async_arr["collective"]["sequence_namespace"] == "nccl_v5:Broadcast" &&
+	       async_arr["collective"]["phase"] == "HOST_ARRIVAL");
+	assert(async_enq["collective"]["phase"] == "ENQUEUED");
+	assert(async_rdy["collective"]["phase"] == "DEVICE_READY");
+	assert(async_cmp["collective"]["phase"] == "DEVICE_COMPLETE" &&
+	       async_cmp["collective"]["outcome"] == "SATISFIED");
+
 	Publisher out("etrace-cupti");
 	CuptiCodec codec;
 	CUpti_ActivityAPI api{};
@@ -166,6 +308,155 @@ int main() {
 	assert(submit(fault)["activity"]["activity_kind"] == "cuda_uvm_migrate_htod");
 	fault.counterKind = CUPTI_ACTIVITY_UNIFIED_MEMORY_COUNTER_KIND_CPU_PAGE_FAULT_COUNT;
 	assert(!decode(&fault));
+
+	// Synchronous StreamOrderTracker assigns contiguous stream_sequence, deduplicates
+	// Runtime+Driver correlationIds, marks cuda_stream_drained after context sync,
+	// ignores graph capture nodes, and increments generation on stream destroy.
+	{
+		auto stream_tracker = std::make_shared<StreamOrderTracker>();
+		CuptiCodec tracked_codec(stream_tracker);
+		auto submit_tracked = [&](auto& activity) {
+			auto rec = decode(&activity);
+			assert(rec);
+			tracked_codec(out, *rec);
+			return receive();
+		};
+		stream_tracker->on_enqueue_enter(101, 1, 7, false);
+		stream_tracker->on_enqueue_enter(101, 1, 7, false);  // inner Driver callback with same correlationId
+		stream_tracker->on_enqueue_exit(101, true, 1, 7, false);
+		api.kind = CUPTI_ACTIVITY_KIND_RUNTIME;
+		api.correlationId = 101;
+		api.start = 200;
+		api.end = 205;
+		auto t_api1 = submit_tracked(api);
+		assert(t_api1["activity"]["predecessors_complete"] == true);
+		// Duplicate Driver API activity for correlationId 101 must be suppressed.
+		api.kind = CUPTI_ACTIVITY_KIND_DRIVER;
+		tracked_codec(out, *decode(&api));
+
+		kernel = {};
+		kernel.kind = CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL;
+		kernel.correlationId = 101;
+		kernel.contextId = 1;
+		kernel.streamId = 7;
+		kernel.start = 210;
+		kernel.end = 250;
+		auto t_k1 = submit_tracked(kernel);
+		assert(t_k1["activity"]["stream_sequence"] == 1 && t_k1["activity"]["predecessors_complete"] == true);
+
+		// Failed launch rolls back sequence without leaving a hole; context sync proves stream drained.
+		stream_tracker->on_enqueue_enter(102, 1, 7, false);
+		stream_tracker->on_enqueue_exit(102, false, 1, 7, false);
+		stream_tracker->on_context_sync(1);
+		stream_tracker->on_enqueue_enter(103, 1, 7, false);
+		stream_tracker->on_enqueue_exit(103, true, 1, 7, false);
+		api.correlationId = 103;
+		api.start = 260;
+		api.end = 262;
+		(void)submit_tracked(api);
+		kernel.correlationId = 103;
+		kernel.start = 263;
+		kernel.end = 290;
+		auto t_k2 = submit_tracked(kernel);
+		assert(t_k2["activity"]["stream_sequence"] == 2);
+		bool has_drained = false;
+		for (const auto& res : t_k2["resources"]) {
+			if (res["kind"] == "cuda_stream_drained")
+				has_drained = true;
+		}
+		assert(has_drained);
+
+		const uint64_t destroyed_gen = stream_tracker->on_stream_destroy(1, 7);
+		assert(destroyed_gen == 1);
+		ActivityRecord destroy_rec{};
+		destroy_rec.start = destroy_rec.end = 300;
+		destroy_rec.context = 1;
+		destroy_rec.stream = 7;
+		destroy_rec.stream_generation = destroyed_gen;
+		destroy_rec.stream_destroyed = true;
+		tracked_codec(out, destroy_rec);
+		auto destroy_fact = receive();
+		assert(destroy_fact["lifecycle"]["action"] == "DESTROY" &&
+		       destroy_fact["lifecycle"]["resource"]["generation"] == 1);
+
+		// Cross-stream EventRecord (including untimed deviceTimestamp == 0 deferred until kernel
+		// completion) -> StreamWaitEvent (CUDA_EVENT_GATE) -> NCCL collective kernel (CUSTOM1).
+		stream_tracker->on_enqueue_enter(201, 1, 9, false);
+		stream_tracker->on_enqueue_exit(201, true, 1, 9, false);
+		stream_tracker->on_marker_enter(202, 1, 9);
+		stream_tracker->on_marker_exit(202, true, 1, 9);
+		stream_tracker->on_marker_enter(203, 1, 10);
+		stream_tracker->on_marker_exit(203, true, 1, 10);
+		const uint64_t nccl_tok = 9001;
+		stream_tracker->register_nccl_scope(77, &nccl_tok, 1);
+		stream_tracker->on_enqueue_enter(204, 1, 10, false);
+		stream_tracker->on_enqueue_exit(204, true, 1, 10, false);
+
+		CUpti_ActivityExternalCorrelation nccl_ext{};
+		nccl_ext.kind = CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION;
+		nccl_ext.externalKind = CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM1;
+		nccl_ext.externalId = 77;
+		nccl_ext.correlationId = 204;
+		tracked_codec(out, *decode(&nccl_ext));
+
+		// Untimed CUDA_EVENT arrives before kernel 201 finishes -> deferred without gap.
+		CUpti_ActivityCudaEvent2 untimed_ev{};
+		untimed_ev.kind = CUPTI_ACTIVITY_KIND_CUDA_EVENT;
+		untimed_ev.contextId = 1;
+		untimed_ev.streamId = 9;
+		untimed_ev.eventId = 55;
+		untimed_ev.cudaEventSyncId = 3;
+		untimed_ev.correlationId = 202;
+		untimed_ev.deviceTimestamp = 0;
+		tracked_codec(out, *decode(&untimed_ev));
+
+		api.kind = CUPTI_ACTIVITY_KIND_RUNTIME;
+		api.correlationId = 201;
+		api.start = 310;
+		api.end = 312;
+		(void)submit_tracked(api);
+		kernel = {};
+		kernel.kind = CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL;
+		kernel.correlationId = 201;
+		kernel.contextId = 1;
+		kernel.streamId = 9;
+		kernel.start = 315;
+		kernel.end = 380;
+		auto prod_k = submit_tracked(kernel);
+		auto ev_complete = receive();
+		assert(prod_k["activity"]["stream_sequence"] == 1);
+		assert(ev_complete["synchronization"]["action"] == "CUDA_EVENT_COMPLETE" &&
+		       ev_complete["synchronization"]["stream_prefix"] == 1 && ev_complete["stamp"]["raw_ns"] == 380 &&
+		       ev_complete["point_predecessors_complete"] == true);
+
+		CUpti_ActivitySynchronization2 swait{};
+		swait.kind = CUPTI_ACTIVITY_KIND_SYNCHRONIZATION;
+		swait.type = CUPTI_ACTIVITY_SYNCHRONIZATION_TYPE_STREAM_WAIT_EVENT;
+		swait.contextId = 1;
+		swait.streamId = 10;
+		swait.cudaEventId = 55;
+		swait.cudaEventSyncId = 3;
+		swait.correlationId = 203;
+		swait.start = 320;
+		swait.end = 381;
+		auto gate_fact = submit_tracked(swait);
+		assert(gate_fact["synchronization"]["action"] == "CUDA_EVENT_GATE" &&
+		       gate_fact["synchronization"]["stream_prefix"] == 0 &&
+		       gate_fact["resources"][0] == ev_complete["resources"][0]);
+
+		api.correlationId = 204;
+		api.start = 322;
+		api.end = 324;
+		(void)submit_tracked(api);
+		kernel.correlationId = 204;
+		kernel.streamId = 10;
+		kernel.start = 382;
+		kernel.end = 420;
+		auto nccl_k = submit_tracked(kernel);
+		assert(nccl_k["activity"]["activity_kind"] == "cuda_nccl_kernel" &&
+		       nccl_k["activity"]["stream_sequence"] == 1 &&
+		       nccl_k["resources"].back()["kind"] == "cuda_external");
+	}
 
 	Publisher network("etrace-rdma");
 	VerbsTracker tracker(network, "mlx5_0", 1, 99, 2);

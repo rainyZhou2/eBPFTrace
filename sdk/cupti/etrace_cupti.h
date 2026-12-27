@@ -29,7 +29,7 @@ typedef struct etrace_cupti_record {
 	uint32_t _pad;
 } etrace_cupti_record_t;
 
-typedef void (*etrace_cupti_sink_fn)(const etrace_cupti_record_t *records, size_t count, void *user_data);
+typedef void (*etrace_cupti_sink_fn)(const etrace_cupti_record_t* records, size_t count, void* user_data);
 
 typedef struct etrace_cupti_stats {
 	uint64_t enqueued;
@@ -38,8 +38,8 @@ typedef struct etrace_cupti_stats {
 	int conflict_detected;
 } etrace_cupti_stats_t;
 
-int etrace_cupti_init(size_t ring_capacity, etrace_cupti_sink_fn sink, void *user_data);
-int etrace_cupti_record_push(const etrace_cupti_record_t *rec);
+int etrace_cupti_init(size_t ring_capacity, etrace_cupti_sink_fn sink, void* user_data);
+int etrace_cupti_record_push(const etrace_cupti_record_t* rec);
 size_t etrace_cupti_flush(void);
 etrace_cupti_stats_t etrace_cupti_stats(void);
 void etrace_cupti_mark_conflict(void);

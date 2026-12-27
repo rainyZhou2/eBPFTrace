@@ -12,6 +12,9 @@ int etrace_activity_stop(void);
 uint64_t etrace_activity_dropped(void);
 int etrace_activity_push(uint64_t id);
 int etrace_activity_pop(uint64_t id);
+int etrace_activity_nccl_enter(uint64_t id);
+int etrace_activity_nccl_exit(uint64_t id);
+int etrace_activity_current_device_uuid(char out_hex33[33]);
 #ifdef __cplusplus
 }
 #endif

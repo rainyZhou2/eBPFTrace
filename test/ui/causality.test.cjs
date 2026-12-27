@@ -74,7 +74,7 @@ async function inspect(t, options = {}) {
     switch (endpoint) {
     case "graph": {
       const list = q.get("type"), offset = +q.get("offset");
-      const rows = list === "edges" ? edges : nodes;
+      const rows = list === "aggregate_edges" ? [{ aggregate_id: "group1" }] : list === "edges" ? edges : nodes;
       const limit = options.split && list === "nodes" ? 2 : +q.get("limit");
       return route.fulfill({ json: { graph_revision: revision, [list]: rows.slice(offset, offset + limit),
         next_offset: offset + limit < rows.length ? offset + limit : null } });
@@ -337,6 +337,20 @@ test("creation preserves uint64 target and server window, then exposes cancellat
   assert.ok(await page.locator("#diag-cancel").isDisabled());
 });
 
+test("revoked simulations remain auditable on the pinned revision", async t => {
+  const key = "c".repeat(64);
+  const { page, click, content } = await inspect(t, { respond: r => {
+    if (r.endpoint === key) return { json: { graph_revision: revision, scenario_key: key,
+      predictions: [{ invalidated: true, invalidation_reason: "calibration_revoked", benefit_ns: "12" }] } };
+  } });
+  await click("What-if");
+  assert.equal(await page.locator("#diag-scenario-key").count(), 1);
+  await page.locator("#diag-scenario-key").fill(key);
+  await click("Read history");
+  await page.getByText(/calibration_revoked/).first().waitFor();
+  assert.match(await content("simulation-history"), /Invalidated/);
+});
+
 test("all-page export follows the server cursor without mutating the current view", async t => {
   const { page, click, requests, content } = await inspect(t, { split: true });
   await click("Timeline");
@@ -345,6 +359,7 @@ test("all-page export follows the server cursor without mutating the current vie
   const data = JSON.parse(await fs.readFile(await file.path(), "utf8"));
   assert.deepEqual(data.nodes, nodes);
   assert.deepEqual(data.edges, edges);
+  assert.deepEqual(data.aggregate_edges, [{ aggregate_id: "group1" }]);
   assert.match(await content("page"), /Graph page 1/);
   assert.ok(requests.some(r => r.params.offset === "2" && r.params.revision === revision));
 });

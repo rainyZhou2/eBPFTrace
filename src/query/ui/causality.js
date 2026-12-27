@@ -289,6 +289,9 @@ function prediction(result) {
   box.append(facts([["Predicted benefit", ns(result.benefit_ns)], ["Benefit bounds", bounds(result.benefit_bounds)],
     ["Predicted baseline", ns(result.predicted_baseline_ns)], ["Observed baseline", ns(result.observed_baseline_ns)],
     ["Scenario", ns(result.scenario_ns)], ["Calibration scope", result.calibration_scope || unknown]]));
+  if (result.gpu_allocated_delta_ns != null || result.partition_allocated_delta_ns != null)
+    box.append(facts([["GPU allocation change", ns(result.gpu_allocated_delta_ns)],
+      ["Partition allocation change", ns(result.partition_allocated_delta_ns)]]));
   if (result.gpu_busy_delta_ns != null)
     box.append(facts([["Modeled GPU busy time change", result.gpu_busy_delta_ns + " GPU·ns"]]));
   if (result.signed_delta_ns != null) box.append(facts([["Signed change", ns(result.signed_delta_ns)],
@@ -366,9 +369,9 @@ async function download(signal, state, format) {
   const all = value("scope") === "all";
   const data = { id: state.id, report: state.report, collectives: state.collectives,
     scope: all ? "All graph pages" : "Graph page " + state.pages.length,
-    simulation: state.simulation, comparison: state.comparison };
+    simulation: state.simulation, simulation_history: state.simulationHistory, comparison: state.comparison };
   if (all) {
-    for (const type of ["nodes", "edges"]) {
+    for (const type of ["nodes", "edges", "aggregate_edges"]) {
       const rows = [];
       let offset = 0;
       for (let page = 0; offset != null; ++page) {
@@ -888,7 +891,9 @@ export function installCausality({ refresh, saveState }) {
       signal.throwIfAborted();
       readOnly = report.read_only === true;
       const rev = report.graph_revision;
-      diag("summary").textContent = [report.status, report.job_id, rev === "0" ? "" : "Revision " + rev,
+      diag("simulation-history").replaceChildren();
+      diag("scenario-key").value = "";
+      diag("summary").textContent = [report.status, report.snapshot_state, report.job_id, rev === "0" ? "" : "Revision " + rev,
         report.clock_quality && "Clock " + report.clock_quality, report.truncated && "Truncated"].filter(Boolean).join(" · ");
       state = { id, base: reportURL(id), report, pages: [], changes: new Map(), ranks: new Map(),
         critical: new Set((report.critical_path?.critical_nodes || []).map(eventName)) };
@@ -1024,12 +1029,32 @@ export function installCausality({ refresh, saveState }) {
       resetPrediction();
     } catch (error) { diag("scenario").textContent = error.message; }
   };
+  diag("scenario-key").oninput = () => {
+    stop("simulation-history");
+    diag("simulation-history").replaceChildren();
+    if (state) delete state.simulationHistory;
+  };
+  diag("history-read").onclick = () => task("simulation-history", async signal => {
+    const key = value("scenario-key");
+    if (!/^[0-9a-f]{64}$/.test(key)) throw new Error("Enter a 64-character scenario key.");
+    const revision = state.report.graph_revision;
+    const data = pinned(await request(signal, state.base + "/simulations/" + key, { revision }), revision);
+    if (data.scenario_key !== key || !Array.isArray(data.predictions) || data.predictions.length > 256)
+      throw new Error("Invalid simulation history.");
+    signal.throwIfAborted();
+    state.simulationHistory = data;
+    diag("simulation-history").replaceChildren(...data.predictions.map(item =>
+      facts([["Validation", item.invalidated ? "Invalidated · " + (item.invalidation_reason || unknown) : "Current"],
+        ["Historical benefit", ns(item.benefit_ns)], ["Validation ref", item.validation_ref || unknown]])));
+  }, "simulation-history");
   diag("run").onclick = () => task("simulation", async signal => {
     if (readOnly) throw new Error("Read-only access.");
     delete state.simulation;
     diag("scenario").replaceChildren();
     const scenario = { graph_revision: state.report.graph_revision, interventions: [...state.changes.values()] };
     const result = pinned(await request(signal, state.base + "/simulate", {}, scenario), scenario.graph_revision);
+    diag("scenario-key").oninput();
+    diag("scenario-key").value = result.scenario_key || "";
     state.simulation = { scenario, result };
     prediction(result);
   }, "prediction");

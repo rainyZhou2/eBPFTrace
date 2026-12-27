@@ -262,7 +262,8 @@ if(ETRACE_BUILD_TESTS)
   enable_testing()
   find_package(GTest CONFIG REQUIRED)
   file(GLOB TEST_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/test/unit/*.cpp)
-  add_executable(etrace_tests ${TEST_SRCS})
+  add_executable(etrace_tests ${TEST_SRCS} sdk/cupti/stream_order.cpp)
+  target_include_directories(etrace_tests PRIVATE sdk/cupti)
   target_compile_options(etrace_tests PRIVATE ${ETRACE_WARNINGS})
   target_compile_definitions(etrace_tests PRIVATE ETRACE_SOURCE_DIR="${CMAKE_SOURCE_DIR}"
                              ETRACE_BPF_FP_OBJECT="${BPF_FP}" ETRACE_BPF_DWARF_OBJECT="${BPF_DWARF}"

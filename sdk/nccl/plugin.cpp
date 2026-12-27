@@ -21,11 +21,11 @@ namespace {
 using namespace etrace::sdk;
 
 enum class PhaseKind : uint8_t {
-	host_arrival = 0,
-	enqueued = 1,
-	device_ready = 2,
-	transfer = 3,
-	device_complete = 4,
+	host_arrival = 1,
+	enqueued = 2,
+	device_ready = 3,
+	transfer = 4,
+	device_complete = 5,
 };
 
 const char* phase_name(PhaseKind kind) noexcept {
@@ -41,8 +41,13 @@ const char* phase_name(PhaseKind kind) noexcept {
 		case PhaseKind::device_complete:
 			return "DEVICE_COMPLETE";
 	}
-	return "HOST_ARRIVAL";
+	return "PHASE_UNSPECIFIED";
 }
+
+struct PeerChannel {
+	int peer;
+	uint8_t channel;
+};
 
 struct Record {
 	uint64_t when = 0, epoch = 0, comm = 0, sequence = 0, count = 0;
@@ -53,9 +58,10 @@ struct Record {
 	PhaseKind phase = PhaseKind::host_arrival;
 	bool api_fallback = false;
 	bool satisfied = false;
-	bool bridged_cupti = false;
 	uint8_t transfer_peer_count = 0;
-	std::array<int, 16> transfer_peers{};
+	// Leave room for the communicator and the external CUDA correlation.
+	std::array<PeerChannel, 30> transfer_peers{};
+	bool peer_slot_overflow = false;
 	bool transfer_outgoing = false;
 };
 
@@ -172,6 +178,10 @@ uint64_t dtype_width(std::string_view type) noexcept {
 
 struct Encoder {
 	void operator()(Publisher& out, const Record& r) const {
+		if (r.peer_slot_overflow) {
+			out.gap(1, "peer_slot_overflow");
+			return;
+		}
 		std::string_view name(r.name), type(r.dtype);
 		const uint64_t width = dtype_width(type);
 		if (!width || r.count > UINT64_MAX / width) {
@@ -201,19 +211,20 @@ struct Encoder {
 		}
 		Json resources = Json::array({identity("collective_group", group, r.epoch, out.job())});
 		for (uint8_t i = 0; i < r.transfer_peer_count; ++i) {
-			const int other = r.transfer_peers[i];
+			const auto [other, channel] = r.transfer_peers[i];
 			const int src = r.transfer_outgoing ? r.rank : other;
 			const int dst = r.transfer_outgoing ? other : r.rank;
-			const auto token = std::format("{}:{}:{}:{}:{}->{}", group, r.epoch, ns, r.sequence, src, dst);
+			const auto token = std::format("{}:{}:{}:{}:{}:{}->{}:{}", group, r.epoch, ns.size(), ns,
+			                               r.sequence, src, dst, channel);
 			resources.push_back(identity("collective_transfer", token, r.epoch, out.job()));
 		}
 		if (r.cuda_external_id != 0)
 			resources.push_back(
 			        identity("cuda_external", std::to_string(r.cuda_external_id), 1, out.host()));
 		Json fact;
-		if (r.bridged_cupti && r.phase >= PhaseKind::device_ready) {
-			fact["stamp"] = out.stamp(r.when, "unix_proxy",
-			                          std::max<uint64_t>(out.clock_error_ns(), 500000ULL));
+		if (r.phase >= PhaseKind::device_ready) {
+			fact["stamp"] =
+			        out.stamp(r.when, "unix_proxy", std::max<uint64_t>(out.clock_error_ns(), 500000ULL));
 		}
 		fact["resources"] = std::move(resources);
 		fact["point_predecessors_complete"] = true;
@@ -309,12 +320,13 @@ struct ProxyOpSlot {
 	ProxyStepHandle step_handle{HandleBase{HandleKind::proxy_step}, this};
 	std::atomic_flag used{};
 	TaskSlot* task = nullptr;
-	int peer = -1;
+	uint8_t peer_index = 0;
 	bool is_send = false;
 };
 
 struct PeerAggregate {
 	int peer = -1;
+	uint8_t channel = 0;
 	bool is_send = false;
 	uint64_t ready_or_recv_ns = 0;
 	uint64_t bytes = 0;
@@ -363,7 +375,8 @@ struct TaskSlot {
 	uint64_t earliest_ready_ns = 0;
 	uint64_t latest_complete_ns = 0;
 	uint8_t peer_count = 0;
-	std::array<PeerAggregate, 16> peers{};
+	std::array<PeerAggregate, 64> peers{};
+	bool peer_slot_overflow = false;
 	std::array<KernelChHandle, 64> kernels{};
 
 	void note_ready_locked(uint64_t ts) noexcept {
@@ -374,15 +387,17 @@ struct TaskSlot {
 		if (ts > latest_complete_ns)
 			latest_complete_ns = ts;
 	}
-	PeerAggregate* ensure_peer_locked(int peer, bool is_send) noexcept {
+	PeerAggregate* ensure_peer_locked(int peer, uint8_t channel, bool is_send) noexcept {
 		for (uint8_t i = 0; i < peer_count; ++i) {
-			if (peers[i].peer == peer && peers[i].is_send == is_send)
+			if (peers[i].peer == peer && peers[i].channel == channel && peers[i].is_send == is_send)
 				return &peers[i];
 		}
-		if (peer_count >= peers.size())
+		if (peer_count >= peers.size()) {
+			peer_slot_overflow = true;
 			return nullptr;
+		}
 		auto& p = peers[peer_count++];
-		p = PeerAggregate{peer, is_send, 0, 0, 0};
+		p = PeerAggregate{peer, channel, is_send, 0, 0, 0};
 		return &p;
 	}
 };
@@ -456,6 +471,7 @@ void emit_api_fallback(ApiSlot& slot) noexcept {
 
 void try_finalize_task(TaskSlot& slot) noexcept {
 	std::vector<Record> to_emit;
+	bool overflow = false;
 	Context* owner = nullptr;
 	{
 		std::lock_guard lock(slot.mu);
@@ -464,48 +480,49 @@ void try_finalize_task(TaskSlot& slot) noexcept {
 			return;
 		}
 		owner = slot.owner;
-		if (slot.earliest_ready_ns > 0) {
+		overflow = slot.peer_slot_overflow;
+		if (!overflow && slot.earliest_ready_ns > 0) {
 			try {
 				Record ready = slot.event;
 				ready.when = slot.earliest_ready_ns;
 				ready.phase = PhaseKind::device_ready;
 				ready.cuda_external_id = slot.nccl_token;
-				ready.bridged_cupti = (slot.nccl_token != 0);
 				ready.satisfied = false;
 				ready.transfer_outgoing = true;
 				ready.transfer_peer_count = 0;
 				for (uint8_t i = 0; i < slot.peer_count; ++i) {
 					const auto& p = slot.peers[i];
-					if (p.is_send && p.steps > 0 &&
-					    ready.transfer_peer_count < ready.transfer_peers.size()) {
-						ready.transfer_peers[ready.transfer_peer_count++] = p.peer;
+					if (p.is_send && p.steps > 0) {
+						if (ready.transfer_peer_count == ready.transfer_peers.size()) {
+							ready.peer_slot_overflow = true;
+							break;
+						}
+						ready.transfer_peers[ready.transfer_peer_count++] = {p.peer, p.channel};
 					}
 				}
 				to_emit.push_back(ready);
 
 				uint64_t max_phase_ns = ready.when;
-				for (uint8_t i = 0; i < slot.peer_count; ++i) {
+				for (uint8_t i = 0; !ready.peer_slot_overflow && i < slot.peer_count; ++i) {
 					const auto& p = slot.peers[i];
 					if (!p.is_send && p.steps > 0 && p.ready_or_recv_ns > 0) {
 						Record xfer = slot.event;
 						xfer.when = std::max(ready.when, p.ready_or_recv_ns);
 						xfer.phase = PhaseKind::transfer;
-						xfer.bridged_cupti = (slot.nccl_token != 0);
 						xfer.satisfied = false;
 						xfer.transfer_outgoing = false;
 						xfer.transfer_peer_count = 1;
-						xfer.transfer_peers[0] = p.peer;
+						xfer.transfer_peers[0] = {p.peer, p.channel};
 						max_phase_ns = std::max(max_phase_ns, xfer.when);
 						to_emit.push_back(xfer);
 					}
 				}
 
-				if (slot.kernels_started > 0 && slot.kernels_completed == slot.kernels_started &&
-				    slot.latest_complete_ns > 0) {
+				if (!ready.peer_slot_overflow && slot.kernels_started > 0 &&
+				    slot.kernels_completed == slot.kernels_started && slot.latest_complete_ns > 0) {
 					Record done = slot.event;
 					done.when = std::max(max_phase_ns, slot.latest_complete_ns);
 					done.phase = PhaseKind::device_complete;
-					done.bridged_cupti = (slot.nccl_token != 0);
 					done.satisfied = true;
 					done.transfer_peer_count = 0;
 					to_emit.push_back(done);
@@ -525,6 +542,11 @@ void try_finalize_task(TaskSlot& slot) noexcept {
 		slot.used.clear();
 	}
 	if (owner) {
+		if (overflow) {
+			Record gap{};
+			gap.peer_slot_overflow = true;
+			owner->events.push(gap);
+		}
 		for (const auto& rec : to_emit)
 			owner->events.push(rec);
 	}
@@ -580,7 +602,8 @@ ncclResult_t start(void* ctx, void** handle, ncclProfilerEventDescr_v5_t* event)
 	}
 
 	if (event->type == ncclProfileGroup) {
-		if (event->parentObj && static_cast<const HandleBase*>(event->parentObj)->kind == HandleKind::coll_api) {
+		if (event->parentObj &&
+		    static_cast<const HandleBase*>(event->parentObj)->kind == HandleKind::coll_api) {
 			static_cast<ApiSlot*>(event->parentObj)->has_task_child.store(true, std::memory_order_relaxed);
 		}
 		for (auto& lslot : state.group_launch_slots) {
@@ -696,6 +719,7 @@ ncclResult_t start(void* ctx, void** handle, ncclProfilerEventDescr_v5_t* event)
 						slot.earliest_ready_ns = 0;
 						slot.latest_complete_ns = 0;
 						slot.peer_count = 0;
+						slot.peer_slot_overflow = false;
 						for (uint8_t ch = 0; ch < slot.kernels.size(); ++ch) {
 							slot.kernels[ch].task = &slot;
 							slot.kernels[ch].channel_id = ch;
@@ -742,18 +766,24 @@ ncclResult_t start(void* ctx, void** handle, ncclProfilerEventDescr_v5_t* event)
 		for (auto& op_slot : state.proxy_ops) {
 			if (!op_slot.used.test_and_set()) {
 				std::lock_guard lock(task.mu);
-				if (!task.owner || !task.ensure_peer_locked(pop.peer, pop.isSend != 0)) {
+				auto* peer = task.owner
+				                     ? task.ensure_peer_locked(pop.peer, pop.channelId, pop.isSend != 0)
+				                     : nullptr;
+				if (!peer) {
 					op_slot.used.clear();
 					return ncclSuccess;
 				}
 				++task.active_children;
 				op_slot.task = &task;
-				op_slot.peer = pop.peer;
+				op_slot.peer_index = static_cast<uint8_t>(peer - task.peers.data());
 				op_slot.is_send = (pop.isSend != 0);
 				*handle = &op_slot;
 				return ncclSuccess;
 			}
 		}
+		std::lock_guard lock(task.mu);
+		if (task.owner)
+			task.peer_slot_overflow = true;
 		return ncclSuccess;
 	}
 
@@ -893,10 +923,9 @@ ncclResult_t stop(void* handle) noexcept {
 		TaskSlot& task = *step.op->task;
 		const uint64_t now = unix_ns();
 		std::lock_guard lock(task.mu);
-		if (auto* p = task.ensure_peer_locked(step.op->peer, step.op->is_send)) {
-			if (!step.op->is_send && p->steps > 0 && !p->ready_or_recv_ns)
-				p->ready_or_recv_ns = now;
-		}
+		auto& peer = task.peers[step.op->peer_index];
+		if (!step.op->is_send && peer.steps > 0 && !peer.ready_or_recv_ns)
+			peer.ready_or_recv_ns = now;
 		return ncclSuccess;
 	}
 
@@ -914,9 +943,7 @@ ncclResult_t update(void* handle, ncclProfilerEventState_v5_t state, ncclProfile
 		TaskSlot& task = *step.op->task;
 		const uint64_t now = unix_ns();
 		std::lock_guard lock(task.mu);
-		auto* p = task.ensure_peer_locked(step.op->peer, step.op->is_send);
-		if (!p)
-			return ncclSuccess;
+		auto* p = &task.peers[step.op->peer_index];
 		if (step.op->is_send && state == ncclProfilerProxyStepSendWait) {
 			++p->steps;
 			if (args)

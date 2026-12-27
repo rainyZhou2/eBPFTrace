@@ -436,16 +436,11 @@ void CUPTIAPI subscriber(void*, CUpti_CallbackDomain domain, CUpti_CallbackId cb
 	                                                         : parse_runtime_callback(cbid, info);
 	if (parsed.action == CallbackAction::none)
 		return;
-	if (parsed.action == CallbackAction::context_sync) {
-		if (info->callbackSite == CUPTI_API_EXIT && parsed.ok)
-			tracker->on_context_sync(info->contextUid);
-		return;
-	}
 	uint32_t stream_id = CUPTI_SYNCHRONIZATION_INVALID_VALUE;
 	if (parsed.action == CallbackAction::stream_destroy && info->callbackSite == CUPTI_API_EXIT) {
 		if (info->correlationData && *info->correlationData != 0)
 			stream_id = static_cast<uint32_t>(*info->correlationData - 1);
-	} else if (info->context) {
+	} else if (parsed.action != CallbackAction::context_sync && info->context) {
 		if (cuptiGetStreamIdEx(info->context, parsed.stream, parsed.per_thread, &stream_id) != CUPTI_SUCCESS)
 			stream_id = CUPTI_SYNCHRONIZATION_INVALID_VALUE;
 	}
@@ -476,11 +471,22 @@ void CUPTIAPI subscriber(void*, CUpti_CallbackDomain domain, CUpti_CallbackId cb
 			if (info->callbackSite == CUPTI_API_EXIT && stream_id != CUPTI_SYNCHRONIZATION_INVALID_VALUE)
 				tracker->on_capture_end(info->contextUid, stream_id);
 			break;
-		case CallbackAction::stream_sync:
-			if (info->callbackSite == CUPTI_API_EXIT && parsed.ok &&
-			    stream_id != CUPTI_SYNCHRONIZATION_INVALID_VALUE)
-				tracker->on_stream_sync(info->contextUid, stream_id);
+		case CallbackAction::context_sync:
+		case CallbackAction::stream_sync: {
+			if (!info->correlationData) {
+				if (auto q = session().queue.load())
+					q->lose(1);
+				break;
+			}
+			std::optional<uint32_t> stream;
+			if (parsed.action == CallbackAction::stream_sync)
+				stream = stream_id;
+			if (info->callbackSite == CUPTI_API_ENTER)
+				*info->correlationData = tracker->begin_sync(info->contextUid, stream);
+			else if (info->callbackSite == CUPTI_API_EXIT)
+				tracker->finish_sync(*info->correlationData, parsed.ok, info->contextUid, stream);
 			break;
+		}
 		case CallbackAction::stream_destroy:
 			if (info->callbackSite == CUPTI_API_ENTER) {
 				if (info->correlationData && stream_id != CUPTI_SYNCHRONIZATION_INVALID_VALUE)
@@ -544,8 +550,10 @@ int close_session(Session& state) noexcept {
 			failed = true;
 	}
 	state.subscriber = nullptr;
-	state.tracker.exchange(nullptr);
+	auto tracker = state.tracker.exchange(nullptr);
 	if (auto q = state.queue.exchange(nullptr)) {
+		if (tracker)
+			q->lose(tracker->take_lost() + tracker->pending_syncs());
 		if (failed)
 			q->lose(1);
 		q->finish();

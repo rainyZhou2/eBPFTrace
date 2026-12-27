@@ -347,7 +347,7 @@ int main() {
 		// Failed launch rolls back sequence without leaving a hole; context sync proves stream drained.
 		stream_tracker->on_enqueue_enter(102, 1, 7, false);
 		stream_tracker->on_enqueue_exit(102, false, 1, 7, false);
-		stream_tracker->on_context_sync(1);
+		stream_tracker->finish_sync(stream_tracker->begin_sync(1), true, 1);
 		stream_tracker->on_enqueue_enter(103, 1, 7, false);
 		stream_tracker->on_enqueue_exit(103, true, 1, 7, false);
 		api.correlationId = 103;

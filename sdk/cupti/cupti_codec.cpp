@@ -5,6 +5,7 @@
 #include <format>
 
 namespace etrace::sdk {
+static_assert(CUPTI_SYNCHRONIZATION_INVALID_VALUE == UINT32_MAX);
 namespace {
 template <typename T>
 void device_interval(ActivityRecord& r, const T& s) noexcept {
@@ -174,231 +175,6 @@ std::optional<ActivityRecord> decode(const void* activity) noexcept {
 	return r;
 }
 
-StreamOrderTracker::StreamState* StreamOrderTracker::ensure_stream_locked(uint32_t context, uint32_t stream) noexcept {
-	if (!context || stream == CUPTI_SYNCHRONIZATION_INVALID_VALUE)
-		return nullptr;
-	const StreamKey key{context, stream};
-	auto it = streams_.find(key);
-	if (it != streams_.end())
-		return &it->second;
-	if (streams_.size() >= kMaxStreams)
-		return nullptr;
-	try {
-		return &streams_.emplace(key, StreamState{}).first->second;
-	} catch (...) {
-		return nullptr;
-	}
-}
-
-void StreamOrderTracker::on_capture_begin(uint32_t context, uint32_t stream) noexcept {
-	std::lock_guard lock(mu_);
-	if (auto* st = ensure_stream_locked(context, stream))
-		st->capturing = true;
-}
-
-void StreamOrderTracker::on_capture_end(uint32_t context, uint32_t stream) noexcept {
-	std::lock_guard lock(mu_);
-	if (auto* st = ensure_stream_locked(context, stream))
-		st->capturing = false;
-}
-
-void StreamOrderTracker::on_stream_sync(uint32_t context, uint32_t stream) noexcept {
-	std::lock_guard lock(mu_);
-	if (auto* st = ensure_stream_locked(context, stream))
-		st->synced_sequence = st->sequence;
-}
-
-void StreamOrderTracker::on_context_sync(uint32_t context) noexcept {
-	if (!context)
-		return;
-	std::lock_guard lock(mu_);
-	for (auto it = streams_.lower_bound({context, 0}); it != streams_.end() && it->first.first == context; ++it) {
-		it->second.synced_sequence = it->second.sequence;
-	}
-}
-
-uint64_t StreamOrderTracker::on_stream_destroy(uint32_t context, uint32_t stream) noexcept {
-	std::lock_guard lock(mu_);
-	auto* st = ensure_stream_locked(context, stream);
-	if (!st)
-		return 0;
-	const uint64_t destroyed = st->generation;
-	st->generation = destroyed + 1;
-	st->sequence = 0;
-	st->synced_sequence = 0;
-	st->capturing = false;
-	st->poisoned = false;
-	return destroyed;
-}
-
-void StreamOrderTracker::record_enter_locked(uint32_t correlation, uint32_t context, uint32_t stream,
-                                             bool is_graph) noexcept {
-	if (!correlation || !context || stream == CUPTI_SYNCHRONIZATION_INVALID_VALUE || tickets_.contains(correlation))
-		return;
-	auto* st = ensure_stream_locked(context, stream);
-	if (!st) {
-		return;
-	}
-	if (st->capturing)
-		return;
-	try {
-		while (tickets_.size() >= kMaxCorrelations && !order_.empty()) {
-			tickets_.erase(order_.front());
-			order_.pop_front();
-		}
-		const uint64_t seq = ++st->sequence;
-		const bool prev_synced = (seq > 1 && !st->poisoned && st->synced_sequence >= seq - 1);
-		tickets_[correlation] =
-		        Ticket{context, stream, st->generation, seq, is_graph, prev_synced, false, false};
-		order_.push_back(correlation);
-	} catch (...) {
-		st->poisoned = true;
-	}
-}
-
-void StreamOrderTracker::on_enqueue_enter(uint32_t correlation, uint32_t context, uint32_t stream,
-                                          bool is_graph) noexcept {
-	std::lock_guard lock(mu_);
-	record_enter_locked(correlation, context, stream, is_graph);
-}
-
-void StreamOrderTracker::on_enqueue_exit(uint32_t correlation, bool succeeded, uint32_t context, uint32_t stream,
-                                         bool is_graph) noexcept {
-	std::lock_guard lock(mu_);
-	if (auto it = tickets_.find(correlation); it != tickets_.end()) {
-		if (!succeeded) {
-			if (auto sit = streams_.find({it->second.context, it->second.stream}); sit != streams_.end()) {
-				if (sit->second.sequence == it->second.sequence)
-					--sit->second.sequence;
-				else
-					sit->second.poisoned = true;
-			}
-			tickets_.erase(it);
-		}
-		return;
-	}
-	if (succeeded)
-		record_enter_locked(correlation, context, stream, is_graph);
-}
-
-void StreamOrderTracker::record_marker_locked(uint32_t correlation, uint32_t context, uint32_t stream) noexcept {
-	if (!correlation || !context || stream == CUPTI_SYNCHRONIZATION_INVALID_VALUE || markers_.contains(correlation))
-		return;
-	auto* st = ensure_stream_locked(context, stream);
-	if (!st || st->capturing)
-		return;
-	try {
-		while (markers_.size() >= kMaxCorrelations && !marker_order_.empty()) {
-			markers_.erase(marker_order_.front());
-			marker_order_.pop_front();
-		}
-		const uint64_t prefix = st->sequence;
-		const bool prev_synced = (prefix > 0 && !st->poisoned && st->synced_sequence >= prefix);
-		markers_[correlation] = MarkerTicket{context, stream, st->generation, prefix, prev_synced};
-		marker_order_.push_back(correlation);
-	} catch (...) {
-		st->poisoned = true;
-	}
-}
-
-void StreamOrderTracker::on_marker_enter(uint32_t correlation, uint32_t context, uint32_t stream) noexcept {
-	std::lock_guard lock(mu_);
-	record_marker_locked(correlation, context, stream);
-}
-
-void StreamOrderTracker::on_marker_exit(uint32_t correlation, bool succeeded, uint32_t context,
-                                        uint32_t stream) noexcept {
-	std::lock_guard lock(mu_);
-	if (auto it = markers_.find(correlation); it != markers_.end()) {
-		if (!succeeded)
-			markers_.erase(it);
-		return;
-	}
-	if (succeeded)
-		record_marker_locked(correlation, context, stream);
-}
-
-bool StreamOrderTracker::has_correlation(uint32_t correlation) const noexcept {
-	if (!correlation)
-		return false;
-	std::lock_guard lock(mu_);
-	if (auto it = tickets_.find(correlation); it != tickets_.end() && !it->second.aborted)
-		return true;
-	return markers_.contains(correlation);
-}
-
-StreamOrderTracker::ResolvedMarker StreamOrderTracker::resolve_marker(uint32_t correlation, uint32_t context,
-                                                                      uint32_t stream) const noexcept {
-	std::lock_guard lock(mu_);
-	uint64_t gen = (context && stream != CUPTI_SYNCHRONIZATION_INVALID_VALUE) ? 1 : 0;
-	bool poisoned = false;
-	if (auto sit = streams_.find({context, stream}); sit != streams_.end()) {
-		gen = sit->second.generation;
-		poisoned = sit->second.poisoned;
-	}
-	auto it = markers_.find(correlation);
-	if (it == markers_.end())
-		return {gen, std::nullopt, false};
-	const auto& m = it->second;
-	if (m.context == context && m.stream == stream)
-		gen = m.generation;
-	if (poisoned || m.context != context || m.stream != stream)
-		return {gen, std::nullopt, false};
-	return {gen, m.prefix, m.prev_synced};
-}
-
-void StreamOrderTracker::register_nccl_scope(uint64_t scope_id, const uint64_t* tokens, size_t count) noexcept {
-	if (!scope_id || !tokens || !count)
-		return;
-	std::lock_guard lock(mu_);
-	try {
-		while (nccl_scopes_.size() >= kMaxCorrelations && !nccl_scope_order_.empty()) {
-			nccl_scopes_.erase(nccl_scope_order_.front());
-			nccl_scope_order_.pop_front();
-		}
-		auto& dst = nccl_scopes_[scope_id];
-		if (dst.empty())
-			nccl_scope_order_.push_back(scope_id);
-		dst.assign(tokens, tokens + std::min<size_t>(count, 64));
-	} catch (...) {
-	}
-}
-
-std::vector<uint64_t> StreamOrderTracker::nccl_tokens(uint64_t scope_id) const noexcept {
-	if (!scope_id)
-		return {};
-	std::lock_guard lock(mu_);
-	auto it = nccl_scopes_.find(scope_id);
-	if (it == nccl_scopes_.end())
-		return {};
-	try {
-		return it->second;
-	} catch (...) {
-		return {};
-	}
-}
-
-StreamOrderTracker::ResolvedOrder StreamOrderTracker::consume(uint32_t correlation, uint32_t context, uint32_t stream,
-                                                              bool is_graph_activity, uint32_t node_graph_id) noexcept {
-	std::lock_guard lock(mu_);
-	uint64_t gen = (context && stream != CUPTI_SYNCHRONIZATION_INVALID_VALUE) ? 1 : 0;
-	if (auto sit = streams_.find({context, stream}); sit != streams_.end())
-		gen = sit->second.generation;
-	auto it = tickets_.find(correlation);
-	if (it == tickets_.end() || it->second.aborted)
-		return {gen, std::nullopt, false};
-	auto& t = it->second;
-	if (t.context == context && t.stream == stream)
-		gen = t.generation;
-	if ((t.is_graph && !is_graph_activity) || (!t.is_graph && node_graph_id != 0) || t.consumed ||
-	    t.context != context || t.stream != stream)
-		return {gen, std::nullopt, false};
-	if (auto sit = streams_.find({context, stream}); sit != streams_.end() && sit->second.poisoned)
-		return {gen, std::nullopt, false};
-	t.consumed = true;
-	return {gen, t.sequence, t.prev_synced};
-}
-
 void CuptiCodec::emit_cuda_event(Publisher& out, const ActivityRecord& r,
                                  const StreamOrderTracker::ResolvedMarker& marker) {
 	const bool valid_stream = r.context && r.stream != CUPTI_SYNCHRONIZATION_INVALID_VALUE;
@@ -434,12 +210,16 @@ void CuptiCodec::emit_cuda_event(Publisher& out, const ActivityRecord& r,
 			                             out.host()));
 		}
 	}
-	if (tracker_)
+	if (tracker_ && marker.prefix && generation)
 		fact["point_predecessors_complete"] = true;
 	out.send(std::move(fact), r.start);
 }
 
 void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
+	if (tracker_) {
+		if (const auto lost = tracker_->take_lost())
+			out.gap(lost, "cupti_order_incomplete");
+	}
 	if (r.stream_destroyed) {
 		if (r.context && r.stream != CUPTI_SYNCHRONIZATION_INVALID_VALUE && r.stream_generation) {
 			uint64_t dropped_deferred = 0;
@@ -470,9 +250,16 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 			std::string uuid;
 			for (unsigned char byte : r.uuid.bytes)
 				uuid += std::format("{:02x}", byte);
-			devices_[r.device] = std::move(uuid);
-		} else
+			const auto [it, added] = devices_.try_emplace(r.device, uuid);
+			if (!added && it->second != uuid) {
+				it->second.clear();
+				out.gap(1, "cupti_device_identity_changed");
+			}
+		} else {
+			if (auto it = devices_.find(r.device); it != devices_.end())
+				it->second.clear();
 			out.gap(1, "cupti_missing_device_uuid");
+		}
 		return;
 	}
 	if (r.kind == CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION) {
@@ -488,29 +275,18 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 	if (r.kind == CUPTI_ACTIVITY_KIND_CUDA_EVENT && r.start == 0 && tracker_ && r.context &&
 	    r.stream != CUPTI_SYNCHRONIZATION_INVALID_VALUE) {
 		const auto marker = tracker_->resolve_marker(r.correlation, r.context, r.stream);
-		if (marker.prefix) {
-			if (*marker.prefix == 0) {
-				if (auto api_it = api_starts_.find(r.correlation);
-				    api_it != api_starts_.end() && api_it->second > 0 &&
-				    api_it->second <= INT64_MAX) {
-					ActivityRecord resolved_rec = r;
-					resolved_rec.start = resolved_rec.end = api_it->second;
-					emit_cuda_event(out, resolved_rec, marker);
-					return;
-				}
-			} else {
-				const StreamSeqKey skey{r.context, r.stream, marker.generation, *marker.prefix};
-				if (auto sit = seq_end_times_.find(skey);
-				    sit != seq_end_times_.end() && sit->second > 0 && sit->second <= INT64_MAX) {
-					ActivityRecord resolved_rec = r;
-					resolved_rec.start = resolved_rec.end = sit->second;
-					emit_cuda_event(out, resolved_rec, marker);
-					return;
-				}
-				if (deferred_events_.size() < 4096) {
-					deferred_events_.emplace(skey, DeferredCudaEvent{r, marker});
-					return;
-				}
+		if (marker.prefix && *marker.prefix > 0) {
+			const StreamSeqKey skey{r.context, r.stream, marker.generation, *marker.prefix};
+			if (auto sit = seq_end_times_.find(skey);
+			    sit != seq_end_times_.end() && sit->second > 0 && sit->second <= INT64_MAX) {
+				ActivityRecord resolved_rec = r;
+				resolved_rec.start = resolved_rec.end = sit->second;
+				emit_cuda_event(out, resolved_rec, marker);
+				return;
+			}
+			if (deferred_events_.size() < 4096) {
+				deferred_events_.emplace(skey, DeferredCudaEvent{r, marker});
+				return;
 			}
 		}
 	}
@@ -522,7 +298,7 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 		Json fact;
 		fact["activity"] = {{"activity_kind", r.uvm_kind}, {"end", out.stamp(r.end)}};
 		fact["actor"] = identity("cuda_session", out.instance(), 1, out.host());
-		if (auto it = devices_.find(r.device); it != devices_.end())
+		if (auto it = devices_.find(r.device); it != devices_.end() && !it->second.empty())
 			fact["resources"] = Json::array({identity("gpu", it->second, 1, out.host())});
 		out.send(std::move(fact), r.start);
 		return;
@@ -545,8 +321,8 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 	if (completed || (sync && (r.sync == CUPTI_ACTIVITY_SYNCHRONIZATION_TYPE_EVENT_SYNCHRONIZE ||
 	                           r.sync == CUPTI_ACTIVITY_SYNCHRONIZATION_TYPE_STREAM_WAIT_EVENT))) {
 		auto generation = r.event_sync_id;
-		if (!r.context || generation == CUPTI_SYNCHRONIZATION_INVALID_VALUE || generation == UINT64_MAX ||
-		    r.event == CUPTI_SYNCHRONIZATION_INVALID_VALUE)
+		if (!r.context || (sync && r.status) || generation == CUPTI_SYNCHRONIZATION_INVALID_VALUE ||
+		    generation == UINT64_MAX || r.event == CUPTI_SYNCHRONIZATION_INVALID_VALUE)
 			generation = 0;
 		auto id = identity("cuda_event_record", std::format("{}:{}:{}", out.instance(), r.context, r.event),
 		                   generation, out.host());
@@ -668,7 +444,7 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 		}
 		seq_end_times_[sseq_key] = r.end;
 	}
-	if (auto it = devices_.find(r.device); it != devices_.end())
+	if (auto it = devices_.find(r.device); it != devices_.end() && !it->second.empty())
 		resources.push_back(identity("gpu", it->second, 1, out.host()));
 	if (auto it = correlations_.find(r.correlation); it != correlations_.end())
 		resources.push_back(identity("cuda_external", std::to_string(it->second), 1, out.host()));

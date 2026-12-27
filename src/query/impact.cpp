@@ -59,9 +59,17 @@ std::string ImpactService::submit(v1::ImpactRequest request, const AccessScope* 
 	request.set_input_cutoff_ns(cutoff);
 	if (!request.has_max_targets())
 		request.set_max_targets(kPageLimit);
+	auto indexed = repo_.candidates(tenant_, request);
+	std::vector<std::string> ordered;
+	for (const auto& job : indexed.jobs) {
+		if (!jobs.erase(job))
+			throw Error("resource index outside requested scope");
+		ordered.push_back(job);
+	}
+	ordered.insert(ordered.end(), jobs.begin(), jobs.end());
 	const auto bytes = request.SerializeAsString(), digest = sha256_hex(bytes);
 	const auto id = receipt_id(tenant_, principal, digest);
-	for (auto& job : jobs) {
+	for (auto& job : ordered) {
 		v1::DiagnosisRequest command;
 		command.set_job_id(job);
 		command.set_begin_ns(request.begin_ns());

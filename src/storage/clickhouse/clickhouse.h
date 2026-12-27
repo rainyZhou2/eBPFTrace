@@ -77,6 +77,8 @@ public:
 	void migrate();
 	void execute(const std::string& sql);
 
+	causality::TopologyCandidates candidates(std::string_view tenant,
+	                                         const causality::v1::ImpactRequest& request) override;
 	void write_facts(std::string_view tenant, const causality::v1::FactBatch& batch) override;
 	causality::v1::PlanAssignment probe_plan(std::string_view tenant,
 	                                         const causality::v1::PlanRequest& request) override;

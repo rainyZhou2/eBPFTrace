@@ -21,6 +21,14 @@ void index_into(Keys& keys, const v1::Event& event) {
 		if (keys.size() < 256)
 			keys.insert(sha256_hex(raw).substr(0, 24));
 	};
+	if (event.has_topology_binding()) {
+		add(event.topology_binding().resource_a().SerializeAsString());
+		add(event.topology_binding().resource_b().SerializeAsString());
+	}
+	if (event.has_transfer_segment()) {
+		add(event.transfer_segment().src().SerializeAsString());
+		add(event.transfer_segment().dst().SerializeAsString());
+	}
 	if (event.has_actor())
 		add(event.actor().SerializeAsString());
 	if (event.has_lifecycle())
@@ -116,6 +124,13 @@ v1::WindowInput Store::load(std::string_view tenant, const causality::Job& job, 
 				v1::Event e;
 				if (!e.ParseFromString(row))
 					throw Error("invalid persisted causality event");
+				if (e.has_topology_binding()) {
+					const auto& b = e.topology_binding();
+					if (b.observed_at_ns() > job.input_cutoff ||
+					    b.valid_until_ns() <= input.begin_ns() ||
+					    b.valid_from_ns() >= input.end_ns())
+						continue;
+				}
 				if (context == Context::lifetime && !e.has_lifecycle())
 					throw Error("unexpected lifecycle row");
 				bytes += row.size();
@@ -282,6 +297,12 @@ v1::WindowInput Store::load(std::string_view tenant, const causality::Job& job, 
 			}
 		}
 	}
+	// Pin the highest included observation. Updating the server cutoff without new facts must not
+	// change the input hash or publish another revision.
+	for (const auto& event : input.events())
+		if (event.has_topology_binding())
+			input.set_input_cutoff_ns(
+			        std::max(input.input_cutoff_ns(), event.topology_binding().observed_at_ns()));
 	return input;
 }
 }  // namespace etrace::storage::clickhouse

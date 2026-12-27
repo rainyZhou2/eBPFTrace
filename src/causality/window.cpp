@@ -137,6 +137,12 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 		if (budget.interrupted())
 			return;
 		const auto id = key(event.id());
+		if (event.has_topology_binding()) {
+			const auto& b = event.topology_binding();
+			if (b.valid_from_ns() >= input.end_ns() || b.valid_until_ns() <= input.begin_ns() ||
+			    b.observed_at_ns() > input.input_cutoff_ns())
+				continue;
+		}
 		if (oversized && !selected.contains(id)) {
 			if (event.job_id() != input.job_id())
 				continue;
@@ -164,7 +170,8 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 		        event.has_gap() && event.gap().has_first_time_ns() && event.gap().has_last_time_ns() &&
 		        event.gap().first_time_ns() < input.end_ns() && event.gap().last_time_ns() >= input.begin_ns();
 		if (!valid(event) || event.job_id() != input.job_id() ||
-		    (!reported_loss && !event.has_group_membership() && event.stamp().has_normalized_ns() &&
+		    (!reported_loss && !event.has_topology_binding() && !event.has_group_membership() &&
+		     event.stamp().has_normalized_ns() &&
 		     ((event.stamp().normalized_ns() < input.begin_ns() &&
 		       (!end(event) || !end(event)->has_normalized_ns() ||
 		        end(event)->normalized_ns() <= input.begin_ns())) ||
@@ -257,6 +264,9 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 		if (event->has_lifecycle())
 			record_lifecycle(*event);
 	}
+	for (const auto& [id, event] : events)
+		if (event->has_topology_binding())
+			topology.add(*event, gaps.contains(id.first));
 	std::set<EventKey> context_ids;
 	for (const auto& anchor : input.lifecycle_context()) {
 		if (budget.interrupted())

@@ -19,22 +19,26 @@ bool versioned(const IO& io) {
 	                   (multipart(io) || io.upload_id().empty() == (io.part_no() == 0)));
 }
 
-bool same_request(const IO& a, const IO& b) {
+bool same_request(const IO& a, const IO& b, bool retry = false) {
 	const bool accepted_part = b.phase() == IO::COMMIT && multipart(b) && a.phase() == IO::REPLICA_ACK &&
 	                           a.part_no() && b.acknowledgement() == v1::ALL && !a.request_id().empty() &&
 	                           a.attempt() && a.length();
-	const bool same_attempt = a.request_id() == b.request_id() && a.attempt() == b.attempt() &&
+	const bool same_attempt = a.request_id() == b.request_id() && (retry || a.attempt() == b.attempt()) &&
 	                          a.part_no() == b.part_no() && a.offset() == b.offset() && a.length() == b.length();
 	return (accepted_part || same_attempt) && a.checkpoint_id() == b.checkpoint_id() &&
 	       a.commit_generation() == b.commit_generation() && a.future_id() == b.future_id() &&
-	       a.shard_id() == b.shard_id() && a.cluster() == b.cluster() &&
-	       a.placement_version() == b.placement_version() && a.snapshot_ref() == b.snapshot_ref() &&
+	       a.shard_id() == b.shard_id() && a.cluster() == b.cluster() && a.operation() == b.operation() &&
+	       a.require_topology() == b.require_topology() &&
+	       (retry || (a.placement_version() == b.placement_version() && a.snapshot_ref() == b.snapshot_ref())) &&
 	       a.object_token() == b.object_token() && a.bucket_token() == b.bucket_token() &&
 	       a.version_id() == b.version_id() && a.upload_id() == b.upload_id();
 }
 
 bool hit(const ResourceView& view, const v1::Event& event) {
 	const auto& io = event.storage_io();
+	const auto* window = dynamic_cast<const Window*>(&view);
+	if (window ? window->topology.check(event) != TopologyStatus::verified : io.require_topology())
+		return false;
 	const auto a = time_range(start(event));
 	const auto b = time_range(dependency_time(event, true));
 	return io.actual_hit() && !io.snapshot_ref().empty() && !io.placement_version().empty() && a && b &&
@@ -80,6 +84,26 @@ bool ordered(const v1::Event& prerequisite, const v1::Event& dependent) {
 	return a && b && a->earliest <= b->latest;
 }
 
+bool retry_binding(const ResourceView& view, const v1::Event& before, const v1::Event& after,
+                   const v1::Identity& resource) {
+	const auto& a = before.storage_io();
+	const auto& b = after.storage_io();
+	if (a.phase() != IO::DEVICE_SERVICE || b.phase() != IO::DEVICE_SERVICE || !b.has_retry_after() ||
+	    key(before.id()) != key(b.retry_after()) || before.job_id() != after.job_id() ||
+	    (a.outcome() != v1::ERROR && a.outcome() != v1::TIMED_OUT && a.outcome() != v1::CANCELLED) ||
+	    !a.attempt() || b.attempt() - 1 != a.attempt() || !same_request(a, b, true) || !versioned(a) ||
+	    resource.kind() != "storage_request" || resource.opaque_id() != b.request_id() ||
+	    resource.scope() != after.job_id() || resource.generation() != b.commit_generation() ||
+	    !has_resource(before, resource) || !has_resource(after, resource) ||
+	    !view.lifecycle_allows(before, resource) || !view.lifecycle_allows(after, resource) || !hit(view, before) ||
+	    !hit(view, after) || !ordered(before, after))
+		return false;
+	const auto finish = time_range(a.end());
+	const auto begin = time_range(after.stamp());
+	return finish && begin && finish->latest <= begin->earliest &&
+	       distance(finish->latest, begin->earliest) >= b.backoff_ns();
+}
+
 v1::Relation relation(IO::Phase phase) {
 	switch (phase) {
 		case IO::REPLICA_ACK:
@@ -99,6 +123,8 @@ bool storage_binding(const ResourceView& view, const v1::Event& prerequisite, co
                      const v1::Identity& resource) {
 	const auto& a = prerequisite.storage_io();
 	const auto& b = dependent.storage_io();
+	if (b.has_retry_after())
+		return retry_binding(view, prerequisite, dependent, resource);
 	const auto* expected = binding_resource(dependent);
 	if (!expected || !stable(resource) || key(resource) != key(*expected) ||
 	    prerequisite.job_id() != dependent.job_id() || a.phase() + 1 != b.phase() || a.outcome() != v1::SATISFIED ||
@@ -128,8 +154,11 @@ std::vector<v1::Dependency> storage_dependencies(const Window& window, const v1:
 		return reject("incomplete_storage_window");
 	if (io.phase() == IO::CONSUME && !io.joined())
 		return reject("checkpoint_not_joined");
-	if (io.outcome() != v1::SATISFIED)
+	if (io.outcome() != v1::SATISFIED && io.phase() != IO::DEVICE_SERVICE)
 		return reject("failed_storage_attempt");
+	const auto topology = window.topology.check(event);
+	if (topology != TopologyStatus::verified)
+		return reject(topology == TopologyStatus::ambiguous ? "ambiguous_topology" : "incomplete_topology");
 	if (!versioned(io))
 		return reject("unversioned_storage_object");
 	if (io.request_id().empty() || !io.attempt() || !io.commit_generation() || io.checkpoint_id().empty() ||
@@ -139,7 +168,24 @@ std::vector<v1::Dependency> storage_dependencies(const Window& window, const v1:
 	if (io.phase() == IO::DEVICE_SERVICE) {
 		if (!hit(window, event))
 			return reject("unverified_storage_hit");
-		return {};
+		if (io.outcome() != v1::SATISFIED)
+			reasons.insert("failed_storage_attempt");
+		if (!io.has_retry_after())
+			return {};
+		const auto* failed = window.find_event(key(io.retry_after()));
+		if (!failed || !window.contains_interval(*failed) ||
+		    window.gaps.contains(io.retry_after().source_instance()))
+			return reject("missing_storage_retry");
+		for (const auto& resource : event.resources()) {
+			if (!retry_binding(window, *failed, event, resource))
+				continue;
+			v1::Dependency retry;
+			*retry.mutable_prerequisite() = failed->id();
+			*retry.mutable_resource() = resource;
+			retry.set_relation(v1::RELATION_STORAGE_REQUEST);
+			return {retry};
+		}
+		return reject("unverified_storage_retry");
 	}
 	if (!accepted_count(io))
 		return reject("incomplete_storage_acknowledgement");

@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "analysis/collective.h"
+#include "analysis/topology.h"
 #include "causality/engine.h"
 #include "core/causality/contracts.h"
 #include "core/causality/facts.h"
@@ -27,6 +28,7 @@ struct Window : public ResourceView {
 
 	std::map<EventKey, const v1::Event*> events;
 	absl::flat_hash_set<std::string_view> gaps;
+	TopologyIndex topology;
 	MembershipIndex memberships;
 	Collectives collectives;
 	size_t indexed_units = 0;

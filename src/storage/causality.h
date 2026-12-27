@@ -48,8 +48,15 @@ public:
 	InvalidSnapshot() : Error("invalid committed input snapshot") {}
 };
 
+struct TopologyCandidates {
+	std::vector<std::string> jobs, topology_refs, boundaries;
+};
+
 class Repository : public FactWriter {
 public:
+	virtual TopologyCandidates candidates(std::string_view, const v1::ImpactRequest&) {
+		return {{}, {}, {"resource_index_unavailable"}};
+	}
 	virtual v1::PlanAssignment probe_plan(std::string_view tenant, const v1::PlanRequest& request) = 0;
 	virtual void save_artifact(std::string_view tenant, std::string_view id, uint64_t revision, int64_t cutoff,
 	                           ArtifactKind kind, const Artifact& artifact) = 0;

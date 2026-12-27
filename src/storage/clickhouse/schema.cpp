@@ -220,6 +220,12 @@ TTL toDateTime(start_time) + INTERVAL {} DAY
 		         "stored_at DateTime DEFAULT now(), data String",
 		         "PARTITION BY toDate(stored_at) ORDER BY (tenant, job, event_time, source, sequence)",
 		         "TTL stored_at + INTERVAL 1 DAY"},
+		        {"causality_resource_index_v1",
+		         "tenant String, resource_ref String, valid_from_ns Int64, valid_until_ns Int64, "
+		         "job String, source String, sequence UInt64, received_ns Int64, stored_at DateTime",
+		         "PARTITION BY toDate(stored_at) ORDER BY "
+		         "(tenant,resource_ref,valid_from_ns,job,source,sequence)",
+		         "TTL stored_at + INTERVAL 1 DAY"},
 		        {"causality_diagnoses_v1",
 		         "tenant String, id String, job String, begin_ns Int64, end_ns Int64, kind UInt8, revision "
 		         "UInt64, cutoff Int64, data String, "
@@ -250,8 +256,10 @@ TTL toDateTime(start_time) + INTERVAL {} DAY
 		};
 		for (auto t : causal) {
 			const bool facts = t.name == "causality_events_v1";
-			t.extra = std::format("TTL stored_at + INTERVAL {} DAY",
-			                      facts ? o.fact_ttl_days : o.diagnosis_ttl_days);
+			t.extra =
+			        std::format("TTL stored_at + INTERVAL {} DAY",
+			                    (facts || t.name == "causality_resource_index_v1") ? o.fact_ttl_days
+			                                                                       : o.diagnosis_ttl_days);
 			auto local = db + "." + quote_ident(o.local_name(t.name));
 			stmts.push_back(std::format("CREATE TABLE IF NOT EXISTS {}{} ({}) ENGINE = {} {} {} {}", local,
 			                            on_cluster, t.columns, engine, t.order, t.extra, settings));
@@ -280,6 +288,8 @@ TTL toDateTime(start_time) + INTERVAL {} DAY
 				auto shard = (t.name == "causality_events_v1" || t.name == "causality_lifecycle_v1")
 				                     ? "job"
 				                     : "id";
+				if (t.name == "causality_resource_index_v1")
+					shard = "resource_ref";
 				if (t.name == "causality_edges_v1" || t.name == "causality_coverage_v1") {
 					shard = "diagnosis_id";
 				}
@@ -293,6 +303,17 @@ TTL toDateTime(start_time) + INTERVAL {} DAY
 					                extension);
 			}
 		}
+		// Each replica indexes inserts into its local facts table. Keep identifiers only and re-read the
+		// immutable source row before returning candidates. No asynchronous population of historical rows.
+		auto table = [&](const std::string& name) { return db + "." + quote_ident(o.local_name(name)); };
+		stmts.push_back(
+		        std::format("CREATE MATERIALIZED VIEW IF NOT EXISTS {}{} TO {} AS SELECT tenant, "
+		                    "arrayJoin(splitByChar(',', links)) AS resource_ref, event_time AS valid_from_ns, "
+		                    "event_end AS valid_until_ns, job, source, sequence, received_ns, stored_at "
+		                    "FROM {} WHERE links != '' AND normalized=1 AND payload_kind IN "
+		                    "('topology_binding','storage_io','transfer_segment')",
+		                    table("causality_resource_index_mv_v1"), on_cluster,
+		                    table("causality_resource_index_v1"), table("causality_events_v1")));
 	}
 	return stmts;
 }

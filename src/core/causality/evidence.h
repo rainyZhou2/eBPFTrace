@@ -5,6 +5,7 @@
 namespace etrace::causality {
 
 const v1::Identity* transfer_token(const v1::Event& event);
+bool valid_topology(const v1::Event& event);
 bool valid_storage_io(const v1::Event& event);
 bool valid_transfer(const v1::Event& event);
 bool valid_workload(const v1::Event& event);

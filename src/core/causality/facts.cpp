@@ -87,9 +87,10 @@ bool valid_device_evidence(const v1::Event& event) {
 		return false;
 	if (event.has_coverage_manifest()) {
 		const auto& m = event.coverage_manifest();
-		return stable(m.scope()) && (m.scope().kind() == "gpu" || m.scope().kind() == "gpu_partition") && m.scope().scope() == event.host_id() &&
-		       bounded(m.source()) && m.source() != event.id().source_instance() && m.epoch() &&
-		       m.classes_size() <= 32 && m.digest().size() <= 64 &&
+		return stable(m.scope()) && (m.scope().kind() == "gpu" || m.scope().kind() == "gpu_partition") &&
+		       m.scope().scope() == event.host_id() && bounded(m.source()) &&
+		       m.source() != event.id().source_instance() && m.epoch() && m.classes_size() <= 32 &&
+		       m.digest().size() <= 64 &&
 		       (m.close_kind() == v1::CoverageManifest::OPEN ||
 		        m.close_kind() == v1::CoverageManifest::NATURAL_COMPLETION);
 	}
@@ -132,7 +133,8 @@ bool valid(const v1::Event& event) {
 			return false;
 		}
 	}
-	if ((event.has_storage_io() && !valid_storage_io(event)) ||
+	if ((event.has_topology_binding() && !valid_topology(event)) ||
+	    (event.has_storage_io() && !valid_storage_io(event)) ||
 	    (event.has_transfer_segment() && !valid_transfer(event)) ||
 	    ((event.has_batch_membership() || event.has_workload_phase()) && !valid_workload(event)) ||
 	    (event.has_collective() &&

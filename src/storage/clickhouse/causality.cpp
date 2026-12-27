@@ -72,10 +72,15 @@ void Store::write_facts(std::string_view tenant, const causality::v1::FactBatch&
 		hosts->Append(event.host_id());
 		sources->Append(event.id().source_instance());
 		sequences->Append(event.id().sequence());
-		times->Append(event.stamp().normalized_ns());
-		const auto* finish = causality::end(event);
-		ends->Append(finish && finish->has_normalized_ns() ? finish->normalized_ns()
-		                                                   : event.stamp().normalized_ns());
+		if (event.has_topology_binding()) {
+			times->Append(event.topology_binding().valid_from_ns());
+			ends->Append(event.topology_binding().valid_until_ns());
+		} else {
+			times->Append(event.stamp().normalized_ns());
+			const auto* finish = causality::end(event);
+			ends->Append(finish && finish->has_normalized_ns() ? finish->normalized_ns()
+			                                                   : event.stamp().normalized_ns());
+		}
 		normalized->Append(event.stamp().has_normalized_ns());
 		capability->Append(event.has_capabilities());
 		links->Append(index_keys(event));

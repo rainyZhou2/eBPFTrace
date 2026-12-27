@@ -104,8 +104,8 @@ struct Changes {
 		for (const auto& resource : event.resources())
 			resources.insert(key(resource));
 		// These facts can affect a third event through group membership, a gate or a lifetime.
-		global |= event.has_storage_io() || event.has_transfer_segment() || event.has_collective() ||
-		          event.has_group_membership() || event.has_lifecycle() ||
+		global |= event.has_topology_binding() || event.has_storage_io() || event.has_transfer_segment() ||
+		          event.has_collective() || event.has_group_membership() || event.has_lifecycle() ||
 		          event.synchronization().action() == v1::Synchronization::CUDA_EVENT_COMPLETE ||
 		          event.synchronization().action() == v1::Synchronization::CUDA_EVENT_GATE;
 	}

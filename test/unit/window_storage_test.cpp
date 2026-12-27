@@ -72,6 +72,61 @@ protected:
 			store->execute("DROP DATABASE IF EXISTS " + storage::clickhouse::quote_ident(db));
 	}
 };
+TEST_F(WindowStorage, HistoricalTopologyCandidatesRequireExactGenerationScopeAndVisibility) {
+	auto old = make("old", 1, -100);
+	old.set_provider("etrace-storage");
+	old.set_contract_revision(1);
+	auto& b = *old.mutable_topology_binding();
+	auto& device = *b.mutable_resource_b();
+	device.set_kind("nvme");
+	device.set_generation(9);
+	device.set_scope("node");
+	device.set_opaque_id("disk");
+	*b.mutable_resource_a() = device;
+	b.mutable_resource_a()->set_kind("storage_target");
+	b.set_cluster("cluster");
+	b.set_source("3fs-sentinel");
+	b.set_policy_hash("p");
+	b.set_snapshot_id("snapshot");
+	b.set_mapping_quality("authoritative");
+	b.set_generation(2);
+	b.set_complete(true);
+	b.set_relation("stored_on");
+	b.set_observed_at_ns(epoch - 100);
+	b.set_valid_from_ns(epoch - 200);
+	b.set_valid_until_ns(epoch + 500);
+	auto late = old;
+	late.mutable_id()->set_source_instance("late");
+	late.mutable_stamp()->set_normalized_ns(job.input_cutoff + 1);
+	late.mutable_topology_binding()->set_observed_at_ns(job.input_cutoff + 1);
+	late.mutable_topology_binding()->set_snapshot_id("correction");
+	*batch.add_events() = old;
+	*batch.add_events() = late;
+	store->write_facts("tenant", batch);
+	auto input = store->load("tenant", job, 64, 1 << 20);
+	ASSERT_EQ(input.events_size(), 1);
+	EXPECT_EQ(input.events(0).SerializeAsString(), old.SerializeAsString());
+	EXPECT_EQ(input.input_cutoff_ns(), epoch - 100);
+	v1::ImpactRequest request;
+	request.add_job_ids("bounded");
+	request.set_begin_ns(epoch);
+	request.set_end_ns(epoch + 1000);
+	request.set_input_cutoff_ns(job.input_cutoff);
+	*request.mutable_resource() = device;
+	auto result = store->candidates("tenant", request);
+	EXPECT_EQ(result.jobs, std::vector<std::string>{"bounded"});
+	EXPECT_EQ(result.topology_refs, std::vector<std::string>{"snapshot"});
+	EXPECT_TRUE(store->candidates("another", request).jobs.empty());
+	request.set_job_ids(0, "another");
+	EXPECT_TRUE(store->candidates("tenant", request).jobs.empty());
+	request.set_job_ids(0, "bounded");
+	request.mutable_resource()->set_generation(10);
+	EXPECT_TRUE(store->candidates("tenant", request).jobs.empty());
+	request.mutable_resource()->set_generation(9);
+	request.set_begin_ns(epoch + 500);
+	EXPECT_TRUE(store->candidates("tenant", request).jobs.empty());
+}
+
 TEST_F(WindowStorage, QueuedImpactsAreVisibleOnlyToAuthorizedSubmitter) {
 	query::ImpactService svc(*store, "tenant");
 	query::AccessScope scope{"credential", {"bounded", "other"}, false, true};

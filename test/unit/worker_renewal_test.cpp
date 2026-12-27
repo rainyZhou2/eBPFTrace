@@ -40,7 +40,7 @@ protected:
 	PublicationLease lease;
 	std::stop_source stop;
 	std::vector<Artifact> saved;
-	std::optional<v1::Diagnosis> visible;
+	std::optional<v1::Diagnosis> visible, parent;
 	bool polled = false, canceled = false;
 	int loads = 0, writes = 0;
 	int64_t retry_at = -1;
@@ -113,6 +113,8 @@ protected:
 	std::optional<v1::Diagnosis> diagnosis(std::string_view tenant, std::string_view id,
 	                                       std::optional<uint64_t> revision) override {
 		EXPECT_EQ(tenant, "tenant");
+		if (parent && id == job.request.parent_id() && revision == 1)
+			return parent;
 		EXPECT_EQ(id, job.id);
 		EXPECT_EQ(revision, job.revision);
 		if (canceled) {
@@ -218,6 +220,29 @@ TEST_F(WorkerRenewal, MatchesLostAcknowledgementAndSkipsVisibleReplay) {
 	EXPECT_EQ(writes, 1);
 	EXPECT_EQ(successes, 0);
 	EXPECT_TRUE(failure.empty());
+}
+TEST_F(WorkerRenewal, FollowupFreezesProgressAndStopsAfterTwoEmptyRounds) {
+	job.request.set_parent_id(std::string(64, 'b'));
+	job.request.set_parent_revision(1);
+	job.request.set_round(2);
+	parent.emplace();
+	parent->set_tenant("tenant");
+	parent->set_job_id("job");
+	parent->set_round(1);
+	parent->set_graph_revision(1);
+	parent->set_status("PARTIAL");
+	parent->set_unproductive_rounds(1);
+	parent->add_unknown_reasons("unbound_workload_boundary");
+	attempt(Fault::hidden);
+	ASSERT_EQ(saved.size(), 1u);
+	v1::WindowInput pinned;
+	ASSERT_TRUE(pinned.ParseFromString(saved.front().data));
+	EXPECT_TRUE(pinned.solver_policy().feedback_available());
+	parent.reset();
+	attempt();
+	ASSERT_TRUE(visible);
+	EXPECT_EQ(visible->unproductive_rounds(), 2u);
+	EXPECT_TRUE(visible->probe_plans().empty());
 }
 TEST_F(WorkerRenewal, PinsSolverInputsAcrossTakeover) {
 	attempt(Fault::hidden);

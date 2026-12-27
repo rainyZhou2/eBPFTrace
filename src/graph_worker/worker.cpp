@@ -40,6 +40,38 @@ struct Metrics {
 	      publish(reg.histogram("etrace_worker_persist_seconds", {.001, .005, .025, .1, .5, 1, 5, 10, 30})) {}
 };
 
+uint32_t verified_edges(const v1::Diagnosis& d) {
+	return static_cast<uint32_t>(
+	        std::ranges::count_if(d.edges(), [](const auto& edge) { return edge.grade() == v1::SEMANTIC; }));
+}
+
+void pin_feedback(v1::SolverPolicy& policy, const v1::Diagnosis& parent) {
+	policy.set_feedback_available(true);
+	policy.set_previous_unproductive_rounds(std::min(2u, parent.unproductive_rounds()));
+	policy.set_previous_semantic_edges(verified_edges(parent));
+	std::set<std::string> gaps;
+	for (const auto& plan : parent.probe_plans())
+		for (const auto& gap : plan.covered_gaps())
+			if (gaps.size() < 64 && gap.size() <= 128)
+				gaps.insert(gap);
+	for (const auto& gap : gaps)
+		policy.add_previous_gaps(gap);
+}
+
+void apply_feedback(v1::Diagnosis& result, const v1::SolverPolicy& policy) {
+	if (!policy.feedback_available() || result.status() == "COMPLETE")
+		return;
+	bool improved = false;
+	if (!result.truncated() && verified_edges(result) > policy.previous_semantic_edges()) {
+		for (const auto& gap : policy.previous_gaps())
+			if (std::ranges::find(result.unknown_reasons(), gap) == result.unknown_reasons().end()) {
+				improved = true;
+				break;
+			}
+	}
+	result.set_unproductive_rounds(improved ? 0 : std::min(2u, policy.previous_unproductive_rounds() + 1));
+}
+
 std::string partition_key(std::string_view tenant, const Job& job) {
 	return std::format("{}:{}:{}:{}:{}", tenant, job.request.job_id(), job.request.begin_ns(), job.request.end_ns(),
 	                   job.id);
@@ -166,6 +198,15 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 					budget.reference_model = ref.model;
 				}
 			pin_solver_policy(input, budget);
+			if (job.request.round() && !job.request.parent_id().empty()) {
+				const auto parent =
+				        repo.diagnosis(tenant, job.request.parent_id(), job.request.parent_revision());
+				if (!parent || parent->tenant() != tenant || parent->job_id() != input.job_id() ||
+				    parent->graph_revision() != job.request.parent_revision() ||
+				    parent->round() + 1 != job.request.round() || parent->status() != "PARTIAL")
+					throw PublicationError("followup_parent_unavailable", true);
+				pin_feedback(*input.mutable_solver_policy(), *parent);
+			}
 		}
 		input.clear_revision();
 		auto bytes = input.SerializeAsString();
@@ -195,8 +236,11 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 			diagnosis.set_snapshot_ref(fingerprint);
 			diagnosis.set_parent_id(job.request.parent_id());
 			diagnosis.set_round(job.request.round());
-			if (job.request.round() >= 3 || (job.request.trigger_deadline_ns() &&
-			                                 job.request.trigger_deadline_ns() <= job.input_cutoff)) {
+			apply_feedback(diagnosis, input.solver_policy());
+			if (diagnosis.status() == "COMPLETE" || diagnosis.unproductive_rounds() >= 2 ||
+			    job.request.round() >= 3 ||
+			    (job.request.trigger_deadline_ns() &&
+			     job.request.trigger_deadline_ns() <= job.input_cutoff)) {
 				diagnosis.clear_suggested_probe_plan();
 				diagnosis.clear_probe_plans();
 			}

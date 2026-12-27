@@ -48,7 +48,8 @@ bool restore_solver_policy(const v1::WindowInput& input, SolveBudget& budget) {
 	    p.max_result_bytes() > budget.max_result_bytes || !p.max_branches() ||
 	    p.max_branches() > budget.max_branches || !p.max_ranked_causes() ||
 	    p.max_ranked_causes() > budget.max_ranked_causes || p.reference_model().size() > 128 ||
-	    p.devices_size() > 256)
+	    p.devices_size() > 256 || p.previous_unproductive_rounds() > 2 || p.previous_gaps_size() > 64 ||
+	    std::ranges::any_of(p.previous_gaps(), [](const auto& gap) { return gap.empty() || gap.size() > 128; }))
 		return false;
 	auto b = budget;
 	b.max_events = p.max_events();

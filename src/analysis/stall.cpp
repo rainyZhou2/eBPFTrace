@@ -1,5 +1,7 @@
 #include "analysis/stall.h"
 
+#include "analysis/device_coverage.h"
+
 #include <algorithm>
 #include <optional>
 #include <ranges>
@@ -26,71 +28,11 @@ std::optional<Interval> measured_interval(const v1::Event& event, const v1::Wind
 	return Interval{a->earliest, b->latest};
 }
 
-// Conservative outer envelope [earliest, latest] for busy GPU compute/transfer activity:
-// any uncertain overlap with a DeviceStall claim still contradicts and rejects idle loss.
-std::optional<Interval> outer_activity_interval(const v1::Event& event, const v1::WindowInput& input) {
-	const auto* finish = end(event);
-	if (!finish || !elapsed(start(event), *finish)) {
-		return {};
-	}
-	const auto& s = start(event);
-	if (!s.has_normalized_ns() || !finish->has_normalized_ns() || s.normalized_ns() < input.begin_ns() ||
-	    finish->normalized_ns() > input.end_ns()) {
-		return {};
-	}
-	auto a = time_range(s);
-	auto b = time_range(*finish);
-	if (!a || !b || a->earliest > b->latest) {
-		return {};
-	}
-	const int64_t lo = std::max(a->earliest, input.begin_ns());
-	const int64_t hi = std::min(b->latest, input.end_ns());
-	if (lo > hi) {
-		return {};
-	}
-	return Interval{lo, hi};
-}
-
-struct BoundedStall {
-	Interval outer;
-	Interval inner;
-};
-
-// Conservative DeviceStall bounds: outer [a->earliest, b->latest] is checked against window,
-// blocked boundary, and busy GPU work overlap; inner [a->latest, b->earliest] is summed as
-// the proven lower bound on wasted GPU time. When uncertainty_ns == 0, outer == inner.
-std::optional<BoundedStall> proven_stall_interval(const v1::Event& event, const v1::WindowInput& input) {
-	const auto* finish = end(event);
-	if (!finish || !elapsed(start(event), *finish)) {
-		return {};
-	}
-	auto a = time_range(start(event));
-	auto b = time_range(*finish);
-	if (!a || !b || a->earliest > b->latest || a->latest > b->earliest || a->earliest < input.begin_ns() ||
-	    b->latest > input.end_ns()) {
-		return {};
-	}
-	return BoundedStall{Interval{a->earliest, b->latest}, Interval{a->latest, b->earliest}};
-}
-
-void merge(Intervals& intervals) {
-	std::ranges::sort(intervals);
-	size_t count = 0;
-	for (const auto& interval : intervals) {
-		if (count && interval.first <= intervals[count - 1].second) {
-			intervals[count - 1].second = std::max(intervals[count - 1].second, interval.second);
-		} else {
-			intervals[count++] = interval;
-		}
-	}
-	intervals.resize(count);
-}
-
 template <class Key>
 std::optional<uint64_t> total(std::map<Key, Intervals>& groups) {
 	uint64_t sum = 0;
 	for (auto& [_, intervals] : groups) {
-		merge(intervals);
+		merge_slices(intervals);
 		for (auto [begin, end] : intervals) {
 			if (!add_duration(sum, distance(begin, end), sum)) {
 				return {};
@@ -100,8 +42,7 @@ std::optional<uint64_t> total(std::map<Key, Intervals>& groups) {
 	return groups.empty() ? std::nullopt : std::optional(sum);
 }
 
-using Link = std::pair<EventKey, EventKey>;
-using DeviceKey = std::pair<std::string_view, ResourceKey>;
+using Events = std::map<EventKey, const v1::Event*>;
 
 void cpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const std::map<EventKey, const v1::Event*>& events) {
 	using Thread = std::pair<std::string_view, ResourceKey>;
@@ -141,115 +82,292 @@ void cpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const std::map<E
 	}
 }
 
-bool overlaps(const Intervals& work, Interval candidate) {
-	auto found = std::upper_bound(work.begin(), work.end(), candidate.first,
-	                              [](auto begin, const auto& interval) { return begin < interval.second; });
-	return found != work.end() && found->first < candidate.second;
+uint64_t positive(int64_t from, int64_t to) {
+	return from < to ? distance(from, to) : 0;
 }
 
-void gpu_loss(v1::Diagnosis& out, const v1::WindowInput& input, const std::map<EventKey, const v1::Event*>& events,
-              std::set<EventKey>& evidence) {
-	std::set<Link> links;
-	for (const auto& collective : out.collectives()) {
-		if (collective.descriptor_conflict() || collective.incomplete() ||
-		    !collective.missing_ranks().empty()) {
-			return;
-		}
-		for (const auto& edge : collective.propagation()) {
-			links.emplace(key(edge.prerequisite()), key(edge.dependent()));
+v1::Claim& claim(v1::Diagnosis& out, const v1::Event& target, const char* kind, const char* level) {
+	auto& c = *out.add_claims();
+	c.set_claim_id("claim-" + std::to_string(out.claims_size()));
+	c.set_kind(kind);
+	c.set_level(level);
+	c.set_state("UNKNOWN");
+	c.set_unit("ns");
+	c.add_rule_versions("stall-v2");
+	*c.mutable_target() = target.id();
+	*c.add_evidence_refs() = target.id();
+	if (target.collective().has_device())
+		*c.mutable_scope() = target.collective().device();
+	return c;
+}
+
+void measure(v1::Claim& c, uint64_t lower, std::optional<uint64_t> upper = {}) {
+	c.set_state("VERIFIED");
+	c.mutable_bounds()->set_lower_ns(lower);
+	if (upper)
+		c.mutable_bounds()->set_upper_ns(*upper);
+}
+
+struct Latest {
+	const v1::Event* source = nullptr;
+	int64_t first = INT64_MIN;
+	int64_t second = INT64_MIN;
+	void add(const v1::Event* event, int64_t t) {
+		if (!source || t > first) {
+			second = first;
+			first = t;
+			source = event;
+		} else {
+			second = std::max(second, t);
 		}
 	}
-	if (links.empty() || out.truncated() || out.coverage().sources_with_gaps() ||
-	    out.coverage().rejected_events() || out.coverage().conflicting_ids()) {
+	int64_t excluding(const v1::Event* e) const { return source == e ? second : first; }
+};
+
+struct Gate {
+	Events by_id;
+	std::map<uint32_t, const v1::Event*> ready;
+	Latest lo, hi;
+	bool bounded = true;
+};
+
+using Blockers = std::map<EventKey, std::vector<const v1::Event*>>;
+
+bool intersects(const Intervals& work, Interval interval) {
+	const auto start = std::ranges::upper_bound(work, interval.first, {}, &Interval::second);
+	return start != work.end() && start->first < interval.second;
+}
+
+using Assessment = v1::CoverageAssessment;
+
+void record_interval(Assessment& assessment, Assessment::Kind kind, Interval span) {
+	constexpr int kMaxIntervals = 256;
+	if (span.first >= span.second)
+		return;
+	if (assessment.intervals_size() >= kMaxIntervals) {
+		assessment.set_intervals_truncated(true);
 		return;
 	}
+	auto* bounds = assessment.add_intervals();
+	bounds->set_kind(kind);
+	bounds->set_begin_ns(span.first);
+	bounds->set_end_ns(span.second);
+}
 
-	std::map<DeviceKey, Intervals> work;
-	std::set<DeviceKey> unknown_work;
-	for (const auto& [_, event] : events) {
-		if (!event->has_activity()) {
+std::optional<Intervals> exposed(const DeviceCoverage& coverage, const Gate& gate, const v1::Event& done,
+                                 const std::vector<const v1::Event*>& blocked, Interval inner, Interval outer,
+                                 v1::CoverageAssessment& assessment, std::set<EventKey>& evidence, size_t& scans) {
+	auto fail = [&](const char* reason, const char* state = "PARTIAL") -> std::optional<Intervals> {
+		assessment.set_state(state);
+		assessment.add_reason_codes(reason);
+		return {};
+	};
+	const auto& open = *coverage.open;
+	const auto& close = *coverage.close;
+	if (time_range(open.stamp())->latest > outer.first ||
+	    time_range(close.coverage_manifest().watermark())->earliest < outer.second)
+		return fail("incomplete_device_window");
+	record_interval(assessment, Assessment::COVERED, outer);
+	if (intersects(coverage.opaque, outer))
+		return fail("communication_progress_unknown");
+	for (auto* marker : {&open, &close}) {
+		evidence.insert(key(marker->id()));
+		*assessment.add_evidence_refs() = marker->id();
+	}
+	Intervals waits;
+	for (auto* event : blocked) {
+		const auto& s = event->device_stall();
+		if (s.evidence_version() != 1 || s.interval_kind() != v1::DeviceStall::PROTOCOL_BLOCKED)
 			continue;
+		if (!valid_device_evidence(*event) || key(s.device()) != key(done.collective().device()) ||
+		    event->id().source_instance() != coverage.registration->attestor || s.coverage_refs_size() != 2 ||
+		    key(s.coverage_refs(0)) != key(open.id()) || key(s.coverage_refs(1)) != key(close.id()))
+			return fail("invalid_blocker_binding", "CONFLICT");
+		const auto from = time_range(event->stamp());
+		const auto to = time_range(s.end());
+		if (!from || !to || from->earliest > to->latest)
+			return fail("blocker_clock_conflict", "CONFLICT");
+		const auto peer_id = key(s.upstream_phase());
+		const auto match = gate.ready.find(done.collective().rank());
+		if (match == gate.ready.end() || key(match->second->id()) == peer_id)
+			return fail("invalid_peer", "CONFLICT");
+		auto upstream = gate.by_id.find(peer_id);
+		if (upstream == gate.by_id.end())
+			return fail("invalid_peer", "CONFLICT");
+		const auto& device = upstream->second->collective().device();
+		if (!stable(device) || device.scope() != upstream->second->host_id() || key(device) == key(s.device()))
+			return fail("unverified_peer_device");
+		const auto peer_ready = time_range(upstream->second->stamp());
+		const auto begin = std::max(inner.first, from->latest);
+		const auto finish = std::min({inner.second, to->earliest, peer_ready->earliest});
+		if (begin >= finish)
+			return fail("unproven_blocker_interval");
+		waits.emplace_back(begin, finish);
+		*assessment.add_evidence_refs() = event->id();
+		evidence.insert(key(event->id()));
+	}
+	if (waits.empty())
+		return fail("missing_protocol_blocker");
+	merge_slices(waits);
+	Intervals result;
+	for (auto [cursor, stop] : waits) {
+		record_interval(assessment, Assessment::BLOCKED, {cursor, stop});
+		auto work = std::ranges::upper_bound(coverage.work, cursor, {}, &Interval::second);
+		for (; work != coverage.work.end() && work->first < stop; ++work) {
+			if (!scans)
+				return fail("activity_budget_exhausted");
+			--scans;
+			record_interval(assessment, Assessment::MASKED,
+			                {std::max(cursor, work->first), std::min(stop, work->second)});
+			if (cursor < work->first)
+				result.emplace_back(cursor, work->first);
+			cursor = std::max(cursor, work->second);
 		}
-		const auto& kind = event->activity().activity_kind();
-		if (kind == "cuda_nccl_kernel" || kind == "cuda_api" || kind == "cuda_sync") {
+		if (cursor < stop)
+			result.emplace_back(cursor, stop);
+	}
+	assessment.set_state("VERIFIED");
+	return result;
+}
+
+void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Events& events, std::set<EventKey>& evidence,
+              const SolveBudget& budget) {
+	std::map<std::string_view, Gate> indexed;
+	for (const auto& node : out.aggregate_nodes()) {
+		if (!node.complete() || node.predicate() != v1::ALL)
 			continue;
-		}
-		for (const auto& resource : event->resources()) {
-			if (stable(resource) && (resource.kind() == "gpu" || resource.kind() == "gpu_partition")) {
-				auto device = DeviceKey{event->host_id(), key(resource)};
-				if (auto interval = outer_activity_interval(*event, input)) {
-					work[device].push_back(*interval);
-				} else {
-					unknown_work.insert(device);
-				}
+		auto& gate = indexed[node.aggregate_id()];
+		for (const auto& member : node.members()) {
+			auto found = events.find(key(member.evidence()));
+			if (found == events.end() || found->second->collective().phase() != v1::DEVICE_READY) {
+				gate.bounded = false;
+				break;
 			}
+			const auto* ready = found->second;
+			gate.ready.emplace(member.rank(), ready);
+			gate.by_id.emplace(found->first, ready);
+			auto at = time_range(ready->stamp());
+			if (!at || at->earliest < input.begin_ns() || at->latest >= input.end_ns()) {
+				gate.bounded = false;
+				break;
+			}
+			gate.lo.add(ready, at->earliest);
+			gate.hi.add(ready, at->latest);
 		}
 	}
-	for (auto& [_, intervals] : work) {
-		merge(intervals);
-	}
+	const auto coverage = verify_device_coverage(input, events, budget);
+	Blockers blockers;
+	for (const auto& [_, e] : events)
+		if (e->has_device_stall())
+			blockers[key(e->device_stall().blocked_phase())].push_back(e);
 
-	std::map<DeviceKey, Intervals> idle;
-	std::map<DeviceKey, bool> physical_modes;
-	std::map<DeviceKey, DeviceKey> physical_parents;
-	std::set<Link> covered;
-	std::set<EventKey> supports;
-	for (const auto& [id, event] : events) {
-		if (!event->has_device_stall()) {
+	std::map<ResourceKey, Intervals> by_device;
+	size_t scans = budget.max_edges;
+	bool complete = !out.truncated() && !out.coverage().sources_with_gaps() && !out.coverage().rejected_events() &&
+	                !out.coverage().conflicting_ids();
+	std::set<EventKey> visited;
+	for (const auto& edge : out.aggregate_edges()) {
+		if (budget.interrupted())
+			return;
+		if (!edge.prerequisite().has_aggregate_id() || !edge.dependent().has_event() ||
+		    edge.grade() != v1::SEMANTIC)
+			continue;
+		const auto id = key(edge.dependent().event());
+		const auto& done = *events.at(id);
+		const auto& c = done.collective();
+		if (c.phase() != v1::DEVICE_COMPLETE || c.outcome() != v1::SATISFIED)
+			continue;
+		auto found = indexed.find(edge.prerequisite().aggregate_id());
+		if (found == indexed.end() || !found->second.bounded || !visited.insert(id).second) {
+			complete = false;
 			continue;
 		}
-		const auto& stall = event->device_stall();
-		Link link{key(stall.upstream_phase()), key(stall.blocked_phase())};
-		if (!links.contains(link)) {
+		const auto& gate = found->second;
+		const auto local = gate.ready.find(c.rank());
+		auto finish = time_range(done.stamp());
+		if (local == gate.ready.end() || gate.ready.size() < 2 || !finish || finish->latest >= input.end_ns() ||
+		    finish->earliest < input.begin_ns() || local->second->host_id() != done.host_id()) {
+			complete = false;
 			continue;
 		}
-		const auto& blocked = *events.at(link.second);
-		const auto& device_id = stall.device();
-		const auto& parent_id = stall.physical_device();
-		const bool partition = device_id.kind() == "gpu_partition";
-		if (!stall.activity_coverage_complete() || !stable(device_id) || !stable(parent_id) ||
-		    (device_id.kind() != "gpu" && !partition) || parent_id.kind() != "gpu" ||
-		    (!partition && key(device_id) != key(parent_id)) || event->host_id() != blocked.host_id() ||
-		    !stable(blocked.collective().device()) || key(blocked.collective().device()) != key(device_id)) {
-			return;
+		const auto* ready = local->second;
+		const auto start = *time_range(ready->stamp());
+		auto& assessment = *out.add_coverage_assessments();
+		*assessment.mutable_target() = done.id();
+		*assessment.mutable_scope() = c.device();
+		const auto peer_lo = gate.lo.excluding(ready), peer_hi = gate.hi.excluding(ready);
+		if (std::max(peer_lo, start.earliest) > finish->latest) {
+			assessment.set_state("CONFLICT");
+			assessment.add_reason_codes("clock_order_conflict");
+			complete = false;
+			continue;
 		}
-		auto device = DeviceKey{event->host_id(), key(device_id)};
-		auto physical = DeviceKey{event->host_id(), key(parent_id)};
-		const auto& upstream = *events.at(link.first);
-		const auto& origin = upstream.collective().device();
-		if (upstream.host_id() == blocked.host_id() &&
-		    (!stable(origin) || key(origin) == key(device_id) || key(origin) == key(parent_id)))
-			return;
-		if (physical_parents.emplace(device, physical).first->second != physical)
-			return;
-		auto [mode, inserted] = physical_modes.emplace(physical, partition);
-		const auto stall_bounds = proven_stall_interval(*event, input);
-		const auto boundary = time_range(start(blocked));
-		if ((!inserted && mode->second != partition) || !stall_bounds || !boundary ||
-		    stall_bounds->outer.second > boundary->earliest || unknown_work.contains(device) ||
-		    (partition && unknown_work.contains(physical)) ||
-		    (work.contains(device) && overlaps(work.at(device), stall_bounds->outer)) ||
-		    (partition && work.contains(physical) && overlaps(work.at(physical), stall_bounds->outer))) {
-			return;
+		auto& duration = claim(out, done, "collective_elapsed_ns", "L0");
+		*duration.add_evidence_refs() = ready->id();
+		measure(duration, positive(start.latest, finish->earliest), positive(start.earliest, finish->latest));
+		const Interval inner{start.latest, std::min(peer_lo, finish->earliest)};
+		const Interval outer{start.earliest, std::min(peer_hi, finish->latest)};
+		record_interval(assessment, Assessment::CANDIDATE, outer);
+		auto& candidate = claim(out, done, "peer_arrival_delay_ns", "L1");
+		candidate.set_aggregate_id(edge.prerequisite().aggregate_id());
+		*candidate.add_evidence_refs() = ready->id();
+		measure(candidate, positive(inner.first, inner.second), positive(outer.first, outer.second));
+		auto& loss = claim(out, done, "exposed_wait_ns", "");
+		loss.set_aggregate_id(edge.prerequisite().aggregate_id());
+		auto device = coverage.find(key(c.device()));
+		if (!stable(c.device()) || !stable(ready->collective().device()) ||
+		    key(c.device()) != key(ready->collective().device()) || c.device().scope() != done.host_id()) {
+			assessment.set_state("UNKNOWN");
+			assessment.add_reason_codes("unverified_device_scope");
+		} else if (device == coverage.end()) {
+			assessment.set_state("UNKNOWN");
+			assessment.add_reason_codes("missing_device_coverage");
+		} else if (!device->second.issue.empty()) {
+			assessment.set_state(device->second.conflict ? "CONFLICT" : "PARTIAL");
+			assessment.add_reason_codes(std::string(device->second.issue));
+		} else if (out.coverage().sources_with_gaps() || out.coverage().rejected_events() ||
+		           out.coverage().conflicting_ids()) {
+			assessment.set_state("PARTIAL");
+			assessment.add_reason_codes("coverage_gap");
+		} else if (auto proved = exposed(device->second, gate, done, blockers[id], inner, outer, assessment,
+		                                 evidence, scans)) {
+			uint64_t lower = 0;
+			for (auto [a, b] : *proved) {
+				lower += distance(a, b);
+				record_interval(assessment, Assessment::EXPOSED, {a, b});
+			}
+			auto& all = by_device[device->first];
+			all.insert(all.end(), proved->begin(), proved->end());
+			loss.set_level("L1");
+			measure(loss, lower);
+			for (auto& ref : assessment.evidence_refs())
+				*loss.add_evidence_refs() = ref;
+			continue;
 		}
-		idle[device].push_back(stall_bounds->inner);
-		covered.insert(link);
-		supports.insert(id);
+		record_interval(assessment, Assessment::UNVERIFIED, outer);
+		*loss.mutable_reason_codes() = assessment.reason_codes();
+		complete = false;
 	}
-	if (covered == links) {
-		if (auto loss = total(idle)) {
-			out.set_peer_gpu_impact_ns(*loss);
-			evidence.insert(supports.begin(), supports.end());
-		}
-	}
+	if (complete)
+		if (auto sum = total(by_device))
+			out.set_peer_gpu_impact_ns(*sum);
 }
 
 }  // namespace
 
-void measure_stalls(v1::Diagnosis& diagnosis, const v1::WindowInput& input,
-                    const std::map<EventKey, const v1::Event*>& events, std::set<EventKey>& evidence) {
+void measure_stalls(v1::Diagnosis& diagnosis, const v1::WindowInput& input, const Events& events,
+                    std::set<EventKey>& evidence, const SolveBudget& budget) {
+	diagnosis.set_metric_semantics_version(2);
 	cpu_wait(diagnosis, input, events);
-	gpu_loss(diagnosis, input, events, evidence);
+	if (const auto target = events.find(key(input.target())); target != events.end()) {
+		const auto& e = *target->second;
+		if (e.observation().kind() == v1::ObservedInterval::GPU_HOST_WAIT && end(e)) {
+			if (auto length = elapsed(e.stamp(), *end(e)))
+				measure(claim(diagnosis, e, "host_wait_ns", "L0"), *length, *length);
+		}
+	}
+	if (!diagnosis.collectives().empty())
+		gpu_wait(diagnosis, input, events, evidence, budget);
 }
 
 }  // namespace etrace::causality

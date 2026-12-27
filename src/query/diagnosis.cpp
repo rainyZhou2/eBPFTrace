@@ -195,7 +195,8 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		                       {"targets", Json::array()}};
 		           std::vector<const v1::Event*> items;
 		           for (const auto& event : input.events()) {
-			           if (event.has_capabilities() || event.has_gap() || !valid(event))
+			           if (event.has_capabilities() || event.has_gap() || event.has_group_membership() ||
+			               event.has_coverage_manifest() || event.has_device_stall() || !valid(event))
 				           continue;
 			           if (!trace.empty() && trace != hex_encode(std::span(reinterpret_cast<const uint8_t*>(
 			                                                                       event.trace_id().data()),
@@ -225,6 +226,11 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 				           row["relation"] = v1::Relation_Name(e->wait().completion_relation());
 			           if (e->has_execution())
 				           row["work"] = v1::WorkKind_Name(e->execution().kind());
+			           if (e->has_workload_phase()) {
+				           row["phase"] = e->workload_phase().phase();
+				           row["scope"] = e->workload_phase().measurement_scope();
+				           row["engine_version"] = e->workload_phase().engine_version();
+			           }
 			           if (e->has_collective()) {
 				           row["group"] = e->collective().group_uuid();
 				           row["collective_sequence"] = std::to_string(e->collective().sequence());
@@ -289,16 +295,110 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		           report.clear_edges();
 		           report.clear_nodes();
 		           report.clear_collectives();
+		           report.clear_aggregate_edges();
+		           for (auto& gate : *report.mutable_aggregate_nodes()) {
+			           gate.clear_members();
+			           gate.clear_ready_bitmap();
+		           }
+		           const bool legacy = report.metric_semantics_version() < 2;
+		           if (legacy)
+			           report.clear_amplification();
 		           auto body = Json::parse(encode(report));
 		           auto* access = scope(req, report.job_id(), 404);
 		           body["read_only"] = access && access->read_only;
-		           if (!report.has_peer_gpu_impact_ns()) {
+		           if (legacy && report.has_peer_gpu_impact_ns())
+			           body["legacy_candidate"] = body["peer_gpu_impact_ns"];
+		           if (legacy || !report.has_peer_gpu_impact_ns()) {
 			           body["peer_gpu_impact_ns"] = nullptr;
 		           }
 		           if (!report.has_critical_path_delay_ns()) {
 			           body["critical_path_delay_ns"] = nullptr;
 		           }
 		           http::write_json(res, 200, body.dump());
+	           }));
+	server.Get(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/(claims|coverage|plans))",
+	           guarded([this, read](const auto& req, auto& res) {
+		           const auto revision = number<uint64_t>(req, "revision", 0);
+		           const auto offset = number<int>(req, "offset", 0);
+		           const auto limit = number<int>(req, "limit", 100);
+		           if (!revision || offset < 0 || limit < 1 || limit > 500)
+			           throw ClientError{400, "invalid page or missing snapshot revision"};
+		           auto report = read(req, revision);
+		           Json body{{"graph_revision", std::to_string(report.graph_revision())},
+		                     {"snapshot_ref", report.snapshot_ref()},
+		                     {"status", report.status()},
+		                     {"metric_semantics_version", report.metric_semantics_version()},
+		                     {"truncated", report.truncated()},
+		                     {"next_offset", nullptr}};
+		           auto page = [&](const char* name, const auto& items) {
+			           if (offset > items.size())
+				           throw ClientError{400, "offset exceeds snapshot size"};
+			           body[name] = Json::array();
+			           const int count = std::min(limit, items.size() - offset);
+			           for (int i = 0; i < count; ++i)
+				           body[name].push_back(Json::parse(encode(items.Get(offset + i))));
+			           if (offset + count < items.size())
+				           body["next_offset"] = offset + count;
+		           };
+		           const auto kind = req.matches[2].str();
+		           if (kind == "claims")
+			           page("claims", report.claims());
+		           else if (kind == "coverage") {
+			           body["coverage"] = Json::parse(encode(report.coverage()));
+			           page("coverage_assessments", report.coverage_assessments());
+		           } else {
+			           page("probe_plans", report.probe_plans());
+			           body["outcomes"] = Json::array();
+			           auto rows = repo_.artifacts(tenant_, req.matches[1].str(), revision, 0,
+			                                       ArtifactKind::plan_outcome, 129);
+			           body["outcomes_truncated"] = rows.size() > 128;
+			           std::vector<v1::PlanOutcome> audit;
+			           for (const auto& row : rows) {
+				           v1::PlanOutcome receipt;
+				           if (sha256_hex(row.data) != row.digest ||
+				               !receipt.ParseFromString(row.data) ||
+				               receipt.job_id() != report.job_id() || receipt.revision() != revision ||
+				               receipt.diagnosis_id() != req.matches[1].str())
+					           throw Error("invalid plan audit");
+				           audit.push_back(std::move(receipt));
+			           }
+			           std::ranges::stable_sort(audit, {}, &v1::PlanOutcome::observed_ns);
+			           for (const auto& receipt : audit)
+				           if (body["outcomes"].size() < 128)
+					           body["outcomes"].push_back(Json::parse(encode(receipt)));
+		           }
+		           http::write_json(res, 200, body.dump());
+	           }));
+	server.Get(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/aggregates/([a-f0-9]{64}))",
+	           guarded([read](const auto& req, auto& res) {
+		           const auto revision = number<uint64_t>(req, "revision", 0);
+		           const auto offset = number<int>(req, "offset", 0);
+		           const auto limit = number<int>(req, "limit", 100);
+		           if (!revision || offset < 0 || limit < 1 || limit > 500)
+			           throw ClientError{400, "invalid page or missing snapshot revision"};
+		           auto report = read(req, revision);
+		           auto id = req.matches[2].str();
+		           for (auto& node : *report.mutable_aggregate_nodes()) {
+			           if (node.aggregate_id() != id)
+				           continue;
+			           const int count = node.members_size();
+			           if (offset > count)
+				           throw ClientError{400, "offset exceeds membership size"};
+			           const int next = offset + std::min(limit, count - offset);
+			           node.mutable_members()->DeleteSubrange(next, count - next);
+			           node.mutable_members()->DeleteSubrange(0, offset);
+			           auto body = Json::parse(encode(node));
+			           body["graph_revision"] = std::to_string(report.graph_revision());
+			           body["member_count"] = count;
+			           body["next_offset"] = nullptr;
+			           if (next < count)
+				           body["next_offset"] = next;
+			           body["display_truncated"] = next < count || offset > 0;
+			           body["truncated"] = report.truncated();
+			           http::write_json(res, 200, body.dump());
+			           return;
+		           }
+		           throw ClientError{404, "aggregate not found"};
 	           }));
 	server.Get(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/graph)", guarded([read](const auto& req, auto& res) {
 		           auto revision = number<uint64_t>(req, "revision", 0);
@@ -309,15 +409,18 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		           }
 		           auto report = read(req, revision ? std::optional(revision) : std::nullopt);
 		           const auto type = req.get_param_value("type");
-		           if (!type.empty() && type != "nodes" && type != "edges") {
+		           if (!type.empty() && type != "nodes" && type != "edges" && type != "aggregate_edges") {
 			           throw ClientError{400, "invalid graph item type"};
 		           }
 		           const bool nodes = type == "nodes";
-		           const int size = nodes ? report.nodes_size() : report.edges_size();
+		           const bool aggregate = type == "aggregate_edges";
+		           const int size = nodes       ? report.nodes_size()
+		                            : aggregate ? report.aggregate_edges_size()
+		                                        : report.edges_size();
 		           if (offset > size) {
 			           throw ClientError{400, "graph offset exceeds snapshot size"};
 		           }
-		           const auto key = nodes ? "nodes" : "edges";
+		           const auto key = nodes ? "nodes" : aggregate ? "aggregate_edges" : "edges";
 		           Json body{{"status", report.status()},
 		                     {"graph_revision", std::to_string(report.graph_revision())},
 		                     {"truncated", report.truncated()},
@@ -325,7 +428,9 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		                     {"next_offset", nullptr}};
 		           const int count = std::min(size - offset, limit);
 		           for (int i = 0; i < count; ++i) {
-			           if (nodes) {
+			           if (aggregate) {
+				           body[key].push_back(Json::parse(encode(report.aggregate_edges(offset + i))));
+			           } else if (nodes) {
 				           body[key].push_back(Json::parse(encode(report.nodes(offset + i))));
 			           } else {
 				           body[key].push_back(Json::parse(encode(report.edges(offset + i))));

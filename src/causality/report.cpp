@@ -6,6 +6,7 @@
 #include <tuple>
 
 #include "analysis/probe_plan.h"
+#include "causality/collective_graph.h"
 
 namespace etrace::causality::detail {
 namespace {
@@ -30,8 +31,12 @@ void append_branches(Solved& result, const Path& path, const SolveBudget& budget
 				return;
 			}
 			auto* branch = critical.add_branches();
-			for (auto it = stack.rbegin(); it != stack.rend(); ++it)
-				*branch->add_nodes() = result.events[it->node]->id();
+			for (auto it = stack.rbegin(); it != stack.rend(); ++it) {
+				if (result.diagnosis.aggregate_nodes_size())
+					*branch->add_node_refs() = node_ref(result, it->node);
+				if (it->node < result.events.size())
+					*branch->add_nodes() = result.events[it->node]->id();
+			}
 			remaining -= stack.size();
 		}
 		if (frame.next == parents.size())
@@ -46,6 +51,7 @@ struct Witness {
 	v1::EvidenceGrade grade;
 	std::string_view reason;
 	size_t hops;
+	std::string_view aggregate;
 };
 
 void rank_causes(Solved& result, const Window& window, const Path& path, bool complete, const SolveBudget& budget) {
@@ -54,13 +60,28 @@ void rank_causes(Solved& result, const Window& window, const Path& path, bool co
 		return;
 	std::map<EventKey, Witness> links;
 	links.emplace(key(out.target()), Witness{{}, v1::SEMANTIC, {}, 0});
-	// Prefer a tight edge when the same root reaches the target along multiple paths.
-	for (auto it = path.critical_parents.begin(); it != path.critical_parents.end(); ++it) {
-		const auto child = static_cast<size_t>(it - path.critical_parents.begin());
-		for (auto parent : *it)
-			links.try_emplace(key(result.events[parent]->id()),
-			                  Witness{key(result.events[child]->id()), v1::SEMANTIC, {}, 0});
-	}
+	auto connect = [&](const auto& graph, auto parents) {
+		std::map<size_t, EventKey> outputs;
+		for (size_t child = 0; child < result.events.size(); ++child) {
+			const auto id = key(result.events[child]->id());
+			for (const auto parent : parents(graph[child])) {
+				if (parent >= result.events.size())
+					outputs.try_emplace(parent, id);
+				else
+					links.try_emplace(key(result.events[parent]->id()),
+					                  Witness{id, v1::SEMANTIC, {}, 0});
+			}
+		}
+		for (const auto& [gate, child] : outputs) {
+			const auto& aggregate = out.aggregate_nodes(gate - result.events.size()).aggregate_id();
+			for (const auto parent : parents(graph[gate]))
+				links.try_emplace(key(result.events[parent]->id()),
+				                  Witness{child, v1::SEMANTIC, {}, 0, aggregate});
+		}
+	};
+	connect(path.critical_parents, [](const auto& parents) -> const auto& { return parents; });
+	if (out.aggregate_nodes_size())
+		connect(result.graph, [](const auto& node) -> const auto& { return node.prerequisites; });
 	for (const auto& edge : out.edges()) {
 		if (edge.grade() == v1::SEMANTIC)
 			links.try_emplace(key(edge.prerequisite()),
@@ -114,10 +135,20 @@ void rank_causes(Solved& result, const Window& window, const Path& path, bool co
 		while (id.second && remaining) {
 			*ranked->add_path() = window.events.at(id)->id();
 			--remaining;
-			id = links.at(id).next;
+			const auto& witness = links.at(id);
+			if (out.aggregate_nodes_size()) {
+				*ranked->add_path_refs()->mutable_event() = window.events.at(id)->id();
+				if (!witness.aggregate.empty() && remaining) {
+					ranked->add_path_refs()->set_aggregate_id(std::string(witness.aggregate));
+					--remaining;
+				}
+			}
+			id = witness.next;
 		}
-		if (id.second)
+		if (id.second) {
 			ranked->clear_path();
+			ranked->clear_path_refs();
+		}
 	}
 }
 
@@ -218,6 +249,7 @@ void trim_report(v1::Diagnosis& out, size_t limit) {
 		return;
 	v1::Diagnosis partial;
 	partial.set_status("PARTIAL");
+	partial.set_metric_semantics_version(out.metric_semantics_version());
 	partial.set_tenant(out.tenant());
 	partial.set_job_id(out.job_id());
 	partial.set_clock_quality(out.clock_quality());
@@ -275,6 +307,8 @@ void interrupt_report(v1::Diagnosis& out, const SolveBudget& budget) {
 	out.clear_critical_path_delay_ns();
 	out.clear_amplification();
 	out.clear_peer_gpu_impact_ns();
+	out.clear_claims();
+	out.clear_coverage_assessments();
 	out.clear_thread_blocked_ns();
 	out.clear_probe_plans();
 	out.clear_suggested_probe_plan();
@@ -310,6 +344,11 @@ void finish_report(Solved& result, const Window& window, const Path& path, std::
 	for (const auto& reason : reasons)
 		out.add_unknown_reasons(reason);
 	if (complete) {
+		for (int i = 0; i < out.aggregate_nodes_size(); ++i) {
+			const auto index = result.events.size() + i;
+			if (index < path.slack_ns.size())
+				out.mutable_aggregate_nodes(i)->set_slack_ns(path.slack_ns[index]);
+		}
 		out.set_status("COMPLETE");
 		if (budget.reference_baseline_ns && !budget.reference_model.empty() &&
 		    budget.reference_model.size() <= 128 && path.duration &&

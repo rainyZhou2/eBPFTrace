@@ -81,7 +81,28 @@ std::string export_chakra_et_json(const v1::Diagnosis& diagnosis) {
 		id_map.emplace(key(diagnosis.nodes(i).event()), static_cast<uint64_t>(i + 1));
 	}
 
-	std::vector<std::vector<uint64_t>> ctrl_deps(static_cast<size_t>(diagnosis.nodes_size()));
+	std::map<std::string_view, uint64_t> aggregates;
+	for (const auto& gate : diagnosis.aggregate_nodes()) {
+		if (gate.complete())
+			aggregates.emplace(gate.aggregate_id(), diagnosis.nodes_size() + aggregates.size() + 1);
+	}
+	std::vector<std::vector<uint64_t>> ctrl_deps(diagnosis.nodes_size() + aggregates.size());
+	auto resolve = [&](const v1::NodeRef& ref) -> uint64_t {
+		if (ref.has_event()) {
+			const auto it = id_map.find(key(ref.event()));
+			return it == id_map.end() ? 0 : it->second;
+		}
+		const auto it = aggregates.find(ref.aggregate_id());
+		return it == aggregates.end() ? 0 : it->second;
+	};
+	for (const auto& edge : diagnosis.aggregate_edges()) {
+		if (edge.grade() != v1::SEMANTIC)
+			continue;
+		auto pre = resolve(edge.prerequisite());
+		auto dep = resolve(edge.dependent());
+		if (pre && dep)
+			ctrl_deps[dep - 1].push_back(pre);
+	}
 	for (const auto& edge : diagnosis.edges()) {
 		if (edge.grade() != v1::SEMANTIC) {
 			continue;
@@ -111,6 +132,16 @@ std::string export_chakra_et_json(const v1::Diagnosis& diagnosis) {
 	append_escaped(out, diagnosis.clock_quality());
 	out += ",\"graph_revision\":" + std::to_string(diagnosis.graph_revision()) + "},\"nodes\":[";
 
+	auto append_dependencies = [&](size_t index) {
+		out += ",\"ctrl_deps\":[";
+		const auto& deps = ctrl_deps[index];
+		for (size_t j = 0; j < deps.size(); ++j) {
+			if (j > 0) {
+				out.push_back(',');
+			}
+			out += std::to_string(deps[j]);
+		}
+	};
 	for (int i = 0; i < diagnosis.nodes_size(); ++i) {
 		const auto& node = diagnosis.nodes(i);
 		if (i > 0) {
@@ -125,14 +156,7 @@ std::string export_chakra_et_json(const v1::Diagnosis& diagnosis) {
 		out += ",\"type\":";
 		append_escaped(out, chakra_node_type(node));
 		out += ",\"duration_micros\":" + std::to_string(duration_micros(node));
-		out += ",\"ctrl_deps\":[";
-		const auto& deps = ctrl_deps[static_cast<size_t>(i)];
-		for (size_t j = 0; j < deps.size(); ++j) {
-			if (j > 0) {
-				out.push_back(',');
-			}
-			out += std::to_string(deps[j]);
-		}
+		append_dependencies(i);
 		out += "],\"attr\":[{\"name\":\"host\",\"string_val\":";
 		append_escaped(out, node.host());
 		out += "},{\"name\":\"provider\",\"string_val\":";
@@ -147,6 +171,20 @@ std::string export_chakra_et_json(const v1::Diagnosis& diagnosis) {
 			out += ",{\"name\":\"slack_ns\",\"uint64_val\":" + std::to_string(node.slack_ns()) + "}";
 		}
 		out += "]}";
+	}
+	for (const auto& gate : diagnosis.aggregate_nodes()) {
+		if (!gate.complete())
+			continue;
+		const auto id = aggregates.at(gate.aggregate_id());
+		if (id > 1)
+			out.push_back(',');
+		out += "{\"id\":" + std::to_string(id) + ",\"name\":";
+		append_escaped(out, v1::Predicate_Name(gate.predicate()));
+		out += ",\"type\":\"METADATA_NODE\",\"duration_micros\":0";
+		append_dependencies(id - 1);
+		out += "],\"attr\":[{\"name\":\"aggregate_id\",\"string_val\":";
+		append_escaped(out, gate.aggregate_id());
+		out += "}]}";
 	}
 	out += "]}";
 	return out;

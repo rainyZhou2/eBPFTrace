@@ -1,0 +1,431 @@
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <string>
+
+#include "analysis/chakra.h"
+#include "causality/collective_graph.h"
+#include "causality/engine.h"
+#include "causality/incremental.h"
+#include "core/causality/facts.h"
+#include "platform/digest.h"
+
+namespace etrace::causality {
+namespace {
+
+class CollectiveGraphTest : public testing::Test {
+protected:
+	v1::WindowInput input;
+	void SetUp() override {
+		input.set_tenant("tenant");
+		input.set_job_id("attempt");
+		input.set_begin_ns(0);
+		input.set_end_ns(100000);
+		input.set_revision(1);
+	}
+
+	v1::Event& phase(uint32_t rank, v1::Phase kind, uint32_t count, const std::string& op = "all_reduce") {
+		auto& event = *input.add_events();
+		const std::string host = "h" + std::to_string(rank);
+		event.set_schema_version(1);
+		event.set_host_id(host);
+		event.set_job_id(input.job_id());
+		event.set_provider("etrace-pytorch");
+		event.mutable_id()->set_source_instance(host + v1::Phase_Name(kind));
+		event.mutable_id()->set_sequence(1);
+		auto* stamp = event.mutable_stamp();
+		stamp->set_domain("unix");
+		stamp->set_calibration_epoch(1);
+		stamp->set_raw_ns(kind == v1::DEVICE_COMPLETE ? 50000 : 100 + rank);
+		stamp->set_normalized_ns(stamp->raw_ns());
+		stamp->set_uncertainty_ns(0);
+		auto* group = event.add_resources();
+		group->set_kind("collective_group");
+		group->set_opaque_id("g");
+		group->set_generation(1);
+		group->set_scope(input.job_id());
+		event.set_point_predecessors_complete(true);
+		auto* c = event.mutable_collective();
+		c->set_rank(rank);
+		c->set_group_uuid("g");
+		c->set_membership_epoch(1);
+		c->set_phase(kind);
+		c->set_sequence_namespace("torch_pg:" + op);
+		c->set_outcome(v1::SATISFIED);
+		c->mutable_operation()->set_name(op);
+		c->mutable_operation()->set_dtype("float32");
+		c->mutable_operation()->set_count(1);
+		c->set_bytes(4);
+		for (uint32_t i = 0; i < count; ++i)
+			c->add_members(i);
+		*input.mutable_target() = event.id();
+		return event;
+	}
+
+	static void transfer(v1::Event& event, const std::string& token) {
+		auto* resource = event.add_resources();
+		resource->set_kind("collective_transfer");
+		resource->set_opaque_id(token);
+		resource->set_generation(1);
+		resource->set_scope(event.job_id());
+	}
+};
+
+TEST_F(CollectiveGraphTest, TorchGlobalPairPreservesRankAndSequenceZero) {
+	auto& send = phase(0, v1::DEVICE_READY, 0);
+	auto& receive = phase(2, v1::DEVICE_COMPLETE, 0);
+	for (auto* event : {&send, &receive}) {
+		auto* c = event->mutable_collective();
+		c->add_members(0);
+		c->add_members(2);
+		c->set_sequence_namespace("torch_pg:p2p:0:2");
+		c->mutable_operation()->set_name("point_to_point");
+		c->mutable_operation()->set_direction("0->2");
+		transfer(*event, "pair");
+	}
+	auto diagnosis = solve(input);
+	ASSERT_EQ(diagnosis.collectives_size(), 1);
+	EXPECT_FALSE(diagnosis.collectives(0).descriptor_conflict());
+	EXPECT_EQ(diagnosis.collectives(0).propagation_size(), 1);
+}
+
+TEST_F(CollectiveGraphTest, PairRejectsChannelAttemptDescriptorAndIdentityConflicts) {
+	auto& send = phase(0, v1::DEVICE_READY, 0);
+	auto& receive = phase(2, v1::DEVICE_COMPLETE, 0);
+	for (auto* event : {&send, &receive}) {
+		event->set_provider("etrace-nccl");
+		auto* c = event->mutable_collective();
+		c->add_members(0);
+		c->add_members(2);
+		c->set_rank_space(v1::RANK_LOCAL);
+		c->set_sequence_namespace("nccl_v5:p2p:0:2");
+		c->mutable_operation()->set_name(c->rank() == 0 ? "Send" : "Recv");
+		c->mutable_operation()->set_direction(c->rank() == 0 ? "send" : "recv");
+		c->mutable_operation()->set_dtype("ncclFloat32");
+		transfer(*event, "pair");
+	}
+	ASSERT_EQ(solve(input).collectives(0).propagation_size(), 1);
+	for (int i = 0; i < 10; ++i) {
+		auto copy = input;
+		auto& c = *copy.mutable_events(1)->mutable_collective();
+		switch (i) {
+			case 0:
+				c.set_channel(3);
+				break;
+			case 1:
+				c.set_attempt(2);
+				break;
+			case 2:
+				c.set_membership_epoch(2);
+				break;
+			case 3:
+				c.mutable_operation()->set_dtype("ncclInt32");
+				break;
+			case 4:
+				c.mutable_operation()->set_count(2);
+				break;
+			case 5:
+				c.set_outcome(v1::CANCELLED);
+				break;
+			case 6:
+				copy.mutable_events(1)->mutable_resources(1)->set_opaque_id("wrong");
+				break;
+			case 7:
+				copy.mutable_events(1)->set_provider("etrace-pytorch");
+				break;
+			case 8:
+				c.set_bytes(8);
+				copy.mutable_events(0)->mutable_collective()->set_bytes(8);
+				break;
+			case 9:
+				c.set_role(v1::CollectiveActivity::SEND);
+				break;
+		}
+		const auto result = solve(copy);
+		ASSERT_EQ(result.collectives_size(), 1);
+		EXPECT_TRUE(result.collectives(0).propagation().empty());
+		EXPECT_FALSE(result.unknown_reasons().empty());
+	}
+}
+
+TEST_F(CollectiveGraphTest, MultiPeerTransferIdentityIsNotRankPhase) {
+	for (uint32_t peer : {0U, 1U}) {
+		auto& ready = phase(peer, v1::DEVICE_READY, 3);
+		auto& receive = phase(2, v1::TRANSFER, 3);
+		receive.mutable_id()->set_sequence(peer + 1);
+		transfer(ready, std::to_string(peer));
+		transfer(receive, std::to_string(peer));
+	}
+	phase(2, v1::DEVICE_COMPLETE, 3);
+	auto diagnosis = solve(input);
+	ASSERT_EQ(diagnosis.collectives_size(), 1);
+	EXPECT_FALSE(diagnosis.collectives(0).descriptor_conflict());
+	EXPECT_EQ(diagnosis.collectives(0).phases_size(), 5);
+	EXPECT_EQ(diagnosis.collectives(0).propagation_size(), 2);
+}
+
+TEST_F(CollectiveGraphTest, LateRankSurvivesDiscoveryLimit) {
+	for (uint32_t i = 0; i < 256; ++i)
+		phase(i, v1::DEVICE_READY, 256);
+	phase(0, v1::DEVICE_COMPLETE, 256);
+	auto diagnosis = solve(input);
+	EXPECT_EQ(diagnosis.status(), "COMPLETE");
+	EXPECT_FALSE(diagnosis.truncated());
+	EXPECT_EQ(diagnosis.nodes_size(), 257);
+	ASSERT_EQ(diagnosis.aggregate_nodes_size(), 1);
+	const auto& gate = diagnosis.aggregate_nodes(0);
+	EXPECT_EQ(diagnosis.aggregate_edges_size(), 257);
+	ASSERT_EQ(gate.latest_ranks_size(), 1);
+	EXPECT_EQ(gate.latest_ranks(0), 255U);
+	EXPECT_EQ(gate.second_ready_ns(), 354);
+	EXPECT_EQ(diagnosis.critical_path().critical_node_refs_size(), 258);
+	EXPECT_TRUE(diagnosis.critical_path().branches_truncated());
+	const auto chakra = export_chakra_et_json(diagnosis);
+	EXPECT_NE(chakra.find(gate.aggregate_id()), std::string::npos);
+	EXPECT_NE(chakra.find("\"ctrl_deps\":[258]"), std::string::npos);
+	SolveBudget budget;
+	budget.max_edges = 200;
+	diagnosis = solve(input, budget);
+	EXPECT_TRUE(diagnosis.truncated());
+	EXPECT_FALSE(diagnosis.critical_path().duration().has_upper_ns());
+	EXPECT_TRUE(diagnosis.aggregate_edges().empty());
+}
+
+TEST_F(CollectiveGraphTest, AllReducePreservesLastMemberAcrossPowerOfTwoBoundaries) {
+	for (uint32_t size : {4U, 8U, 16U, 17U, 32U, 64U, 1024U, 4096U}) {
+		input.clear_events();
+		for (uint32_t i = 0; i < size; ++i)
+			phase(i, v1::DEVICE_READY, size);
+		phase(0, v1::DEVICE_COMPLETE, size);
+		SolveBudget budget;
+		if (size == 4096) {
+			const auto bounded = solve(input);
+			EXPECT_TRUE(bounded.truncated());
+			EXPECT_TRUE(bounded.aggregate_edges().empty());
+			budget.max_input_bytes = 40 * 1024 * 1024;
+		}
+		const auto result = solve(input, budget);
+		ASSERT_EQ(result.aggregate_nodes_size(), 1);
+		ASSERT_EQ(result.aggregate_nodes(0).latest_ranks_size(), 1);
+		EXPECT_EQ(result.aggregate_nodes(0).latest_ranks(0), size - 1);
+		EXPECT_EQ(result.aggregate_edges_size(), size + 1);
+		EXPECT_FALSE(result.truncated());
+	}
+}
+
+TEST_F(CollectiveGraphTest, UncertaintyAndIncompleteReadySetRemainVisible) {
+	phase(0, v1::DEVICE_READY, 3);
+	phase(1, v1::DEVICE_READY, 3).mutable_stamp()->set_uncertainty_ns(2);
+	phase(2, v1::HOST_ARRIVAL, 3);
+	auto target = phase(0, v1::DEVICE_COMPLETE, 3).id();
+	IncrementalSolver solver;
+	auto report = solver.solve(input);
+	ASSERT_EQ(report.aggregate_nodes_size(), 1);
+	EXPECT_FALSE(report.aggregate_nodes(0).complete());
+	ASSERT_EQ(report.aggregate_nodes(0).missing_ranks_size(), 1);
+	EXPECT_EQ(report.aggregate_nodes(0).missing_ranks(0), 2U);
+	EXPECT_FALSE(report.critical_path().duration().has_upper_ns());
+	EXPECT_TRUE(report.aggregate_edges().empty());
+	auto& last = phase(2, v1::DEVICE_READY, 3);
+	*input.mutable_target() = target;
+	input.set_revision(2);
+	report = solver.solve(input);
+	ASSERT_EQ(report.aggregate_nodes_size(), 1);
+	EXPECT_TRUE(report.aggregate_nodes(0).complete());
+	EXPECT_EQ(report.aggregate_nodes(0).latest_ranks_size(), 2);
+	last.mutable_collective()->set_membership_epoch(2);
+	input.set_revision(3);
+	report = solver.solve(input);
+	EXPECT_TRUE(report.aggregate_edges().empty());
+	EXPECT_EQ(report.status(), "PARTIAL");
+}
+
+TEST_F(CollectiveGraphTest, MultipleConsumersShareOneZeroDurationGate) {
+	constexpr uint32_t size = 32;
+	for (uint32_t rank = 0; rank < size; ++rank) {
+		phase(rank, v1::DEVICE_READY, size);
+		phase(rank, v1::DEVICE_COMPLETE, size);
+	}
+	SolveBudget budget;
+	budget.max_edges = 2 * size;
+	detail::Solved result;
+	Window window(input, budget, result.diagnosis);
+	std::set<const v1::Event*> reached;
+	std::set<EventKey> evidence;
+	std::set<std::string> reasons;
+	for (const auto& [id, event] : window.events) {
+		if (event->collective().phase() == v1::DEVICE_COMPLETE) {
+			reached.insert(event);
+			result.positions.emplace(id, result.events.size());
+			result.events.push_back(event);
+			result.graph.push_back({0, {}});
+		}
+	}
+	detail::CollectiveGraph graph(window, budget, result, reached, evidence, reasons);
+	for (size_t i = 0; i < size; ++i)
+		EXPECT_TRUE(graph.discover(i));
+	graph.link();
+	EXPECT_TRUE(reasons.empty());
+	EXPECT_EQ(result.diagnosis.aggregate_nodes_size(), 1);
+	EXPECT_EQ(result.diagnosis.aggregate_edges_size(), 2 * size);
+	ASSERT_EQ(result.graph.size(), 2 * size + 1);
+	EXPECT_EQ(result.graph.back().duration, 0U);
+	EXPECT_EQ(result.graph.back().prerequisites.size(), size);
+	for (size_t i = 0; i < size; ++i)
+		EXPECT_EQ(result.graph[i].prerequisites, std::vector<size_t>{2 * size});
+}
+
+TEST_F(CollectiveGraphTest, ReusedRankOnAnotherHostCannotCloseGate) {
+	phase(0, v1::DEVICE_READY, 2);
+	phase(1, v1::DEVICE_READY, 2);
+	phase(0, v1::DEVICE_COMPLETE, 2).set_host_id("replacement");
+	const auto report = solve(input);
+	EXPECT_TRUE(report.aggregate_edges().empty());
+	EXPECT_FALSE(report.critical_path().duration().has_upper_ns());
+}
+
+TEST_F(CollectiveGraphTest, SparseExchangeRequiresReciprocalNonzeroEntries) {
+	for (uint32_t rank : {0U, 1U, 2U})
+		phase(rank, v1::DEVICE_READY, 3, "all_to_all_v").mutable_collective()->mutable_exchange();
+	auto* sender = input.mutable_events(1)->mutable_collective()->mutable_exchange()->add_sends();
+	sender->set_rank(2);
+	sender->set_bytes(4);
+	auto* target = phase(2, v1::DEVICE_COMPLETE, 3, "all_to_all_v").mutable_collective();
+	auto report = solve(input);
+	EXPECT_TRUE(report.aggregate_edges().empty());
+	EXPECT_EQ(report.status(), "PARTIAL");
+	auto* receive = target->mutable_exchange()->add_receives();
+	receive->set_rank(1);
+	receive->set_bytes(4);
+	report = solve(input);
+	ASSERT_EQ(report.aggregate_nodes_size(), 1);
+	EXPECT_TRUE(report.aggregate_nodes(0).complete());
+	ASSERT_EQ(report.aggregate_nodes(0).members_size(), 2);
+	EXPECT_EQ(report.aggregate_nodes(0).members(0).rank(), 1U);
+	receive->set_bytes(8);
+	EXPECT_TRUE(solve(input).aggregate_edges().empty());
+}
+
+TEST_F(CollectiveGraphTest, ReduceOnlyGatesRoot) {
+	for (uint32_t rank : {0U, 1U, 2U})
+		phase(rank, v1::DEVICE_READY, 3, "reduce").mutable_collective()->mutable_operation()->set_root(1);
+	phase(0, v1::DEVICE_COMPLETE, 3, "reduce").mutable_collective()->mutable_operation()->set_root(1);
+	EXPECT_TRUE(solve(input).aggregate_nodes().empty());
+	phase(1, v1::DEVICE_COMPLETE, 3, "reduce").mutable_collective()->mutable_operation()->set_root(1);
+	EXPECT_EQ(solve(input).aggregate_edges_size(), 4);
+}
+
+TEST_F(CollectiveGraphTest, BroadcastReceiverNeedsOnlyRootAndLocalPreparation) {
+	for (uint32_t rank : {0U, 1U, 2U})
+		phase(rank, v1::DEVICE_READY, 3, "broadcast").mutable_collective()->mutable_operation()->set_root(0);
+	phase(0, v1::DEVICE_COMPLETE, 3, "broadcast").mutable_collective()->mutable_operation()->set_root(0);
+	EXPECT_TRUE(solve(input).aggregate_nodes().empty());
+	phase(1, v1::DEVICE_COMPLETE, 3, "broadcast").mutable_collective()->mutable_operation()->set_root(0);
+	const auto result = solve(input);
+	ASSERT_EQ(result.aggregate_nodes_size(), 1);
+	ASSERT_EQ(result.aggregate_nodes(0).members_size(), 2);
+	EXPECT_EQ(result.aggregate_nodes(0).members(0).rank(), 0U);
+	EXPECT_EQ(result.aggregate_nodes(0).members(1).rank(), 1U);
+	EXPECT_EQ(result.aggregate_edges_size(), 3);
+}
+
+TEST_F(CollectiveGraphTest, PartialSummaryCannotExpandPastScanBudget) {
+	phase(0, v1::DEVICE_COMPLETE, 17, "broadcast").mutable_collective()->mutable_operation()->set_root(0);
+	SolveBudget budget;
+	budget.max_edges = 16;
+	const auto result = solve(input, budget);
+	EXPECT_TRUE(result.truncated());
+	ASSERT_EQ(result.collectives_size(), 1);
+	EXPECT_TRUE(result.collectives(0).incomplete());
+	EXPECT_TRUE(result.collectives(0).missing_ranks().empty());
+	EXPECT_FALSE(result.critical_path().duration().has_upper_ns());
+}
+
+TEST_F(CollectiveGraphTest, QuorumRequiresUnambiguousSuccessfulWinners) {
+	for (const auto& op : {std::string("any"), std::string("quorum")}) {
+		input.clear_events();
+		for (uint32_t i = 0; i < 4; ++i)
+			phase(i, v1::DEVICE_READY, 4, op);
+		input.mutable_events(0)->mutable_collective()->set_outcome(v1::CANCELLED);
+		phase(3, v1::DEVICE_COMPLETE, 4, op);
+		const int wins = op == "any" ? 1 : 2;
+		if (wins == 2)
+			for (auto& event : *input.mutable_events())
+				event.mutable_collective()->set_quorum(2);
+		auto report = solve(input);
+		ASSERT_EQ(report.aggregate_nodes_size(), 1);
+		EXPECT_EQ(report.aggregate_nodes(0).members_size(), wins);
+		EXPECT_EQ(report.aggregate_nodes(0).members(0).rank(), 1U);
+		EXPECT_EQ(report.aggregate_edges_size(), wins + 1);
+		EXPECT_TRUE(report.edges().empty());
+		input.mutable_events(wins + 1)->mutable_stamp()->set_uncertainty_ns(3);
+		EXPECT_TRUE(solve(input).aggregate_edges().empty());
+	}
+}
+
+TEST_F(CollectiveGraphTest, ShardedMembershipIsBoundToRankHostDeviceAndValidity) {
+	constexpr uint32_t count = 4097;
+	v1::GroupMembership all;
+	all.set_group_uuid("g");
+	all.set_epoch(1);
+	all.set_count(count);
+	all.set_rank_space(v1::RANK_GLOBAL);
+	for (uint32_t i = 0; i < count; ++i) {
+		auto* binding = all.add_mappings();
+		binding->set_global_rank(i);
+		binding->set_local_rank(i);
+		binding->set_valid_until_ns(100000);
+		auto* process = binding->mutable_process();
+		process->set_kind("process");
+		process->set_scope("h" + std::to_string(i));
+		process->set_opaque_id("1");
+		process->set_generation(1);
+		*binding->mutable_device() = *process;
+		binding->mutable_device()->set_kind("gpu");
+	}
+	const auto digest = sha256_hex(all.SerializeAsString());
+	const uint32_t shards = (count + 255) / 256;
+	for (uint32_t i = 0; i < shards; ++i) {
+		auto& event = phase(i, v1::HOST_ARRIVAL, 0);
+		event.mutable_id()->set_source_instance("snapshot");
+		event.mutable_id()->set_sequence(i + 1);
+		event.clear_resources();
+		auto* chunk = event.mutable_group_membership();
+		chunk->set_group_uuid("g");
+		chunk->set_epoch(1);
+		chunk->set_count(count);
+		chunk->set_rank_space(v1::RANK_GLOBAL);
+		chunk->set_chunk_index(i);
+		chunk->set_chunk_count(shards);
+		chunk->set_digest(digest);
+		for (uint32_t j = i * 256; j < std::min(count, (i + 1) * 256); ++j)
+			*chunk->add_mappings() = all.mappings(j);
+		event.set_host_id("controller");
+	}
+	for (uint32_t i = 0; i <= count; ++i) {
+		auto& event = phase(i % count, i == count ? v1::DEVICE_COMPLETE : v1::DEVICE_READY, 0);
+		auto* c = event.mutable_collective();
+		c->set_membership_ref(digest);
+		c->set_rank_space(v1::RANK_GLOBAL);
+		*c->mutable_device() = all.mappings(i % count).device();
+		*event.add_resources() = all.mappings(i % count).process();
+	}
+	const auto report = solve(input);
+	ASSERT_EQ(report.aggregate_nodes_size(), 1);
+	EXPECT_TRUE(report.aggregate_nodes(0).complete());
+	EXPECT_EQ(report.aggregate_edges_size(), count + 1);
+	EXPECT_EQ(report.aggregate_nodes(0).latest_ranks(0), count - 1);
+	EXPECT_EQ(report.aggregate_nodes(0).membership_refs_size(), shards);
+	std::reverse(input.mutable_events()->begin(), input.mutable_events()->end());
+	EXPECT_EQ(solve(input).SerializeAsString(), report.SerializeAsString());
+	auto duplicate = input.events(input.events_size() - 1);
+	duplicate.mutable_id()->set_sequence(shards + 1);
+	*input.add_events() = duplicate;
+	EXPECT_TRUE(solve(input).aggregate_edges().empty());
+	input.mutable_events()->RemoveLast();
+	input.mutable_events()->RemoveLast();
+	EXPECT_TRUE(solve(input).aggregate_edges().empty());
+}
+
+}  // namespace
+}  // namespace etrace::causality

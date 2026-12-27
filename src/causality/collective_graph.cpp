@@ -1,0 +1,328 @@
+#include "causality/collective_graph.h"
+
+#include <algorithm>
+#include <limits>
+
+#include "platform/digest.h"
+
+namespace etrace::causality::detail {
+namespace {
+
+using Op = Collectives::Operation;
+using Group = Collectives::Group;
+
+const v1::Identity* group_resource(const v1::Event& event) {
+	const auto& c = event.collective();
+	for (const auto& r : event.resources())
+		if (r.kind() == "collective_group" && stable(r) && r.scope() == event.job_id() &&
+		    r.opaque_id() == c.group_uuid() && r.generation() == c.membership_epoch())
+			return &r;
+	return nullptr;
+}
+
+bool covered(const Window& window, const v1::Event& event) {
+	const auto* resource = group_resource(event);
+	return resource && !window.incomplete_index && !window.gaps.contains(event.id().source_instance()) &&
+	       window.lifecycle_allows(event, *resource) && window.contains_interval(event);
+}
+
+bool exchange_peers(const Group& group, const v1::CollectiveActivity& c, std::set<uint32_t>& ranks) {
+	if (!c.has_exchange())
+		return false;
+	std::map<uint32_t, uint64_t> receives;
+	for (const auto& peer : c.exchange().receives()) {
+		if (!peer.bytes() || !group.members().contains(peer.rank()) ||
+		    !receives.emplace(peer.rank(), peer.bytes()).second)
+			return false;
+		ranks.insert(peer.rank());
+	}
+	const auto sender = group.exchange.find(c.rank());
+	ranks.insert(c.rank());
+	return sender == group.exchange.end() ? receives.empty() : sender->second == receives;
+}
+
+bool select_winners(const Group& group, const Window& window, v1::AggregateNode& node, std::set<uint32_t>& ranks) {
+	std::vector<std::tuple<int64_t, int64_t, uint32_t>> eligible;
+	for (auto rank : group.members()) {
+		const auto* ready = group.ready(rank);
+		if (!ready || !covered(window, *ready) || ready->collective().outcome() == v1::OUTCOME_UNSPECIFIED)
+			return false;
+		if (ready->collective().outcome() != v1::SATISFIED) {
+			node.add_failed_ranks(rank);
+			continue;
+		}
+		const auto time = time_range(start(*ready));
+		if (!time)
+			return false;
+		eligible.emplace_back(time->earliest, time->latest, rank);
+	}
+	const auto quorum = node.quorum();
+	if (!quorum || quorum > eligible.size())
+		return false;
+	std::ranges::sort(eligible);
+	int64_t latest = std::numeric_limits<int64_t>::min();
+	for (size_t i = 0; i < quorum; ++i) {
+		latest = std::max(latest, std::get<1>(eligible[i]));
+		ranks.insert(std::get<2>(eligible[i]));
+	}
+	return quorum == eligible.size() || latest < std::get<0>(eligible[quorum]);
+}
+
+void record_time(v1::AggregateNode& node, const TimeRange& time) {
+	if (!node.has_maximum_ready_ns() || time.earliest > node.maximum_ready_ns()) {
+		if (node.has_maximum_ready_ns())
+			node.set_second_ready_ns(node.maximum_ready_ns());
+		node.set_maximum_ready_ns(time.earliest);
+	} else if (!node.has_second_ready_ns() || time.earliest > node.second_ready_ns()) {
+		node.set_second_ready_ns(time.earliest);
+	}
+	if (!node.has_upper_ready_ns() || time.latest > node.upper_ready_ns())
+		node.set_upper_ready_ns(time.latest);
+}
+
+void identify(v1::AggregateNode& node, const Solved& result, const v1::CollectiveActivity& c,
+              const std::set<uint32_t>& ranks, std::optional<uint32_t> destination) {
+	v1::CollectiveActivity key;
+	for (auto rank : ranks)
+		key.add_members(rank);
+	node.set_required_member_digest(sha256_hex(key.SerializeAsString()));
+	key.clear_members();
+	key.set_membership_ref(c.membership_ref());
+	key.set_group_uuid(c.group_uuid());
+	key.set_membership_epoch(c.membership_epoch());
+	key.set_sequence_namespace(c.sequence_namespace());
+	key.set_sequence(c.sequence());
+	key.set_attempt(c.attempt());
+	key.set_rank_space(c.rank_space());
+	if (destination)
+		key.set_dst_rank(*destination);
+	v1::Diagnosis identity;
+	identity.set_tenant(result.diagnosis.tenant());
+	identity.set_job_id(result.diagnosis.job_id());
+	auto& descriptor = *identity.add_aggregate_nodes();
+	descriptor.set_predicate(node.predicate());
+	descriptor.set_required_member_digest(node.required_member_digest());
+	if (node.has_quorum())
+		descriptor.set_quorum(node.quorum());
+	const auto prefix = identity.SerializeAsString();
+	node.set_aggregate_id(sha256_hex(std::to_string(prefix.size()) + "/" + prefix + key.SerializeAsString()));
+}
+
+void edge(v1::Diagnosis& report, v1::NodeRef before, v1::NodeRef after) {
+	auto& e = *report.add_aggregate_edges();
+	*e.mutable_prerequisite() = std::move(before);
+	*e.mutable_dependent() = std::move(after);
+	e.set_grade(v1::SEMANTIC);
+	e.set_relation(v1::RELATION_COLLECTIVE_GATE);
+	e.set_rule("R-NCCL-02/2");
+}
+
+}  // namespace
+
+v1::NodeRef node_ref(const Solved& result, size_t position) {
+	v1::NodeRef ref;
+	if (position < result.events.size())
+		*ref.mutable_event() = result.events[position]->id();
+	else
+		ref.set_aggregate_id(result.diagnosis.aggregate_nodes(position - result.events.size()).aggregate_id());
+	return ref;
+}
+
+CollectiveGraph::CollectiveGraph(const Window& window, const SolveBudget& budget, Solved& result,
+                                 std::set<const v1::Event*>& reached, std::set<EventKey>& evidence,
+                                 std::set<std::string>& reasons)
+    : window_(window), budget_(budget), result_(result), reached_(reached), evidence_(evidence), reasons_(reasons) {}
+
+size_t CollectiveGraph::remaining_edges() const {
+	const auto& out = result_.diagnosis;
+	const auto used = static_cast<size_t>(out.edges_size()) + out.aggregate_edges_size();
+	return used < budget_.max_edges ? budget_.max_edges - used : 0;
+}
+
+bool CollectiveGraph::build(const GateKey& gate_key, Gate& gate, const Group& group, const v1::Event& event) {
+	auto& out = result_.diagnosis;
+	const auto& c = event.collective();
+	if (window_.indexed_units + static_cast<size_t>(out.aggregate_nodes_size()) >= budget_.max_events) {
+		mark_boundary(out, event.id(), "aggregate_node_budget_exhausted");
+		return false;
+	}
+	std::set<uint32_t> subset;
+	v1::AggregateNode node;
+	node.set_predicate(v1::ALL);
+	auto scan = [&](size_t count) {
+		if (count > budget_.max_edges - scans_) {
+			mark_boundary(out, event.id(), "aggregate_index_budget_exhausted");
+			return false;
+		}
+		scans_ += count;
+		return true;
+	};
+	const auto op = group.operation;
+	if (op == Op::from_root) {
+		subset = {c.rank(), c.operation().root()};
+	} else if (op == Op::exchange) {
+		if (!exchange_peers(group, c, subset)) {
+			reasons_.insert("unverified_exchange_matrix");
+			return false;
+		}
+	} else if (op == Op::any || op == Op::quorum) {
+		if (!scan(group.members().size()))
+			return false;
+		node.set_predicate(op == Op::any ? v1::ANY : v1::QUORUM);
+		node.set_quorum(op == Op::any ? 1 : c.quorum());
+		if (!select_winners(group, window_, node, subset)) {
+			reasons_.insert("unverified_collective_winners");
+			return false;
+		}
+	}
+	const auto& required = subset.empty() ? group.members() : subset;
+	if (required.size() >= remaining_edges()) {
+		mark_boundary(out, event.id(), "aggregate_edge_budget_exhausted");
+		return false;
+	}
+	if (!scan(required.size()) || (group.snapshot && !scan(group.snapshot->chunks.size())))
+		return false;
+	identify(node, result_, c, required, gate_key.second);
+	if (group.snapshot) {
+		for (const auto& [_, chunk] : group.snapshot->chunks) {
+			if (window_.gaps.contains(chunk->id().source_instance()))
+				node.set_reason("membership_coverage_gap");
+			*node.add_membership_refs() = chunk->id();
+			evidence_.insert(key(chunk->id()));
+		}
+	}
+	std::string bitmap((required.size() + 7) / 8, '\0');
+	size_t position = 0;
+	for (auto rank : required) {
+		if (budget_.interrupted())
+			return false;
+		const size_t bit = position++;
+		const auto* ready = group.ready(rank);
+		if (!ready || !covered(window_, *ready)) {
+			node.add_missing_ranks(rank);
+			if (node.reason().empty())
+				node.set_reason(ready ? "unverified_collective_ready" : "missing_device_ready");
+			continue;
+		}
+		auto& member = *node.add_members();
+		member.set_rank(rank);
+		*member.mutable_evidence() = ready->id();
+		evidence_.insert(key(ready->id()));
+		const auto& stamp = start(*ready);
+		const auto time = time_range(stamp);
+		member.set_earliest_ns(time->earliest);
+		member.set_latest_ns(time->latest);
+		record_time(node, *time);
+		auto& raw = gate.latest_raw[{ready->host_id(), stamp.domain(), stamp.calibration_epoch()}];
+		raw = std::max(raw, stamp.raw_ns());
+		bitmap[bit / 8] |= static_cast<char>(1U << (bit % 8));
+	}
+	node.set_ready_bitmap(std::move(bitmap));
+	node.set_complete(node.reason().empty());
+	if (!node.complete()) {
+		node.clear_upper_ready_ns();
+		reasons_.insert(node.reason());
+	} else {
+		for (const auto& member : node.members())
+			if (member.latest_ns() >= node.maximum_ready_ns())
+				node.add_latest_ranks(member.rank());
+	}
+	gate.index = out.aggregate_nodes_size();
+	*out.add_aggregate_nodes() = std::move(node);
+	return true;
+}
+
+bool CollectiveGraph::discover(size_t output) {
+	const auto& event = *result_.events[output];
+	const auto& c = event.collective();
+	if (c.phase() != v1::DEVICE_COMPLETE)
+		return false;
+	const auto* group = window_.collectives.find(c);
+	if (!group || group->conflict || group->incomplete || group->operation == Op::pair)
+		return false;
+	const auto op = group->operation;
+	if (op == Op::unknown || ((op == Op::from_root || op == Op::to_root) && !c.operation().has_root())) {
+		reasons_.insert("unverified_collective_semantics");
+		return false;
+	}
+	if (c.outcome() != v1::SATISFIED || !covered(window_, event)) {
+		reasons_.insert("unverified_collective_completion");
+		return false;
+	}
+	if ((op == Op::from_root && c.operation().root() == c.rank()) ||
+	    (op == Op::to_root && c.operation().root() != c.rank()))
+		return false;
+	const bool per_output = op == Op::from_root || op == Op::exchange;
+	auto [it, inserted] =
+	        gates_.try_emplace({Collectives::key(c), per_output ? std::optional(c.rank()) : std::nullopt});
+	auto& gate = it->second;
+	if (inserted && !build(it->first, gate, *group, event)) {
+		gates_.erase(it);
+		return false;
+	}
+	auto& out = result_.diagnosis;
+	const auto& node = out.aggregate_nodes(gate.index);
+	if (!node.complete())
+		return false;
+	const auto& finish = start(event);
+	const auto raw = gate.latest_raw.find({event.host_id(), finish.domain(), finish.calibration_epoch()});
+	if (node.maximum_ready_ns() > time_range(finish)->latest ||
+	    (raw != gate.latest_raw.end() && raw->second > finish.raw_ns())) {
+		reasons_.insert("clock_order_conflict");
+		return false;
+	}
+	if (remaining_edges() <= (gate.outputs.empty() ? static_cast<size_t>(node.members_size()) : 0)) {
+		mark_boundary(out, event.id(), "aggregate_edge_budget_exhausted");
+		return false;
+	}
+	v1::NodeRef ref;
+	ref.set_aggregate_id(node.aggregate_id());
+	if (gate.outputs.empty()) {
+		for (const auto& member : node.members()) {
+			const auto* input = window_.find_event(key(member.evidence()));
+			auto [position, fresh] = result_.positions.emplace(key(input->id()), result_.events.size());
+			if (fresh) {
+				result_.events.push_back(input);
+				result_.graph.emplace_back();
+				reached_.insert(input);
+			}
+			gate.inputs.push_back(position->second);
+			edge(out, node_ref(result_, position->second), ref);
+		}
+	}
+	gate.outputs.push_back(output);
+	edge(out, ref, node_ref(result_, output));
+	return true;
+}
+
+void CollectiveGraph::link() {
+	const auto base = result_.events.size();
+	result_.graph.resize(base + result_.diagnosis.aggregate_nodes_size());
+	for (auto& [_, gate] : gates_) {
+		const auto index = base + gate.index;
+		result_.graph[index].duration = 0;
+		result_.graph[index].prerequisites = std::move(gate.inputs);
+		for (auto output : gate.outputs)
+			result_.graph[output].prerequisites.push_back(index);
+	}
+}
+
+void CollectiveGraph::annotate() {
+	std::map<Collectives::Key, v1::CollectiveSummary*> summaries;
+	for (auto& summary : *result_.diagnosis.mutable_collectives()) {
+		summaries.emplace(Collectives::Key{summary.group_uuid(), summary.membership_epoch(),
+		                                   summary.sequence_namespace(), summary.sequence()},
+		                  &summary);
+	}
+	for (const auto& [key, gate] : gates_) {
+		const auto& node = result_.diagnosis.aggregate_nodes(gate.index);
+		auto& summary = *summaries.at(key.first);
+		summary.add_aggregate_ids(node.aggregate_id());
+		if (!node.complete()) {
+			summary.set_incomplete(true);
+			summary.add_reason_codes(node.reason());
+		}
+	}
+}
+
+}  // namespace etrace::causality::detail

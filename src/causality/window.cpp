@@ -144,7 +144,8 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 				if (r.kind() == "bio" && resources.contains(key(r)))
 					omitted_bios_.insert(key(r));
 			}
-			if (event.has_collective() || resources.contains(key(event.actor())) ||
+			if (event.has_collective() || event.has_group_membership() ||
+			    resources.contains(key(event.actor())) ||
 			    std::ranges::any_of(event.resources(),
 			                        [&](const auto& r) { return resources.contains(key(r)); }))
 				incomplete_candidates = true;
@@ -217,6 +218,20 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 		    !outside.insert(key(e.id())).second)
 			gaps.insert(e.id().source_instance());
 	}
+	indexed_units = events.size() + outside.size();
+	for (const auto& [id, event] : events) {
+		if (!event->has_group_membership())
+			continue;
+		const auto mappings = static_cast<size_t>(event->group_membership().mappings_size());
+		if (indexed_units > budget.max_events || mappings > budget.max_events - indexed_units) {
+			mark_boundary(diagnosis, event->id(), "membership_budget_exhausted");
+			incomplete_index = incomplete_candidates = true;
+			break;
+		}
+		indexed_units += mappings;
+		memberships.add(*event);
+	}
+	memberships.verify();
 	EventKey previous{};
 	for (const auto& [id, event] : events) {
 		if (budget.interrupted())
@@ -234,7 +249,7 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 			gaps.insert(event->gap().affected_source());
 		previous = id;
 		if (event->has_collective())
-			collectives.add(*event);
+			collectives.add(*event, memberships);
 		if (valid(event->actor()))
 			resource_index_[key(event->actor())].push_back(event);
 		for (const auto& res : event->resources())
@@ -246,8 +261,7 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 	for (const auto& anchor : input.lifecycle_context()) {
 		if (budget.interrupted())
 			return;
-		if (anchor.ByteSizeLong() > remaining ||
-		    events.size() + outside.size() + context_ids.size() >= budget.max_events) {
+		if (anchor.ByteSizeLong() > remaining || indexed_units + context_ids.size() >= budget.max_events) {
 			mark_boundary(diagnosis, anchor.id(), "lifecycle_context_budget_exhausted");
 			incomplete_index = true;
 			lifecycle_incomplete_ = true;
@@ -263,6 +277,7 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 		}
 		record_lifecycle(anchor);
 	}
+	indexed_units += context_ids.size();
 	coverage.set_accepted_events(static_cast<uint32_t>(events.size()));
 	coverage.set_conflicting_ids(static_cast<uint32_t>(conflicts.size()));
 	coverage.set_sources_with_gaps(static_cast<uint32_t>(gaps.size()));
@@ -299,9 +314,11 @@ const v1::Event* Window::find_event(const EventKey& id) const {
 	return it == events.end() ? nullptr : it->second;
 }
 
-std::vector<const v1::Event*> Window::events_for_resource(const ResourceKey& resource) const {
+std::span<const v1::Event* const> Window::events_for_resource(const ResourceKey& resource) const {
 	auto it = resource_index_.find(resource);
-	return it == resource_index_.end() ? std::vector<const v1::Event*>{} : it->second;
+	if (it == resource_index_.end())
+		return {};
+	return it->second;
 }
 
 bool Window::collective_binds(const v1::Event& before, const v1::Event& after, const v1::Identity& resource) const {

@@ -12,6 +12,14 @@
 
 namespace etrace::causality {
 
+struct DeviceSource {
+	std::string job, host, device;
+	uint64_t generation = 0;
+	std::string source;
+	uint64_t epoch = 0;
+	std::string attestor;
+};
+
 struct SolveBudget {
 	size_t max_events = 50000;
 	size_t max_edges = 100000;
@@ -23,6 +31,7 @@ struct SolveBudget {
 	size_t max_result_bytes = 8 * 1024 * 1024;
 	size_t max_branches = 32;
 	size_t max_ranked_causes = 64;
+	std::vector<DeviceSource> device_sources;
 
 	[[nodiscard]] bool interrupted() const noexcept {
 		return stop.stop_requested() || (deadline != std::chrono::steady_clock::time_point::max() &&

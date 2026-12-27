@@ -653,22 +653,6 @@ v1::DependencyEdge evaluate(const Window& window, const v1::Event& dependent, co
 		VectorEdgeSink sink;
 		(void)rule->evaluate(dependent, binding, window, sink);
 		if (sink.accepted) {
-			if (binding.relation() == v1::COLLECTIVE_PHASE &&
-			    binding.resource().kind() == "collective_group" && prerequisite.has_collective() &&
-			    dependent.has_collective() &&
-			    prerequisite.collective().rank() != dependent.collective().rank() &&
-			    dependent.collective().phase() == v1::DEVICE_COMPLETE &&
-			    window.collectives.barrier_binds(prerequisite, dependent)) {
-				const auto reqs = window.collectives.barrier_evidence(dependent);
-				if (std::ranges::any_of(reqs, [&](const auto* ev) {
-					    return window.gaps.contains(ev->id().source_instance());
-				    })) {
-					return classify_edge(std::move(sink.out), v1::UNKNOWN_EVIDENCE, "coverage_gap");
-				}
-				if (sink.out.grade() == v1::SEMANTIC) {
-					sink.out.set_rule("R-NCCL-02/1");
-				}
-			}
 			return std::move(sink.out);
 		}
 	}

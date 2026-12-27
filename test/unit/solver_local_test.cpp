@@ -656,9 +656,9 @@ TEST_F(LocalSolver, RootAmplificationExcludesTheRootDeviceAndRequiresTrustedComp
 	const SolveBudget baseline{.reference_baseline_ns = 30, .reference_model = "isolated-control"};
 	auto out = solve(input, baseline);
 	ASSERT_EQ(out.status(), "COMPLETE");
-	EXPECT_EQ(out.peer_gpu_impact_ns(), 20u);
+	EXPECT_FALSE(out.has_peer_gpu_impact_ns());
 	EXPECT_EQ(out.critical_path_delay_ns(), 10u);
-	EXPECT_DOUBLE_EQ(out.amplification(), 2.0);
+	EXPECT_FALSE(out.has_amplification());
 	stall.set_activity_coverage_complete(false);
 	EXPECT_FALSE(solve(input, baseline).has_amplification());
 	stall.set_activity_coverage_complete(true);

@@ -1,0 +1,238 @@
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "causality/engine.h"
+#include "core/causality/facts.h"
+#include "platform/digest.h"
+
+namespace etrace::causality {
+namespace {
+class DeviceEvidence : public testing::Test {
+protected:
+	v1::WindowInput input;
+	v1::Identity gpu;
+	SolveBudget budget;
+
+	static void stamp(v1::ClockStamp* s, int64_t t) {
+		s->set_raw_ns(t);
+		s->set_normalized_ns(t);
+		s->set_domain("unix");
+		s->set_calibration_epoch(1);
+		s->set_uncertainty_ns(0);
+	}
+	v1::Event& add(std::string source, int seq, int t, std::string provider) {
+		auto& e = *input.add_events();
+		e.set_host_id("host");
+		e.set_job_id("job");
+		e.set_schema_version(1);
+		e.set_provider(provider);
+		e.mutable_id()->set_source_instance(source);
+		e.mutable_id()->set_sequence(seq);
+		stamp(e.mutable_stamp(), t);
+		return e;
+	}
+	void SetUp() override {
+		input.set_tenant("tenant");
+		input.set_job_id("job");
+		input.set_revision(1);
+		input.set_end_ns(101);
+		gpu.set_kind("gpu");
+		gpu.set_scope("host");
+		gpu.set_generation(1);
+		gpu.set_opaque_id("gpu0");
+		for (int i = 0; i < 3; ++i) {
+			auto& e = add(i == 1 ? "peer" : "local", i == 2 ? 2 : 1,
+			              i == 0   ? 10
+			              : i == 1 ? 90
+			                       : 95,
+			              "etrace-pytorch");
+			auto* c = e.mutable_collective();
+			e.set_point_predecessors_complete(true);
+			auto* group = e.add_resources();
+			group->set_kind("collective_group");
+			group->set_scope("job");
+			group->set_generation(1);
+			group->set_opaque_id("g");
+			c->set_group_uuid("g");
+			c->set_membership_epoch(1);
+			c->set_sequence_namespace("torch_pg:all_reduce");
+			c->set_rank(i == 1);
+			c->add_members(0);
+			c->add_members(1);
+			c->set_phase(i == 2 ? v1::DEVICE_COMPLETE : v1::DEVICE_READY);
+			c->set_outcome(v1::SATISFIED);
+			c->set_bytes(4);
+			c->mutable_operation()->set_name("all_reduce");
+			c->mutable_operation()->set_dtype("float32");
+			c->mutable_operation()->set_count(1);
+			*c->mutable_device() = gpu;
+			if (i == 1) {
+				e.set_host_id("remote");
+				c->mutable_device()->set_scope("remote");
+			}
+			*input.mutable_target() = e.id();
+		}
+	}
+	v1::Event& activity(int seq, int from, int to, std::string kind = "cuda_kernel") {
+		auto& e = add("activities", seq, from, "etrace-cupti");
+		*e.add_resources() = gpu;
+		e.mutable_activity()->set_activity_kind(kind);
+		stamp(e.mutable_activity()->mutable_end(), to);
+		return e;
+	}
+	void attest() {
+		budget.device_sources.push_back({"job", "host", "gpu0", 1, "activities", 3, "proof"});
+		std::string stream;
+		int count = 0;
+		for (const auto& e : input.events()) {
+			if (e.has_activity()) {
+				++count;
+				stream += activity_record(e);
+			}
+		}
+		auto& open = add("proof", 1, 1, "etrace-device-coverage");
+		auto* m = open.mutable_coverage_manifest();
+		m->set_source("activities");
+		m->set_epoch(3);
+		*m->mutable_scope() = gpu;
+		for (auto name : {"compute", "copy", "communication"})
+			m->add_classes(name);
+		m->set_first_seq(1);
+		m->set_close_kind(v1::CoverageManifest::OPEN);
+		m->set_exclusive(true);
+		auto& close = add("proof", 2, 100, "etrace-device-coverage");
+		auto* end = close.mutable_coverage_manifest();
+		*end = *m;
+		end->set_close_kind(v1::CoverageManifest::NATURAL_COMPLETION);
+		end->set_last_seq(count);
+		end->set_event_count(count);
+		end->set_digest(sha256_hex(stream));
+		stamp(end->mutable_watermark(), 99);
+		auto& block = add("proof", 3, 20, "etrace-device-coverage");
+		auto* s = block.mutable_device_stall();
+		*s->mutable_device() = gpu;
+		*s->mutable_physical_device() = gpu;
+		*s->mutable_upstream_phase() = input.events(1).id();
+		*s->mutable_blocked_phase() = input.target();
+		*s->add_coverage_refs() = open.id();
+		*s->add_coverage_refs() = close.id();
+		s->set_evidence_version(1);
+		s->set_interval_kind(v1::DeviceStall::PROTOCOL_BLOCKED);
+		stamp(s->mutable_end(), 80);
+	}
+	static const v1::Claim* lookup(const v1::Diagnosis& d, std::string_view kind) {
+		for (auto& c : d.claims())
+			if (c.kind() == kind)
+				return &c;
+		return nullptr;
+	}
+};
+
+TEST_F(DeviceEvidence, SeparatesElapsedSkewAndLoss) {
+	for (int t : {5, 10, 90}) {
+		stamp(input.mutable_events(1)->mutable_stamp(), t);
+		auto result = solve(input);
+		auto delay = lookup(result, "peer_arrival_delay_ns");
+		auto duration = lookup(result, "collective_elapsed_ns");
+		ASSERT_NE(delay, nullptr);
+		ASSERT_NE(duration, nullptr);
+		EXPECT_EQ(duration->bounds().lower_ns(), 85u);
+		EXPECT_EQ(delay->bounds().lower_ns(), t == 90 ? 80u : 0u);
+		EXPECT_EQ(delay->bounds().upper_ns(), t == 90 ? 80u : 0u);
+		EXPECT_FALSE(result.has_peer_gpu_impact_ns());
+		auto* loss = lookup(result, "exposed_wait_ns");
+		ASSERT_NE(loss, nullptr);
+		EXPECT_TRUE(loss->level().empty());
+		EXPECT_FALSE(loss->has_bounds());
+	}
+}
+
+TEST_F(DeviceEvidence, SubtractsAllWorkAndDeduplicatesReorderedEvidence) {
+	activity(1, 25, 35);
+	activity(2, 50, 60);
+	attest();
+	EXPECT_FALSE(solve(input).has_peer_gpu_impact_ns());
+	auto duplicate = input.events(7);
+	*input.add_events() = duplicate;
+	duplicate.mutable_id()->set_sequence(4);
+	*input.add_events() = duplicate;
+	std::reverse(input.mutable_events()->begin(), input.mutable_events()->end());
+	auto d = solve(input, budget);
+	ASSERT_TRUE(d.has_peer_gpu_impact_ns()) << d.DebugString();
+	EXPECT_EQ(d.peer_gpu_impact_ns(), 40u);
+	auto* loss = lookup(d, "exposed_wait_ns");
+	ASSERT_NE(loss, nullptr);
+	EXPECT_EQ(loss->level(), "L1");
+	ASSERT_EQ(d.coverage_assessments_size(), 1);
+	std::vector<std::pair<int64_t, int64_t>> exposed, masked;
+	for (auto& slice : d.coverage_assessments(0).intervals()) {
+		if (slice.kind() == v1::CoverageAssessment::EXPOSED)
+			exposed.emplace_back(slice.begin_ns(), slice.end_ns());
+		if (slice.kind() == v1::CoverageAssessment::MASKED)
+			masked.emplace_back(slice.begin_ns(), slice.end_ns());
+	}
+	EXPECT_EQ(exposed, (decltype(exposed){{20, 25}, {35, 50}, {60, 80}}));
+	EXPECT_EQ(masked, (decltype(masked){{25, 35}, {50, 60}}));
+	EXPECT_EQ(d.metric_semantics_version(), 2u);
+}
+TEST_F(DeviceEvidence, DisplayBudgetDoesNotDropMeasuredIntervals) {
+	input.set_end_ns(341);
+	stamp(input.mutable_events(1)->mutable_stamp(), 330);
+	stamp(input.mutable_events(2)->mutable_stamp(), 335);
+	for (int i = 0; i < 140; ++i)
+		activity(i + 1, 25 + 2 * i, 26 + 2 * i);
+	attest();
+	auto& close = *input.mutable_events(input.events_size() - 2);
+	stamp(close.mutable_stamp(), 340);
+	stamp(close.mutable_coverage_manifest()->mutable_watermark(), 339);
+	stamp(input.mutable_events(input.events_size() - 1)->mutable_device_stall()->mutable_end(), 320);
+	auto d = solve(input, budget);
+	ASSERT_TRUE(d.has_peer_gpu_impact_ns());
+	EXPECT_EQ(d.peer_gpu_impact_ns(), 160u);
+	ASSERT_EQ(d.coverage_assessments_size(), 1);
+	EXPECT_TRUE(d.coverage_assessments(0).intervals_truncated());
+	EXPECT_EQ(d.coverage_assessments(0).intervals_size(), 256);
+}
+
+TEST_F(DeviceEvidence, MaskedIsZeroMissingOrSampledSealUnknown) {
+	activity(1, 10, 95);
+	attest();
+	auto d = solve(input, budget);
+	ASSERT_TRUE(d.has_peer_gpu_impact_ns());
+	EXPECT_EQ(d.peer_gpu_impact_ns(), 0u);
+	input.mutable_events(5)->mutable_coverage_manifest()->set_sampled(true);
+	d = solve(input, budget);
+	EXPECT_FALSE(d.has_peer_gpu_impact_ns());
+	ASSERT_EQ(d.coverage_assessments_size(), 1);
+	auto& coverage = d.coverage_assessments(0);
+	ASSERT_EQ(coverage.intervals_size(), 2);
+	EXPECT_EQ(coverage.intervals(1).kind(), v1::CoverageAssessment::UNVERIFIED);
+	input.mutable_events()->DeleteSubrange(5, 1);
+	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
+}
+TEST_F(DeviceEvidence, MissingTailMalformedCountOrUnclassifiedKernelCannotProveLoss) {
+	activity(1, 10, 95, "cuda_nccl_kernel");
+	attest();
+	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
+	input.mutable_events(3)->mutable_activity()->set_activity_kind("cuda_kernel");
+	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
+	input.mutable_events()->DeleteSubrange(3, 1);
+	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
+}
+TEST_F(DeviceEvidence, EmptyStreamNeedsExplicitClosureAndClockContradictionsAreIsolated) {
+	attest();
+	auto d = solve(input, budget);
+	ASSERT_TRUE(d.has_peer_gpu_impact_ns());
+	EXPECT_EQ(d.peer_gpu_impact_ns(), 60u);
+	stamp(input.mutable_events(1)->mutable_stamp(), 99);
+	d = solve(input, budget);
+	EXPECT_FALSE(d.has_peer_gpu_impact_ns());
+	ASSERT_FALSE(d.coverage_assessments().empty());
+	EXPECT_EQ(d.coverage_assessments(0).state(), "CONFLICT");
+}
+}  // namespace
+}  // namespace etrace::causality

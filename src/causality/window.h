@@ -20,14 +20,16 @@ struct Window : public ResourceView {
 	Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diagnosis& diagnosis);
 
 	const v1::Event* find_event(const EventKey& id) const override;
-	std::vector<const v1::Event*> events_for_resource(const ResourceKey& resource) const override;
+	std::span<const v1::Event* const> events_for_resource(const ResourceKey& resource) const override;
 	bool lifecycle_allows(const v1::Event& event, const v1::Identity& resource) const override;
 	bool collective_binds(const v1::Event& before, const v1::Event& after,
 	                      const v1::Identity& resource) const override;
 
 	std::map<EventKey, const v1::Event*> events;
 	absl::flat_hash_set<std::string_view> gaps;
+	MembershipIndex memberships;
 	Collectives collectives;
+	size_t indexed_units = 0;
 	bool incomplete_index = false;
 	bool externally_sliced = false;
 	bool incomplete_candidates = false;

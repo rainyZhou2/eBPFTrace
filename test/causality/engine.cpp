@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
@@ -587,7 +588,7 @@ void transfer_ids_are_local_to_one_collective() {
 	        "the same transfer token can occur independently in different sequence namespaces");
 }
 
-void peer_candidate_limit_is_visible() {
+void peer_context_is_not_a_barrier() {
 	auto input = window();
 	for (uint32_t i = 0; i < 20; ++i) {
 		auto& e = collective_phase(input, "node", i + 1, i + 1, i, i == 19 ? v1::TRANSFER : v1::DEVICE_READY);
@@ -597,8 +598,9 @@ void peer_candidate_limit_is_visible() {
 		*input.mutable_target() = e.id();
 	}
 	auto report = solve(input);
-	require(report.truncated() && report.edges_size() <= 16 && report.collectives(0).propagation().empty(),
-	        "saturated peer context must be reported without promotion to semantic edges");
+	require(!report.truncated() && report.edges_size() == 19 && report.collectives(0).propagation().empty() &&
+	                report.aggregate_edges().empty(),
+	        "all candidate peers must remain visible without promotion to semantic edges");
 }
 
 void stream_order_and_idempotency() {
@@ -755,8 +757,8 @@ void peer_idle_intervals_are_unioned() {
 	}
 	*input.mutable_target() = last.id();
 	auto measured = solve(input);
-	require(measured.has_peer_gpu_impact_ns() && measured.peer_gpu_impact_ns() == 20,
-	        "overlapping attributed idle slices must count once per device");
+	require(!measured.has_peer_gpu_impact_ns(),
+	        "unverified historical intervals must remain unknown, even when overlapping");
 
 	auto& work = event(input, 4, 24, "host2");
 	*work.add_resources() = gpu;
@@ -861,13 +863,16 @@ void collective_barrier_closes_allreduce_and_broadcast_to_upstream_root() {
 	auto diag = solve(input);
 	require(diag.status() == "COMPLETE",
 	        "complete 4-rank AllReduce with drained stream prefix must reach COMPLETE");
-	require(has_edge(diag, ready0, done1, v1::SEMANTIC) && diag.collectives(0).propagation_size() == 3,
-	        "R-NCCL-02/1 must link all three peer DEVICE_READY events to target DEVICE_COMPLETE");
-	bool saw_r_nccl_02 = false;
-	for (const auto& edge : diag.collectives(0).propagation()) {
-		saw_r_nccl_02 |= edge.rule() == "R-NCCL-02/1";
-	}
-	require(saw_r_nccl_02, "cross-rank collective barrier edges must report rule R-NCCL-02/1");
+	require(diag.aggregate_nodes_size() == 1 && diag.aggregate_edges_size() == 5 &&
+	                diag.aggregate_nodes(0).members_size() == 4 && diag.collectives(0).propagation().empty(),
+	        "AllReduce must join all four ready phases through one shared gate");
+	require(std::ranges::all_of(diag.aggregate_edges(),
+	                            [](const auto& edge) {
+		                            return edge.grade() == v1::SEMANTIC && edge.rule() == "R-NCCL-02/2";
+	                            }) &&
+	                diag.aggregate_nodes(0).members(0).evidence().SerializeAsString() ==
+	                        ready0.id().SerializeAsString(),
+	        "aggregate edges must carry the complete group rule and original contributor");
 	require(diag.root_candidates_size() == 1 &&
 	                diag.root_candidates(0).SerializeAsString() == runnable0.id().SerializeAsString(),
 	        "victim Rank 1 completion must attribute root cause to slow Rank 0 CPU runnable slice");
@@ -916,18 +921,22 @@ void collective_barrier_closes_allreduce_and_broadcast_to_upstream_root() {
 	(void)b1_r;
 	*bcast.mutable_target() = b1_c.id();
 	auto bdiag = solve(bcast);
-	require(bdiag.status() == "COMPLETE" && has_edge(bdiag, b2_r, b1_c, v1::SEMANTIC) &&
+	require(bdiag.status() == "COMPLETE" && bdiag.aggregate_nodes_size() == 1 &&
+	                bdiag.aggregate_nodes(0).members_size() == 2 &&
+	                bdiag.aggregate_nodes(0).members(1).evidence().SerializeAsString() ==
+	                        b2_r.id().SerializeAsString() &&
 	                !has_edge(bdiag, b0, b1_c, v1::SEMANTIC) && !has_edge(bdiag, b3_r, b1_c, v1::SEMANTIC) &&
-	                bdiag.collectives(0).propagation_size() == 1,
+	                bdiag.aggregate_edges_size() == 3 && bdiag.collectives(0).propagation().empty(),
 	        "Broadcast must bind only root DEVICE_READY to non-root DEVICE_COMPLETE");
 
-	// Negative check 3: CoverageGap on any contributor source prevents R-NCCL-02/1 confirmation.
+	// Negative check 3: CoverageGap on any contributor source prevents R-NCCL-02/2 confirmation.
 	auto& gap = event(input, 2, 55, "node3");
 	gap.mutable_gap()->set_reason("ringbuf_drop");
 	gap.mutable_gap()->set_affected_source("node3");
 	auto gapped = solve(input);
-	require(gapped.status() == "PARTIAL" && !has_edge(gapped, ready0, done1, v1::SEMANTIC),
-	        "a gap on any required contributor rank must block R-NCCL-02/1 confirmation");
+	require(gapped.status() == "PARTIAL" && gapped.aggregate_edges().empty() &&
+	                !has_edge(gapped, ready0, done1, v1::SEMANTIC),
+	        "a gap on any required contributor rank must block R-NCCL-02/2 confirmation");
 }
 
 void nccl_kernel_bridge_cross_stream_stall_and_calibrated_replay() {
@@ -1093,12 +1102,16 @@ void nccl_kernel_bridge_cross_stream_stall_and_calibrated_replay() {
 	*input.mutable_target() = done1.id();
 	const auto diag = solve(input);
 	require(has_edge(diag, gemm, ev_done, v1::SEMANTIC) && has_edge(diag, ev_done, nccl_k0, v1::SEMANTIC) &&
-	                has_edge(diag, nccl_k0, rdy0, v1::SEMANTIC) && has_edge(diag, rdy0, done1, v1::SEMANTIC),
+	                has_edge(diag, nccl_k0, rdy0, v1::SEMANTIC) && diag.aggregate_edges_size() == 3 &&
+	                diag.aggregate_edges(0).grade() == v1::SEMANTIC &&
+	                key(diag.aggregate_edges(0).prerequisite().event()) == key(rdy0.id()) &&
+	                key(diag.aggregate_edges(2).dependent().event()) == key(done1.id()) &&
+	                diag.aggregate_edges(0).dependent().aggregate_id() ==
+	                        diag.aggregate_edges(2).prerequisite().aggregate_id(),
 	        "zero-intrusion bridge and cross-stream event gate must close all edges semantically");
 	require(diag.root_candidates_size() == 1 && key(diag.root_candidates(0)) == key(gemm.id()),
 	        "victim NCCL spin kernel must not steal root attribution from straggler compute kernel");
-	require(diag.has_peer_gpu_impact_ns() && diag.peer_gpu_impact_ns() == 820,
-	        "peer_gpu_impact_ns must use conservative inner bound without rejecting cuda_nccl_kernel");
+	require(!diag.has_peer_gpu_impact_ns(), "an NCCL kernel and a legacy boolean cannot prove exposed wait");
 
 	v1::Intervention fix;
 	*fix.mutable_event() = gemm.id();
@@ -1133,7 +1146,7 @@ void nccl_kernel_bridge_cross_stream_stall_and_calibrated_replay() {
 
 int main() {
 	transfer_ids_are_local_to_one_collective();
-	peer_candidate_limit_is_visible();
+	peer_context_is_not_a_barrier();
 	host_sync_is_an_observation_without_a_device_prefix();
 	reference_only_wait_resources_are_sufficient();
 	wait_for_graph_obeys_edge_limit();

@@ -200,6 +200,25 @@ TEST(CapabilityProbe, FailsClosedWithoutBpfPermissions) {
 	}
 }
 
+TEST(GraphWorkerConfig, PinsCoverageToUniqueDeviceAndIndependentAttestor) {
+	std::string base = R"(
+tenant: tenant
+storage:
+  driver: clickhouse
+  options: {addrs: ["localhost:9000"], causality_enabled: true}
+device_sources:
+)";
+	std::string source =
+	        "  - {job: train, host: node, device: gpu0, generation: 4, source: activities, epoch: 7, attestor: "
+	        "proof}\n";
+	auto cfg = config::parse<app::graph_worker::Config>(base + source);
+	ASSERT_EQ(cfg.budget.device_sources.size(), 1u);
+	EXPECT_EQ(cfg.budget.device_sources.front().attestor, "proof");
+	EXPECT_THROW(config::parse<app::graph_worker::Config>(base + source + source), Error);
+	source.replace(source.find("proof"), 5, "activities");
+	EXPECT_THROW(config::parse<app::graph_worker::Config>(base + source), Error);
+}
+
 TEST(GraphWorkerConfig, ParsesAndValidatesLeaseOptions) {
 	const auto yaml = R"(
 tenant: prod-tenant

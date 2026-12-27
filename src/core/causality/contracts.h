@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
@@ -77,7 +78,7 @@ class ResourceView {
 public:
 	virtual ~ResourceView() = default;
 	virtual const v1::Event* find_event(const EventKey& id) const = 0;
-	virtual std::vector<const v1::Event*> events_for_resource(const ResourceKey& resource) const = 0;
+	virtual std::span<const v1::Event* const> events_for_resource(const ResourceKey& resource) const = 0;
 	virtual bool lifecycle_allows(const v1::Event& event, const v1::Identity& resource) const = 0;
 	virtual bool collective_binds(const v1::Event& before, const v1::Event& after,
 	                              const v1::Identity& resource) const = 0;

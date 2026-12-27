@@ -2,17 +2,22 @@
 
 #include <cstdlib>
 #include <memory>
+#include <set>
+#include <tuple>
 
 #include "graph_worker/k8s_lease.h"
 #include "graph_worker/worker.h"
+#include "platform/hex.h"
 #include "platform/lifecycle.h"
 #include "platform/url.h"
 #include "storage/drivers.h"
 
-#include <set>
-#include "platform/hex.h"
-
 namespace etrace::causality {
+void decode_fields(config::Fields& f, DeviceSource& d) {
+	f("job", d.job)("host", d.host)("device", d.device)("generation", d.generation)("source", d.source)(
+	        "epoch", d.epoch)("attestor", d.attestor);
+}
+
 void decode_fields(config::Fields& f, Reference& r) {
 	f("diagnosis_id", r.diagnosis_id)("revision", r.revision)("baseline_ns", r.baseline_ns)("model", r.model);
 }
@@ -43,7 +48,7 @@ void decode_fields(config::Fields& f, Config& c) {
 	        "max_events", c.budget.max_events)("max_edges", c.budget.max_edges)(
 	        "max_input_bytes", c.budget.max_input_bytes)("lease", c.lease)("task_timeout", c.task_timeout)(
 	        "max_attempts", c.max_attempts)("batch_limit", c.batch_limit)("references", c.references)(
-	        "max_result_bytes", c.budget.max_result_bytes);
+	        "device_sources", c.budget.device_sources)("max_result_bytes", c.budget.max_result_bytes);
 }
 
 void Config::validate() const {
@@ -64,6 +69,17 @@ void Config::validate() const {
 		if (!is_lower_hex(ref.diagnosis_id, 64) || !ref.revision || !ref.baseline_ns || ref.model.empty() ||
 		    ref.model.size() > 128 || !ids.emplace(ref.diagnosis_id, ref.revision).second)
 			throw Error("invalid or duplicate worker reference");
+	std::set<std::tuple<std::string, std::string, std::string>> devices;
+	if (budget.device_sources.size() > 256)
+		throw Error("too many device coverage sources");
+	for (const auto& d : budget.device_sources) {
+		for (const auto* field : {&d.job, &d.host, &d.device, &d.source, &d.attestor})
+			if (field->empty() || field->size() > 256)
+				throw Error("invalid device coverage binding");
+		if (!d.epoch || !d.generation || d.source == d.attestor ||
+		    !devices.emplace(d.job, d.host, d.device).second)
+			throw Error("invalid or duplicate device coverage source");
+	}
 	lease.validate();
 }
 

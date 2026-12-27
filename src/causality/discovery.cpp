@@ -291,6 +291,7 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 	std::set<EventKey> included;
 	std::set<std::pair<v1::Relation, ResourceKey>> explicit_keys;
 	bool peer_binding = false;
+	bool transfer_declared = false;
 	for (const auto& dep : e.dependencies()) {
 		included.insert(key(dep.prerequisite()));
 		explicit_keys.emplace(dep.relation(), key(dep.resource()));
@@ -303,7 +304,7 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 		if (!parent || parent == &e || !included.insert(key(parent->id())).second) {
 			return;
 		}
-		if (result.size() >= 128) {
+		if (result.size() >= (relation == v1::COLLECTIVE_PHASE ? window_.candidate_limit() : 128)) {
 			reasons.insert("discovery_budget_exhausted");
 			return;
 		}
@@ -554,10 +555,11 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 				reasons.insert("missing_cuda_command");
 			}
 		} else if (r.kind() == "collective_transfer" && phase >= v1::TRANSFER) {
+			transfer_declared = true;
 			auto it = transfers_.find({Collectives::key(e.collective()), key(r)});
 			if (it != transfers_.end()) {
-				use(it->second, r, v1::COLLECTIVE_PHASE);
 				peer_binding = true;
+				use(it->second, r, v1::COLLECTIVE_PHASE);
 			} else {
 				reasons.insert("missing_peer_phase_binding");
 			}
@@ -567,14 +569,11 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 	});
 	if (group) {
 		bool truncated = false;
-		const auto barrier_reqs = window_.collectives.barrier_evidence(e);
-		const bool clean_barrier =
-		        !barrier_reqs.empty() && std::ranges::none_of(barrier_reqs, [&](const auto* ev) {
-			        return window_.gaps.contains(ev->id().source_instance());
-		        });
-		for (const auto* parent : window_.collectives.predecessors(e, !peer_binding, truncated)) {
-			if (parent->collective().rank() == e.collective().rank() ||
-			    (clean_barrier && window_.collectives.barrier_binds(*parent, e))) {
+		const auto* operation = window_.collectives.find(e.collective());
+		const bool pair = operation && operation->operation == Collectives::Operation::pair;
+		for (const auto* parent : window_.collectives.predecessors(
+		             e, !peer_binding && !(pair && transfer_declared), truncated, window_.candidate_limit())) {
+			if (parent->collective().rank() == e.collective().rank() || pair) {
 				append(parent, *group, v1::COLLECTIVE_PHASE);
 			} else {
 				append(parent, *group, v1::OBSERVED_ASSOCIATION);

@@ -8,6 +8,7 @@
 #include "analysis/critical_path.h"
 #include "analysis/stall.h"
 #include "analysis/workload.h"
+#include "causality/collective_graph.h"
 #include "causality/discovery.h"
 #include "causality/impact.h"
 #include "causality/interval_bounds.h"
@@ -147,7 +148,7 @@ bool bounded_scope(const v1::WindowInput& input, const v1::ImpactFilter* impact)
 namespace detail {
 
 static NodeBindings resolve(const Window& window, const DependencyIndex& index, const v1::Event& event,
-                            size_t remaining, v1::Diagnosis& out) {
+                            size_t remaining, v1::Diagnosis& out, bool gated) {
 	NodeBindings resolved;
 	auto& reasons = resolved.reasons;
 	std::vector<const v1::Dependency*> bindings;
@@ -157,6 +158,10 @@ static NodeBindings resolve(const Window& window, const DependencyIndex& index, 
 	const auto discovered = index.discover(event, reasons);
 	std::set<const v1::Dependency*> indexed;
 	for (const auto& binding : discovered) {
+		if (gated && binding.relation() == v1::COLLECTIVE_PHASE &&
+		    window.events.at(key(binding.prerequisite()))->collective().phase() == v1::DEVICE_READY &&
+		    binding.resource().kind() == "collective_group")
+			continue;
 		if (window.incomplete_candidates)
 			indexed.insert(&binding);
 		bindings.push_back(&binding);
@@ -217,6 +222,7 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 	Solved result;
 	auto& out = result.diagnosis;
 	out.set_status("PARTIAL");
+	out.set_metric_semantics_version(2);
 	out.set_graph_revision(input.revision());
 	out.set_tenant(input.tenant());
 	out.set_job_id(input.job_id());
@@ -274,6 +280,7 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 		enqueue(target->second);
 	}
 	result.graph.resize(queue.size());
+	CollectiveGraph aggregates(window, budget, result, reached, evidence, reasons);
 	size_t normalized = 0;
 	for (size_t i = 0; i < queue.size(); ++i) {
 		const auto& event = *queue[i];
@@ -309,11 +316,12 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 		    (event.has_execution() && event.execution().kind() == v1::TARGET_BOUNDARY && i != 0)) {
 			result.calibrated_dag_replayable = false;
 		}
-		const auto remaining = budget.max_edges - static_cast<size_t>(out.edges_size());
+		const bool gated = aggregates.discover(i);
+		const auto remaining = aggregates.remaining_edges();
 		const auto* cached = cache ? cache->lookup(event) : nullptr;
 		NodeBindings fresh;
 		if (!cached || cached->edges.size() > remaining) {
-			fresh = resolve(window, index, event, remaining, out);
+			fresh = resolve(window, index, event, remaining, out, gated);
 			if (cache && !out.truncated())
 				cache->remember(event, fresh, budget.max_result_bytes);
 			cached = &fresh;
@@ -404,16 +412,19 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 		result.graph[i].prerequisites.assign(unique_parents.begin(), unique_parents.end());
 	}
 
+	aggregates.link();
 	if (impact) {
 		finish_impact(result, window, *impact, reasons, budget);
 		return result;
 	}
-	index.append_peer_context(out, evidence, budget.max_edges);
+	index.append_peer_context(out, evidence, budget.max_edges - out.aggregate_edges_size());
 	if (reasons.contains("discovery_budget_exhausted") || reasons.contains("cuda_gate_budget_exhausted")) {
 		mark_boundary(out, input.target(), "discovery_budget_exhausted");
 	}
-	window.collectives.report(out, reached, window.events);
+	window.collectives.report(out, reached, window.events, budget.max_edges);
+	aggregates.annotate();
 	for (const auto& collective : out.collectives()) {
+		reasons.insert(collective.reason_codes().begin(), collective.reason_codes().end());
 		if (collective.descriptor_conflict()) {
 			reasons.insert("collective_descriptor_conflict");
 		}
@@ -425,7 +436,7 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 	out.set_clock_quality(normalized == queue.size() ? "calibrated" : normalized ? "mixed" : "protocol_only");
 
 	ResourceGraph rg;
-	rg.build(window, budget.max_edges - static_cast<size_t>(out.edges_size()), &reached);
+	rg.build(window, aggregates.remaining_edges(), &reached);
 	if (rg.truncated())
 		mark_boundary(out, input.target(), "resource_graph_budget_exhausted");
 	for (const auto& cycle : rg.detect_cycles()) {
@@ -451,6 +462,8 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 	auto path = critical_path(result.graph, 0);
 	if (!path.cyclic_or_downstream.empty()) {
 		reasons.insert("causal_cycle");
+		for (auto& edge : *out.mutable_aggregate_edges())
+			edge.set_grade(v1::CONFLICT);
 		for (auto& edge : *out.mutable_edges()) {
 			if (edge.grade() == v1::SEMANTIC &&
 			    path.cyclic_or_downstream.contains(result.positions.at(key(edge.prerequisite()))) &&
@@ -470,17 +483,24 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 			critical.mutable_duration()->set_upper_ns(*path.duration);
 		} else if (reasons.size() == 1 && reasons.contains("uncertain_clock_duration")) {
 			std::vector<IntervalDagNode> bounds;
-			for (size_t i = 0; i < queue.size(); ++i) {
-				auto node = event_duration_bounds(*queue[i]);
+			for (size_t i = 0; i < result.graph.size(); ++i) {
+				auto node = i < queue.size() ? event_duration_bounds(*queue[i]) : BoundedDuration{0, 0};
 				bounds.push_back({node, result.graph[i].prerequisites, {}});
 			}
 			if (const auto bound = propagate_dag_bounds(bounds, 0); bound.upper_ns) {
 				critical.mutable_duration()->set_upper_ns(*bound.upper_ns);
 			}
 		}
-		std::ranges::sort(path.critical,
-		                  [&](auto a, auto b) { return key(queue[a]->id()) < key(queue[b]->id()); });
+		std::ranges::sort(path.critical, [&](auto a, auto b) {
+			if (a >= queue.size() || b >= queue.size())
+				return a < b;
+			return key(queue[a]->id()) < key(queue[b]->id());
+		});
 		for (auto node : path.critical) {
+			if (out.aggregate_nodes_size())
+				*critical.add_critical_node_refs() = node_ref(result, node);
+			if (node >= queue.size())
+				continue;
 			*critical.add_critical_nodes() = queue[node]->id();
 			const auto& event = *queue[node];
 			// The two monotonic stamps can prove local queuing even when the
@@ -491,7 +511,8 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 			        elapsed(start(event), event.execution().end()).value_or(0) > 0 &&
 			        !window.gaps.contains(event.id().source_instance()) &&
 			        std::ranges::any_of(result.graph[node].prerequisites, [&](size_t parent) {
-				        return queue[parent]->wait().completion_relation() == v1::SCHED_WAKE;
+				        return parent < queue.size() &&
+				               queue[parent]->wait().completion_relation() == v1::SCHED_WAKE;
 			        });
 			if (path.first_work.contains(node) || local_queue) {
 				*out.add_root_candidates() = event.id();
@@ -500,12 +521,29 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 				reasons.insert("unquantified_local_queue");
 		}
 	}
+	const bool completion_depends_on_group = std::ranges::any_of(
+	        queue, [](const auto* e) { return e->collective().phase() == v1::DEVICE_COMPLETE; });
+	if (reasons.contains("missing_prerequisite") ||
+	    (completion_depends_on_group && reasons.contains("incomplete_collective")) ||
+	    reasons.contains("collective_descriptor_conflict") || reasons.contains("clock_order_conflict") ||
+	    reasons.contains("unverified_collective_winners"))
+		out.clear_root_candidates();
 	if (target->second->has_workload_phase()) {
 		measure_workload(out, *target->second, window.events, evidence);
 		reasons.insert("unbound_workload_boundary");
 	}
 	if (!out.truncated())
-		measure_stalls(out, input, window.events, evidence);
+		measure_stalls(out, input, window.events, evidence, budget);
+	if (reasons.contains("clock_order_conflict") && out.coverage_assessments().empty() &&
+	    target->second->has_collective()) {
+		auto* assessment = out.add_coverage_assessments();
+		assessment->set_state("CONFLICT");
+		*assessment->mutable_target() = input.target();
+		assessment->add_reason_codes("clock_order_conflict");
+	}
+	if (reasons.contains("clock_order_conflict") || reasons.contains("causal_cycle") ||
+	    reasons.contains("incomplete_collective") || reasons.contains("collective_descriptor_conflict"))
+		out.clear_peer_gpu_impact_ns();
 	finish_report(result, window, path, evidence, reasons, budget);
 	return result;
 }

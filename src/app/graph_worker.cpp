@@ -15,7 +15,8 @@
 namespace etrace::causality {
 void decode_fields(config::Fields& f, DeviceSource& d) {
 	f("job", d.job)("host", d.host)("device", d.device)("generation", d.generation)("source", d.source)(
-	        "epoch", d.epoch)("attestor", d.attestor);
+	        "epoch", d.epoch)("attestor", d.attestor)("physical_device", d.physical_device)("physical_generation",
+	                                                                                        d.physical_generation);
 }
 
 void decode_fields(config::Fields& f, Reference& r) {
@@ -76,7 +77,8 @@ void Config::validate() const {
 		for (const auto* field : {&d.job, &d.host, &d.device, &d.source, &d.attestor})
 			if (field->empty() || field->size() > 256)
 				throw Error("invalid device coverage binding");
-		if (!d.epoch || !d.generation || d.source == d.attestor ||
+		if (!d.epoch || !d.generation || d.source == d.attestor || d.physical_device.size() > 256 ||
+		    d.physical_device.empty() != (d.physical_generation == 0) || d.device == d.physical_device ||
 		    !devices.emplace(d.job, d.host, d.device).second)
 			throw Error("invalid or duplicate device coverage source");
 	}

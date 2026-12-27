@@ -87,7 +87,7 @@ bool valid_device_evidence(const v1::Event& event) {
 		return false;
 	if (event.has_coverage_manifest()) {
 		const auto& m = event.coverage_manifest();
-		return stable(m.scope()) && m.scope().kind() == "gpu" && m.scope().scope() == event.host_id() &&
+		return stable(m.scope()) && (m.scope().kind() == "gpu" || m.scope().kind() == "gpu_partition") && m.scope().scope() == event.host_id() &&
 		       bounded(m.source()) && m.source() != event.id().source_instance() && m.epoch() &&
 		       m.classes_size() <= 32 && m.digest().size() <= 64 &&
 		       (m.close_kind() == v1::CoverageManifest::OPEN ||

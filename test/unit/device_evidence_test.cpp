@@ -5,6 +5,7 @@
 #include <utility>
 #include <vector>
 
+#include "app/graph_worker.h"
 #include "causality/engine.h"
 #include "core/causality/facts.h"
 #include "platform/digest.h"
@@ -131,6 +132,32 @@ protected:
 		return nullptr;
 	}
 };
+
+TEST_F(DeviceEvidence, PartitionMustBeBoundToTheRegisteredPhysicalGeneration) {
+	auto parent = gpu;
+	parent.set_opaque_id("card");
+	parent.set_generation(9);
+	gpu.set_kind("gpu_partition");
+	for (int i : {0, 2})
+		*input.mutable_events(i)->mutable_collective()->mutable_device() = gpu;
+	activity(1, 25, 35);
+	attest();
+	*input.mutable_events(6)->mutable_device_stall()->mutable_physical_device() = parent;
+	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
+	auto cfg = config::parse<app::graph_worker::Config>(R"(
+tenant: tenant
+storage:
+  driver: clickhouse
+  options: {addrs: ["localhost:9000"], causality_enabled: true}
+device_sources:
+  - {job: job, host: host, device: gpu0, generation: 1, source: activities, epoch: 3, attestor: proof, physical_device: card, physical_generation: 9}
+)");
+	auto result = solve(input, cfg.budget);
+	ASSERT_TRUE(result.has_peer_gpu_impact_ns()) << result.DebugString();
+	EXPECT_EQ(result.peer_gpu_impact_ns(), 50u);
+	input.mutable_events(6)->mutable_device_stall()->mutable_physical_device()->set_generation(8);
+	EXPECT_FALSE(solve(input, cfg.budget).has_peer_gpu_impact_ns());
+}
 
 TEST_F(DeviceEvidence, SeparatesElapsedSkewAndLoss) {
 	for (int t : {5, 10, 90}) {

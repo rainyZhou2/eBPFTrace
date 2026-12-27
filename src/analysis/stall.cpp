@@ -179,6 +179,10 @@ std::optional<Intervals> exposed(const DeviceCoverage& coverage, const Gate& gat
 		const auto& s = event->device_stall();
 		if (s.evidence_version() != 1 || s.interval_kind() != v1::DeviceStall::PROTOCOL_BLOCKED)
 			continue;
+		if (s.device().kind() == "gpu_partition" &&
+		    (s.physical_device().opaque_id() != coverage.registration->physical_device ||
+		     s.physical_device().generation() != coverage.registration->physical_generation))
+			return fail("physical_device_conflict", "CONFLICT");
 		if (!valid_device_evidence(*event) || key(s.device()) != key(done.collective().device()) ||
 		    event->id().source_instance() != coverage.registration->attestor || s.coverage_refs_size() != 2 ||
 		    key(s.coverage_refs(0)) != key(open.id()) || key(s.coverage_refs(1)) != key(close.id()))

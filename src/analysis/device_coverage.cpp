@@ -109,7 +109,8 @@ std::map<ResourceKey, DeviceCoverage> verify_device_coverage(const v1::WindowInp
 	std::map<ResourceKey, DeviceCoverage> devices;
 	for (const auto& cfg : budget.device_sources) {
 		if (cfg.job == input.job_id()) {
-			auto& d = devices[{"gpu", cfg.host, cfg.device, cfg.generation}];
+			auto& d = devices[{cfg.physical_device.empty() ? "gpu" : "gpu_partition", cfg.host, cfg.device,
+			                   cfg.generation}];
 			if (d.registration)
 				d.conflict = true;
 			d.registration = &cfg;

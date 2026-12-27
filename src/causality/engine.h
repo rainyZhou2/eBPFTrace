@@ -18,6 +18,8 @@ struct DeviceSource {
 	std::string source;
 	uint64_t epoch = 0;
 	std::string attestor;
+	std::string physical_device;
+	uint64_t physical_generation = 0;
 };
 
 struct SolveBudget {

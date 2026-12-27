@@ -247,6 +247,9 @@ TEST(ExtendedEvidence, KvConsumptionBindsOnlyTheVerifiedWinningBranch) {
 	const auto conflict = solve(input);
 	EXPECT_EQ(conflict.status(), "PARTIAL");
 	EXPECT_TRUE(conflict.edges().empty());
+	ASSERT_FALSE(conflict.evidence_gaps().empty());
+	EXPECT_EQ(conflict.evidence_gaps(0).code(), "kv_evidence_missing");
+	EXPECT_EQ(conflict.evidence_gaps(0).recoverability(), "historical_evidence_required");
 }
 TEST(ExtendedEvidence, VerifiesRemoteVisibilityAndConsumerSeparately) {
 	v1::WindowInput input;

@@ -260,6 +260,12 @@ TEST(StorageIO, UsesIndependentControlsAndDoesNotChargeParallelSlack) {
 	EXPECT_EQ(target.delay_ns().lower_ns(), 20u);
 	EXPECT_EQ(target.delay_ns().upper_ns(), 20u);
 	EXPECT_FALSE(target.has_benefit_ns());
+	auto* consume = t.input.mutable_events(5)->mutable_storage_io();
+	*consume->mutable_join_begin() = t.input.events(4).stamp();
+	EXPECT_FALSE(solve_impact(t.input, filter, {}).impact_summary().targets(0).has_delay_ns());
+	consume->clear_join_begin();
+	EXPECT_FALSE(solve_impact(t.input, filter, {}).impact_summary().targets(0).has_delay_ns());
+	*consume->mutable_join_begin() = seed.stamp();
 	c.set_independent(false);
 	auto confounded = solve_impact(t.input, filter, {});
 	EXPECT_EQ(confounded.impact_summary().targets(0).strongest_claim(), "L1");

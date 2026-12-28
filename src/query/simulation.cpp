@@ -5,6 +5,7 @@
 #include <google/protobuf/io/zero_copy_stream_impl_lite.h>
 
 #include <algorithm>
+#include <charconv>
 #include <cmath>
 #include <numeric>
 #include <random>
@@ -74,25 +75,131 @@ struct Sample {
 	}
 };
 
-std::string samples(const CalibrationRecordV2& v, Sample& training, Sample& holdout, v1::SimulationValidation& stats) {
-	std::set<std::string_view> ids, blocks;
-	for (const auto& run : v.training) {
-		if (!ids.insert(run.run_id).second)
-			return "non_independent_runs";
-		blocks.insert(run.time_block);
-		training.include(run);
+using Exposure = std::pair<uint32_t, uint32_t>;
+
+Exposure exposure(const CalibrationRun& run) {
+	return {run.workload_units, run.resource_units};
+}
+
+bool read_exposure(const CalibrationRecordV2& v, Exposure& target) {
+	if (!v.domain.contains("workload_units") && !v.domain.contains("resource_units"))
+		return true;
+	auto read = [&](const char* key, uint32_t& count) {
+		auto it = v.domain.find(key);
+		if (it == v.domain.end())
+			return false;
+		const auto& text = it->second;
+		const auto end = text.data() + text.size();
+		auto [pos, ec] = std::from_chars(text.data(), end, count);
+		return ec == std::errc{} && pos == end && count > 0;
+	};
+	return read("workload_units", target.first) && read("resource_units", target.second);
+}
+
+struct CostCell {
+	size_t count = 0;
+	int64_t sum = 0;
+
+	void add(const CalibrationRun& run) {
+		++count;
+		sum += static_cast<int64_t>(run.control_ns) - static_cast<int64_t>(run.unmonitored_ns);
 	}
-	for (const auto& run : v.holdout) {
-		if (!ids.insert(run.run_id).second || blocks.contains(run.time_block))
-			return "non_independent_runs";
-		holdout.include(run);
+	double mean() const { return static_cast<double>(sum) / count; }
+};
+
+using Costs = std::map<Exposure, CostCell>;
+
+struct MonitoringCost {
+	Exposure target{};
+	double fitted = 0;
+
+	std::string fit(const Costs& training, const Costs& holdout, double limit, double noise) {
+		if (target == Exposure{}) {
+			fitted = training.at(target).mean();
+			return {};
+		}
+		if (training.size() != holdout.size())
+			return "monitoring_exposure_mismatch";
+
+		// Centering keeps the normal equations independent of large absolute workload counters.
+		long double x = 0, y = 0, z = 0, n = 0;
+		for (const auto& [point, cost] : training) {
+			if (!holdout.contains(point))
+				return "monitoring_exposure_mismatch";
+			x += static_cast<long double>(point.first) * cost.count;
+			y += static_cast<long double>(point.second) * cost.count;
+			z += cost.sum;
+			n += cost.count;
+		}
+		x /= n;
+		y /= n;
+		z /= n;
+		long double xx = 0, xy = 0, yy = 0, xz = 0, yz = 0;
+		for (const auto& [point, cost] : training) {
+			const auto dx = point.first - x, dy = point.second - y;
+			const auto dz = cost.sum - z * cost.count;
+			xx += cost.count * dx * dx;
+			xy += cost.count * dx * dy;
+			yy += cost.count * dy * dy;
+			xz += dx * dz;
+			yz += dy * dz;
+		}
+		const auto det = xx * yy - xy * xy;
+		if (det <= 1e-8L * xx * yy)
+			return "unidentifiable_monitoring_cost";
+		const auto workload = (xz * yy - yz * xy) / det;
+		const auto resource = (yz * xx - xz * xy) / det;
+		auto predict = [&](const Exposure& point) {
+			return static_cast<double>(z + workload * (point.first - x) + resource * (point.second - y));
+		};
+		for (const auto* cells : {&training, &holdout}) {
+			for (const auto& [point, cost] : *cells) {
+				const auto estimate = predict(point);
+				if (!std::isfinite(estimate) || estimate < -noise ||
+				    std::abs(estimate - cost.mean()) > std::max(noise, std::abs(cost.mean()) * limit))
+					return "monitoring_cost_drift";
+			}
+		}
+		fitted = predict(target);
+		return {};
+	}
+};
+
+std::string samples(const CalibrationRecordV2& v, Sample& training, Sample& holdout, v1::SimulationValidation& stats,
+                    MonitoringCost& cost, double limit) {
+	if (!read_exposure(v, cost.target))
+		return "monitoring_exposure_mismatch";
+	std::set<std::string_view> ids, blocks, jobs;
+	Costs train_costs, test_costs;
+	for (const auto* split : {&v.training, &v.holdout}) {
+		const bool fitting = split == &v.training;
+		for (const auto& run : *split) {
+			if (run.job_id.empty())
+				return "missing_run_job_id";
+			if (!ids.insert(run.run_id).second ||
+			    (!fitting && (jobs.contains(run.job_id) || blocks.contains(run.time_block))))
+				return "non_independent_runs";
+			if (fitting) {
+				jobs.insert(run.job_id);
+				blocks.insert(run.time_block);
+			}
+			if (run.warmup || !run.discard_reason.empty())
+				continue;
+			const auto point = exposure(run);
+			if ((point == Exposure{}) != (cost.target == Exposure{}))
+				return "monitoring_exposure_mismatch";
+			(fitting ? train_costs : test_costs)[point].add(run);
+			// Auxiliary exposure points fit observation cost only, never the target effect.
+			if (point == cost.target)
+				(fitting ? training : holdout).include(run);
+		}
 	}
 	stats.set_training_runs(training.differences.size());
 	stats.set_holdout_runs(holdout.differences.size());
 	stats.set_noise_band_ns(std::max({v.resolution_ns, v.clock_error_ns * 2, v.noise_ns}));
 	if (training.differences.size() < kMinRuns || holdout.differences.size() < kMinRuns)
 		return "missing_independent_holdout";
-	return {};
+	return cost.fit(train_costs, test_costs, limit, stats.noise_band_ns());
 }
 
 void confidence(const Sample& sample, v1::SimulationValidation& stats) {
@@ -112,13 +219,13 @@ void confidence(const Sample& sample, v1::SimulationValidation& stats) {
 	stats.set_ci95_upper_ns(std::ceil(means[kBootstrapSamples - tail]));
 }
 
-std::optional<int64_t> idle_capacity(const CalibrationRecordV2& record, double limit) {
+std::optional<int64_t> idle_capacity(const CalibrationRecordV2& record, double limit, Exposure target) {
 	if (!record.domain.contains("idle_model"))
 		return {};
-	auto collect = [](const std::vector<CalibrationRun>& runs) {
+	auto collect = [target](const std::vector<CalibrationRun>& runs) {
 		Sample data;
 		for (const auto& run : runs) {
-			if (run.warmup || !run.discard_reason.empty())
+			if (run.warmup || !run.discard_reason.empty() || exposure(run) != target)
 				continue;
 			if (!run.recoverable_idle_ns)
 				return Sample{};
@@ -138,7 +245,8 @@ std::optional<int64_t> idle_capacity(const CalibrationRecordV2& record, double l
 	return std::llround(fit.delta());
 }
 
-std::string evaluate(const Sample& training, const Sample& holdout, v1::Simulation& sim, double limit) {
+std::string evaluate(const Sample& training, const Sample& holdout, v1::Simulation& sim, double limit,
+                     const MonitoringCost& cost) {
 	auto& stats = *sim.mutable_validation();
 	auto error = [&](double actual) {
 		return std::abs(static_cast<double>(sim.predicted_baseline_ns()) - actual) / actual;
@@ -146,21 +254,22 @@ std::string evaluate(const Sample& training, const Sample& holdout, v1::Simulati
 	stats.set_baseline_relative_error(std::max(error(training.baseline()), error(holdout.baseline())));
 	if (stats.baseline_relative_error() > limit)
 		return "baseline_error";
-	const double intercept = training.baseline() - sim.predicted_baseline_ns() - training.cost();
+	const double intercept = training.baseline() - sim.predicted_baseline_ns() - cost.fitted;
 	const double corrected = sim.predicted_baseline_ns() + intercept;
-	stats.set_monitoring_cost_ns(training.cost());
+	stats.set_monitoring_cost_ns(cost.fitted);
 	stats.set_holdout_monitoring_cost_ns(holdout.cost());
 	stats.set_baseline_offset_ns(intercept);
 	stats.set_corrected_baseline_ns(corrected);
 	const auto reference = holdout.baseline() - holdout.cost();
-	if (std::abs(holdout.cost() - training.cost()) >
+	if (std::abs(holdout.cost() - cost.fitted) >
 	    std::max(static_cast<double>(stats.noise_band_ns()), reference * limit))
 		return "monitoring_cost_drift";
 	stats.set_baseline_relative_error(
 	        std::max(stats.baseline_relative_error(), std::abs(corrected - reference) / reference));
 	if (stats.baseline_relative_error() > limit)
 		return "baseline_error";
-	sim.add_assumptions("paired_additive_monitoring_cost_and_fixed_workload");
+	sim.add_assumptions(cost.target == Exposure{} ? "paired_additive_monitoring_cost_and_fixed_workload"
+	                                              : "paired_affine_monitoring_cost_by_workload_and_resource");
 	confidence(holdout, stats);
 	const auto measured = holdout.delta();
 	stats.set_measured_delta_ns(std::llround(measured));
@@ -230,7 +339,8 @@ causality::v1::Simulation validated_simulation(const v1::WindowInput& input, con
 
 	Sample training, holdout;
 	v1::SimulationValidation stats;
-	if (auto failure = samples(v, training, holdout, stats); !failure.empty())
+	MonitoringCost cost;
+	if (auto failure = samples(v, training, holdout, stats, cost, policy.max_relative_error); !failure.empty())
 		return reject(failure);
 	causality::CalibrationCheck check{true, policy.max_relative_error,
 	                                  static_cast<uint64_t>(std::llround(training.baseline()))};
@@ -258,11 +368,11 @@ causality::v1::Simulation validated_simulation(const v1::WindowInput& input, con
 	sim.set_model_digest(sha256_hex(Json::array({v.rule_version, v.model, record->model_version, v.domain,
 	                                             v.snapshot_digest, sim.validation().training_digest()})
 	                                        .dump()));
-	sim.set_calibration_scope("diagnosis_revision_independent_holdout_v2");
+	sim.set_calibration_scope("diagnosis_revision_job_and_time_holdout_v2");
 	sim.mutable_applicability()->insert(v.domain.begin(), v.domain.end());
-	if (auto failure = evaluate(training, holdout, sim, policy.max_relative_error); !failure.empty())
+	if (auto failure = evaluate(training, holdout, sim, policy.max_relative_error, cost); !failure.empty())
 		return reject(failure);
-	if (auto idle = idle_capacity(v, policy.max_relative_error); idle && sim.signed_delta_ns() > 0) {
+	if (auto idle = idle_capacity(v, policy.max_relative_error, cost.target); idle && sim.signed_delta_ns() > 0) {
 		sim.set_recoverable_idle_ns(*idle);
 		sim.add_assumptions("independently_calibrated_idle_gpu_ns");
 	}
@@ -441,6 +551,8 @@ std::vector<HistoricalSimulation> SimulationService::history(const std::string& 
 			reason = "calibration_replaced";
 		else if (current->validation.expires_at_ns <= unix_nano(now()))
 			reason = "calibration_expired";
+		else if (item.calibration_scope() != "diagnosis_revision_job_and_time_holdout_v2")
+			reason = "legacy_holdout_scope";
 		else if (item.rule_version() != kRuleVersion)
 			reason = "rule_version_mismatch";
 		else if (policy_.domain != current->validation.domain)

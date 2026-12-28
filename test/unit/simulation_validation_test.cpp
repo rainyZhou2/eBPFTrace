@@ -122,6 +122,61 @@ TEST_F(SimulationValidation, V01IndependentEvidenceAndServerApprovalAreRequired)
 	EXPECT_THROW(policy.validate(), Error);
 }
 
+TEST_F(SimulationValidation, JobLeakageAndLegacyMissingIdentityBlockNewPredictions) {
+	auto& v = record.validation;
+	v.holdout[0].job_id = v.training[0].job_id;
+	v.holdout[0].warmup = true;
+	rejected("non_independent_runs");
+	for (auto* split : {&v.training, &v.holdout})
+		for (auto& row : *split)
+			row.job_id.clear();
+	const auto legacy = record.serialize();
+	EXPECT_EQ(legacy.find("training-job"), std::string::npos);
+	EXPECT_EQ(config::parse<Calibration>(legacy).serialize(), legacy);
+	rejected("missing_run_job_id");
+}
+
+TEST_F(SimulationValidation, TrainingFitsWorkloadAndResourceExposureWithoutHoldoutLeakage) {
+	auto& v = record.validation;
+	v.domain["workload_units"] = "2";
+	v.domain["resource_units"] = "2";
+	policy.domain = v.domain;
+	for (auto* split : {&v.training, &v.holdout}) {
+		for (size_t i = 0; i < split->size(); ++i) {
+			auto& row = split->at(i);
+			row.workload_units = i == 5 || i == 7 ? 1 : 2;
+			row.resource_units = i == 6 || i == 7 ? 1 : 2;
+			row.unmonitored_ns = row.control_ns - 1 - 2 * row.workload_units - 3 * row.resource_units;
+			if (i >= 5)
+				row.scenario_ns = 140;
+		}
+	}
+	auto parsed = config::parse<Calibration>(record.serialize());
+	EXPECT_EQ(parsed.serialize(), record.serialize());
+	const auto correct = run();
+	ASSERT_TRUE(correct.has_benefit_ns()) << correct.DebugString();
+	EXPECT_EQ(correct.validation().training_runs(), 5U);
+	EXPECT_EQ(correct.validation().holdout_runs(), 5U);
+	EXPECT_NEAR(correct.validation().monitoring_cost_ns(), 11, 1e-9);
+	EXPECT_NEAR(correct.validation().corrected_baseline_ns(), 90, 1e-9);
+	v.holdout.front().unmonitored_ns--;
+	const auto independent = run();
+	ASSERT_TRUE(independent.has_benefit_ns());
+	EXPECT_EQ(independent.model_digest(), correct.model_digest());
+	EXPECT_NE(independent.validation_ref(), correct.validation_ref());
+	v.holdout[5].unmonitored_ns -= 5;
+	v.holdout[6].unmonitored_ns += 5;
+	rejected("monitoring_cost_drift");
+	v.holdout = parsed.validation.holdout;
+	v.holdout[7].resource_units = 3;
+	rejected("monitoring_exposure_mismatch");
+	v.holdout = parsed.validation.holdout;
+	for (auto* split : {&v.training, &v.holdout})
+		for (auto& row : *split)
+			row.resource_units = row.workload_units;
+	rejected("unidentifiable_monitoring_cost");
+}
+
 TEST_F(SimulationValidation, IdleCapacityRequiresIndependentMatchedEvidence) {
 	EXPECT_FALSE(run().has_recoverable_idle_ns());
 	record.validation.domain["idle_model"] = std::string(64, 'c');

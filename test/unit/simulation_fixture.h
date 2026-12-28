@@ -42,6 +42,8 @@ inline Calibration approved(causality::v1::WindowInput input, CalibrationStep st
 	for (int i = 0; i < 8; ++i) {
 		record.training.push_back({"train-" + std::to_string(i), "first", baseline, baseline, scenario});
 		record.holdout.push_back({"test-" + std::to_string(i), "second", baseline, baseline, scenario});
+		record.training.back().job_id = "training-job";
+		record.holdout.back().job_id = "holdout-job";
 	}
 	return cal;
 }

@@ -29,6 +29,9 @@ struct CalibrationRun {
 	bool warmup = false;
 	std::string discard_reason;
 	std::optional<uint64_t> recoverable_idle_ns;
+	std::string job_id;
+	uint32_t workload_units = 0;
+	uint32_t resource_units = 0;
 };
 
 struct CalibrationRecordV2 {

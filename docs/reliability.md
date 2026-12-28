@@ -86,11 +86,13 @@ Worker 在写入前识别已经可见的相同结果，计入 `etrace_worker_pub
 
 Worker 的 `references` 按诊断、修订和模型提供独立基线。Query 只接受服务端配置文件中的校准。旧版 `simulation_calibrations` 单事件格式和 `model_version: 1` 可继续加载，仅用于离线复现。请求中的 `calibrated` 字段会被拒绝。
 
-1. 在隔离实验中固定设备、拓扑、工作量与调度。分别进行未监测、仅监测、监测加干预的成对测量，交替或随机化顺序。独立运行按时间块拆分，禁止把同一运行的多个 Step 拆到两组。审批方负责核对运行标识、采集成本、时间误差、域信息和数据来源。
+1. 在隔离实验中固定设备、拓扑、工作量与调度。分别进行未监测、仅监测、监测加干预的成对测量，交替或随机化顺序。独立运行按作业和时间块拆分，禁止把同一运行的多个 Step 拆到两组。审批方负责核对运行标识、采集成本、时间误差、域信息和数据来源。
 2. 每条 `simulation_calibrations` 项指定 `diagnosis_id`、`revision`、`model_version: 2`、`interventions` 和 `validation`。单事件干预提供 `source_instance`、`sequence` 和 `reduction_ns`，可选 `minimum_reduction_ns` 与 `maximum_reduction_ns`。调整容量时将减量替换为 `capacity`。类别干预提供 `speedup_percent` 和 `match_operation` 或 `match_resource_kind`，后者可附带 `match_resource_id`。百分比代表减少的服务时长比例。场景键覆盖所有输入边界并忽略干预顺序。
 3. `validation` 绑定 `tenant`、`job_id`、`target_source`、`target_sequence`、`snapshot_digest`、`expanded_targets_digest`、`rule_version: execution-v2`、`model`、`domain`。快照摘要沿用 Worker 清除修订后的二进制快照 SHA-256。模型名和展开集合摘要可从同一快照、同一干预的离线 C++ 回放读取。支持 `fixed_dag` 与 `resource_constrained`。受限回放要求主机本地池，所有工作片的 `replay_release_ns` 明确，池成员齐全、初始空闲、无外部占用、非抢占且服务量已扣除排队。强制 FIFO，就绪时间相同时依次按优先级、事件键排序。
-4. `validation` 还需 `experiment_id`、`approved_by`、`expires_at_ns`（Unix 纳秒）、`resolution_ns`、`clock_error_ns`、`noise_ns`，以及 `training` 和 `holdout` 两组独立运行。每次运行填写 `run_id`、`time_block`、`unmonitored_ns`、`control_ns` 与 `scenario_ns`。标记 `warmup: true` 或填写 `discard_reason` 的运行不参与统计。两组各最多 128 条，每组至少 5 个有效样本，单条校准编码不超过 64 KiB。训练组与留出组的运行 ID 和时间块均不得交叉。
+4. `validation` 还需 `experiment_id`、`approved_by`、`expires_at_ns`（Unix 纳秒）、`resolution_ns`、`clock_error_ns`、`noise_ns`，以及 `training` 和 `holdout` 两组独立运行。每次运行填写实验作业 `job_id`、`run_id`、`time_block`、`unmonitored_ns`、`control_ns` 与 `scenario_ns`。标记 `warmup: true` 或填写 `discard_reason` 的运行不参与统计。两组各最多 128 条，每组至少 5 个有效样本，单条校准编码不超过 64 KiB。训练组与留出组的作业、运行 ID、时间块均不得交叉，包括热身和丢弃的记录。旧版缺少实验作业 ID 的记录保留原摘要，可用于历史审计。新预测会返回 `missing_run_job_id`。旧留出范围的历史结果标记为 `legacy_holdout_scope`。
 5. 将 Query 的 `simulation.domain` 与验证记录中的 `domain` 按真实适用域分别配置，字段包含 `device`、`topology`、`driver`、`runtime`、`algorithm`、`parallelism`、`input`、`concurrency`、`scheduler`、`cache`、`workload`、`rank_layout`、`batch`。Query 逐键比对，环境变动时须同步更新当前域。经过外部实测验收再设置 `simulation.publish_predictions: true`。独立留出验证始终启用。基线和有显著方向的收益相对误差上限 `simulation.max_relative_error` 默认 0.10，只能收紧。
+
+监测开销使用训练组的配对差 `control_ns - unmonitored_ns`。固定工作量与资源规模时使用均值。若要按工作量和资源规模拟合，在两份 `domain` 中填写目标 `workload_units` 和 `resource_units` 的十进制字符串，每次运行也要填写对应的正整数测量值。采用统一计量单位，保持其余适用域不变。训练样本须能分别识别两项系数和截距，留出组必须覆盖相同的工作量和资源组合。任一组合的平均开销与拟合值相差超过噪声带及相对误差阈值，返回 `monitoring_cost_drift`。只有匹配目标组合的记录可参与基线、收益和空闲容量评估，训练组和留出组各需要至少五次有效目标运行。
 
 留出组以每次运行的 `control_ns - scenario_ns` 为配对差，按运行单位重采样 2,000 次，报告均值的 95% Bootstrap 区间。真实收益落在计时分辨率、两倍时钟误差界、预登记噪声阈值三者的最大值内，返回 `indistinguishable_from_noise`。区间跨零、方向不一致及超过误差门槛时均不发布预测。回退保留负的 `signed_delta_ns`，旧 `benefit_ns` 返回空。固定 DAG 的输入敏感性区间与留出置信区间分开报告。单项、边际和交互效应只解释模型，未经逐项验证时不作单项上线承诺。
 

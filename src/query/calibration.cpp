@@ -41,6 +41,13 @@ Json runs(const std::vector<CalibrationRun>& values) {
 		               {"scenario_ns", value.scenario_ns},
 		               {"warmup", value.warmup},
 		               {"discard_reason", value.discard_reason}});
+		// Omit absent extensions to preserve the artifact digest of previously stored records.
+		if (!value.job_id.empty())
+			out.back()["job_id"] = value.job_id;
+		if (value.workload_units)
+			out.back()["workload_units"] = value.workload_units;
+		if (value.resource_units)
+			out.back()["resource_units"] = value.resource_units;
 		if (value.recoverable_idle_ns)
 			out.back()["recoverable_idle_ns"] = *value.recoverable_idle_ns;
 	}
@@ -66,7 +73,8 @@ void SimulationPolicy::validate() const {
 
 void decode_fields(config::Fields& f, CalibrationRun& run) {
 	YAML::Node scenario, idle;
-	f("recoverable_idle_ns", idle);
+	f("recoverable_idle_ns", idle)("job_id", run.job_id)("workload_units", run.workload_units)("resource_units",
+	                                                                                           run.resource_units);
 	if (!idle.IsNull())
 		config::decode(idle, run.recoverable_idle_ns.emplace(), f.path() + ".recoverable_idle_ns");
 	f("run_id", run.run_id)("time_block", run.time_block)("unmonitored_ns", run.unmonitored_ns)(
@@ -160,7 +168,8 @@ void Calibration::validate() const {
 			throw Error("invalid validation binding or experiment");
 		for (const auto* split : {&v.training, &v.holdout}) {
 			for (const auto& run : *split) {
-				if (!bounded(run.run_id) || !bounded(run.time_block) ||
+				if (!bounded(run.run_id) || !bounded(run.time_block) || run.job_id.size() > 128 ||
+				    (run.workload_units == 0) != (run.resource_units == 0) ||
 				    run.discard_reason.size() > 128 || run.control_ns > causality::kMaxWindowNs ||
 				    run.scenario_ns > causality::kMaxWindowNs ||
 				    run.unmonitored_ns > causality::kMaxWindowNs ||

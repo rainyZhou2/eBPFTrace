@@ -363,12 +363,14 @@ function compare(report, base) {
 function stages(nodes) {
   const rows = new Map();
   for (const node of nodes) {
-    const key = JSON.stringify([node.host, node.provider, node.kind, node.rank, operation(node)]);
+    const key = JSON.stringify([node.host, node.provider, node.kind, node.rank, operation(node), node.stage_key]);
     if (!rows.has(key)) rows.set(key, { label: [node.host, node.provider, node.kind,
-      node.rank == null ? "" : "Rank " + node.rank, operation(node)].filter(Boolean).join(" · "), count: 0, total: 0n });
+      node.rank == null ? "" : "Rank " + node.rank, operation(node), node.stage_key && "Stage " + node.stage_key].filter(Boolean).join(" · "), count: 0, total: 0n, instances: [] });
     const row = rows.get(key);
     ++row.count;
     const begin = node.begin?.normalized_ns, end = node.end?.normalized_ns;
+    row.instances.push({ id: eventName(node.event), start: begin == null ? null : BigInt(begin),
+      duration: begin == null || end == null || BigInt(end) < BigInt(begin) ? null : BigInt(end) - BigInt(begin) });
     if (begin == null || end == null || BigInt(end) < BigInt(begin)) row.total = null;
     else if (row.total != null) row.total += BigInt(end) - BigInt(begin);
   }
@@ -386,6 +388,18 @@ function stageComparison(before, after) {
       ["Baseline events", a?.count ?? 0], ["Current events", b?.count ?? 0],
       ["Baseline sum", ns(a?.total)], ["Current sum", ns(b?.total)],
       ["Difference", change > 0n ? "+" + ns(change) : ns(change)]]));
+    const order = (a, b) => a.start === b.start ? a.id.localeCompare(b.id) :
+      a.start == null ? 1 : b.start == null || a.start < b.start ? -1 : 1;
+    const prior = (a?.instances || []).sort(order), current = (b?.instances || []).sort(order);
+    const details = element("details");
+    details.append(element("summary", "Executions in observed order"));
+    const indices = Array.from({length: Math.max(prior.length, current.length)}, (_, i) => i);
+    details.append(limited(indices, i => {
+      const x = prior[i], y = current[i];
+      return facts([["Baseline " + (i + 1), x ? x.id + " · " + ns(x.duration) : unknown],
+        ["Current " + (i + 1), y ? y.id + " · " + ns(y.duration) : unknown]]);
+    }, "", 12));
+    row.append(details);
     return row;
   }, "No stage evidence.", 20);
 }
@@ -539,7 +553,7 @@ export function installCausality({ refresh, saveState }) {
     for (const name of pending.keys()) stop(name);
     state = null;
     diag("report").hidden = true;
-    for (const name of ["summary", "error", "comparison", "telemetry", "prediction", "scenario", "followups"]) {
+    for (const name of ["summary", "error", "comparison", "map", "telemetry", "prediction", "scenario", "followups"]) {
       diag(name).replaceChildren();
     }
     controls();
@@ -830,6 +844,102 @@ export function installCausality({ refresh, saveState }) {
       return row;
     }));
   }
+
+  function topology(edges) {
+    const frame = element("div", null, "dependency-map");
+    const nodes = new Map();
+    function endpoint(ref) {
+      const id = refName(ref);
+      if (!nodes.has(id)) nodes.set(id, { ref, id, children: [], pending: 0, layer: 0 });
+      return nodes.get(id);
+    }
+    const links = edges.map(edge => {
+      const a = endpoint(edge.prerequisite), b = endpoint(edge.dependent);
+      a.children.push(b);
+      ++b.pending;
+      return {a, b, edge};
+    });
+    const queue = [...nodes.values()].filter(n => !n.pending);
+    for (let i = 0; i < queue.length; ++i) {
+      const n = queue[i];
+      for (const child of n.children) {
+        child.layer = Math.max(child.layer, n.layer + 1);
+        if (!--child.pending) queue.push(child);
+      }
+    }
+    const columns = new Map();
+    for (const node of nodes.values()) {
+      if (!columns.has(node.layer)) columns.set(node.layer, []);
+      columns.get(node.layer).push(node);
+    }
+    const height = Math.max(1, ...[...columns.values()].map(c => c.length)) * 68 + 48;
+    const width = Math.max(1, columns.size) * 392;
+    const svg = (tag, attrs) => {
+      const n = document.createElementNS("http://www.w3.org/2000/svg", tag);
+      for (const [key, val] of Object.entries(attrs)) n.setAttribute(key, val);
+      return n;
+    };
+    const graph = svg("svg", {width, height, role: "group", "aria-label": "Execution dependencies"});
+    frame.append(graph);
+    for (const [layer, group] of columns) group.forEach((n, i) => {
+      n.x = layer * 392 + 16;
+      n.y = (height - (group.length - 1) * 68) / 2 + i * 68;
+    });
+    function interactive(label, activate) {
+      const g = svg("g", {tabindex: 0, role: "button", "aria-label": label});
+      const title = svg("title", {});
+      title.textContent = label;
+      g.append(title);
+      g.onclick = activate;
+      g.onkeydown = event => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          activate();
+        }
+      };
+      graph.append(g);
+      return g;
+    }
+    for (const {a, b, edge} of links) {
+      const x = a.x + 184, y = a.y, end = b.x - 6;
+      const g = interactive([a.id, edge.relation, edge.grade, b.id].join(" · "), () => inspectEdge(edge));
+      const forward = end > x;
+      const d = forward ? ("M " + x + " " + y + " C " + (x+90) + " " + y + " " +
+        (end-90) + " " + b.y + " " + end + " " + b.y) :
+        ("M " + x + " " + y + " v -28 H " + end + " V " + b.y);
+      const stroke = edge.grade === "SEMANTIC" ? "#006353" : edge.grade === "CONFLICT" ? "#a32443" : "#80560c";
+      g.append(svg("path", {d, fill:"none", stroke, "stroke-width":2,
+        "stroke-dasharray":edge.grade === "SEMANTIC" ? "none" : edge.grade === "OBSERVED" ? "3 5" : "9 5"}));
+      g.append(svg("path", {d:"M " + end + " " + b.y + " l -7 -4 v 8 Z", fill:stroke}));
+      const text = svg("text", {x:(x+end)/2, y:(y+b.y)/2 - (forward ? 5 : 28), fill:stroke, "text-anchor":"middle"});
+      text.textContent = edge.grade;
+      g.append(text);
+    }
+    for (const n of nodes.values()) {
+      const g = interactive(n.id, () => reference(n.ref).click());
+      const gate = n.ref.aggregate_id;
+      g.append(svg("rect", {x:n.x, y:n.y-20, width:184, height:40, rx:gate ? 18 : 4,
+        fill:gate ? "#d6efe7" : "#f7fafc", stroke:gate ? "#006353" : "#54748f"}));
+      const name = svg("text", {x:n.x+92, y:n.y+4, "text-anchor":"middle"});
+      name.textContent = n.id.length > 24 ? n.id.slice(0,12) + "…" + n.id.slice(-10) : n.id;
+      g.append(name);
+    }
+    return frame;
+  }
+
+  diag("map-open").onclick = () => task("map", async signal => {
+    const current = state;
+    const edges = await readGraph(signal, current, "edges");
+    if (current.gates.size) edges.push(...await readGraph(signal, current, "aggregate_edges"));
+    signal.throwIfAborted();
+    const box = diag("map");
+    const filtered = edges.filter(e => !value("grade") || e.grade === value("grade"));
+    const groups = [];
+    for (let i = 0; i < filtered.length; i += 128) groups.push(filtered.slice(i, i + 128));
+    box.append(element("p", "Revision " + current.report.graph_revision + " · " + filtered.length +
+      " edges · Solid SEMANTIC, dotted OBSERVED, dashed other grades", "meta"),
+      limited(groups, topology, "No matching dependencies.", 1));
+  }, "map");
 
   function edgeRow(edge) {
     const row = element("div", null, "dependency");
@@ -1152,7 +1262,11 @@ export function installCausality({ refresh, saveState }) {
   diag("views").onclick = event => { if (event.target.dataset.view) show(event.target.dataset.view); };
   diag("next").onclick = () => task("page", signal => page(signal, [...state.pages, state.next]));
   diag("prev").onclick = () => task("page", signal => page(signal, state.pages.slice(0, -1)));
-  diag("grade").onchange = diag("near").onchange = renderGraph;
+  diag("grade").onchange = diag("near").onchange = () => {
+    stop("map");
+    diag("map").replaceChildren();
+    renderGraph();
+  };
   diag("group-id").onchange = matrix;
   diag("group").onchange = () => timeline(state, select);
   for (const control of ["earlier", "later", "fit", "out", "in"]) {

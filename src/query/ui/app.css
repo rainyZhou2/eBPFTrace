@@ -173,3 +173,7 @@ body.tab-causality #filters, #causality [hidden] { display: none; }
 #causality .interval.point::before { content: ""; display: block; background: #754ba5; width: 2px; height: 15px; margin: 4px auto; }
 #diag-inspector > .mono { display: block; margin-bottom: 6px; }
 #causality button:enabled:active { transform: translateY(1px); }
+
+#causality .dependency-map { overflow: auto; max-height: 32rem; border: 1px solid #c5d6df; margin: .75rem 0; }
+#causality .dependency-map g { cursor: pointer; font: 12px system-ui; }
+#causality .dependency-map g:is(:hover,:focus) :is(rect,path) { stroke: #0041ae; stroke-width: 3; }

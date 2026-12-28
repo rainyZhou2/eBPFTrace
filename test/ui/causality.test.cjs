@@ -575,6 +575,13 @@ test("aggregate dependencies use pinned pages, gate evidence and raw clock stamp
   await page.locator("#diag-graph").getByText(/COLLECTIVE_DONE/).first().waitFor();
   assert.deepEqual(requests.filter(r => r.params.type === "aggregate_edges").map(r => [r.params.offset, r.params.revision]),
     [["0", revision], ["1", revision]]);
+  await click("Map all graph pages");
+  const map = page.locator("#diag-map svg");
+  await map.waitFor();
+  assert.equal(await map.getByRole("button", {name: "Gate " + id, exact: true}).count(), 1);
+  await map.getByRole("button", {name: /COLLECTIVE_DONE/}).focus();
+  await page.keyboard.press("Enter");
+  assert.match(await content("inspector"), /R-AGG/);
 });
 
 test("revision comparison finds withdrawn and upgraded evidence beyond the first page", async t => {

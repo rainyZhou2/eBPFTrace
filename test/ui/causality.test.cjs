@@ -432,17 +432,31 @@ test("shows separate exposure and skew evidence with the reason for missing cove
   assert.match(text, /missing_end_manifest/);
 });
 
+test("keeps physical GPU bounds separate from MIG and reports next-run evidence", async t => {
+  const { content } = await inspect(t, { report: {
+    peer_gpu_impact_ns: "17", peer_gpu_impact_upper_ns: "31", peer_partition_impact_ns: "0",
+    probe_recommendations: [{ action: "MANUAL_NEXT_RUN", gap: "device_clock", reason: "startup_only" }]
+  } });
+  const impact = await content("impact");
+  assert.match(impact, /upper bound\s+31 ns/i);
+  assert.match(impact, /MIG partition wait\s+≥ 0 ns · upper unknown/i);
+  assert.match(await content("unknowns"), /MANUAL_NEXT_RUN[\s\S]*device_clock[\s\S]*startup_only/);
+});
+
 test("shows coverage gaps and pins the probe receipt to the loaded revision", async t => {
   const { page, click, requests } = await inspect(t, {
     report: { coverage_assessments: [{ target, state: "PARTIAL", reason_codes: ["missing_activity_tail"] }] },
     respond: req => req.endpoint === "plans" ? { json: { graph_revision: revision, outcomes: [
-      { host: "a", state: "APPLIED", reason: "activation_verified", active_probes: ["wakeup"], losses: "0" }
+      { host: "a", state: "APPLIED", reason: "activation_verified", active_probes: ["wakeup"], losses: "0",
+        revocation_epoch: revision, policy_epoch: "7", closed_gaps: 1, incremental_cost: { user_cpu_ppm: "0" } }
     ] } } : null
   });
   await page.locator("#diag-coverage").getByText(/missing_activity_tail/).waitFor();
   await click("Collection");
   await click("Check plan outcomes");
   await page.locator("#diag-outcomes").getByText("APPLIED").waitFor();
+  const receipt = await page.locator("#diag-outcomes").innerText();
+  for (const part of [revision, "7", "User CPU 0 ppm"]) assert.ok(receipt.includes(part), receipt);
   assert.equal(requests.find(r => r.endpoint === "plans").params.revision, revision);
 });
 
@@ -515,9 +529,12 @@ test("cross-job lookup accepts explicit job IDs and separates delay from validat
   const { page, click, requests } = await inspect(t, { respond: req => {
     if (req.endpoint === "impacts") return { status: 202, json: { impact_id: id } };
     if (req.endpoint === id) return { json: { impact_id: id, status: "COMPLETE", input_cutoff_ns: String(start),
+      index_status: { used_fallback: true, processed_until_ns: "0", missing_shards: [0, 5], boundaries: ["index_gap"] },
       topology_refs: ["topology-7"], targets: [{ strongest_claim: "L3", job_id: "job-b", target,
         delay_ns: { lower_ns: "27", upper_ns: "38" }, benefit_ns: { lower_ns: "10", upper_ns: "20" },
-        validation_ref: "validation-5", witness_refs: [{ event }] }] } };
+        validation_ref: "validation-5", witness_refs: [{ event }], contradicting_refs: [remote],
+        paths: [{ refs: [{ event }, { aggregate_id: "gate-3" }], delay_ns: { lower_ns: "19" }, control_refs: [target] },
+          { refs: [{ event: remote }], competing_refs: [event], blockers: ["clock_overlap"] }] }] } };
   } });
   await click("Timeline");
   await page.locator("#diag-timeline button").filter({ hasText: "CPU_RUNNABLE" }).click();
@@ -526,5 +543,8 @@ test("cross-job lookup accepts explicit job IDs and separates delay from validat
   await page.locator("#diag-inspector").getByText(/validation-5/).waitFor({ timeout: 2000 });
   assert.deepEqual(requests.find(r => r.endpoint === "impacts").body.job_ids, ["job-a", "job-b"]);
   const text = await page.locator("#diag-inspector").innerText();
-  for (const part of ["topology-7", "27 ns", "38 ns", "10 ns", "20 ns"]) assert.ok(text.includes(part), text);
+  for (const part of ["topology-7", "27 ns", "38 ns", "10 ns", "20 ns", "Fallback scan", "index_gap",
+    "0, 5", "Gate gate-3", "19 ns", "clock_overlap", "node-B#9007199254740992", "node-A#9007199254740993"])
+    assert.ok(text.includes(part), text);
+  assert.match(text, /Index watermark\s+Unknown/i);
 });

@@ -77,6 +77,29 @@ function limited(items, render, empty = "None reported", pageSize = 50) {
   return box;
 }
 
+function impactPath(refs) {
+  return refs?.map(ref => ref.event ? eventName(ref.event) : "Gate " + ref.aggregate_id).join(" → ") || unknown;
+}
+
+function impactBranch(branch, index) {
+  const entries = [["Path " + (index + 1), impactPath(branch.refs)], ["Delay", bounds(branch.delay_ns)]];
+  if (branch.control_refs?.length) entries.push(["Matched controls", branch.control_refs.map(eventName).join(", ")]);
+  if (branch.competing_refs?.length) entries.push(["Competing events", branch.competing_refs.map(eventName).join(", ")]);
+  if (branch.blockers?.length) entries.push(["Blockers", branch.blockers.join(", ")]);
+  return facts(entries);
+}
+
+function probeCost(cost) {
+  if (!cost) return unknown;
+  const dimensions = [
+    ["User CPU", "user_cpu_ppm", "ppm"], ["BPF CPU", "bpf_cpu_ppm", "ppm"], ["RSS", "rss_bytes", "B"],
+    ["Map", "map_bytes", "B"], ["Export", "export_bytes_per_second", "B/s"],
+    ["Queue", "queue_ppm", "ppm"], ["Latency", "latency_ns", "ns"]
+  ];
+  return dimensions.filter(([, key]) => cost[key] != null)
+    .map(([name, key, unit]) => [name, cost[key], unit].join(" ")).join(", ") || unknown;
+}
+
 function gradeBadge(grade) {
   const kind = { SEMANTIC: "Confirmed", OBSERVED: "Candidate", INFERRED: "Candidate", CONFLICT: "Conflict" }[grade] || unknown;
   return element("span", kind + (grade ? " · " + grade : ""), "badge " + kind.toLowerCase());
@@ -520,6 +543,15 @@ export function installCausality({ refresh, saveState }) {
           throw new Error("Impact snapshot changed. Start a new lookup.");
         cutoff = page.input_cutoff_ns;
         output.replaceChildren(facts([["Status", page.status], ["Cutoff", ns(cutoff)]]));
+        const index = page.index_status;
+        if (index) {
+          const watermark = index.processed_until_ns;
+          const entries = [["Index watermark", watermark && watermark !== "0" ? ns(watermark) : unknown],
+            ["Index coverage", index.used_fallback ? "Fallback scan" : "Indexed"]];
+          if (index.missing_shards?.length) entries.push(["Missing shards", index.missing_shards.join(", ")]);
+          if (index.boundaries?.length) entries.push(["Index limits", index.boundaries.join(", ")]);
+          output.append(facts(entries));
+        }
         if (page.topology_refs?.length) output.append(facts([["Topology", page.topology_refs.join(", ")]]));
         if (["ACCEPTED", "RUNNING", "RETRYING"].includes(page.status)) {
           output.append(button("Check progress", () => read()));
@@ -528,11 +560,15 @@ export function installCausality({ refresh, saveState }) {
         output.append(limited(page.targets, row => {
           const item = element("div", null, "boundary");
           item.append(element("strong", row.strongest_claim + " · " + row.job_id),
-            element("p", eventName(row.target)), element("p", (row.witness_refs || []).map(
-              ref => ref.event ? eventName(ref.event) : "Gate " + ref.aggregate_id).join(" → "), "mono"));
+            element("p", eventName(row.target)), element("p", impactPath(row.witness_refs), "mono"));
           if (row.delay_ns) item.append(facts([["Attributable delay", bounds(row.delay_ns)]]));
           if (row.benefit_ns && row.validation_ref) item.append(facts([
             ["Validated benefit", bounds(row.benefit_ns)], ["Validation", row.validation_ref]]));
+          if (row.paths?.length) item.append(limited(row.paths, impactBranch, "", 4));
+          if (row.contradicting_refs?.length)
+            item.append(facts([["Contradicting events", row.contradicting_refs.map(eventName).join(", ")]]));
+          if (row.redundancy) item.append(facts([["Redundancy", row.redundancy]]));
+          if (row.next_steps?.length) item.append(facts([["Next steps", row.next_steps.join(", ")]]));
           if (row.missing_evidence?.length) item.append(element("p", row.missing_evidence.join(", "), "meta"));
           return item;
         }, "No verified targets in this window.", 5));
@@ -627,6 +663,12 @@ export function installCausality({ refresh, saveState }) {
   function renderOverview() {
     const report = state.report;
     const entries = measures.map(([title, key]) => [title, ns(report[key])]);
+    if (report.peer_gpu_impact_upper_ns != null)
+      entries.push(["Exposed peer wait · upper bound", ns(report.peer_gpu_impact_upper_ns)]);
+    if (report.peer_partition_impact_ns != null || report.peer_partition_impact_upper_ns != null)
+      entries.push(["MIG partition wait", bounds({
+        lower_ns: report.peer_partition_impact_ns, upper_ns: report.peer_partition_impact_upper_ns
+      })]);
     entries.unshift(["Critical path", bounds(report.critical_path?.duration)]);
     entries.push(["Amplification", report.amplification == null ? unknown : report.amplification + "×"]);
     diag("impact").replaceChildren(facts(entries, "metrics"));
@@ -653,6 +695,9 @@ export function installCausality({ refresh, saveState }) {
     if (report.evidence_gaps?.length) gaps.append(limited(report.evidence_gaps, gap => facts([
       ["Evidence gap", gap.code], ["Recovery", gap.recoverability],
       ["Providers", gap.required_providers?.join(", ") || unknown]
+    ])));
+    if (report.probe_recommendations?.length) gaps.append(limited(report.probe_recommendations, entry => facts([
+      ["Action", entry.action], ["Evidence gap", entry.gap], ["Reason", entry.reason]
     ])));
     if (report.boundaries?.length) gaps.append(limited(report.boundaries, item => {
       const row = element("div", null, "boundary");
@@ -806,13 +851,16 @@ export function installCausality({ refresh, saveState }) {
       box.append(limited(data.outcomes, entry => facts([["Host", entry.host], ["State", entry.state],
         ["Reason", entry.reason], ["Probes", entry.active_probes?.join(", ") || "—"],
         ["Observed", ns(entry.observed_ns)], ["Duration", ns(entry.duration_ns)], ["Fence", entry.fence],
+        ["Policy epoch", entry.policy_epoch], ["Revocation epoch", entry.revocation_epoch],
+        ["Gaps closed", entry.closed_gaps], ["Estimated cost", probeCost(entry.estimated_cost)],
+        ["Incremental cost", probeCost(entry.incremental_cost)],
         ["Events", entry.event_count], ["Exported bytes", entry.exported_bytes], ["Losses", entry.losses], ["Plan ID", entry.plan_id]]),
         "No confirmed outcomes for this revision.", 5));
       if (data.outcomes_truncated) box.append(element("p", "Outcome list truncated.", "warning"));
     }, "outcomes");
     diag("plans").replaceChildren(limited(plans, plan => {
       const row = element("div");
-      row.append(facts([["Host", plan.host], ["Provider", plan.provider], ["Sources", plan.sources?.join(", ")],
+      row.append(facts([["Host", plan.host], ["Host role", plan.host_role], ["Provider", plan.provider], ["Sources", plan.sources?.join(", ")],
         ["Covered gaps", plan.covered_gaps?.join(", ")], ["Events / s", plan.estimated_events_per_second],
         ["TTL", plan.ttl_seconds + " s"], ["Planner", plan.planner_version || "v1"],
         ["Cost profile", plan.cost_version || "Heuristic"], ["Gaps closed", report.closed_gaps],

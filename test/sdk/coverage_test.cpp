@@ -117,6 +117,8 @@ int main() {
 		assert(device.at("watermark_ns") == 101 && device.at("last_seq") == 2 && device.at("dropped") == 0);
 	}
 	codec.finish(out, 0);
+	auto terminal = read().at("activity").at("coverage_heartbeat");
+	assert(terminal.at("last_seq") == 2 && terminal.at("watermark").at("raw_ns") == 101);
 	std::ifstream stream(receipt);
 	auto registration = Json::parse(stream).at("receipts").at(0);
 	assert(registration["source"] == "dedicated" && registration["epoch"] == 4);

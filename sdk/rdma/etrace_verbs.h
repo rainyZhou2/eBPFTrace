@@ -55,6 +55,20 @@ int etrace_remote_visible(struct etrace_qp* tracker, const struct etrace_segment
                           const struct etrace_post_receipt* receipt, enum etrace_visibility proof, uint64_t generation,
                           struct etrace_transport_fact* visible);
 int etrace_remote_consume(struct etrace_qp* tracker, uint64_t visible_sequence, struct etrace_transport_fact* consumed);
+// The decoder authenticates the receipt and independently reads the message identity from the protocol.
+// The consumer returns zero only after actually consuming the message. Callbacks borrow their arguments.
+typedef int (*etrace_decode_receive)(void* context, const struct ibv_wc* completion, struct etrace_segment* expected,
+                                     struct etrace_post_receipt* receipt);
+typedef int (*etrace_consume_receive)(void* context, const struct ibv_wc* completion);
+struct etrace_receive_result {
+	int evidence_status;
+	int consumer_status;
+	struct etrace_transport_fact visible, consumed;
+};
+// Poll and dispatch successful CQEs. Arrays have count elements. Returns the provider poll result.
+int etrace_dispatch_recv(struct etrace_qp* tracker, int count, struct ibv_wc* completions,
+                         struct etrace_receive_result* results, etrace_decode_receive decode,
+                         etrace_consume_receive consume, void* context);
 #ifdef __cplusplus
 }
 #endif

@@ -8,7 +8,9 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
+#include <algorithm>
 #include <cassert>
+#include <fstream>
 #include <iostream>
 
 extern "C" ncclProfiler_v5_t ncclProfiler_v5;
@@ -458,6 +460,61 @@ int main() {
 		       nccl_k["resources"].back()["kind"] == "cuda_external");
 	}
 
+	{
+		auto file = std::string(path) + ".gpu";
+		const std::string first(32, '1'), second(32, '2');
+		std::ofstream(file) << Json{{"job_id", "job"},
+		                            {"host_id", "node"},
+		                            {"devices", Json::array({{{"uuid", first}, {"generation", 1}},
+		                                                     {{"uuid", second}, {"generation", 2}}})}}
+		                               .dump();
+		assert(!setenv("ETRACE_DEVICE_MAP_FILE", file.c_str(), 1));
+		auto order = std::make_shared<StreamOrderTracker>();
+		CuptiCodec progress(order);
+		CUpti_ActivityDevice5 gpu{};
+		gpu.kind = CUPTI_ACTIVITY_KIND_DEVICE;
+		for (auto id : {0u, 1u}) {
+			gpu.id = id;
+			std::memset(gpu.uuid.bytes, id ? 0x22 : 0x11, 16);
+			progress(out, *decode(&gpu));
+		}
+		for (auto id : {301u, 302u, 303u}) {
+			order->on_enqueue_enter(id, 1, 9, false);
+			order->on_enqueue_exit(id, true, 1, 9, false);
+			const uint64_t tokens[] = {10001, 10002};
+			order->register_nccl_scope(id, tokens, id == 302 ? 2 : 1);
+			CUpti_ActivityExternalCorrelation external{};
+			external.kind = CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION;
+			external.externalKind = CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM1;
+			external.externalId = id;
+			external.correlationId = id;
+			progress(out, *decode(&external));
+			CUpti_ActivityMemcpyPtoP4 copy{};
+			copy.kind = CUPTI_ACTIVITY_KIND_MEMCPY2;
+			copy.correlationId = id;
+			copy.streamId = 9;
+			copy.contextId = 1;
+			copy.bytes = 1024;
+			copy.srcDeviceId = 0;
+			copy.dstDeviceId = id == 303 ? 2 : 1;
+			copy.start = 510;
+			copy.end = 520;
+			progress(out, *decode(&copy));
+			auto record = receive();
+			if (id == 301) {
+				assert(record["activity"]["activity_kind"] == "communication_progress");
+				assert(record["activity"]["end"]["raw_ns"] == 520);
+				assert(std::ranges::find(record["resources"],
+				                         identity("nccl_copy_scope", "10001", 1, "node")) !=
+				       record["resources"].end());
+				assert(std::ranges::find(record["resources"],
+				                         identity("nccl_send_bytes", "1024", 1, "node")) !=
+				       record["resources"].end());
+			} else
+				assert(record["activity"]["activity_kind"] == "cuda_memcpy");
+		}
+		assert(!unsetenv("ETRACE_DEVICE_MAP_FILE"));
+	}
 	Publisher network("etrace-rdma");
 	VerbsTracker tracker(network, "mlx5_0", 1, 99, 2);
 	assert(tracker.post(23, 100));

@@ -171,9 +171,14 @@ std::optional<ActivityRecord> decode(const void* activity) noexcept {
 		case CUPTI_ACTIVITY_KIND_MEMSET:
 			device_interval(r, *static_cast<const CUpti_ActivityMemset4*>(activity));
 			break;
-		case CUPTI_ACTIVITY_KIND_MEMCPY2:
-			device_interval(r, *static_cast<const CUpti_ActivityMemcpyPtoP4*>(activity));
+		case CUPTI_ACTIVITY_KIND_MEMCPY2: {
+			const auto& copy = *static_cast<const CUpti_ActivityMemcpyPtoP4*>(activity);
+			device_interval(r, copy);
+			r.copy_bytes = copy.bytes;
+			r.copy_src = copy.srcDeviceId;
+			r.copy_dst = copy.dstDeviceId;
 			break;
+		}
 		case CUPTI_ACTIVITY_KIND_MEMCPY:
 			device_interval(r, *static_cast<const CUpti_ActivityMemcpy6*>(activity));
 			break;
@@ -490,13 +495,27 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 	}
 	if (auto it = correlations_.find(r.correlation); it != correlations_.end())
 		resources.push_back(identity("cuda_external", std::to_string(it->second), 1, out.host()));
+	bool measured_copy = false;
 	if (is_nccl_device_op) {
 		std::vector<uint64_t> tokens =
 		        tracker_ ? tracker_->nccl_tokens(nccl_it->second) : std::vector<uint64_t>{};
+		if (r.kind == CUPTI_ACTIVITY_KIND_MEMCPY2 && tokens.size() == 1 && tokens[0] && r.copy_bytes &&
+		    r.end > r.start && !r.graph && resolved.sequence && r.copy_src != r.copy_dst &&
+		    (r.device == r.copy_src || r.device == r.copy_dst)) {
+			const bool sending = r.device == r.copy_src;
+			if (coverage_.peer_copy(r.device, sending ? r.copy_dst : r.copy_src, resources)) {
+				activity["activity_kind"] = "communication_progress";
+				resources.push_back(
+				        identity("nccl_copy_scope", std::to_string(tokens[0]), 1, out.host()));
+				resources.push_back(identity(sending ? "nccl_send_bytes" : "nccl_recv_bytes",
+				                             std::to_string(r.copy_bytes), 1, out.host()));
+				measured_copy = true;
+			}
+		}
 		if (tokens.empty() && nccl_it->second != 0)
 			tokens.push_back(nccl_it->second);
 		for (uint64_t tok : tokens) {
-			if (!tok || emitted_nccl_tokens_.contains(tok))
+			if (measured_copy || !tok || emitted_nccl_tokens_.contains(tok))
 				continue;
 			while (emitted_nccl_tokens_.size() >= StreamOrderTracker::kMaxCorrelations &&
 			       !emitted_nccl_ring_.empty()) {
@@ -508,7 +527,7 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 			resources.push_back(identity("cuda_external", std::to_string(tok), 1, out.host()));
 		}
 	}
-	if (r.kind == CUPTI_ACTIVITY_KIND_MEMCPY2 && coverage_.enabled())
+	if (r.kind == CUPTI_ACTIVITY_KIND_MEMCPY2 && !measured_copy && coverage_.enabled())
 		out.gap(1, "cupti_peer_copy_scope_incomplete");
 	coverage_.send(out, r.device, r.context, std::move(fact), r.start);
 	if (resolved.sequence) {

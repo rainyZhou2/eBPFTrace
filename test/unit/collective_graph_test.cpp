@@ -352,6 +352,109 @@ TEST_F(CollectiveGraphTest, RemoteConsumeNeedsAnUnbrokenProtocolChain) {
 	EXPECT_EQ(links(), 3);
 	input.mutable_events(1)->mutable_transfer_segment()->set_transport("socket");
 	EXPECT_EQ(links(), 0);
+	input.mutable_events(1)->mutable_transfer_segment()->set_transport("RDMA");
+	auto second = tag;
+	second.set_opaque_id("456:0:0:1:0:2");
+	*done.add_resources() = second;
+	EXPECT_EQ(links(), 0);
+	for (int i = 0; i < 3; ++i) {
+		auto& other = *input.add_events();
+		other = input.events(i);
+		other.mutable_id()->set_sequence(2);
+		auto& t = *other.mutable_transfer_segment();
+		t.set_transfer_id("second");
+		t.set_wr_generation(2);
+		other.mutable_resources(0)->set_opaque_id("second");
+		if (i)
+			t.mutable_previous()->set_sequence(2);
+		if (i == 2)
+			*other.mutable_resources(1) = second;
+	}
+	EXPECT_EQ(links(), 0);
+	done.mutable_resources(2)->set_opaque_id("4");
+	EXPECT_EQ(links(), 6);
+	input.mutable_events(5)->mutable_transfer_segment()->set_outcome(v1::ERROR);
+	EXPECT_EQ(links(), 0);
+}
+
+TEST_F(CollectiveGraphTest, PeerCopyRequiresFullMeasuredByteCountAndOneProcess) {
+	auto resource = [](std::string kind, std::string token) {
+		v1::Identity r;
+		r.set_kind(kind);
+		r.set_scope("h1");
+		r.set_opaque_id(token);
+		r.set_generation(1);
+		return r;
+	};
+	const auto gpu = resource("gpu", "device");
+	const auto scope = resource("nccl_copy_scope", "1234");
+	auto process = [&](v1::Event& e) {
+		auto& context = *e.mutable_execution_scope();
+		context.set_host_boot_id("boot");
+		context.set_host_tgid(7);
+		context.set_namespace_tgid(7);
+		context.set_pid_namespace(1);
+		*context.mutable_process() = resource("process", "boot:7");
+		*context.mutable_device() = gpu;
+	};
+	for (int i = 1; i <= 2; ++i) {
+		auto& work = phase(1, v1::HOST_ARRIVAL, 0);
+		work.set_provider("etrace-cupti");
+		work.mutable_id()->set_sequence(i);
+		work.clear_resources();
+		auto& a = *work.mutable_activity();
+		a.set_activity_kind("communication_progress");
+		a.set_correlation_id(i);
+		a.set_stream_sequence(i);
+		a.set_predecessors_complete(true);
+		work.mutable_stamp()->set_raw_ns(100 * i);
+		work.mutable_stamp()->set_normalized_ns(100 * i);
+		*a.mutable_end() = work.stamp();
+		a.mutable_end()->set_raw_ns(100 * i + 10);
+		a.mutable_end()->set_normalized_ns(100 * i + 10);
+		process(work);
+		auto& s = *work.mutable_execution_scope();
+		*s.mutable_context() = resource("cuda_context", "ctx");
+		*s.mutable_stream() = resource("cuda_stream", "ctx:5");
+		*s.mutable_physical_device() = gpu;
+		for (const auto& value : {scope, resource("nccl_recv_bytes", "2"), gpu, resource("peer_gpu", "peer"),
+		                          s.context(), s.stream()})
+			*work.add_resources() = value;
+		ASSERT_TRUE(valid(work));
+	}
+	auto& done = phase(1, v1::DEVICE_COMPLETE, 2, "Recv");
+	done.set_contract_revision(1);
+	done.set_provider("etrace-nccl");
+	process(done);
+	*done.add_resources() = scope;
+	auto& c = *done.mutable_collective();
+	*c.mutable_device() = gpu;
+	c.set_role(v1::CollectiveActivity::RECV);
+	c.set_peer_rank(0);
+	c.mutable_operation()->set_direction("recv");
+	c.set_sequence_namespace("nccl_v5:p2p:0:1");
+	c.set_rank_space(v1::RANK_LOCAL);
+	c.set_phase_origin("nccl_proxy_callback");
+	ASSERT_TRUE(valid(done));
+	auto links = [&]() {
+		auto report = solve(input);
+		return std::ranges::count_if(report.edges(), [](const auto& edge) {
+			return edge.grade() == v1::SEMANTIC && edge.relation() == v1::EXECUTION_ORDER;
+		});
+	};
+	EXPECT_EQ(links(), 2);
+	auto& second = *input.mutable_events(1);
+	second.mutable_resources(1)->set_opaque_id("1");
+	EXPECT_EQ(links(), 0);
+	second.mutable_resources(1)->set_opaque_id("2");
+	second.mutable_resources(3)->set_opaque_id("device");
+	EXPECT_EQ(links(), 0);
+	second.mutable_resources(3)->set_opaque_id("peer");
+	*second.add_resources() = resource("nccl_send_bytes", "2");
+	EXPECT_EQ(links(), 0);
+	second.mutable_resources()->RemoveLast();
+	second.mutable_execution_scope()->mutable_process()->set_generation(2);
+	EXPECT_EQ(links(), 0);
 }
 
 TEST_F(CollectiveGraphTest, MultiPeerTransferIdentityIsNotRankPhase) {

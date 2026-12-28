@@ -199,6 +199,15 @@ ParsedCallback parse_driver_callback(CUpti_CallbackId cbid, const CUpti_Callback
 			if (p)
 				out.stream = static_cast<const cuGraphLaunch_params*>(p)->hStream;
 			break;
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyPeerAsync:
+		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyPeerAsync_ptsz:
+			out.action = CallbackAction::launch;
+			out.per_thread = (cbid == CUPTI_DRIVER_TRACE_CBID_cuMemcpyPeerAsync_ptsz);
+			if (p)
+				out.stream = out.per_thread
+				                     ? static_cast<const cuMemcpyPeerAsync_ptsz_params*>(p)->hStream
+				                     : static_cast<const cuMemcpyPeerAsync_params*>(p)->hStream;
+			break;
 		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyAsync:
 		case CUPTI_DRIVER_TRACE_CBID_cuMemcpyAsync_ptsz:
 			out.action = CallbackAction::launch;
@@ -342,6 +351,12 @@ ParsedCallback parse_runtime_callback(CUpti_CallbackId cbid, const CUpti_Callbac
 			if (p)
 				out.stream = static_cast<CUstream>(
 				        static_cast<const cudaGraphLaunch_v10000_params*>(p)->stream);
+			break;
+		case CUPTI_RUNTIME_TRACE_CBID_cudaMemcpyPeerAsync_v4000:
+			out.action = CallbackAction::launch;
+			if (p)
+				out.stream = static_cast<CUstream>(
+				        static_cast<const cudaMemcpyPeerAsync_v4000_params*>(p)->stream);
 			break;
 		case CUPTI_RUNTIME_TRACE_CBID_cudaMemcpyAsync_v3020:
 		case CUPTI_RUNTIME_TRACE_CBID_cudaMemcpyAsync_ptsz_v7000:
@@ -617,6 +632,8 @@ extern "C" int etrace_activity_start() {
 		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoD_v2_ptds,
 		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoDAsync_v2,
 		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyDtoDAsync_v2_ptsz,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyPeerAsync,
+		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyPeerAsync_ptsz,
 		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyPeer,
 		        CUPTI_DRIVER_TRACE_CBID_cuMemcpyPeer_ptds,
 		        CUPTI_DRIVER_TRACE_CBID_cuStreamBeginCapture,
@@ -650,6 +667,7 @@ extern "C" int etrace_activity_start() {
 		        CUPTI_RUNTIME_TRACE_CBID_cudaMemcpy_ptds_v7000,
 		        CUPTI_RUNTIME_TRACE_CBID_cudaMemcpyAsync_v3020,
 		        CUPTI_RUNTIME_TRACE_CBID_cudaMemcpyAsync_ptsz_v7000,
+		        CUPTI_RUNTIME_TRACE_CBID_cudaMemcpyPeerAsync_v4000,
 		        CUPTI_RUNTIME_TRACE_CBID_cudaMemcpyPeer_v4000,
 		        CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCapture_v10000,
 		        CUPTI_RUNTIME_TRACE_CBID_cudaStreamBeginCapture_ptsz_v10000,

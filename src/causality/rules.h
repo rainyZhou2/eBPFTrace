@@ -23,6 +23,7 @@ enum class LinuxObservation {
 	gpu_uvm_fault,
 };
 
+uint64_t peer_copy_bytes(const v1::Event& event, bool sending);
 LinuxObservation linux_observation(const v1::Event& event);
 const v1::Identity* local_resource(const v1::Event& event, std::string_view kind);
 

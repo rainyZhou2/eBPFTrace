@@ -197,6 +197,49 @@ int main() {
 		if (generation)
 			read_local();
 	}
+	struct Dispatch {
+		etrace_post_receipt receipt{};
+		bool called = false;
+		int status = 0;
+	} dispatch;
+	auto decode = +[](void* context, const ibv_wc*, etrace_segment* seg, etrace_post_receipt* proof) {
+		*proof = static_cast<Dispatch*>(context)->receipt;
+		*seg = {"auto", 2, 1, 512};
+		return 0;
+	};
+	auto consume = +[](void* context, const ibv_wc*) {
+		auto& state = *static_cast<Dispatch*>(context);
+		state.called = true;
+		return state.status;
+	};
+	etrace_receive_result result{};
+	send.opcode = IBV_WR_SEND;
+	receiver.wc.opcode = IBV_WC_RECV;
+	receiver.wc.wc_flags = 0;
+	for (int mode : {0, 1, 2}) {
+		dispatch = {};
+		dispatch.status = mode == 1 ? EIO : 0;
+		segment = {"auto", 2, 1, 512};
+		assert(!etrace_post_recv(rx.get(), &receive, &bad_recv));
+		read_local();
+		assert(!etrace_post_segment(tx.get(), &send, &bad, &segment, &dispatch.receipt, &post));
+		read_local();
+		assert(etrace_poll_send(tx.get(), 1, &completion) == 1);
+		read_local();
+		if (mode == 2)
+			++dispatch.receipt.connection_epoch;
+		assert(etrace_dispatch_recv(rx.get(), 1, &completion, &result, decode, consume, &dispatch) == 1);
+		assert(dispatch.called && result.consumer_status == dispatch.status);
+		assert((result.visible.sequence != 0) == (mode != 2));
+		assert((result.consumed.sequence != 0) == (mode == 0));
+		assert(!result.evidence_status == (mode == 0));
+		read_local();
+		auto resumed = read_local();
+		if (!mode)
+			assert(resumed["rdma"]["action"] == "WAITER_RESUME");
+		else
+			assert(resumed.contains("gap"));
+	}
 	sender.rejected = true;
 	assert(etrace_post_segment(tx.get(), &send, &bad, &segment, &receipt, &post) == EIO);
 	assert(bad == &send && !post.sequence && !receipt.wr_generation);

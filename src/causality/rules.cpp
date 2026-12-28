@@ -22,6 +22,20 @@ const v1::Identity* local_resource(const v1::Event& event, std::string_view kind
 	return match;
 }
 
+uint64_t peer_copy_bytes(const v1::Event& event, bool sending) {
+	const auto* length = local_resource(event, sending ? "nccl_send_bytes" : "nccl_recv_bytes");
+	if (!length || !stable(*length) || std::ranges::count_if(event.resources(), [](const auto& r) {
+		    return r.kind() == "nccl_send_bytes" || r.kind() == "nccl_recv_bytes";
+	    }) != 1)
+		return 0;
+	const auto& value = length->opaque_id();
+	uint64_t moved = 0;
+	auto parsed = std::from_chars(value.data(), value.data() + value.size(), moved);
+	if (parsed.ec != std::errc{} || parsed.ptr != value.data() + value.size())
+		return 0;
+	return moved;
+}
+
 LinuxObservation linux_observation(const v1::Event& event) {
 	if (event.has_transition() && event.transition().reason() == "sched_migrate_task")
 		return LinuxObservation::migration;
@@ -370,22 +384,29 @@ private:
 	bool cross_host_;
 };
 
+bool same_runtime(const v1::Event& a, const v1::Event& b) {
+	if (!a.has_execution_scope() && !b.has_execution_scope())
+		return true;
+	return same_process(a.execution_scope(), b.execution_scope());
+}
+
 bool sched_wake(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
-	return r.kind() == "thread" && has_resource(a, a.actor()) && has_resource(b, b.actor()) &&
+	return same_runtime(a, b) && r.kind() == "thread" && has_resource(a, a.actor()) && has_resource(b, b.actor()) &&
 	       key(a.actor()) == key(r) && key(b.actor()) == key(r) && a.has_transition() &&
 	       a.transition().previous() == v1::BLOCKED && a.transition().next() == v1::RUNNABLE &&
 	       matches_wait(b, v1::SCHED_WAKE) && a.transition().wait_id() == b.wait().wait_id() && within_wait(a, b);
 }
 
 bool sched_dispatch(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
-	return r.kind() == "thread" && key(a.actor()) == key(r) && key(b.actor()) == key(r) && stable(a.actor()) &&
-	       stable(b.actor()) && a.has_transition() && b.has_transition() && a.transition().next() == v1::RUNNABLE &&
-	       b.transition().previous() == v1::RUNNABLE && b.transition().next() == v1::RUNNING &&
-	       !a.transition().runnable_id().empty() && a.transition().runnable_id() == b.transition().runnable_id();
+	return same_runtime(a, b) && r.kind() == "thread" && key(a.actor()) == key(r) && key(b.actor()) == key(r) &&
+	       stable(a.actor()) && stable(b.actor()) && a.has_transition() && b.has_transition() &&
+	       a.transition().next() == v1::RUNNABLE && b.transition().previous() == v1::RUNNABLE &&
+	       b.transition().next() == v1::RUNNING && !a.transition().runnable_id().empty() &&
+	       a.transition().runnable_id() == b.transition().runnable_id();
 }
 
 bool lock_release(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
-	if (r.kind() != "lock" || !successful(a, v1::Synchronization::RELEASE) ||
+	if (!same_runtime(a, b) || r.kind() != "lock" || !successful(a, v1::Synchronization::RELEASE) ||
 	    a.synchronization().matched_operation().empty() || !stable(a.actor()) || !stable(b.actor())) {
 		return false;
 	}
@@ -394,18 +415,13 @@ bool lock_release(const ResourceView&, const v1::Event& a, const v1::Event& b, c
 	       (matches_wait(b, v1::LOCK_RELEASE) && operation == b.wait().wait_id() && within_wait(a, b));
 }
 
-bool same_runtime(const v1::Event& a, const v1::Event& b) {
-	if (!a.has_execution_scope() && !b.has_execution_scope())
-		return true;
+bool stream_order(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
 	const auto& x = a.execution_scope();
 	const auto& y = b.execution_scope();
-	return x.has_process() && y.has_process() && key(x.process()) == key(y.process()) &&
-	       x.pid_namespace() == y.pid_namespace() && x.host_boot_id() == y.host_boot_id();
-}
-
-bool stream_order(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
-	if (!same_runtime(a, b) || r.kind() != "cuda_stream" || !a.activity().has_end() ||
-	    !a.activity().has_stream_sequence() || a.activity().activity_kind() == "cuda_api") {
+	if (!same_runtime(a, b) || (x.has_context() && y.has_context() && key(x.context()) != key(y.context())) ||
+	    (x.has_device() && y.has_device() && key(x.device()) != key(y.device())) || r.kind() != "cuda_stream" ||
+	    !a.activity().has_end() || !a.activity().has_stream_sequence() ||
+	    a.activity().activity_kind() == "cuda_api") {
 		return false;
 	}
 	if (successful(b, v1::Synchronization::CUDA_EVENT_COMPLETE)) {
@@ -447,8 +463,8 @@ bool cpu_slice(const v1::Event& e) {
 }
 
 bool thread_order(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
-	if (r.kind() != "thread" || !stable(a.actor()) || !stable(b.actor()) || key(a.actor()) != key(r) ||
-	    key(b.actor()) != key(r)) {
+	if (!same_runtime(a, b) || r.kind() != "thread" || !stable(a.actor()) || !stable(b.actor()) ||
+	    key(a.actor()) != key(r) || key(b.actor()) != key(r)) {
 		return false;
 	}
 	const bool dispatched = a.transition().previous() == v1::RUNNABLE && a.transition().next() == v1::RUNNING;
@@ -472,7 +488,54 @@ bool cuda_collective(const ResourceView&, const v1::Event& a, const v1::Event& b
 	       b.collective().outcome() != v1::TIMED_OUT;
 }
 
+bool peer_copy_service(const ResourceView& view, const v1::Event& done, const v1::Identity& scope) {
+	const auto& c = done.collective();
+	const bool send = c.role() == v1::CollectiveActivity::SEND;
+	const auto records = view.events_for_resource(key(scope));
+	if (records.size() < 2 || records.size() > 65 || done.provider() != "etrace-nccl" ||
+	    done.contract_revision() != 1 || !done.has_execution_scope() || c.phase() != v1::DEVICE_COMPLETE ||
+	    c.outcome() != v1::SATISFIED || c.has_progress_service() || !stable(c.device()) ||
+	    !c.sequence_namespace().starts_with("nccl_v5:p2p:") || !c.has_peer_rank() || c.peer_rank() == c.rank() ||
+	    c.operation().direction() != (send ? "send" : "recv") || c.phase_origin() != "nccl_proxy_callback" ||
+	    c.operation().name() != (send ? "Send" : "Recv") || (!send && c.role() != v1::CollectiveActivity::RECV) ||
+	    !local_resource(done, "nccl_copy_scope") || !c.bytes())
+		return false;
+	const v1::Identity* endpoint = nullptr;
+	std::set<uint64_t> commands;
+	uint64_t bytes = 0;
+	for (const auto* operation : records) {
+		if (operation == &done)
+			continue;
+		const auto& activity = operation->activity();
+		const auto* peer = local_resource(*operation, "peer_gpu");
+		const auto* part = local_resource(*operation, "peer_gpu_partition");
+		if (bool(peer) == bool(part))
+			return false;
+		if (!peer)
+			peer = part;
+		if (!stable(*peer) || peer->opaque_id() == c.device().opaque_id() ||
+		    !local_resource(*operation, "nccl_copy_scope") || (endpoint && key(*peer) != key(*endpoint)) ||
+		    operation->provider() != "etrace-cupti" || operation->host_id() != done.host_id() ||
+		    !same_runtime(*operation, done) || !has_resource(*operation, c.device()) ||
+		    key(operation->execution_scope().device()) != key(c.device()) ||
+		    !stable(operation->execution_scope().context()) || !stable(operation->execution_scope().stream()) ||
+		    activity.activity_kind() != "communication_progress" || !activity.predecessors_complete() ||
+		    !activity.has_stream_sequence() || !activity.correlation_id() ||
+		    !commands.insert(activity.correlation_id()).second ||
+		    !elapsed(operation->stamp(), activity.end()).value_or(0))
+			return false;
+		endpoint = peer;
+		const auto moved = peer_copy_bytes(*operation, send);
+		if (!moved || moved > c.bytes() - bytes)
+			return false;
+		bytes += moved;
+	}
+	return bytes == c.bytes();
+}
+
 bool execution_order(const ResourceView& view, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
+	if (r.kind() == "nccl_copy_scope")
+		return a.has_activity() && peer_copy_service(view, b, r);
 	if (r.kind() == "communication_progress") {
 		const auto& c = b.collective();
 		return (c.phase() == v1::DEVICE_COMPLETE || c.phase() == v1::TRANSFER) &&

@@ -124,6 +124,22 @@ void CuptiCoverage::context(Publisher& out, uint32_t ordinal, uint32_t id) {
 		out.gap(1, "cupti_context_reuse_or_capacity");
 }
 
+bool CuptiCoverage::peer_copy(uint32_t device, uint32_t peer, Json& resources) {
+	const auto local = devices_.find(device);
+	const auto remote = devices_.find(peer);
+	if (local == devices_.end() || remote == devices_.end() || local->second.invalid || remote->second.invalid ||
+	    local->second.scope == remote->second.scope || !json_uint(local->second.scope.at("generation")) ||
+	    !json_uint(remote->second.scope.at("generation")))
+		return false;
+	auto endpoint = remote->second.scope;
+	endpoint["kind"] = endpoint.at("kind") == "gpu" ? "peer_gpu" : "peer_gpu_partition";
+	resources.push_back(std::move(endpoint));
+	// Only the executing context owns this record. A silent peer cannot certify an idle window.
+	if (remote->second.source)
+		remote->second.peer_activity = true;
+	return true;
+}
+
 void CuptiCoverage::synchronized(uint32_t id, uint64_t ns, uint64_t sequence) {
 	if (auto it = contexts_.find(id); it != contexts_.end() && it->second.completed < ns) {
 		it->second.completed = ns;
@@ -185,7 +201,7 @@ void CuptiCoverage::heartbeat(Publisher& out, uint64_t lost, bool invalidated) c
 		              {"epoch", d.epoch},
 		              {"last_seq", d.source->sequence()},
 		              {"event_count", d.records.size()},
-		              {"invalidated", invalidated || d.invalid},
+		              {"invalidated", invalidated || d.invalid || d.peer_activity},
 		              {"dropped", std::max(lost, out.gaps()) + d.source->dropped()}};
 		if (watermarks[ordinal])
 			pulse["watermark"] = out.stamp(watermarks[ordinal]);
@@ -200,7 +216,7 @@ void CuptiCoverage::heartbeat(Publisher& out, uint64_t lost, bool invalidated) c
 		                   {"last_seq", d.source->sequence()},
 		                   {"watermark_ns", watermarks[ordinal]},
 		                   {"event_count", d.records.size()},
-		                   {"invalidated", invalidated || d.invalid},
+		                   {"invalidated", invalidated || d.invalid || d.peer_activity},
 		                   {"dropped", std::max(lost, out.gaps()) + d.source->dropped()}});
 	}
 	publish_receipt(path_ + ".heartbeat",
@@ -215,9 +231,10 @@ void CuptiCoverage::heartbeat(Publisher& out, uint64_t lost, bool invalidated) c
 void CuptiCoverage::finish(Publisher& out, uint64_t lost, bool invalidated) {
 	if (path_.empty() || !opened_)
 		return;
+	heartbeat(out, lost, invalidated);
 	Json receipts = Json::array();
 	for (const auto& [ordinal, device] : devices_) {
-		if (invalidated || !device.source || device.invalid)
+		if (invalidated || !device.source || device.invalid || device.peer_activity)
 			continue;
 		uint64_t watermark = UINT64_MAX;
 		Json completed = Json::array();

@@ -50,7 +50,7 @@ test-coverage: $(OUT)/coverage_test
 $(OUT)/coverage_test: ../../test/sdk/coverage_test.cpp $(OUT)/publisher.o $(OUT)/stream_order.o $(OUT)/cupti_coverage.o $(OUT)/cupti_codec.o
 	$(CXX) $(CPPFLAGS) -isystem $(CUDA_HOME)/include -isystem $(CUPTI_HOME)/include $(CXXFLAGS) -UNDEBUG $(LDFLAGS) $^ -o $@
 test test-rdma test-transport test-nccl test-coverage:
-	@set -eu; work=$$(mktemp -d); trap 'rm -f "$$work/test.sock" "$$work/test.sock.capabilities" "$$work/membership.json" "$$work/test.sock.gpu" "$$work/test.sock.receipt" "$$work/test.sock.receipt.heartbeat" "$$work/test.sock.captured" "$$work/test.sock.incomplete" "$$work/test.sock.stale"; rmdir "$$work"' EXIT; \
+	@set -eu; work=$$(mktemp -d); trap 'rm -f "$$work/test.sock" "$$work/test.sock.capabilities" "$$work/membership.json" "$$work/test.sock.gpu" "$$work/test.sock.receipt" "$$work/test.sock.receipt.heartbeat" "$$work/test.sock.captured" "$$work/test.sock.incomplete" "$$work/test.sock.stale" "$$work/test.sock.incomplete.heartbeat" "$$work/test.sock.stale.heartbeat"; rmdir "$$work"' EXIT; \
 	if [ "$@" = test-nccl ]; then PYTHONPATH=. python3 ../../test/sdk/gpu_registration.py "$$work"; export ETRACE_MEMBERSHIP_FILE="$$work/membership.json"; fi; \
 	ETRACE_FACT_SOCKET="$$work/test.sock" ETRACE_HOST_ID=node ETRACE_JOB_ID=job ETRACE_CLOCK_ERROR_NS=1000 ETRACE_MEMBERSHIP_EPOCH=9 $<; \
 	if [ "$@" = test-coverage ]; then PYTHONPATH=. python3 ../../test/sdk/gpu_registration.py "$$work" --coverage; fi

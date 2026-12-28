@@ -73,7 +73,12 @@ void test_callbacks(int socket, bool overflow) {
 			assert(ncclProfiler_v5.startEvent(context, &network, &net) == ncclSuccess);
 			etrace_receive_tag tag{};
 			if (i == 1) {
+				data.qp.qpNum = 18;
+				assert(ncclProfiler_v5.startEvent(context, &network, &net) == ncclSuccess);
+				etrace_receive_tag second{};
+				assert(!etrace_nccl_take_receive(0, 18, 82, &second) && second.epoch == 9);
 				assert(!etrace_nccl_take_receive(0, 17, 82, &tag) && tag.epoch == 9);
+				assert(std::strcmp(tag.value, second.value) != 0);
 				assert(std::string(tag.value).ends_with(":0:1:0:1:1"));
 			} else if (i == 2) {
 				assert(etrace_nccl_take_receive(0, 18, 82, &tag));
@@ -119,6 +124,7 @@ void test_callbacks(int socket, bool overflow) {
 				assert(row["resources"][2]["kind"] == "rdma_segment_bytes");
 				assert(row["resources"].back()["kind"] == "rdma_transfer");
 			} else if (row["collective"]["segment"] == 1) {
+				assert(row["resources"].size() == 5 && row["resources"][3]["kind"] == "rdma_receive");
 				assert(row["resources"].back()["kind"] == "rdma_receive");
 				assert(!row["collective"].contains("transport_id"));
 			} else {

@@ -564,6 +564,15 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 				append(match, r, v1::COLLECTIVE_PHASE);
 			else
 				reasons.insert("unverified_collective_bridge");
+		} else if (r.kind() == "nccl_copy_scope" && phase == v1::DEVICE_COMPLETE) {
+			const auto records = window_.events_for_resource(key(r));
+			if (records.size() > 65) {
+				reasons.insert("discovery_budget_exhausted");
+			} else {
+				for (const auto* work : records)
+					if (work->activity().activity_kind() == "communication_progress")
+						append(work, r, v1::EXECUTION_ORDER);
+			}
 		} else if (r.kind() == "communication_progress" && e.collective().has_progress_service()) {
 			auto* work = window_.find_event(key(e.collective().progress_service()));
 			if (work)

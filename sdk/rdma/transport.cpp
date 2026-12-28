@@ -3,6 +3,7 @@
 
 #include <arpa/inet.h>
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstring>
 #include <format>
@@ -306,4 +307,60 @@ extern "C" int etrace_remote_consume(etrace_qp* state, uint64_t sequence, etrace
 		state->lost();
 	}
 	return 0;
+}
+
+extern "C" int etrace_dispatch_recv(etrace_qp* state, int count, ibv_wc* completions, etrace_receive_result* results,
+                                    etrace_decode_receive decode, etrace_consume_receive consume, void* context) {
+	constexpr size_t max_poll = 256;
+	if (!state || !state->epoch || !completions || !results || !decode || !consume || count < 1 ||
+	    static_cast<size_t>(count) > max_poll)
+		return -EINVAL;
+	std::array<uint64_t, max_poll> generations{};
+	const auto n = etrace_poll_recv(state, count, completions, generations.data());
+	for (int i = 0; i < n; ++i) {
+		auto& result = results[i];
+		result = {};
+		const auto& wc = completions[i];
+		if (wc.status != IBV_WC_SUCCESS) {
+			result.evidence_status = EIO;
+			result.consumer_status = ECANCELED;
+			continue;
+		}
+		const auto generation = generations[i];
+		result.evidence_status = ENODATA;
+		if (generation) {
+			etrace_segment expected{};
+			etrace_post_receipt receipt{};
+			try {
+				auto rc = decode(context, &wc, &expected, &receipt);
+				auto proof = wc.opcode == IBV_WC_RECV ? ETRACE_RECV_CQE : ETRACE_IMMEDIATE_CQE;
+				result.evidence_status = rc ? rc
+				                            : etrace_remote_visible(state, &expected, &receipt, proof,
+				                                                    generation, &result.visible);
+			} catch (...) {
+				result.evidence_status = EIO;
+			}
+			if (result.evidence_status) {
+				state->received.erase(generation);
+				state->lost();
+			}
+		}
+		// Instrumentation failure must not prevent an application from processing its own completion.
+		try {
+			result.consumer_status = consume(context, &wc);
+		} catch (...) {
+			result.consumer_status = EIO;
+		}
+		if (result.visible.sequence) {
+			result.evidence_status =
+			        result.consumer_status
+			                ? ECANCELED
+			                : etrace_remote_consume(state, result.visible.sequence, &result.consumed);
+			if (result.evidence_status) {
+				state->pending.erase(result.visible.sequence);
+				state->lost();
+			}
+		}
+	}
+	return n;
 }

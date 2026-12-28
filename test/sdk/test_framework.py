@@ -5,6 +5,7 @@ import json
 import os
 import socket
 import tempfile
+import threading
 import unittest
 from unittest.mock import Mock, patch
 
@@ -68,6 +69,44 @@ class FrameworkTests(unittest.TestCase):
             self.assertEqual(self.sender.sequence, 2)
         self.assertTrue(self.sender.emit_latency("TTFT", 14, 15, allow_yield=True))
         self.assertEqual(self.read()["id"]["sequence"], 3)
+
+    def test_explicit_latency_budget_requires_yield_and_respects_deadline(self):
+        for enabled, budget in [(False, 100), (True, -1), (True, 251), (True, True)]:
+            with self.assertRaises(ValueError):
+                self.sender.emit_latency("TTFT", 10, 11, allow_yield=enabled, retry_budget_ms=budget)
+        with patch.object(self.sender, "_socket", Mock()) as channel, patch.object(
+                sdk.time, "monotonic_ns", side_effect=[0, 6_000_000]):
+            channel.sendto.side_effect = BlockingIOError(errno.EAGAIN, "queue busy")
+            self.assertFalse(self.sender.emit_latency("TTFT", 12, 13, allow_yield=True, retry_budget_ms=5))
+            self.assertEqual(channel.sendto.call_count, 1)
+            self.assertEqual(self.sender.delivery_retries, 0)
+
+    def test_bulk_backoff_reuses_payload_and_close_cancels(self):
+        started = threading.Event()
+        def backpressure(payload, path):
+            started.set()
+            raise BlockingIOError(errno.EAGAIN, "queue busy")
+
+        with patch.object(self.sender, "_socket", Mock()) as channel:
+            def recover(payload, path):
+                channel.sendto.side_effect = lambda data, dest: len(data)
+                raise BlockingIOError(errno.ENOBUFS, "busy")
+            channel.sendto.side_effect = recover
+            self.assertTrue(self.sender.emit_latency("TTFT", 10, 11, allow_yield=True, retry_budget_ms=200))
+            self.assertEqual(channel.sendto.call_count, 2)
+            self.assertEqual(channel.sendto.call_args_list[0], channel.sendto.call_args_list[1])
+            channel.sendto.side_effect = backpressure
+            results = []
+            thread = threading.Thread(target=lambda: results.append(
+                self.sender.emit_latency("TTFT", 12, 13, allow_yield=True, retry_budget_ms=250)))
+            thread.start()
+            self.assertTrue(started.wait(1))
+            self.sender.close()
+            thread.join(1)
+            self.assertEqual(results, [False])
+            self.assertLess(channel.sendto.call_count, 28)
+            self.assertFalse(self.sender.emit_latency("TTFT", 14, 15))
+            self.assertEqual(self.sender.dropped, 2)
 
     def test_application_latency_is_an_observation_with_no_invented_dependency(self):
         for kind in ("STEP", "TTFT", "TPOT"):

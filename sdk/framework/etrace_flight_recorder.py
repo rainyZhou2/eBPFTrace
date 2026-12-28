@@ -5,6 +5,7 @@ import errno
 import json
 import math
 import os
+import random
 import socket
 import threading
 import time
@@ -249,7 +250,9 @@ class EventSender:
         self.job = _label(job_id, 256)
         self.error = _number(clock_error_ns, 63)
         self.host_monotonic = host_monotonic
-        self._lock = threading.Lock()
+        self._lock = threading.Condition()
+        self._closed = False
+        self._retrying = set()
         self._seen = OrderedDict()
         self._sources = {}
         self._pid = os.getpid()
@@ -278,11 +281,30 @@ class EventSender:
 
     def close(self):
         with self._lock:
+            self._closed = True
+            self._lock.notify_all()
             self._socket.close()
 
-    def _send(self, fact, key=None, *, allow_yield=False):
+    def _backoff(self, provider, attempt, deadline, retry_budget_ms):
+        delay = .0002
+        if deadline is not None:
+            remaining = (deadline - time.monotonic_ns()) / 1e9
+            if remaining <= 0:
+                return False
+            cap = min(.0002 * (1 << attempt), retry_budget_ms / 12000, remaining)
+            delay = random.uniform(cap / 2, cap)
+        self._retrying.add(provider)
+        try:
+            if self._lock.wait_for(lambda: self._closed, delay):
+                return False
+            return deadline is None or time.monotonic_ns() < deadline
+        finally:
+            self._retrying.remove(provider)
+
+    def _send(self, fact, key=None, *, allow_yield=False, retry_budget_ms=None):
         if self._pid != os.getpid():
             raise RuntimeError("re-open EventSender after fork")
+        deadline = time.monotonic_ns() + retry_budget_ms * 1_000_000 if retry_budget_ms is not None else None
         with self._lock:
             if key is not None and key in self._seen:
                 return False
@@ -293,6 +315,9 @@ class EventSender:
             source, previous = self._sources[provider]
             self._sources[provider] = (source, previous + 1)
             self.sequence += 1
+            if self._closed or provider in self._retrying:
+                self.dropped += 1
+                return False
             fact["id"] = dict(source_instance=source, sequence=previous + 1)
             payload = json.dumps(fact, separators=(",", ":"), ensure_ascii=False).encode()
             if len(payload) <= 65536:
@@ -309,8 +334,9 @@ class EventSender:
                     except OSError as exc:
                         if allow_yield and attempt + 1 < attempts and exc.errno in (
                                 errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS):
+                            if not self._backoff(provider, attempt, deadline, retry_budget_ms):
+                                break
                             self.delivery_retries += 1
-                            time.sleep(0.0002)
                             continue
                         self.dropped += 1
                         return False
@@ -457,7 +483,10 @@ class EventSender:
             fact["resources"].insert(1, token)
         return self._send_collective(fact)
 
-    def emit_latency(self, kind, begin_ns, end_ns, *, allow_yield=False):
+    def emit_latency(self, kind, begin_ns, end_ns, *, allow_yield=False, retry_budget_ms=None):
+        if retry_budget_ms is not None and (not allow_yield or type(retry_budget_ms) is not int
+                                            or not 1 <= retry_budget_ms <= 250):
+            raise ValueError("latency retry budget requires yielding and 1 to 250 ms")
         if kind not in ("STEP", "TTFT", "TPOT"):
             raise ValueError("unsupported latency observation")
         begin = _number(begin_ns, 63, 1)
@@ -471,7 +500,8 @@ class EventSender:
 
         return self._send(dict(schema_version=1, job_id=self.job, host_id=self.host,
                                provider="etrace-pytorch", stamp=stamp(begin),
-                               observation=dict(kind=kind, end=stamp(end))), allow_yield=allow_yield)
+                               observation=dict(kind=kind, end=stamp(end))), allow_yield=allow_yield,
+                          retry_budget_ms=retry_budget_ms)
 
     def emit_dump(self, dump, *, rank, membership_epoch):
         entries, config = dump.get("entries", []), dump.get("pg_config", {})

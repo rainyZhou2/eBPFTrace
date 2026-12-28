@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: Apache-2.0
+import json
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmark/diagnosis"))
+import shadow
+
+
+def event(name):
+    return dict(source_instance=name, sequence="12014398509481985")
+
+
+def edge(source, grade="SEMANTIC"):
+    return dict(prerequisite=event(source), dependent=event("t"), relation="THREAD_ORDER",
+                rule="R-ORDER/1", grade=grade, evidence_refs=[event(source)], reason="prior")
+
+
+def report(**kw):
+    return dict(status="PARTIAL", graph_revision="1", tenant="t", job_id="j", target=event("t"), **kw)
+
+
+def solver(path, response, prelude=""):
+    path.write_text("#!/usr/bin/env python3\nimport json,sys,time\n"
+                    "window = json.load(sys.stdin)\n" + prelude + "\nprint(json.dumps(" + repr(response) + "))\n")
+    path.chmod(0o700)
+    return path
+
+
+class Shadow(unittest.TestCase):
+    def test_semantic_changes_keep_evidence_and_aggregate_context(self):
+        gate = dict(aggregate_id="gate", membership_refs=[event("rank")], latest_ranks=[2])
+        aggregate = dict(prerequisite=dict(aggregate_id="gate"), dependent=dict(event=event("t")),
+                         relation="GATE", grade="SEMANTIC", rule="R-GATE/3")
+        original = report(edges=[edge("up", "OBSERVED"), edge("lost"), edge("weaker"), edge("same")])
+        proposed = report(edges=[edge("up"), edge("weaker", "INFERRED"), edge("same")],
+                          aggregate_edges=[aggregate], aggregate_nodes=[gate])
+        audit = shadow.strong_edges(original, proposed)
+        self.assertEqual(len(audit["added"]), 1)
+        self.assertEqual(audit["added"][0]["after"], [aggregate])
+        self.assertEqual(audit["gates"]["after"]["gate"]["membership_refs"], [event("rank")])
+        self.assertEqual(audit["upgraded"][0]["before"][0]["grade"], "OBSERVED")
+        self.assertEqual(audit["upgraded"][0]["after"][0]["evidence_refs"], [event("up")])
+        self.assertEqual(len(audit["removed"]), 2)
+        self.assertEqual([r["after"][0]["grade"] for r in audit["removed"] if r["after"]], ["INFERRED"])
+        with self.assertRaises(ValueError):
+            shadow.strong_edges(original, report(edges=[dict(grade="SEMANTIC")]))
+
+    def test_watch_pins_cutoff_and_preserves_reports_in_separate_namespaces(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            left = solver(root / "old", report(edges=[edge("weak", "OBSERVED")]))
+            right = solver(root / "new", report(edges=[edge("weak")]))
+            inbox = root / "inbox"
+            inbox.mkdir()
+            window = dict(tenant="t", job_id="j", revision="1", target=event("t"),
+                          end_ns="98", input_cutoff_ns="99")
+            for i in range(3):
+                (inbox / f"{i}.json").write_text(json.dumps(dict(window, input_cutoff_ns=str(99+i))))
+            out = root / "out"
+            summary = shadow.watch(inbox, out, left, right, as_json=True, limit=2, seconds=10, timeout=2)
+            self.assertEqual((summary["compared"], summary["changed"], summary["failed"]), (2, 2, 0))
+            for i in range(2):
+                name = shadow.digest((inbox / f"{i}.json").read_bytes()) + ".json"
+                diff = json.loads((out / "diff" / name).read_text())
+                self.assertEqual(diff["input_cutoff_ns"], str(99+i))
+                for side in ("baseline", "candidate"):
+                    data = json.loads((out / side / name).read_text())
+                    self.assertEqual(shadow.digest(shadow.canonical(data).encode()), diff[side])
+                self.assertEqual(len(diff["strong_edges"]["upgraded"]), 1)
+            with self.assertRaises(FileExistsError):
+                shadow.watch(inbox, out, left, right, limit=1, seconds=1, timeout=1)
+
+    def test_mismatched_cutoff_failed_comparison_and_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = b'{"input_cutoff_ns":"100"}'
+            left = solver(root / "old", report(input_cutoff_ns="100"))
+            right = solver(root / "new", report(input_cutoff_ns="101"))
+            with self.assertRaises(ValueError):
+                shadow.shadow(source, left, right, True)
+            slow = solver(root / "slow", report(), "time.sleep(3)")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                shadow.solve(source, slow, True, .1)
+            inbox = root / "inbox"
+            inbox.mkdir()
+            (inbox / "window.json").write_bytes(source)
+            summary = shadow.watch(inbox, root / "out", left, right, as_json=True, limit=1, seconds=3, timeout=1)
+            self.assertEqual((summary["compared"], summary["failed"]), (0, 1))
+            self.assertFalse(list((root / "out/diff").iterdir()))

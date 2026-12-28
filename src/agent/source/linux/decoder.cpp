@@ -228,8 +228,12 @@ struct Decoder::State {
 			miss(source, "event_budget");
 		} else {
 			++sent;
-			if (e.has_actor() && e.actor().kind() == "thread")
-				scopes.bind(e);
+			if (e.actor().kind() == "thread" && !scopes.bind(e)) {
+				e.mutable_actor()->set_partial(true);
+				if (e.has_lifecycle() &&
+				    causality::key(e.lifecycle().resource()) == causality::key(e.actor()))
+					e.mutable_lifecycle()->mutable_resource()->set_partial(true);
+			}
 			if (!sink.emit(std::move(e)).ok())
 				miss(source, "sink_backpressure");
 		}

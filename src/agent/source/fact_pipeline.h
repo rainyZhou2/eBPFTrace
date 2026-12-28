@@ -40,6 +40,7 @@ public:
 	causality::Status flush(std::stop_token st) override;
 
 	void persisted(const causality::v1::FactBatch& batch);
+	void update_persisted_counts(causality::v1::FactBatch& batch);
 	void set_sync(TimeSync sync);
 	uint64_t epoch() const;
 	void add_clock_sample(const std::string& domain, causality::ClockSample sample);

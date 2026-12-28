@@ -1,5 +1,7 @@
 #include <gtest/gtest.h>
 
+#include "process_scope_fixture.h"
+
 #include <linux/futex.h>
 #include <algorithm>
 #include <cerrno>
@@ -46,7 +48,8 @@ linux_record placed(unsigned kind, uint64_t ts) {
 struct LinuxSourceTest : ::testing::Test, causality::IEventSink {
 	std::vector<v1::Event> events;
 	bool reject = false;
-	causality::SourceConfig config{.host_id = "host", .job_id = "job"};
+	etrace::testing::ProcessScopeFixture proc;
+	causality::SourceConfig config{.host_id = "host", .job_id = "job", .proc_root = proc.root.path()};
 	Decoder decoder{config, *this};
 
 	causality::Status emit(v1::Event ev) override {
@@ -96,6 +99,17 @@ struct LinuxSourceTest : ::testing::Test, causality::IEventSink {
 		                 .kind = kind});
 	}
 };
+
+TEST_F(LinuxSourceTest, UnknownBirthDoesNotProduceAStableActorOrLifecycle) {
+	feed(LS_FORK, 100, 0, 0, 42);
+	ASSERT_EQ(events.size(), 1u);
+	EXPECT_FALSE(events.front().has_execution_scope());
+	EXPECT_TRUE(events.front().actor().partial());
+	EXPECT_TRUE(events.front().lifecycle().resource().partial());
+	feed(LS_IN, 120);
+	EXPECT_TRUE(events.back().has_execution_scope());
+	EXPECT_FALSE(events.back().actor().partial());
+}
 
 TEST_F(LinuxSourceTest, WakeSuccessSplitsBlockedAndRunnableIgnoringDuplicateAndWaking) {
 	feed(LS_IN, 100);

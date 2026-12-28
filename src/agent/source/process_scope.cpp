@@ -44,7 +44,8 @@ bool read_process_scope(const std::string& dir, const std::string& boot, const s
 	const auto generation = birth_ns(dir);
 	const auto local = namespace_id(dir);
 	struct stat info{};
-	if (boot.empty() || !generation || !local || ::stat((dir + "/ns/pid").c_str(), &info) || !info.st_ino)
+	if (boot.empty() || host.empty() || !pid || !generation || !local || ::stat((dir + "/ns/pid").c_str(), &info) ||
+	    !info.st_ino || birth_ns(dir) != generation)
 		return false;
 	scope.set_host_boot_id(boot);
 	scope.set_host_tgid(pid);
@@ -63,13 +64,20 @@ HostScopes::HostScopes(std::string root) : root_(std::move(root)) {
 }
 
 bool HostScopes::bind(causality::v1::Event& event) {
+	event.clear_execution_scope();
 	const auto& actor = event.actor();
 	if (boot_.empty() || actor.kind() != "thread" || !causality::stable(actor) || actor.scope() != event.host_id())
 		return false;
 	const auto& text = actor.opaque_id();
 	auto key = std::pair{text, actor.generation()};
+	const auto action = event.lifecycle().action();
+	const bool retiring = action == causality::v1::ResourceLifecycle::DESTROY;
+	if (action == causality::v1::ResourceLifecycle::CREATE || event.transition().reason() == "sched_process_exec")
+		threads_.erase(key);
 	if (auto it = threads_.find(key); it != threads_.end() && it->second.process().scope() == event.host_id()) {
 		*event.mutable_execution_scope() = it->second;
+		if (retiring)
+			threads_.erase(it);
 		return true;
 	}
 	uint32_t pid = 0, tid = 0;
@@ -93,6 +101,8 @@ bool HostScopes::bind(causality::v1::Event& event) {
 	scope.set_namespace_tid(local);
 	*scope.mutable_owner() = actor;
 	*event.mutable_execution_scope() = scope;
+	if (retiring)
+		return true;
 	if (threads_.size() >= 4096)
 		threads_.erase(threads_.begin());
 	threads_.insert_or_assign(std::move(key), std::move(scope));

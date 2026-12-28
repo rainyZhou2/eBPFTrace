@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
+
 #include <linux/futex.h>
 #include <signal.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "process_scope_fixture.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -160,7 +162,9 @@ TEST(GpuAndRdmaExtensions, StreamWaitEventRdmaFramesAndNvidiaPostEventIrq) {
 
 TEST(LinuxAndGpuCausality, PrivateFutexWordPairingWithoutAddressLeak) {
 	VectorEventSink sink;
-	agent::linux_source::Decoder dec({.host_id = "h1", .job_id = "j1", .max_events_per_second = 10000}, sink);
+	etrace::testing::ProcessScopeFixture proc(20, 21, 1000000000);
+	agent::linux_source::Decoder dec(
+	        {.host_id = "h1", .job_id = "j1", .proc_root = proc.root.path(), .max_events_per_second = 10000}, sink);
 	dec.configure(1, 10000);
 
 	constexpr uint64_t kSecretUaddr = 0x7ffedeadbeefULL;
@@ -221,7 +225,9 @@ TEST(LinuxAndGpuCausality, PrivateFutexWordPairingWithoutAddressLeak) {
 
 TEST(LinuxAndGpuCausality, KernelMmapLockPageCacheNvidiaUvmIoUringAndTcpSendCausality) {
 	VectorEventSink sink;
-	agent::linux_source::Decoder dec({.host_id = "h1", .job_id = "j1", .max_events_per_second = 20000}, sink);
+	etrace::testing::ProcessScopeFixture proc(30, 31, 1000000000);
+	agent::linux_source::Decoder dec(
+	        {.host_id = "h1", .job_id = "j1", .proc_root = proc.root.path(), .max_events_per_second = 20000}, sink);
 	dec.configure(1, 20000);
 
 	// 1. Page fault containing mmap_lock contention + page cache folio wait + writeback throttle.

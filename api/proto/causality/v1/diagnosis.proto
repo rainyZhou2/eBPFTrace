@@ -165,6 +165,7 @@ message GraphNode {
   optional uint32 rank = 10;
   Identity actor = 11;
   repeated Identity resources = 12;
+  string stage_key = 13;
 }
 
 message ProbePlan {
@@ -242,6 +243,7 @@ message CoverageAssessment {
   repeated EventId evidence_refs = 5;
   repeated Interval intervals = 6;
   bool intervals_truncated = 7;
+  repeated string verified_classes = 8;
 }
 
 message ImpactFilter {

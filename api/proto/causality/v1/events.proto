@@ -105,6 +105,8 @@ message Event {
   DeviceAllocation allocation = 40;
   string workload_class = 41;
   string probe_source = 42;
+  string workload_cohort = 43;
+  string probe_version = 44;
   optional uint64 replay_release_ns = 19; // Offset from the replay origin, independent of queueing.
   ExecutionScope execution_scope = 16;
   string capture_ref = 17;
@@ -337,6 +339,7 @@ message Synchronization {
   Outcome outcome = 2;
   string matched_operation = 3;
   optional uint64 stream_prefix = 4;
+  optional sint64 lease_until_ns = 5;
 }
 
 message RdmaActivity {
@@ -647,6 +650,8 @@ message DeviceRegistration {
   string sharing = 9;
   repeated uint32 contexts = 10;
   uint64 heartbeat_ttl_ns = 11;
+  uint64 owner_begin_ns = 12;
+  uint64 owner_end_ns = 13;
 }
 
 message SolverPolicy {

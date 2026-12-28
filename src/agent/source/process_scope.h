@@ -12,7 +12,7 @@ bool read_process_scope(const std::string& dir, const std::string& boot, const s
 class HostScopes {
 public:
 	explicit HostScopes(std::string root);
-	bool bind(causality::v1::Event& event);
+	[[nodiscard]] bool bind(causality::v1::Event& event);
 
 private:
 	std::string root_, boot_;

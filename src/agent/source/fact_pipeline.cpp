@@ -105,6 +105,20 @@ void FactPipeline::persisted(const v1::FactBatch& batch) {
 	}
 }
 
+void FactPipeline::update_persisted_counts(v1::FactBatch& batch) {
+	if (!batch.events_size() || !batch.events(0).activity().has_coverage_heartbeat())
+		return;
+	std::lock_guard lock(mu_);
+	for (auto& event : *batch.mutable_events()) {
+		if (!event.activity().has_coverage_heartbeat())
+			continue;
+		auto& pulse = *event.mutable_activity()->mutable_coverage_heartbeat();
+		const auto it = activity_counts_.find(pulse.source());
+		if (it != activity_counts_.end())
+			pulse.set_agent_persisted(std::min(it->second.persisted, pulse.agent_received()));
+	}
+}
+
 causality::Status FactPipeline::emit(v1::Event event) {
 	using causality::Status;
 	std::lock_guard lock(mu_);
@@ -247,7 +261,8 @@ std::vector<v1::FactBatch> FactPipeline::drain_batches(int64_t now_ns) {
 		const int feature =
 		        e.payload_case() >= v1::Event::kDeviceStall ? static_cast<int>(e.payload_case()) : 0;
 		auto& group = pending[{e.contract_revision(), feature}];
-		const size_t cost = e.ByteSizeLong() + 4;
+		// Reserve space for the final varint and nested protobuf lengths after earlier batches commit.
+		const size_t cost = e.ByteSizeLong() + 4 + (e.activity().has_coverage_heartbeat() ? 16 : 0);
 		if (!group.bytes || static_cast<size_t>(out[group.index].events_size()) >= cfg_.max_batch_events ||
 		    group.bytes + cost > cfg_.max_batch_bytes) {
 			group.index = out.size();
@@ -258,10 +273,19 @@ std::vector<v1::FactBatch> FactPipeline::drain_batches(int64_t now_ns) {
 		*out[group.index].add_events() = std::move(e);
 		group.bytes += cost;
 	};
-	for (auto& item : ready)
-		append(std::move(item.event));
+	std::vector<v1::Event*> pulses;
+	for (auto& item : ready) {
+		if (item.event.activity().has_coverage_heartbeat())
+			pulses.push_back(&item.event);
+		else
+			append(std::move(item.event));
+	}
 	for (auto& [_, gap] : gaps)
 		append(std::move(gap));
+	// A terminal pulse and its activity can leave reorder together. Only the spool can confirm delivery.
+	pending.clear();
+	for (auto* pulse : pulses)
+		append(std::move(*pulse));
 	return out;
 }
 

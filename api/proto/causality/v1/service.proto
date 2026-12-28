@@ -102,6 +102,14 @@ message ContractCapabilities {
   repeated uint32 payload_tags = 2;
 }
 
+message ProbeDelivery {
+  string source = 1;
+  uint64 events = 2;
+  uint64 exported_bytes = 3;
+  uint64 losses = 4;
+  uint64 pending = 5;
+}
+
 message PlanOutcome {
   string diagnosis_id = 1;
   uint64 revision = 2;
@@ -124,4 +132,6 @@ message PlanOutcome {
   uint32 closed_gaps = 19;
   uint64 revocation_epoch = 20;
   ProbeCost estimated_cost = 21;
+  repeated ProbeDelivery deliveries = 22;
+  bool shared_cost_measurement = 23;
 }

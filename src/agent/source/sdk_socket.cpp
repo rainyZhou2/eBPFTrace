@@ -243,7 +243,7 @@ bool SdkSocket::process(std::string_view bytes, int pid) {
 	v1::Event e;
 	if (!google::protobuf::json::JsonStringToMessage(bytes, &e).ok() || !causality::valid(e.id()) ||
 	    e.has_capabilities() || e.has_execution_scope() || !e.dependencies().empty() || !e.probe_source().empty() ||
-	    !e.workload_class().empty() ||
+	    !e.workload_class().empty() || !e.workload_cohort().empty() || !e.probe_version().empty() ||
 	    (!e.capture_ref().empty() &&
 	     (!coverage_pid_ || !e.has_device_stall() || e.capture_ref().size() > 256 ||
 	      std::ranges::any_of(e.capture_ref(), [](unsigned char c) { return c < 32 || c == 127; }))) ||
@@ -289,7 +289,12 @@ bool SdkSocket::process(std::string_view bytes, int pid) {
 		e.clear_execution_scope();
 		if (e.actor().kind() == "thread")
 			e.mutable_actor()->set_partial(true);
-		if (e.activity().has_coverage_heartbeat() || !e.collective().bridge_id().empty())
+		if (e.activity().has_coverage_heartbeat() || !e.collective().bridge_id().empty() ||
+		    e.has_workload_phase() || e.has_batch_membership() || e.actor().kind() == "cuda_stream" ||
+		    std::ranges::any_of(e.resources(), [](const auto& r) {
+			    return r.kind() == "gpu" || r.kind() == "gpu_partition" || r.kind() == "cuda_context" ||
+			           r.kind() == "cuda_stream";
+		    }))
 			return false;
 	}
 	return sink_.emit(std::move(e)).ok();

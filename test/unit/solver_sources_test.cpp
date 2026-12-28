@@ -1,11 +1,14 @@
 #include <gtest/gtest.h>
 
+#include "process_scope_fixture.h"
+
 #include <algorithm>
 #include <string>
 
 #include "agent/source/fact_pipeline.h"
 #include "agent/source/gpu/cuda_semantics.h"
 #include "agent/source/linux/decoder.h"
+#include "agent/source/process_scope.h"
 #include "causality/engine.h"
 
 namespace etrace {
@@ -13,10 +16,12 @@ namespace {
 
 namespace v1 = causality::v1;
 
-class SolverSources : public testing::Test {
+class SolverSources : public ::testing::Test {
 protected:
 	agent::FactPipeline pipeline{{.host_id = "node", .job_id = "attempt", .clock_error_ns = 2}};
-	agent::linux_source::Decoder decoder{{.host_id = "node", .job_id = "attempt"}, pipeline};
+	etrace::testing::ProcessScopeFixture proc;
+	agent::linux_source::Decoder decoder{{.host_id = "node", .job_id = "attempt", .proc_root = proc.root.path()},
+	                                     pipeline};
 	v1::WindowInput input;
 
 	void SetUp() override {
@@ -63,6 +68,9 @@ protected:
 		c->mutable_operation()->set_name("all_reduce");
 		c->mutable_operation()->set_dtype("float32");
 		c->mutable_operation()->set_count(64);
+		arrival.set_host_id("node");
+		agent::HostScopes scopes(proc.root.path());
+		ASSERT_TRUE(scopes.bind(arrival));
 		ASSERT_TRUE(pipeline.emit(std::move(arrival)).ok());
 		ASSERT_TRUE(pipeline.flush({}).ok());
 		for (const auto& batch : pipeline.drain_batches(2000)) {

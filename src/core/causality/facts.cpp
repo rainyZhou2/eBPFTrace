@@ -1,8 +1,10 @@
 #include "core/causality/facts.h"
 
+#include <charconv>
 #include <limits>
 
 #include "core/causality/evidence.h"
+#include "platform/hex.h"
 
 namespace etrace::causality {
 namespace {
@@ -128,8 +130,69 @@ bool valid_device_evidence(const v1::Event& event) {
 	return elapsed(event.stamp(), s.end()).value_or(0) > 0;
 }
 
+bool same_process(const v1::ExecutionScope& a, const v1::ExecutionScope& b) {
+	return stable(a.process()) && stable(b.process()) && key(a.process()) == key(b.process()) &&
+	       a.host_boot_id() == b.host_boot_id() && a.pid_namespace() == b.pid_namespace() &&
+	       a.namespace_tgid() == b.namespace_tgid() && a.host_tgid() == b.host_tgid();
+}
+
+namespace {
+bool consistent_scope(const v1::Event& event) {
+	const auto& scope = event.execution_scope();
+	if (scope.has_owner() &&
+	    (scope.owner().scope() != event.host_id() ||
+	     scope.owner().opaque_id() != std::to_string(scope.host_tgid()) + ":" + std::to_string(scope.host_tid())))
+		return false;
+	if (scope.has_device() && scope.device().kind() != "gpu" && scope.device().kind() != "gpu_partition")
+		return false;
+	if (scope.has_device() && scope.has_physical_device() && scope.device().kind() == "gpu" &&
+	    key(scope.device()) != key(scope.physical_device()))
+		return false;
+	auto matches = [&](const v1::Identity& r) {
+		if (!stable(r))
+			return true;
+		const v1::Identity* expected = nullptr;
+		if (r.kind() == "gpu_partition")
+			expected = &scope.device();
+		else if (r.kind() == "gpu")
+			expected = &scope.physical_device();
+		else if (r.kind() == "cuda_context")
+			expected = &scope.context();
+		else if (r.kind() == "cuda_stream")
+			expected = &scope.stream();
+		return !expected || (r.scope() == event.host_id() && stable(*expected) && key(r) == key(*expected));
+	};
+	if (!matches(event.actor()))
+		return false;
+	for (const auto& r : event.resources())
+		if (!matches(r))
+			return false;
+	if (scope.has_device() && stable(event.collective().device()) &&
+	    key(scope.device()) != key(event.collective().device()))
+		return false;
+	if (scope.has_context() && scope.has_stream() &&
+	    (event.provider() == "etrace-cupti" || event.provider() == "etrace-workload")) {
+		const auto& token = scope.stream().opaque_id();
+		const auto prefix = scope.context().opaque_id() + ":";
+		if (!token.starts_with(prefix))
+			return false;
+		uint32_t stream = 0;
+		const auto* end = token.data() + token.size();
+		const auto [pos, err] = std::from_chars(token.data() + prefix.size(), end, stream);
+		if (err != std::errc{} || pos != end || stream == UINT32_MAX)
+			return false;
+	}
+	return true;
+}
+}  // namespace
+
 bool valid(const v1::Event& event) {
-	if (event.workload_class().size() > 128 || event.probe_source().size() > 128 ||
+	if ((!event.workload_cohort().empty() && !is_lower_hex(event.workload_cohort(), 64)) ||
+	    event.probe_version().size() > 128 || (!event.probe_version().empty() && event.probe_source().empty()) ||
+	    (event.synchronization().has_lease_until_ns() &&
+	     (event.synchronization().action() != v1::Synchronization::ACQUIRE || !event.stamp().has_normalized_ns() ||
+	      event.synchronization().lease_until_ns() <= event.stamp().normalized_ns())) ||
+	    event.workload_class().size() > 128 || event.probe_source().size() > 128 ||
 	    (!event.probe_source().empty() && event.provider() != "etrace-linux") || event.schema_version() != 1 ||
 	    event.contract_revision() > 1 || event.capture_ref().size() > 256 || !valid(event.id()) ||
 	    !bounded(event.job_id()) || !bounded(event.host_id()) || !bounded(event.provider(), 128) ||
@@ -141,8 +204,9 @@ bool valid(const v1::Event& event) {
 	}
 	if (event.has_execution_scope()) {
 		const auto& s = event.execution_scope();
-		if (!bounded(s.host_boot_id(), 64) || !s.host_tgid() || !s.namespace_tgid() || !s.pid_namespace() ||
-		    !stable(s.process()) || s.process().scope() != event.host_id() || s.process().kind() != "process" ||
+		if (!consistent_scope(event) || !bounded(s.host_boot_id(), 64) || !s.host_tgid() ||
+		    !s.namespace_tgid() || !s.pid_namespace() || !stable(s.process()) ||
+		    s.process().scope() != event.host_id() || s.process().kind() != "process" ||
 		    s.process().opaque_id() != s.host_boot_id() + ":" + std::to_string(s.host_tgid()) ||
 		    (s.has_owner() && (!s.host_tid() || !s.namespace_tid() || s.owner().kind() != "thread" ||
 		                       !stable(s.owner()) || key(s.owner()) != key(event.actor()))) ||

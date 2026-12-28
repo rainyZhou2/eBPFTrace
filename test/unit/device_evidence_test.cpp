@@ -253,6 +253,40 @@ TEST_F(DeviceEvidence, BoundsSubtractInnerAndOuterWorkSeparately) {
 	EXPECT_EQ(lookup(d, "exposed_wait_ns")->bounds().upper_ns(), 53u);
 }
 
+TEST_F(DeviceEvidence, PartialProofKeepsOnlyClosedSlicesWithoutPublishingWholeWindow) {
+	activity(1, 30, 50, "cuda_nccl_kernel");
+	attest();
+	stamp(input.mutable_events(5)->mutable_coverage_manifest()->mutable_watermark(), 70);
+	auto result = solve(input, budget);
+	EXPECT_FALSE(result.has_peer_gpu_impact_ns());
+	auto* loss = lookup(result, "exposed_wait_ns");
+	ASSERT_NE(loss, nullptr);
+	EXPECT_EQ(loss->state(), "PARTIAL");
+	EXPECT_EQ(loss->bounds().lower_ns(), 30u);
+	EXPECT_FALSE(loss->bounds().has_upper_ns());
+	ASSERT_EQ(result.coverage_assessments_size(), 1);
+	std::vector<std::pair<int64_t, int64_t>> proved;
+	for (const auto& span : result.coverage_assessments(0).intervals())
+		if (span.kind() == v1::CoverageAssessment::EXPOSED)
+			proved.emplace_back(span.begin_ns(), span.end_ns());
+	EXPECT_EQ(proved, (decltype(proved){{20, 30}, {50, 70}}));
+}
+
+TEST_F(DeviceEvidence, HeartbeatRejectsImpossibleAgentWatermarks) {
+	attest();
+	auto& e = add("session", 1, 90, "etrace-cupti");
+	*e.add_resources() = gpu;
+	e.mutable_activity()->set_activity_kind("coverage_heartbeat");
+	auto* pulse = e.mutable_activity()->mutable_coverage_heartbeat();
+	pulse->set_source("activities");
+	pulse->set_epoch(3);
+	pulse->set_agent_received(0);
+	pulse->set_agent_persisted(1);
+	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
+	pulse->set_agent_persisted(0);
+	EXPECT_TRUE(solve(input, budget).has_peer_gpu_impact_ns());
+}
+
 TEST_F(DeviceEvidence, HeartbeatCannotReplaceIndependentSealOrHideLoss) {
 	attest();
 	auto& e = add("session", 1, 90, "etrace-cupti");

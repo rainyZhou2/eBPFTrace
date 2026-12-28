@@ -63,7 +63,8 @@ std::string_view verify_stream(DeviceCoverage& coverage, CoverageStream& stream,
 	const auto ttl = config.heartbeat_ttl_ns;
 	auto cursor = a->earliest;
 	std::ranges::sort(stream.pulses, {}, [](const auto* e) { return e->stamp().normalized_ns(); });
-	uint64_t reported = 0;
+	uint64_t reported = 0, persisted = 0;
+	bool counted = false;
 	std::string_view session;
 	for (const auto* e : stream.pulses) {
 		const auto& pulse = e->activity().coverage_heartbeat();
@@ -73,6 +74,14 @@ std::string_view verify_stream(DeviceCoverage& coverage, CoverageStream& stream,
 		    (!session.empty() && session != e->id().source_instance()) || e->host_id() != config.host ||
 		    time->latest < a->earliest || time->earliest > b->latest)
 			return "heartbeat_conflict";
+		if (pulse.has_agent_received() != pulse.has_agent_persisted() ||
+		    (counted && !pulse.has_agent_received()) ||
+		    (pulse.has_agent_received() &&
+		     (pulse.agent_persisted() > pulse.agent_received() || pulse.agent_persisted() < persisted ||
+		      pulse.agent_received() != pulse.event_count())))
+			return "agent_watermark_conflict";
+		counted = pulse.has_agent_received();
+		persisted = pulse.agent_persisted();
 		if (pulse.has_watermark()) {
 			auto mark = time_range(pulse.watermark());
 			if (!mark || mark->earliest > time->latest || mark->earliest > w->latest)

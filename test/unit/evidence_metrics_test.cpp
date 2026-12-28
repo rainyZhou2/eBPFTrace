@@ -47,6 +47,18 @@ TEST(EvidenceMetrics, CountsRanksOnceAcrossPhasesAndSeparatesNamespaces) {
 	EXPECT_EQ(closure.Add({{"operation", "allreduce"}, {"size_bucket", "small"}, {"state", "partial"}}).Value(), 1);
 }
 
+TEST(EvidenceMetrics, SeparatesActivityClassFromDeviceType) {
+	telemetry::Registry registry(false);
+	EvidenceMetrics evidence(registry);
+	v1::Diagnosis report;
+	auto& assessment = *report.add_coverage_assessments();
+	assessment.mutable_scope()->set_kind("gpu_partition");
+	assessment.set_state("VERIFIED");
+	evidence.observe(report, {});
+	auto& coverage = registry.counter_family("etrace_coverage_windows_total");
+	for (const auto* kind : {"compute", "copy", "communication"})
+		EXPECT_EQ(coverage.Add({{"activity_class", kind}, {"state", "VERIFIED"}}).Value(), 1);
+}
 TEST(EvidenceMetrics, BoundsLabelsAndRecordsEachRequiredProviderOnce) {
 	telemetry::Registry registry(false);
 	EvidenceMetrics evidence(registry);

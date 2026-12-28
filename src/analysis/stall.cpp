@@ -202,13 +202,21 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 		assessment.add_reason_codes(reason);
 		return {};
 	};
+	const auto requested = outer;
 	for (const auto& [source, stream] : coverage.streams) {
-		if (time_range(stream.open->stamp())->latest > outer.first ||
-		    time_range(stream.close->coverage_manifest().watermark())->earliest < outer.second)
-			return fail("incomplete_device_window");
+		outer.first = std::max(outer.first, time_range(stream.open->stamp())->latest);
+		outer.second =
+		        std::min(outer.second, time_range(stream.close->coverage_manifest().watermark())->earliest);
 	}
-	record_interval(assessment, Assessment::COVERED, outer);
-
+	if (outer.first >= outer.second)
+		return fail("incomplete_device_window");
+	inner.first = std::max(inner.first, outer.first);
+	inner.second = std::min(inner.second, outer.second);
+	if (outer != requested) {
+		assessment.add_reason_codes("incomplete_device_window");
+		record_interval(assessment, Assessment::UNVERIFIED, {requested.first, outer.first});
+		record_interval(assessment, Assessment::UNVERIFIED, {outer.second, requested.second});
+	}
 	if (coverage.proof.size() > scans)
 		return fail("activity_budget_exhausted");
 	scans -= coverage.proof.size();
@@ -216,8 +224,24 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 		evidence.insert(key(marker->id()));
 		*assessment.add_evidence_refs() = marker->id();
 	}
-	if (intersects(coverage.opaque, outer))
-		return fail("communication_progress_unknown");
+	const bool opaque = intersects(coverage.opaque, outer);
+	if (opaque) {
+		assessment.add_reason_codes("communication_progress_unknown");
+		auto cursor = outer.first;
+		auto it = std::ranges::upper_bound(coverage.opaque, cursor, {}, &Interval::second);
+		for (; it != coverage.opaque.end() && it->first < outer.second; ++it) {
+			if (!scans)
+				return fail("activity_budget_exhausted");
+			--scans;
+			record_interval(assessment, Assessment::COVERED, {cursor, it->first});
+			record_interval(assessment, Assessment::UNVERIFIED,
+			                {std::max(cursor, it->first), std::min(outer.second, it->second)});
+			cursor = it->second;
+		}
+		record_interval(assessment, Assessment::COVERED, {cursor, outer.second});
+	} else {
+		record_interval(assessment, Assessment::COVERED, outer);
+	}
 	Intervals waits, possible;
 	for (auto* event : blocked) {
 		const auto& s = event->device_stall();
@@ -260,8 +284,11 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 		const auto finish = std::min({inner.second, to->earliest, peer_ready->earliest});
 		const auto lo = std::max(outer.first, from->earliest);
 		const auto hi = std::min({outer.second, to->latest, peer_ready->latest});
-		if (lo >= hi)
+		if (lo >= hi) {
+			if (outer != requested && (to->latest <= outer.first || from->earliest >= outer.second))
+				continue;
 			return fail("unproven_blocker_interval");
+		}
 		possible.emplace_back(lo, hi);
 		if (begin < finish)
 			waits.emplace_back(begin, finish);
@@ -272,11 +299,21 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 		return fail("missing_protocol_blocker");
 	merge_slices(waits);
 	merge_slices(possible);
+	if (opaque) {
+		Intervals known, potential;
+		if (!subtract(waits, coverage.opaque, known, scans, nullptr) ||
+		    !subtract(possible, coverage.opaque, potential, scans, nullptr))
+			return fail("activity_budget_exhausted");
+		if (potential.empty())
+			return {};
+		waits.swap(known);
+		possible.swap(potential);
+	}
 	Exposure result;
 	if (!subtract(waits, coverage.work, result.lower, scans, &assessment) ||
 	    !subtract(possible, coverage.inner_work, result.upper, scans, nullptr))
 		return fail("activity_budget_exhausted");
-	assessment.set_state("VERIFIED");
+	assessment.set_state(opaque || outer != requested ? "PARTIAL" : "VERIFIED");
 	return result;
 }
 
@@ -345,12 +382,13 @@ void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Events& ev
 			blockers[key(e->device_stall().blocked_phase())].push_back(e);
 
 	struct Totals {
+		bool complete = true;
 		std::map<ResourceKey, Intervals> lower, upper;
 	};
 	Totals physical, partitions;
 	size_t scans = budget.max_edges;
-	bool complete = !out.truncated() && !out.coverage().sources_with_gaps() && !out.coverage().rejected_events() &&
-	                !out.coverage().conflicting_ids();
+	const bool consistent = !out.truncated() && !out.coverage().sources_with_gaps() &&
+	                        !out.coverage().rejected_events() && !out.coverage().conflicting_ids();
 	std::set<EventKey> visited;
 	for (const auto& edge : out.aggregate_edges()) {
 		if (budget.interrupted())
@@ -363,6 +401,10 @@ void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Events& ev
 		const auto& c = done.collective();
 		if (c.phase() != v1::DEVICE_COMPLETE || c.outcome() != v1::SATISFIED)
 			continue;
+		auto& totals = c.device().kind() == "gpu_partition" ? partitions : physical;
+		auto& complete = totals.complete;
+		if (c.device().kind() != "gpu" && c.device().kind() != "gpu_partition")
+			partitions.complete = physical.complete = false;
 		auto found = indexed.find(edge.prerequisite().aggregate_id());
 		if (found == indexed.end() || !found->second.bounded || !visited.insert(id).second) {
 			complete = false;
@@ -418,7 +460,9 @@ void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Events& ev
 		} else {
 			const auto& d = device->second;
 			auto proved = exposed(d, gate, done, blockers[id], inner, outer, assessment, evidence, scans);
-			if (assessment.evidence_refs_size() >= 2 && assessment.state() != "CONFLICT") {
+			if (assessment.evidence_refs_size() >= 2 && assessment.state() != "CONFLICT" &&
+			    std::ranges::find(assessment.reason_codes(), "incomplete_device_window") ==
+			            assessment.reason_codes().end()) {
 				auto lo = overlap(d.inner_compute, inner, scans);
 				auto hi = overlap(d.compute, outer, scans);
 				if (lo && hi && *lo <= *hi) {
@@ -451,7 +495,15 @@ void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Events& ev
 				complete = false;
 				continue;
 			}
-			auto& totals = c.device().kind() == "gpu_partition" ? partitions : physical;
+			if (assessment.state() != "VERIFIED") {
+				complete = false;
+				loss.set_level("L1");
+				measure(loss, lower);
+				loss.set_state("PARTIAL");
+				*loss.mutable_reason_codes() = assessment.reason_codes();
+				*loss.mutable_evidence_refs() = assessment.evidence_refs();
+				continue;
+			}
 			auto& low = totals.lower[device->first];
 			auto& high = totals.upper[device->first];
 			low.insert(low.end(), proved->lower.begin(), proved->lower.end());
@@ -466,11 +518,13 @@ void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Events& ev
 		*loss.mutable_reason_codes() = assessment.reason_codes();
 		complete = false;
 	}
-	if (complete) {
+	if (consistent && physical.complete) {
 		if (auto sum = total(physical.lower))
 			out.set_peer_gpu_impact_ns(*sum);
 		if (auto sum = total(physical.upper))
 			out.set_peer_gpu_impact_upper_ns(*sum);
+	}
+	if (consistent && partitions.complete) {
 		if (auto sum = total(partitions.lower))
 			out.set_peer_partition_impact_ns(*sum);
 		if (auto sum = total(partitions.upper))

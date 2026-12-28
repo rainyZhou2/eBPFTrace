@@ -63,11 +63,13 @@ void EvidenceMetrics::observe(const v1::Diagnosis& d, const v1::WindowInput& inp
 	}
 	for (const auto& c : d.coverage_assessments()) {
 		static const std::set<std::string_view> known{"VERIFIED", "PARTIAL", "CONFLICT", "UNKNOWN"};
-		auto kind = c.scope().kind() == "gpu_partition" ? "gpu_partition"
-		            : c.scope().kind() == "gpu"         ? "gpu"
-		                                                : "unknown";
-		coverage.Add({{"activity_class", kind}, {"state", known.contains(c.state()) ? c.state() : "UNKNOWN"}})
-		        .Increment();
+		const auto state = known.contains(c.state()) ? c.state() : "UNKNOWN";
+		if (c.scope().kind() == "gpu_partition" || c.scope().kind() == "gpu") {
+			for (const auto* activity : {"compute", "copy", "communication"})
+				coverage.Add({{"activity_class", activity}, {"state", state}}).Increment();
+		} else {
+			coverage.Add({{"activity_class", "unknown"}, {"state", state}}).Increment();
+		}
 	}
 	if (d.collectives().empty())
 		return;

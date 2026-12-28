@@ -5,24 +5,26 @@ import os
 from pathlib import Path
 import re
 import ssl
-import statistics
 import time
 import urllib.error
 import urllib.request
 import uuid
 
 from etrace_flight_recorder import EventSender
+from scale_metrics import ScaleRun
 
 
 allow_yield = os.environ.get("SCALE_ALLOW_YIELD", "0") == "1"
+retry_budget_ms = int(os.environ.get("SCALE_RETRY_BUDGET_MS", "0")) or None
+if retry_budget_ms is not None and (not allow_yield or not 1 <= retry_budget_ms <= 250):
+    raise ValueError("invalid scale retry budget")
 rows = int(os.environ["SCALE_ROWS"])
 trials = int(os.environ["SCALE_TRIALS"])
 windows = int(os.environ["SCALE_WINDOWS"])
 layout = os.environ.get("SCALE_LAYOUT", "shared")
 if layout not in ("shared", "disjoint"):
     raise ValueError("unknown scale layout")
-if not (2 <= rows <= 50000 and 5 <= trials <= 100 and 1 <= windows <= min(16, rows)):
-    raise ValueError("invalid scale dimensions")
+run = ScaleRun(rows, trials, windows)
 tls = ssl.create_default_context(cafile="/keys/ca.pem")
 
 
@@ -106,7 +108,8 @@ def sample(index):
         for i in range(rows):
             for j, (begin, _) in enumerate(ranges):
                 stamp = begin + i * 1000 + 10
-                if not senders[j][i % 2].emit_latency("TTFT", stamp, stamp + 500, allow_yield=allow_yield):
+                if not senders[j][i % 2].emit_latency("TTFT", stamp, stamp + 500, allow_yield=allow_yield,
+                                                       retry_budget_ms=retry_budget_ms):
                     raise RuntimeError(f"socket backpressure at window {j}, input {i}")
                 if (i * batches + j + 1) % 10 == 0:
                     time.sleep(.002)
@@ -196,21 +199,23 @@ def sample(index):
         assert current.get("etrace_agent_fact_gaps_total", 0) == agents[i].get("etrace_agent_fact_gaps_total", 0)
     last = max(arrivals.values())
     assert started <= min(arrivals.values()) <= last <= submit and delta > 0
-    print(json.dumps(dict(trial=index, rows=rows, windows=windows, layout=layout,
-                          allow_yield=allow_yield, delivery_retries=retries,
+    arrivals_ms = [visible[k] for k in submitted]
+    elapsed_ms = [visible[k] + (arrivals[k] - started) / 1e6 for k in submitted]
+    run.record(ranges[0][0], ranges[-1][1], arrivals_ms, elapsed_ms, retries)
+    print(json.dumps(dict(trial=index, begin_ns=ranges[0][0], end_ns=ranges[-1][1], rows=rows, windows=windows, layout=layout,
+                          allow_yield=allow_yield, retry_budget_ms=retry_budget_ms, delivery_retries=retries,
                           total_rows=rows*batches, input_bytes=size, payload_bytes=delta,
                           capability_rows=[snapshots[k] for k in submitted],
                           ingestion_ms=(last-started)/1e6, submission_lag_ms=(submit-last)/1e6,
                           worker=stage, submit_to_poll_ms=[poll_delay[k] for k in submitted],
-                          arrival_to_query_ms=[visible[k] for k in submitted])), flush=True)
-    return max(visible.values())
+                          arrival_to_query_ms=arrivals_ms, end_to_end_ms=elapsed_ms)), flush=True)
 
 
 until(lambda: all(Path(f"/sockets/a{i}.sock").is_socket() for i in range(2)))
 until(ready)
-samples = sorted(sample(i) for i in range(trials))
-p95 = samples[(95 * trials - 1) // 100]
-print(json.dumps(dict(median_ms=statistics.median(samples), p95_ms=p95,
-                      p99_ms=samples[(99 * trials - 1) // 100], samples=trials)))
-if p95 > 5000:
+for i in range(trials):
+    sample(i)
+summary = run.summary()
+print(json.dumps(summary))
+if summary["p95_ms"] > 5000:
     raise SystemExit("arrival-to-query gate failed")

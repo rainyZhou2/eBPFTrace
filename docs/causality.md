@@ -4,7 +4,7 @@
 
 `agent` 在指定 PID 上加载 [Linux CO-RE 探针](linux-source.md)，通过私有 Unix 数据报套接字接收 [GPU 和通信 SDK](gpu-adapters.md) 的事件。Agent 补齐主机和作业身份，归一化时钟，把有界重排后的事件写入本地队列，再经 TLS gRPC 发送给 Collector。Collector 按服务端租户写入 ClickHouse。Query 提交任务，Graph Worker 固定输入截止时间，按已验证的依赖求解，最后发布诊断版本。迟到事件可能产生新版本。
 
-每个作业尝试使用唯一的 `ETRACE_JOB_ID`。共用同一个作业 ID 的参与者必须属于同一个信任域。每个租户使用独立的 Collector、Query 凭证及 Worker 配置。采集端仍按租户划分信任域。Query 的普通令牌可访问整个租户，可使用[作业级令牌](ui.md)单独限制查询范围。SDK 进程与 Agent 使用同一有效 UID，套接字目录由 Agent 所有且禁止组和其他用户写入。每次重启或切换作业使用独立的来源实例。旧业务路径可以继续只使用 off-CPU 批次。
+每个作业尝试使用唯一的 `ETRACE_JOB_ID`。共用同一个作业 ID 的参与者必须属于同一个信任域。每个租户使用独立的 Collector、Query 凭证及 Worker 配置。采集端按租户、作业、主机和来源逐项授权。Query 的普通令牌可访问整个租户，可使用[作业级令牌](ui.md)单独限制查询范围。SDK 进程与 Agent 使用同一有效 UID，套接字目录由 Agent 所有且禁止组和其他用户写入。每次重启或切换作业使用独立的来源实例。旧业务路径可以继续只使用 off-CPU 批次。
 
 扩展事件的权限、证据要求和回退步骤见[跨层证据接入与排障](evidence.md)。
 
@@ -28,11 +28,25 @@
 
 显式诊断或[可选的等待与应用时延触发](reliability.md)都可以产生探针建议。Linux Agent 每两秒拉取与主机、作业匹配的计划，按本地能力、白名单、依赖及事件预算重新计算。可通过 `cluster_tier: small | medium | large` 一键配置集群级预算基线（`small` 面向 ≤32 节点交互式调优，`medium` 面向 32–512 节点生产训练/推理，`large` 面向 512–10,000+ 节点常态哨兵，限制单机 2,500 events/s、最多 4 个并发深度探针、BPF CPU ≤1.5% 并强制开启 `require_bpf_measurement`），并基于主机 ID 施加确定性 FNV-1a 冷却抖动（`max_probe_jitter`）防止多节点同时触发重配惊群。历史环默认保存已采集的 Linux 证据（容量随 `cluster_tier` 在 256–1,024 之间调整，亦可由 `history_capacity` 覆盖）。未来启用的探针无法补录历史。计划失效、取消、控制通道失败、过载或 `kill_file` 出现时回到基线。深度探针最长 300 秒。静态 `startup_probes` 与自适应模式互斥。关注 `etrace_agent_fact_*`、`etrace_agent_sdk_rejected_total` 和 `etrace_agent_probe_state`。出现持续丢失、重试、应用 p99 回退或存储压力时停止扩量。
 
+### 采集授权与触发
+
+Collector 的 `fact_policy.evidence_grants` 对每个事件核对 `token`、`job`、`host` 和 `provider`，缺一项就拒绝整批。升级前先为各 Agent 逐项列出实际使用的来源。单机配置要求 Collector 同样设置 `ETRACE_JOB_ID` 和 `NODE_NAME`。SDK 接收器需要 `etrace-agent` 心跳授权，按使用情况再添加 `etrace-pytorch`、`etrace-pytorch-fr`、`etrace-nccl`、`etrace-cupti`、`etrace-workload`、`etrace-rdma` 和 `etrace.offcpu`。旧批次转换为事实时也核对 `etrace.offcpu`。覆盖证明额外要求 `etrace-device-coverage` 与 `coverage_tokens` 一致。仅可信 Linux Agent 可用 `etrace-linux` 凭证轮询和提交触发。普通 SDK 不得持有此凭证。
+
+Helm 的 `causality.evidenceGrants` 每项包含 `job`、`host`、`provider`、`secretName`、`secretKey`。凭证只从 Secret 注入。授予 Linux 权限前，先按下文建立租户配额 Lease 与角色，再设置 `causality.planServiceAccount` 为对应服务账号。未配置授权时，基础性能剖析仍可运行，因果事实写入默认拒绝。
+
+主动触发需在 Collector 启用 `fact_policy.auto_diagnose`，并逐项配置 `trigger_wait_ns`、`trigger_p99_ns`、`trigger_step_ns`、`trigger_ttft_ns`、`trigger_tpot_ns`。零表示关闭该触发器。Agent 与 Collector 阈值取较高值。P99 使用一分钟内最近 100 个等待的第 99 个顺序统计量。Collector 根据事件 ID 重读该窗口并重算，若读取预算内无法找到全部样本，拒绝触发。开启 P99 后 gRPC 发送预算另需预留 32 KiB。未配置成本画像时，负载标签为 `unclassified`，不得据此声称同负载性能回退。
+
+追采以当前授权的计划 ID 作为 `capture_ref`。Collector 核对父修订、激活回执、采集时段及等待类别或工作负载边界。后续事件单独提交子诊断。需要预装的设备或通信插件标记为 `MANUAL_NEXT_RUN`，无可用动作的缺口标记为 `UNSUPPORTED`，两者都不下发执行。
+
 ### 追采成本与配额
 
 Agent 的 `causality.probe_profile_json` 可加载不超过 32 KiB 的 [ProbeProfile](../api/proto/causality/v1/events.proto) protobuf JSON 字符串。用实际测量填写 `version`、`kernel`（当前 `uname -r`）、`job_id`、`workload`、`allowance` 和最多 32 项 `sources`。每个来源需要能力目录中的 `name`、`version` 和增量 `cost`。预算和成本都须显式给出 `user_cpu_ppm`、`bpf_cpu_ppm`、`rss_bytes`、`map_bytes`、`export_bytes_per_second`、`queue_ppm`、`latency_ns`。零预算禁止该项正增量。另行执行事件率和依赖检查。内核或作业不符时启动失败。
 
 设置成本后使用 `profile-v3`。同版本来源的 `gap` 匹配且 `attempts` 至少为 30 时，使用 `resolved / attempts` 估算闭合率，否则使用启发式权重。缺少来源成本时跳过该方案。未配置成本时保留 `heuristic-v2`。Agent 重新计算授权和预算，`ACCEPTED` 表示本地策略允许，`APPLIED` 表示实际核对探针已启用。子诊断固定父版本的证据缺口与强依赖数。连续两轮无进展、达到第三轮、到达截止时间或诊断完成时停止下发。
+
+Agent 每分钟请求一次近期闭合子任务反馈。Collector 在同一租户和作业内，最多读取一天内最近 256 个子任务，每个任务只取最新已发布修订。排除取消、截断、授权尚未结束、结果超过 128 KiB 或画像与来源不匹配的样本。只将存在新增语义证据且对应缺口已消失的结果计入闭合。统计叠加到配置中的历史计数，随能力快照送往下一次规划，不能改变历史诊断的证据等级。回执中的增量成本来自启动前和撤销时的主机遥测差值，包含同一时段的其他负载。无法测量的维度保持未设置。
+
+授权与撤销使用同一租户账本递增序号的偶数和下一奇数，独立于诊断版本。每轮优先覆盖最晚成员、有健康遥测的对照和关键资源所在主机。超出当前授权时段的主机等待下一轮。Agent 根据单调时钟到期，重投不延长截止。滚动升级时先排空旧计划，避免新旧授权账本格式交替写入。旧 Agent 不接收新版评分计划。
 
 多副本 Collector 启用追采前，先为所有副本指定相同的租户、`fact_policy.evidence_grants` 和 `fact_policy.plan_host_limit`（默认 16，范围 1–256）。关闭追采，使用与 Worker 隔离的 Collector 命名空间。下列命令适用于已配置 TLS 和授权的诊断 Collector。请确认当前集群、命名空间和部署名。只在初次建账时执行 `create`，已有租约不得覆盖、重建或归零。
 
@@ -51,6 +65,12 @@ kubectl -n "$COLLECTOR_NAMESPACE" rollout status deployment/etrace-collector
 
 ### Worker 接管与作业隔离
 
+升级时先完成 ClickHouse 表和物化视图迁移。配置顶层 `worker_pool` 区分监控标签，`storage.options.worker_contract_revision` 设置可处理的最高事实版本，默认 1。调度查询使用同租户、同作业近一天的最高已写入契约版本筛选任务。历史行缺少版本列时读为 0。迁移前已写过扩展事实的作业应隔离到新版池，直到旧行过期。旧二进制不识别该筛选逻辑，须先用作业清单隔离。
+
+新快照固定接收截止、事实契约、规则和模型版本，并记录策略、时钟、成员、覆盖及拓扑摘要。接管复用已提交快照。`snapshot_state` 变为 `snapshot_expired` 时仍可读取已有诊断，重新预测和历史收益展示会被阻止。保留期由 `diagnosis_ttl_days` 决定，同池节点需要相同设置。
+
+灰度前使用 `python3 benchmark/diagnosis/shadow.py --input window.pb --baseline /opt/etrace/old --candidate /opt/etrace/new` 对同一快照执行影子回放。返回 0 表示一致，1 表示有差异，2 表示无法比较。先对照状态、证据关系和未知区间，逐项确认新增输出字段。回滚时保留扩展列和旧索引，关闭新采集源并排空已发放的追采计划。
+
 Worker 的 `storage.options.worker_jobs` 可指定最多 256 个作业 ID，在公平调度和数量限制前筛选。空列表处理全部作业。同池副本使用相同列表和租约配置。独立池使用互斥列表，核对没有遗漏或仍然处理全部作业的旧实例。
 
 在已应用标准 [Worker 清单](../deploy/k8s/graph-worker.yaml) 的专用命名空间内，先开启现有单副本的 Lease 模式，确认滚动更新结束后再扩容。工作账号仅获该命名空间内 Lease 的 get、create、update 权限。Kubernetes 保存输入截止时间及结果摘要，接管者必须复用已提交的快照。定期检查已结束作业的 Lease 数量，归档清理必须在相关任务和补算窗口都结束以后进行。
@@ -65,6 +85,18 @@ kubectl -n etrace scale statefulset/etrace-graph-worker --replicas=2
 回滚时先停新增诊断并关闭自适应采集，排空 Agent 队列。多副本 Worker 先缩到一个，再恢复原清单和服务账号。按 SDK、Agent、Worker、Query、Collector 顺序退回兼容版本，保留 ClickHouse 数据。不要让无协调的旧 Worker 与多副本 Worker 同时发布。
 
 ## 模拟与验收
+
+校准记录中的无监测、仅监测、干预时长按独立运行配对。训练集拟合固定开销和基线偏移，留出集单独检查开销漂移、方向、误差及区间。仅当适用域声明 `idle_model` 且两组均具备独立的 `recoverable_idle_ns` 观测，才评估可恢复空闲容量。不得将该值与已释放的分配时间相加。
+
+跨窗口离线复核使用 `etrace causality-replay --preceding ready.pb --input complete.pb`。只接受同一租户、作业、截止时间与求解策略的两个已封存相邻窗口。前窗目标为成功的 `DEVICE_READY`，后窗目标为成功的 `DEVICE_COMPLETE`。校验两份清单、相交的生命周期与序号证据，重新求解完整集合，要求两个目标通过同一已闭合门控的语义边相连。两窗共享单次求解预算。输入被裁剪、上下文冲突、缺成员或阶段边界不成立时拒绝拼接。返回的 `snapshot_state=offline_replay` 和组合摘要仅用于离线审计，不能充当线上发布修订。跨截止时间的修订需要在共同截止重新取证。
+
+规模测试默认使用非阻塞发送。批量生产者独占一个 `EventSender` 时可为 `emit_latency` 设置 `allow_yield=True`。每条记录最多重试 25 次，复用同一事件标识，仅重试本机发送队列暂时不可用的错误。默认每次等 200 微秒。另传 `retry_budget_ms` 可启用 1 至 250 毫秒的单条单调时钟预算和带抖动退避。关闭会唤醒退避中的发送者。同一来源退避期间的新事件快速失败并计入 `dropped`，避免越过待重发事件。延迟敏感的回调应保持非阻塞，检查返回值和丢失计数。
+
+下列命令运行双 Agent、单 Worker、每窗 10,000 条事件的 200 窗口检查。保留不同发送模式的独立结果。每轮检查起止时间不重叠、全量事实写入、修订、覆盖计数、丢失和查询可见性。记录 `delivery_retries`、`ingestion_ms` 和每个目标的 `end_to_end_ms`。汇总按每轮最慢目标计算最近秩 P95、P99。五轮短测只用于回归。任一轮失败时整次运行失败。
+
+```sh
+SCALE_TRIALS=200 SCALE_ALLOW_YIELD=1 SCALE_RETRY_BUDGET_MS=200 make test-cpu-scale
+```
 
 操作员可对已发布修订调用 `POST /api/v1/diagnoses/{id}/simulate`，提交 `graph_revision` 和 1–128 个 `interventions`。支持单事件时长减量、资源池容量和按类别减少服务时长。Query 默认关闭预测发布。只有管理员提供与快照、版本和干预范围匹配的独立实验记录并开启发布后才会返回通过验证的预测。旧版校准仅供离线复现。HTTP 200 仍可能表示拒绝，须检查 `status`、`rejection_reasons` 和可空的 `signed_delta_ns`。使用 `GET /api/v1/diagnoses/{id}/simulations/{scenario_key}?revision=R` 读取已保存的预测及其失效状态。详见[模型校准](reliability.md#模拟与可信度)。
 

@@ -104,6 +104,10 @@ body.tab-causality #filters, #causality [hidden] { display: none; }
   gap: 15px; padding: 8px 0; border-top: 1px solid var(--line); }
 #causality .dependency button { position: relative; text-align: center; }
 #causality .relation { font-weight: 600; color: #163655; }
+#causality .relation:has(.confirmed) { border: 2px solid #006353; }
+#causality .relation:has(.candidate) { border: 2px dashed #845306; }
+#causality .relation:has(.conflict) { border: 3px double #a32443; }
+#causality .relation:has(.unknown) { border: 2px dotted #5d728a; }
 #causality .relation span { display: block; width: fit-content; margin: 4px auto; }
 #causality .dependency .relation::before, #causality .dependency .relation::after { content: "→"; position: absolute; top: calc(50% - 10px); color: #5d728a; }
 #causality .dependency .relation::before { left: -16px; }

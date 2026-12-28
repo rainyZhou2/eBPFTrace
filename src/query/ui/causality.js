@@ -2,6 +2,7 @@ export const diag = name => document.getElementById("diag-" + name);
 const value = name => diag(name).value.trim();
 const unknown = "Unknown";
 const eventName = id => id ? id.source_instance + "#" + id.sequence : unknown;
+const refName = ref => ref?.aggregate_id ? "Gate " + ref.aggregate_id : eventName(ref?.event || ref);
 const operation = node => node.operation || node.kind || unknown;
 const ns = number => number == null ? unknown : number + " ns";
 const stamp = time => time ? [ns(time.normalized_ns), "±" + ns(time.uncertainty_ns)].join(" ") : "Point / open";
@@ -160,6 +161,18 @@ async function readPart(signal, state, type, offset, limit = 200) {
     throw new Error("Invalid graph pagination.");
   }
   return { data: rows, next };
+}
+
+async function readGraph(signal, snapshot, type) {
+  const rows = [];
+  let offset = 0;
+  for (let page = 0; offset != null; ++page) {
+    if (page >= 20) throw new Error("Graph exceeds 20 pages per type. Inspect individual pages instead.");
+    const part = await readPart(signal, snapshot, type, offset, 500);
+    rows.push(...part.data);
+    offset = part.next;
+  }
+  return rows;
 }
 
 const identity = resource => resource
@@ -347,6 +360,66 @@ function compare(report, base) {
   box.append(table(["Measure", "Baseline", "Current", "Current − baseline"], rows));
 }
 
+function stages(nodes) {
+  const rows = new Map();
+  for (const node of nodes) {
+    const key = JSON.stringify([node.host, node.provider, node.kind, node.rank, operation(node)]);
+    if (!rows.has(key)) rows.set(key, { label: [node.host, node.provider, node.kind,
+      node.rank == null ? "" : "Rank " + node.rank, operation(node)].filter(Boolean).join(" · "), count: 0, total: 0n });
+    const row = rows.get(key);
+    ++row.count;
+    const begin = node.begin?.normalized_ns, end = node.end?.normalized_ns;
+    if (begin == null || end == null || BigInt(end) < BigInt(begin)) row.total = null;
+    else if (row.total != null) row.total += BigInt(end) - BigInt(begin);
+  }
+  return rows;
+}
+
+function stageComparison(before, after) {
+  const left = stages(before), right = stages(after);
+  const keys = [...new Set([...left.keys(), ...right.keys()])].sort();
+  return limited(keys, key => {
+    const a = left.get(key), b = right.get(key);
+    const change = a?.total == null || b?.total == null ? null : b.total - a.total;
+    const row = element("div");
+    row.append(element("strong", (a || b).label), facts([
+      ["Baseline events", a?.count ?? 0], ["Current events", b?.count ?? 0],
+      ["Baseline sum", ns(a?.total)], ["Current sum", ns(b?.total)],
+      ["Difference", change > 0n ? "+" + ns(change) : ns(change)]]));
+    return row;
+  }, "No stage evidence.", 20);
+}
+
+function edgeComparison(before, after) {
+  const groups = new Map();
+  for (const [side, rows] of [["before", before], ["after", after]]) {
+    for (const edge of rows) {
+      const key = JSON.stringify([refName(edge.prerequisite), edge.relation, refName(edge.dependent)]);
+      if (!groups.has(key)) groups.set(key, { before: [], after: [] });
+      groups.get(key)[side].push(edge);
+    }
+  }
+  const changes = [];
+  for (const {before, after} of groups.values()) {
+    const a = before.some(e => e.grade === "SEMANTIC"), b = after.some(e => e.grade === "SEMANTIC");
+    if (a === b) continue;
+    changes.push({ change: a ? "Withdrawn" : before.length ? "Upgraded" : "Added", before, after });
+  }
+  return changes;
+}
+
+function edgeChange({change, before, after}) {
+  const edge = before[0] || after[0], item = element("div");
+  item.append(element("strong", change + " · " + edge.relation),
+    element("p", refName(edge.prerequisite) + " → " + refName(edge.dependent), "mono"));
+  for (const [name, rows] of [["Baseline", before], ["Current", after]]) {
+    item.append(element("strong", name), limited(rows, row =>
+      element("p", [row.grade, row.rule, row.reason, row.evidence_refs?.map(eventName).join(", ")].filter(Boolean).join(" · ")),
+    "Absent"));
+  }
+  return item;
+}
+
 function telemetry(data) {
   const box = diag("telemetry");
   box.replaceChildren(element("p", data.node + " · " + data.status));
@@ -395,18 +468,11 @@ async function download(signal, state, format) {
     simulation: state.simulation, simulation_history: state.simulationHistory, comparison: state.comparison };
   if (all) {
     for (const type of ["nodes", "edges", "aggregate_edges"]) {
-      const rows = [];
-      let offset = 0;
-      for (let page = 0; offset != null; ++page) {
-        if (page >= 20) throw new Error("Export exceeds 20 pages per graph type. Export individual pages instead.");
-        const part = await readPart(signal, state, type, offset, 500);
-        rows.push(...part.data);
-        offset = part.next;
-      }
-      data[type] = rows;
+      data[type] = await readGraph(signal, state, type);
     }
   } else {
-    Object.assign(data, { nodes: state.nodes, edges: state.edges, offsets: state.pages.at(-1), next: state.next });
+    Object.assign(data, { nodes: state.nodes, edges: state.edges, aggregate_edges: state.aggregate_edges,
+      offsets: state.pages.at(-1), next: state.next });
   }
   signal.throwIfAborted();
   const html = format === "html";
@@ -429,7 +495,7 @@ export function installCausality({ refresh, saveState }) {
     const loaded = !!state?.pages.length;
     const canPage = loaded && !busy("page");
     diag("prev").disabled = !canPage || state.pages.length <= 1;
-    diag("next").disabled = !canPage || (state.next.nodes == null && state.next.edges == null);
+    diag("next").disabled = !canPage || Object.values(state.next).every(offset => offset == null);
     diag("find").disabled = busy("find");
     diag("create").disabled = readOnly || !found?.targets.length || busy("create");
     diag("cancel").disabled = readOnly || !state || busy("cancel") || ["CANCELLED", "FAILED"].includes(state.report.status);
@@ -491,6 +557,13 @@ export function installCausality({ refresh, saveState }) {
 
   function reference(id) {
     if (!id) return element("span", unknown);
+    if (id.aggregate_id) return button(refName(id), () => {
+      stop("detail");
+      stop("downstream");
+      diag("inspector").replaceChildren(element("h2", "Gate detail"), gateEvidence(id.aggregate_id));
+      diag("inspector").focus();
+    }, "event-link");
+    if (id.event) return reference(id.event);
     const link = button(eventName(id), () => select(id), "event-link");
     link.title = eventName(id);
     return link;
@@ -590,10 +663,12 @@ export function installCausality({ refresh, saveState }) {
       box.append(element("p", "Event details unavailable on this graph page.", "meta"));
       return;
     }
+    const raw = time => time ? [ns(time.raw_ns), time.domain, "epoch " + (time.calibration_epoch ?? unknown)].join(" · ") : unknown;
     box.append(element("p", operation(node), "badge"),
       facts([["Host", node.host], ["Provider", node.provider], ["Kind", node.kind],
         ["CPU", node.cpu], ["Rank", node.rank ?? state.ranks.get(eventName(node.event))],
         ["Begin", stamp(node.begin)], ["End", stamp(node.end)], ["Slack", ns(node.slack_ns)],
+        ["Raw begin", raw(node.begin)], ["Raw end", raw(node.end)],
         ["Actor", identity(node.actor)], ["Critical", state.critical.has(eventName(node.event)) ? "Yes" : "Not marked"]]));
     const controls = element("div", null, "toolbar");
     controls.append(button("Trace links", () => {
@@ -608,6 +683,22 @@ export function installCausality({ refresh, saveState }) {
     box.append(controls, details, resourceLookup(node));
   }
 
+  function gateEvidence(id) {
+    const gate = state.gates.get(id), item = element("div");
+    item.append(element("strong", "Gate " + id, "mono"));
+    if (!gate) {
+      item.append(element("p", "Gate details unavailable.", "warning"));
+      return item;
+    }
+    item.append(facts([["Predicate", gate.predicate], ["State", gate.complete ? "Complete" : "Partial"],
+      ["Reason", gate.reason || "—"], ["Latest ranks", gate.latest_ranks?.join(", ") || unknown],
+      ["Missing ranks", gate.missing_ranks?.join(", ") || "—"], ["Failed ranks", gate.failed_ranks?.join(", ") || "—"],
+      ["Latest ready", ns(gate.maximum_ready_ns)], ["Upper ready", ns(gate.upper_ready_ns)]]));
+    if (gate.membership_refs?.length) item.append(element("h3", "Membership evidence"), limited(gate.membership_refs, reference));
+    if (/^[0-9a-f]{64}$/.test(id)) item.append(memberLookup(id));
+    return item;
+  }
+
   function inspectEdge(edge) {
     stop("downstream");
     stop("detail");
@@ -616,7 +707,10 @@ export function installCausality({ refresh, saveState }) {
       path([edge.prerequisite, edge.dependent]),
       facts([["Relation", edge.relation], ["Rule", edge.rule || unknown], ["Reason", edge.reason || unknown],
         ["Separation", bounds(edge.separation)]]),
-      element("h3", "Evidence references"), limited(edge.evidence_refs, reference));
+      element("h3", "Evidence references"), limited(edge.evidence_refs, reference, "Use the endpoints for event evidence."));
+    for (const ref of [edge.prerequisite, edge.dependent]) {
+      if (ref?.aggregate_id) box.append(gateEvidence(ref.aggregate_id));
+    }
     const explanation = overlapEvidence.get(edge.reason);
     if (edge.grade === "OBSERVED" && explanation) {
       const node = id => state.nodes.find(n => eventName(n.event) === eventName(id));
@@ -644,10 +738,12 @@ export function installCausality({ refresh, saveState }) {
     inspectNode(node);
     if (focus && !node) {
       const index = state.report.evidence_refs?.findIndex(r => eventName(r) === key);
-      if (index >= 0) task("detail", async signal => {
-        const result = await readPart(signal, state, "nodes", index, 1);
+      task("detail", async signal => {
+        const hint = index >= 0 ? (await readPart(signal, state, "nodes", index, 1)).data[0] : null;
+        const match = eventName(hint?.event) === key ? hint :
+          (await readGraph(signal, state, "nodes")).find(n => eventName(n.event) === key);
         signal.throwIfAborted();
-        if (eventName(result.data[0]?.event) === key) inspectNode(result.data[0]);
+        if (match) inspectNode(match);
       });
     }
     const events = new Map(state.nodes.map(n => [eventName(n.event), n.event]));
@@ -687,7 +783,7 @@ export function installCausality({ refresh, saveState }) {
       const row = element("div", null, "root-cause");
       row.append(element("strong", "#" + (i + 1)), reference(cause.event), gradeBadge(cause.grade),
         element("strong", ns(cause.attributable_ns), "amount"), element("span", cause.reason));
-      if (cause.path?.length) row.append(path(cause.path));
+      if (cause.path_refs?.length || cause.path?.length) row.append(path(cause.path_refs?.length ? cause.path_refs : cause.path));
       return row;
     }, "No root cause reported."));
     const gaps = diag("unknowns");
@@ -720,7 +816,10 @@ export function installCausality({ refresh, saveState }) {
     const critical = report.critical_path;
     const paths = diag("paths");
     paths.replaceChildren(element("strong", bounds(critical?.duration)));
-    if (critical?.branches?.length) paths.append(limited(critical.branches, branch => path(branch.nodes), "", 8));
+    if (critical?.branches?.length) paths.append(limited(critical.branches, branch =>
+      path(branch.node_refs?.length ? branch.node_refs : branch.nodes), "", 8));
+    else if (critical?.critical_node_refs?.length) paths.append(element("p", "Critical nodes · order unavailable", "meta"),
+      path(critical.critical_node_refs, false));
     else if (critical?.critical_nodes?.length) paths.append(element("p", "Critical nodes · order unavailable", "meta"),
       path(critical.critical_nodes, false));
     else paths.append(element("p", "No critical path published.", "meta"));
@@ -742,7 +841,7 @@ export function installCausality({ refresh, saveState }) {
 
   function renderGraph() {
     const selected = eventName(state.selected);
-    const edges = state.edges.filter(edge => !value("grade") || edge.grade === value("grade"));
+    const edges = [...state.edges, ...state.aggregate_edges].filter(edge => !value("grade") || edge.grade === value("grade"));
     if (!diag("near").checked) {
       diag("graph").replaceChildren(limited(edges, edgeRow, "No matching edges on this graph page."));
       return;
@@ -751,7 +850,7 @@ export function installCausality({ refresh, saveState }) {
       const group = element("div", null, "neighbors");
       group.setAttribute("role", "group");
       group.setAttribute("aria-label", title);
-      const links = edges.filter(edge => eventName(edge[from]) === selected);
+      const links = edges.filter(edge => refName(edge[from]) === selected);
       group.append(element("strong", title + " · " + links.length), limited(links, edge => {
         const item = element("div", null, "neighbor");
         const link = button(edge.relation || unknown, () => inspectEdge(edge), "relation");
@@ -829,13 +928,7 @@ export function installCausality({ refresh, saveState }) {
     }
     const ids = new Set(group.aggregate_ids || []);
     const gates = (state.report.aggregate_nodes || []).filter(node => ids.has(node.aggregate_id));
-    if (gates.length) box.append(limited(gates, gate => {
-      const item = element("div");
-      item.append(facts([["Predicate", gate.predicate], ["State", gate.complete ? "Complete" : gate.reason || "Partial"],
-        ["Potential latest ranks", gate.latest_ranks?.join(", ") || unknown], ["Missing ranks", gate.missing_ranks?.join(", ") || "—"]]));
-      if (/^[0-9a-f]{64}$/.test(gate.aggregate_id)) item.append(memberLookup(gate.aggregate_id));
-      return item;
-    }));
+    if (gates.length) box.append(limited(gates, gate => gateEvidence(gate.aggregate_id)));
     box.append(render(0), element("h3", "Propagation"), limited(group.propagation, edgeRow, "No propagation evidence."));
   }
 
@@ -872,7 +965,7 @@ export function installCausality({ refresh, saveState }) {
   }
 
   async function showFollowups(signal) {
-    const result = await request(signal, state.base + "/followups");
+    const result = await request(signal, state.base + "/followups", { revision: state.report.graph_revision });
     function link(id) {
       return button(id, () => {
         diag("id").value = id;
@@ -882,6 +975,14 @@ export function installCausality({ refresh, saveState }) {
     }
     diag("followups").append(element("span", "Round " + result.round + " · ", "meta"));
     if (result.parent_id) diag("followups").append("Parent ", link(result.parent_id));
+    if (state.report.parent_id && state.report.parent_revision && state.report.parent_revision !== "0") {
+      diag("followups").append(button("Compare with parent", () => {
+        diag("baseline").value = state.report.parent_id;
+        diag("baseline-rev").value = state.report.parent_revision;
+        show("compare");
+        diag("compare").click();
+      }));
+    }
     diag("followups").append(limited(result.children, item => link(item.id), "No child diagnoses."));
   }
 
@@ -908,13 +1009,16 @@ export function installCausality({ refresh, saveState }) {
 
   async function page(signal, pages) {
     const offsets = pages.at(-1);
-    const [nodes, edges] = await Promise.all([
-      readPart(signal, state, "nodes", offsets.nodes), readPart(signal, state, "edges", offsets.edges)
+    const [nodes, edges, gates] = await Promise.all([
+      readPart(signal, state, "nodes", offsets.nodes), readPart(signal, state, "edges", offsets.edges),
+      readPart(signal, state, "aggregate_edges", offsets.aggregate_edges)
     ]);
     signal.throwIfAborted();
-    Object.assign(state, { pages, nodes: nodes.data, edges: edges.data, next: { nodes: nodes.next, edges: edges.next },
+    Object.assign(state, { pages, nodes: nodes.data, edges: edges.data, aggregate_edges: gates.data,
+      next: { nodes: nodes.next, edges: edges.next, aggregate_edges: gates.next },
       time: { start: -(1n << 63n), width: 0n } });
     diag("page").textContent = "Graph page " + pages.length + " · " + nodes.data.length + " events · " + edges.data.length + " edges";
+    if (gates.data.length) diag("page").append(" · " + gates.data.length + " aggregate edges");
     const hosts = new Set(state.nodes.map(n => n.host).filter(Boolean));
     diag("hosts").replaceChildren(...[...hosts].map(host => new Option(host, host)));
     select(state.selected || state.report.target || state.nodes[0]?.event, false);
@@ -944,6 +1048,7 @@ export function installCausality({ refresh, saveState }) {
       diag("summary").textContent = [report.status, report.snapshot_state, report.job_id, rev === "0" ? "" : "Revision " + rev,
         report.clock_quality && "Clock " + report.clock_quality, report.truncated && "Truncated"].filter(Boolean).join(" · ");
       state = { id, base: reportURL(id), report, pages: [], changes: new Map(), ranks: new Map(),
+        gates: new Map((report.aggregate_nodes || []).map(gate => [gate.aggregate_id, gate])),
         critical: new Set((report.critical_path?.critical_nodes || []).map(eventName)) };
       controls();
       if (!revision && ["QUEUED", "RUNNING", "RETRYING"].includes(report.status)) {
@@ -961,7 +1066,7 @@ export function installCausality({ refresh, saveState }) {
       diag("grade").value = "";
       diag("near").checked = false;
       for (const name of ["baseline", "baseline-rev", "reduction", "min", "max", "capacity"]) diag(name).value = "";
-      await page(signal, [{ nodes: 0, edges: 0 }]);
+      await page(signal, [{ nodes: 0, edges: 0, aggregate_edges: state.gates.size ? 0 : null }]);
       signal.throwIfAborted();
       renderOverview();
       renderPlans();
@@ -1119,6 +1224,43 @@ export function installCausality({ refresh, saveState }) {
     signal.throwIfAborted();
     state.comparison = { id, report: base };
     compare(state.report, base);
+    const box = diag("comparison");
+    if (state.report.job_id !== base.job_id || base.graph_revision === "0") return;
+    const same = id === state.id && eventName(state.report.target) === eventName(base.target);
+    const parent = state.report.parent_id === id && state.report.parent_revision === base.graph_revision;
+    const child = base.parent_id === state.id && base.parent_revision === state.report.graph_revision;
+    if (!same && !parent && !child) {
+      box.append(element("p", "Stage comparison requires the same target revision history or a pinned parent and follow-up.", "meta"));
+      return;
+    }
+    if (state.report.truncated || base.truncated) {
+      box.append(element("p", "Incomplete graph. Changes cannot be determined from a truncated report.", "warning"));
+      return;
+    }
+    const previous = { base: reportURL(id), report: base };
+    try {
+      if (same) {
+        const edges = async snapshot => {
+          const rows = await readGraph(signal, snapshot, "edges");
+          if (snapshot.report.aggregate_nodes?.length) rows.push(...await readGraph(signal, snapshot, "aggregate_edges"));
+          return rows;
+        };
+        const changes = edgeComparison(await edges(previous), await edges(state));
+        signal.throwIfAborted();
+        state.comparison.edge_changes = changes;
+        box.append(element("h3", "Semantic dependencies"), limited(changes, edgeChange, "No changes in confirmed dependencies."));
+      } else {
+        box.append(element("p", "Parent and follow-up observe different windows. Each keeps its own evidence.", "meta"));
+      }
+      const before = await readGraph(signal, previous, "nodes"), after = await readGraph(signal, state, "nodes");
+      signal.throwIfAborted();
+      box.append(element("h3", "Stage differences"),
+        element("p", "Sums of normalized intervals by host, provider, rank and operation. Overlaps count separately. Open intervals have unknown duration.", "meta"),
+        stageComparison(before, after));
+    } catch (error) {
+      signal.throwIfAborted();
+      box.append(element("p", "Incomplete comparison. " + error.message, "warning"));
+    }
   }, "comparison");
   diag("node").oninput = () => {
     stop("telemetry");

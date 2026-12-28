@@ -548,3 +548,75 @@ test("cross-job lookup accepts explicit job IDs and separates delay from validat
     assert.ok(text.includes(part), text);
   assert.match(text, /Index watermark\s+Unknown/i);
 });
+
+test("aggregate dependencies use pinned pages, gate evidence and raw clock stamps", async t => {
+  const id = "a".repeat(64), gate = { aggregate_id: id }, relation = "COLLECTIVE_READY";
+  const { page, click, content, requests } = await inspect(t, { split: true, report: {
+    aggregate_nodes: [{ ...gate, predicate: "ALL", reason: "missing_peer", membership_refs: [remote] }],
+    critical_path: { branches: [{ node_refs: [{ event }, gate, { event: target }] }] },
+    evidence_refs: [event, target, remote]
+  }, respond: ({ endpoint, params }) => {
+    if (endpoint === "graph" && params.type === "aggregate_edges") {
+      const first = params.offset === "0";
+      return { json: { graph_revision: revision, next_offset: first ? 1 : null, aggregate_edges: [
+        { prerequisite: first ? {event} : gate, dependent: first ? gate : {event: target},
+          relation: first ? relation : "COLLECTIVE_DONE", rule: "R-AGG", grade: "OBSERVED" }] } };
+    }
+  } });
+  await click("Causal graph");
+  assert.match(await content("paths"), /Gate/);
+  await page.locator("#diag-graph button").filter({ hasText: relation }).click();
+  assert.match(await content("inspector"), /R-AGG/);
+  assert.match(await content("inspector"), /missing_peer/);
+  await page.locator("#diag-inspector button").filter({ hasText: "node-B#" }).first().click();
+  await page.locator("#diag-inspector").getByText(/550 ns/).first().waitFor();
+  assert.match(await content("inspector"), /monotonic/);
+  await click("Next page");
+  await page.locator("#diag-graph").getByText(/COLLECTIVE_DONE/).first().waitFor();
+  assert.deepEqual(requests.filter(r => r.params.type === "aggregate_edges").map(r => [r.params.offset, r.params.revision]),
+    [["0", revision], ["1", revision]]);
+});
+
+test("revision comparison finds withdrawn and upgraded evidence beyond the first page", async t => {
+  const baseline = "5001", withdrawn = { ...edges[0], relation: "LOCK_RELEASE", rule: "R-LOCK" };
+  const { page, click, content } = await inspect(t, { respond: ({ endpoint, params }) => {
+    if (params.revision !== baseline) return;
+    if (endpoint === "a") return { json: { ...report, graph_revision: baseline } };
+    if (endpoint === "graph") {
+      const first = params.type === "edges" && params.offset === "0";
+      return { json: { graph_revision: baseline, next_offset: first ? 1 : null,
+        [params.type]: params.type === "nodes" ? nodes : params.type !== "edges" ? [] :
+          first ? [{ ...edges[0], grade: "OBSERVED" }] : [withdrawn] } };
+    }
+    if (endpoint === "collectives") return { json: { graph_revision: baseline, collectives } };
+  } });
+  await click("Compare");
+  await page.getByLabel("Baseline revision").fill(baseline);
+  await click("Compare reports");
+  await page.locator("#diag-comparison").getByText(/Withdrawn/).first().waitFor();
+  for (const term of [/Upgraded/, /R-LOCK/, /LOCK_RELEASE/, /node-A#9007199254740992/])
+    assert.match(await content("comparison"), term);
+});
+
+test("follow-up compares parent-pinned stage timings without claiming revision withdrawals", async t => {
+  const parentRevision = "789";
+  const { page, click, content, requests } = await inspect(t, { report: {
+    parent_id: "parent", parent_revision: parentRevision, round: 1
+  }, respond: ({ endpoint, params }) => {
+    if (endpoint === "followups") return { json: { parent_id: "parent", round: 1 } };
+    if (endpoint === "parent") return { json: { ...report, graph_revision: parentRevision, target: remote } };
+    if (params.revision !== parentRevision) return;
+    if (endpoint === "graph") return { json: { graph_revision: parentRevision, next_offset: null,
+      [params.type]: params.type === "nodes" ? [{...nodes[0], end: stamp(15)}] : [] } };
+    if (endpoint === "collectives") return { json: { graph_revision: parentRevision, collectives: [] } };
+  } });
+  await click("Collection");
+  await click("Compare with parent");
+  await page.locator("#diag-comparison").getByText(/CPU_RUNNABLE/).first().waitFor();
+  const view = await content("comparison");
+  assert.match(view, /\+45 ns/);
+  assert.match(view, /HOST_ARRIVAL/);
+  assert.doesNotMatch(view, /Withdrawn/);
+  assert.equal(requests.find(r => r.endpoint === "parent").params.revision, parentRevision);
+  assert.ok(requests.every(r => r.method === "GET"));
+});

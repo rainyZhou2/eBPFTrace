@@ -119,22 +119,25 @@ def training_rank(directory, rendezvous, spec, attempt, rank):
 
         def step(index, callbacks):
             begin = time.time_ns()
-            unit = TrainingUnit(index, 0, 0, "world", rank)
+            batches = spec["microbatches"]
             if index >= 0 and rank in spec["delay_ranks"] and spec["delay_ms"] and index % 2 == 1:
                 injected = time.time_ns()
                 time.sleep(spec["delay_ms"] / 1000)
                 injections.append(dict(step=index, begin_ns=injected, end_ns=time.time_ns()))
             optimizer.zero_grad(set_to_none=True)
             data.grad = None
-            before = time.time_ns()
-            result = model(data)
-            if strategy == "TP":
-                result = all_reduce(result)
-            loss = result.square().mean()
-            if strategy == "TP":
-                loss = loss / world
-            forward = time.time_ns()
-            loss.backward()
+            timeline = []
+            for microbatch, part in enumerate(data.chunk(batches)):
+                before = time.time_ns()
+                result = model(part)
+                if strategy == "TP":
+                    result = all_reduce(result)
+                loss = result.square().mean() / batches
+                if strategy == "TP":
+                    loss = loss / world
+                forward = time.time_ns()
+                loss.backward()
+                timeline.append((microbatch, before, forward, time.time_ns()))
             backward = time.time_ns()
             optimizer.step()
             if cuda:
@@ -145,10 +148,22 @@ def training_rank(directory, rendezvous, spec, attempt, rank):
                 torch.cuda.synchronize(device)
             end = time.time_ns()
             if callbacks:
-                callbacks.phase(unit, "FORWARD", before, forward)
-                callbacks.phase(unit, "BACKWARD", forward, backward)
-                callbacks.phase(unit, "OPTIMIZER", backward, optimized)
-                callbacks.phase(unit, "STEP", begin, end)
+                prefix = f"r{rank}.s{index}."
+                gradients = []
+                for number, before, forward, finished in timeline:
+                    unit = TrainingUnit(index, number, 0, "world", rank)
+                    fwd, bwd = prefix + f"f{number}", prefix + f"b{number}"
+                    callbacks.phase(unit, "FORWARD", before, forward, operation_id=fwd,
+                                    requires=gradients[-1:])
+                    callbacks.phase(unit, "BACKWARD", forward, finished, operation_id=bwd, requires=[fwd])
+                    gradients.append(bwd)
+                if batches > 1:
+                    callbacks.phase(unit, "GRADIENT_ACCUMULATION", backward, backward,
+                                    operation_id=prefix + "acc", requires=gradients)
+                    gradients = [prefix + "acc"]
+                callbacks.phase(unit, "OPTIMIZER", backward, optimized, operation_id=prefix + "opt",
+                                requires=gradients)
+                callbacks.phase(unit, "STEP", begin, end, operation_id=prefix + "step", requires=[prefix + "opt"])
             return loss
 
         for _ in range(spec["warmup"]):
@@ -165,7 +180,7 @@ def training_rank(directory, rendezvous, spec, attempt, rank):
             wall = time.perf_counter_ns() - started
             if not torch.isfinite(last).item():
                 raise RuntimeError("nonfinite training loss")
-        expected = 5 * len(steps) if attempt["mode"] == "framework" else 0
+        expected = paired.facts_per_step(spec) * len(steps) if attempt["mode"] == "framework" else 0
         if counters["facts"] != expected:
             counters["dropped"] = max(counters["dropped"], abs(counters["facts"] - expected))
         environment = dict(device=torch.cuda.get_device_name(rank) if cuda else platform.machine(),
@@ -246,6 +261,7 @@ def main():
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--width", type=int, default=512)
     parser.add_argument("--tokens", type=int, default=128)
+    parser.add_argument("--microbatches", type=int, default=1)
     parser.add_argument("--seed", type=int, default=71)
     parser.add_argument("--delay-ms", type=int, default=0)
     parser.add_argument("--delay-ranks", type=int, nargs="+", default=[0])
@@ -256,6 +272,8 @@ def main():
     try:
         spec = paired.plan(args.pairs, seed=args.seed, world_size=args.world_size, steps=args.steps,
                            warmup=args.warmup, tokens=args.tokens, width=args.width, strategy=args.strategy)
+        spec["microbatches"] = args.microbatches
+        paired.facts_per_step(spec)
         if (not 0 <= args.delay_ms <= 2000 or not 10 <= args.timeout <= 3600
                 or any(rank < 0 or rank >= args.world_size for rank in args.delay_ranks)
                 or len(set(args.delay_ranks)) != len(args.delay_ranks)):

@@ -8,10 +8,11 @@ import json
 import time
 
 from etrace_flight_recorder import _number
-from ._publisher import WorkloadCallbacks, boundary, label
+from ._publisher import WorkloadCallbacks, boundary, dependencies, label
 
 _TRAINING = ("STEP", "DATALOADER", "H2D", "FORWARD", "BACKWARD", "OPTIMIZER", "COLLECTIVE",
-             "CHECKPOINT_START", "CHECKPOINT_WAIT")
+             "CHECKPOINT_START", "CHECKPOINT_WAIT", "CHECKPOINT_WRITE", "CHECKPOINT_CONTENTION",
+             "PIPELINE_BUBBLE", "GRADIENT_ACCUMULATION", "MOE_ROUTE", "MOE_EXPERT", "MOE_COMBINE")
 
 
 @dataclass(frozen=True)
@@ -40,17 +41,33 @@ class TrainingCallbacks(WorkloadCallbacks):
     def _fields(self, unit):
         return {}
 
-    def phase(self, unit, phase, begin_ns, end_ns, *, attempt=1, result="SATISFIED", boundary_ref=None):
+    def phase(self, unit, phase, begin_ns, end_ns, *, attempt=1, result="SATISFIED", boundary_ref=None,
+              operation_id=None, requires=(), checkpoint_id=None, resource_id=None, expert_id=None, routed_tokens=0):
         self._check_owner()
         if not isinstance(unit, TrainingUnit) or phase not in _TRAINING:
             raise ValueError("invalid training unit or phase")
         member = dict(unit_key=unit.token(), branch="main", attempt=str(_number(attempt, minimum=1)))
+        details = dependencies(operation_id, requires)
+        if details and not isinstance(self, DistributedTraining):
+            raise ValueError("operation binding requires distributed scope")
+        if checkpoint_id is not None or phase in ("CHECKPOINT_WRITE", "CHECKPOINT_CONTENTION"):
+            if not phase.startswith("CHECKPOINT_"):
+                raise ValueError("unexpected checkpoint identifier")
+            details["checkpoint_id"] = label(checkpoint_id)
+        if resource_id is not None or phase == "CHECKPOINT_CONTENTION":
+            if phase not in ("CHECKPOINT_WRITE", "CHECKPOINT_CONTENTION"):
+                raise ValueError("unexpected checkpoint resource")
+            details["resource_id"] = label(resource_id)
+        if phase in ("MOE_ROUTE", "MOE_EXPERT"):
+            details.update(expert_id=_number(expert_id, 32), routed_tokens=_number(routed_tokens, 32, 1))
+        elif expert_id is not None or routed_tokens:
+            raise ValueError("unexpected expert routing")
         latency = None
         if phase == "STEP" and result == "SATISFIED" and _number(begin_ns, 63, 1) < _number(end_ns, 63, 1):
             latency = ("STEP", begin_ns, end_ns)
         with self._ready:
             self._phase(member, phase, begin_ns, end_ns, result=result, latency=latency,
-                        **self._fields(unit), **boundary(boundary_ref))
+                        **self._fields(unit), **boundary(boundary_ref), **details)
 
 
 class DistributedTraining(TrainingCallbacks):

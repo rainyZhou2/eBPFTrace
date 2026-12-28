@@ -48,9 +48,10 @@ class CacheEvidence:
                 raise ValueError("duplicate transfer start")
             return replace(self, transfer=transfer, started=end) if successful else self
         if phase == "KV_TRANSFER_END":
-            if self.started is None or self.started > begin or self.received is not None:
+            remote = transfer and len(transfer) == 4
+            if (not remote and (self.started is None or self.started > begin)) or self.received is not None:
                 raise ValueError("missing or conflicting transfer start")
-            return replace(self, received=end) if successful else self
+            return replace(self, transfer=transfer, received=end) if successful else self
         if phase == "KV_AVAILABLE":
             if self.received is None or self.received > begin or self.available is not None:
                 raise ValueError("missing or conflicting transfer completion")

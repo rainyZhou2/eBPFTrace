@@ -26,6 +26,18 @@ def boundary(ref):
     return dict(boundary_ref=dict(source_instance=label(source), sequence=str(_number(sequence, minimum=1))))
 
 
+def dependencies(operation_id, requires):
+    result = {} if operation_id is None else dict(operation_id=label(operation_id))
+    if not isinstance(requires, (tuple, list)) or len(requires) > 64:
+        raise ValueError("invalid dependency count")
+    if requires:
+        names = [label(value) for value in requires]
+        if operation_id in names or len(set(names)) != len(names):
+            raise ValueError("duplicate or recursive workload operation")
+        result["required_operations"] = names
+    return result
+
+
 class WorkloadCallbacks:
     def __init__(self, sender, kind, *, run_key, engine_epoch, engine_version, measurement_scope,
                  contract_revision=None, queue_capacity=1024):

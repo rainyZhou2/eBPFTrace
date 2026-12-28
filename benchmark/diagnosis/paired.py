@@ -128,6 +128,14 @@ def compare(spec, rows):
                 thresholds=dict(status=status, throughput_loss=.02, step_p99_growth=.03, min_pairs=30))
 
 
+def facts_per_step(spec):
+    count = integer(spec.get("microbatches", 1), 1)
+    if (count > 64 or spec["tokens"] % count
+            or len(spec["runs"]) * spec["world_size"] * spec["steps"] * count > 200000):
+        raise ValueError("invalid microbatch dimensions or capture capacity")
+    return 2 * count + 3 + int(count > 1)
+
+
 def audit_capture(directory, spec, rows):
     def records(name, size):
         path = directory / (name + ".jsonl")
@@ -151,7 +159,12 @@ def audit_capture(directory, spec, rows):
 
     counts = {}
     coverage, truth = registration("coverage"), registration("truth")
-    steps = ("FORWARD", "BACKWARD", "OPTIMIZER", "STEP")
+    stride = facts_per_step(spec)
+    microbatches = spec.get("microbatches", 1)
+    steps = ("FORWARD", "BACKWARD") * microbatches
+    if microbatches > 1:
+        steps += ("GRADIENT_ACCUMULATION",)
+    steps += ("OPTIMIZER", "STEP")
     expected = {(r["run_id"], r["rank"]): r for r in rows}
     for raw in records("events", 1 << 30):
         key = raw["run_id"], integer(raw["rank"])
@@ -159,16 +172,24 @@ def audit_capture(directory, spec, rows):
         if not row or row["mode"] != "framework":
             raise ValueError("unregistered capture")
         n = counts.get(key, 0)
-        step, stage = divmod(n, 5)
+        step, stage = divmod(n, stride)
         fact = raw["event"]
         if fact["job_id"] != key[0]:
             raise ValueError("foreign capture")
         if row["status"] == "OK" and not row["dropped"]:
-            if stage == 4:
+            if stage == stride - 1:
                 if fact.get("observation", {}).get("kind") != "STEP":
                     raise ValueError("missing step interval")
             else:
                 phase = fact["workload_phase"]
+                if "microbatches" in spec:
+                    number = min(stage // 2, microbatches - 1)
+                    prefix = f"r{key[1]}.s{step}."
+                    if integer(phase["microbatch"]) != number or not phase["operation_id"].startswith(prefix):
+                        raise ValueError("misbound microbatch")
+                    if phase["phase"] == "GRADIENT_ACCUMULATION" and phase["required_operations"] != [
+                            prefix + f"b{i}" for i in range(microbatches)]:
+                        raise ValueError("missing gradient contributor")
                 if (phase["rank"] != key[1] or phase["world_size"] != spec["world_size"]
                         or phase["parallel_mode"] != spec["strategy"] or phase["run_key"] != key[0]
                         or integer(phase["global_step"]) != step or phase["phase"] != steps[stage]
@@ -182,7 +203,7 @@ def audit_capture(directory, spec, rows):
                 or counts.get(key, 0) != row["facts"] or coverage[key]["facts"] != row["facts"]
                 or coverage[key]["dropped"] != row["dropped"] or coverage[key]["status"] != "OK"):
             raise ValueError("incomplete capture")
-        if not row["dropped"] and row["facts"] != (spec["steps"] * 5 if row["mode"] == "framework" else 0):
+        if not row["dropped"] and row["facts"] != (spec["steps"] * stride if row["mode"] == "framework" else 0):
             raise ValueError("missing capture tail")
         expected_steps = (list(range(1, spec["steps"], 2))
                           if spec["delay_ms"] and key[1] in spec["delay_ranks"] else [])

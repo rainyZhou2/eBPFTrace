@@ -9,8 +9,9 @@ import json
 from typing import Optional
 
 from etrace_flight_recorder import _number
-from ._publisher import WorkloadCallbacks, boundary, label
+from ._publisher import WorkloadCallbacks, boundary, dependencies, label
 from ._cache import CacheBlock, CacheEvidence
+from ._native import SchedulerHooks
 from ._scheduler import SCHEDULERS, ScheduledBatch, membership
 from ._training import DistributedTraining, TrainingCallbacks, TrainingUnit
 
@@ -51,6 +52,7 @@ class _Progress:
     batch: Optional[tuple] = None
     participation: int = 0
     blocks: dict = field(default_factory=dict)
+    output_details: dict = field(default_factory=dict)
 
     def latency(self):
         ttft = self.first - self.start if self.first is not None else None
@@ -72,7 +74,7 @@ class InferenceCallbacks(WorkloadCallbacks):
 
     def manifest(self):
         return dict(super().manifest(), phases=("REQUEST", "OUTPUT", "FINISH", "CANCEL", "KV_AVAILABLE") + _STAGES + _KV,
-                    batch_phases=("PREFILL", "DECODE", "MIXED"), max_batch_members=256)
+                    batch_phases=("PREFILL", "DECODE", "MIXED"), max_batch_members=256, producer_epoch=True)
 
     def request(self, unit_key, at_ns, *, attempt=1, branch="main"):
         self._check_owner()
@@ -96,7 +98,7 @@ class InferenceCallbacks(WorkloadCallbacks):
         return state[1]
 
     def output(self, key, at_ns, *, token_index, tokens=1, batch_id=None, generation=None, boundary_ref=None,
-               draft_tokens=0, accepted_tokens=0):
+               draft_tokens=0, accepted_tokens=0, requires=()):
         self._check_owner()
         _number(tokens, 32, 1)
         _number(token_index)
@@ -104,8 +106,8 @@ class InferenceCallbacks(WorkloadCallbacks):
             state = self._progress(key, at_ns)
             if token_index != state.count or (state.last is not None and at_ns < state.last):
                 raise ValueError("discontinuous or out-of-order output")
-            _number(state.count + tokens)
-            details = boundary(boundary_ref)
+            _number(state.count + tokens, 32)
+            details = dict(boundary(boundary_ref), **dependencies(None, requires))
             if _number(accepted_tokens, 32) > min(_number(draft_tokens, 32), tokens):
                 raise ValueError("unverified speculative output")
             if draft_tokens:
@@ -125,6 +127,7 @@ class InferenceCallbacks(WorkloadCallbacks):
                 state.itl = at_ns - state.last
             state.last = at_ns
             state.count += tokens
+            state.output_details = {k: v for k, v in details.items() if k not in ("draft_tokens", "accepted_tokens")}
             return state.latency()
 
     def finish(self, key, at_ns, *, result="SATISFIED"):
@@ -136,6 +139,9 @@ class InferenceCallbacks(WorkloadCallbacks):
             latency = None
             if result == "SATISFIED" and state.count == 2 and state.first < state.last:
                 latency = ("TPOT", state.first, state.last)
+            if result == "SATISFIED" and state.count > 2 and state.first < state.last and self._revision:
+                self._phase(key.member(), "TPOT", state.first, state.last,
+                            output_tokens=state.count, **state.output_details)
             self._phase(key.member(), "CANCEL" if result == "CANCELLED" else "FINISH", at_ns, at_ns,
                         result=result, latency=latency)
             slot = (key.unit_key, key.branch)
@@ -150,14 +156,15 @@ class InferenceCallbacks(WorkloadCallbacks):
     def cancel(self, key, at_ns):
         return self.finish(key, at_ns, result="CANCELLED")
 
-    def stage(self, key, phase, begin_ns, end_ns, *, input_tokens=0, reused_tokens=0, result="SATISFIED"):
+    def stage(self, key, phase, begin_ns, end_ns, *, input_tokens=0, reused_tokens=0, result="SATISFIED",
+              operation_id=None, requires=(), boundary_ref=None):
         self._check_owner()
         if phase not in _STAGES or _number(reused_tokens, 32) > _number(input_tokens, 32):
             raise ValueError("invalid stage or token counts")
         with self._ready:
             state = self._progress(key, begin_ns)
             self._phase(key.member(), phase, begin_ns, end_ns, input_tokens=input_tokens, reused_tokens=reused_tokens,
-                        result=result)
+                        result=result, **dependencies(operation_id, requires), **boundary(boundary_ref))
             if phase in ("PREEMPT", "REQUEUE") and result == "SATISFIED":
                 state.batch = None
                 state.participation += 1
@@ -211,21 +218,29 @@ class InferenceCallbacks(WorkloadCallbacks):
                         result=result)
 
     def cache(self, key, block, phase, begin_ns, end_ns, *, transfer_id=None, producer=None, consumer=None,
-              winner=None, input_tokens=0, reused_tokens=0, result="SATISFIED", boundary_ref=None):
+              winner=None, input_tokens=0, reused_tokens=0, result="SATISFIED", boundary_ref=None,
+              producer_epoch=None, operation_id=None, requires=()):
         self._check_owner()
         if (not isinstance(block, CacheBlock) or phase not in _KV + ("KV_AVAILABLE",)
                 or _number(begin_ns, 63, 1) > _number(end_ns, 63, 1)
                 or _number(reused_tokens, 32) > _number(input_tokens, 32)
                 or (phase == "KV_VERIFIED_HIT") != bool(reused_tokens) or (reused_tokens and result != "SATISFIED")):
             raise ValueError("invalid cache evidence")
-        details = boundary(boundary_ref)
+        details = dict(boundary(boundary_ref), **dependencies(operation_id, requires))
         transfer = None
         if phase in ("KV_TRANSFER_START", "KV_TRANSFER_END", "KV_AVAILABLE") or winner == "TRANSFER":
             transfer = (label(transfer_id), label(producer), label(consumer))
             if producer == consumer:
                 raise ValueError("cache transfer requires distinct endpoints")
             details.update(transfer_id=transfer_id, producer=producer, consumer=consumer)
-        elif any(value is not None for value in (transfer_id, producer, consumer)):
+            if producer_epoch is not None:
+                sending = phase == "KV_TRANSFER_START"
+                if (self._scope != "server" or self._sender.host != (producer if sending else consumer)
+                        or (sending and str(producer_epoch) != self._run["engine_epoch"])):
+                    raise ValueError("remote cache endpoint or epoch mismatch")
+                details["producer_epoch"] = str(_number(producer_epoch, minimum=1))
+                transfer += (producer_epoch,)
+        elif any(value is not None for value in (transfer_id, producer, consumer, producer_epoch)):
             raise ValueError("unrelated cache transfer")
         if winner is not None:
             details["winner"] = label(winner)
@@ -265,6 +280,10 @@ class SchedulerCallbacks(InferenceCallbacks):
         with self._ready:
             participants = tuple(self._progress(key, begin_ns).participation for key in keys)
             return ScheduledBatch(keys, participants, phase, begin_ns, label(batch_id), _number(generation, minimum=1))
+
+    def attach(self, scheduler, *, request_identity=None):
+        """Install and restore instance-local callbacks on the scheduler thread."""
+        return SchedulerHooks(self, scheduler, request_identity)
 
     def completed(self, scheduled, end_ns, *, result="SATISFIED", boundary_ref=None):
         self._check_owner()

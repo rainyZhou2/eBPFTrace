@@ -24,6 +24,7 @@ struct Job {
 	uint32_t attempts = 0;
 	std::string trace_filter;
 	int64_t oldest_pending_ns = 0;
+	int64_t previous_snapshot_cutoff = 0;
 };
 
 struct Followup {
@@ -51,10 +52,13 @@ public:
 
 struct TopologyCandidates {
 	std::vector<std::string> jobs, topology_refs, boundaries;
+	int64_t processed_until_ns = 0;
+	std::vector<uint8_t> missing_shards{};
 };
 
 class Repository : public FactWriter {
 public:
+	virtual int64_t snapshot_expiration(int64_t) const { return 0; }
 	virtual TopologyCandidates candidates(std::string_view, const v1::ImpactRequest&) {
 		return {{}, {}, {"resource_index_unavailable"}};
 	}

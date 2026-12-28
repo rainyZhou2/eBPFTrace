@@ -43,6 +43,7 @@ struct Options {
 	bool auto_migrate = true;
 	bool causality_enabled = false;
 	std::vector<std::string> worker_jobs;
+	uint32_t worker_contract_revision = 1;
 
 	void validate() const;
 	std::string local_name(const std::string& t) const { return cluster.empty() ? t : t + "_local"; }
@@ -78,6 +79,7 @@ public:
 	void migrate();
 	void execute(const std::string& sql);
 
+	int64_t snapshot_expiration(int64_t cutoff) const override;
 	causality::TopologyCandidates candidates(std::string_view tenant,
 	                                         const causality::v1::ImpactRequest& request) override;
 	void write_facts(std::string_view tenant, const causality::v1::FactBatch& batch) override;

@@ -1,4 +1,8 @@
+#include <memory>
 #include <set>
+
+#include <clickhouse/error_codes.h>
+#include <clickhouse/exceptions.h>
 
 #include "core/causality/facts.h"
 #include "platform/digest.h"
@@ -22,7 +26,7 @@ bool matches(const v1::Event& event, const v1::ImpactRequest& request) {
 		return event.storage_io().phase() == v1::StorageIO::DEVICE_SERVICE &&
 		       has_resource(event, request.resource());
 	if (!event.has_transfer_segment())
-		return false;
+		return (event.has_execution() || event.has_activity()) && has_resource(event, request.resource());
 	const auto& t = event.transfer_segment();
 	return (t.stage() == v1::TransferSegment::LOCAL_POST && key(t.src()) == resource) ||
 	       (t.stage() == v1::TransferSegment::REMOTE_VISIBLE && key(t.dst()) == resource);
@@ -52,6 +56,25 @@ causality::TopologyCandidates Store::candidates(std::string_view tenant, const v
 	}
 	auto scope =
 	        std::format("tenant={} AND job IN ({}) AND received_ns<={}", owner, jobs, request.input_cutoff_ns());
+	auto check = std::format(
+	        "SELECT DISTINCT toUInt8(cityHash64(job,source,sequence)%16) FROM {} WHERE {} "
+	        "AND normalized=1 AND has(splitByChar(',',links),{}) AND event_time<{} AND (event_time>={} OR "
+	        "event_end>{}) "
+	        "AND (job,source,sequence,received_ns,event_time,event_end) GLOBAL NOT IN (SELECT "
+	        "job,source,sequence,received_ns,valid_from_ns,valid_until_ns "
+	        "FROM {} WHERE {} AND resource_ref={} AND salt<16 AND bucket<=intDiv({},60000000000) AND "
+	        "valid_from_ns<{} AND (valid_from_ns>={} OR valid_until_ns>{})) "
+	        "ORDER BY 1 LIMIT 16{},max_bytes_to_read=67108864,max_rows_in_set=65536,set_overflow_mode='throw'",
+	        qualified("causality_events_v1"), scope, ref, request.end_ns(), request.begin_ns(), request.begin_ns(),
+	        qualified("causality_resource_index_v2"), scope, ref, request.end_ns(), request.end_ns(),
+	        request.begin_ns(), request.begin_ns(), query_settings());
+	std::vector<uint8_t> missing;
+	ch::Query audit(check);
+	audit.SetParams(where.params);
+	audit.OnData([&](const ch::Block& b) {
+		for (size_t i = 0; i < b.GetRowCount(); ++i)
+			missing.push_back(detail::number_at<uint8_t>(b[0], i));
+	});
 	auto sql = std::format(
 	        "SELECT data FROM {} WHERE {} AND event_time<{} AND (event_time>={} OR event_end>{}) "
 	        "AND (job,source,sequence) GLOBAL IN (SELECT job,source,sequence FROM {} WHERE {} "
@@ -59,7 +82,7 @@ causality::TopologyCandidates Store::candidates(std::string_view tenant, const v
 	        "GROUP BY job,source,sequence ORDER BY job,source,sequence LIMIT {}) "
 	        "ORDER BY job,source,sequence,data LIMIT {}{},max_block_size=128,max_bytes_to_read=67108864",
 	        qualified("causality_events_v1"), scope, request.end_ns(), request.begin_ns(), request.begin_ns(),
-	        qualified("causality_resource_index_v1"), scope, ref, request.end_ns(), request.begin_ns(),
+	        qualified("causality_resource_index_v2"), scope, ref, request.end_ns(), request.begin_ns(),
 	        request.begin_ns(), kRows + 1, kRows + 1, query_settings());
 	ch::Query query(sql);
 	query.SetParams(where.params);
@@ -89,13 +112,30 @@ causality::TopologyCandidates Store::candidates(std::string_view tenant, const v
 		}
 	});
 	auto conn = acquire();
-	conn->Select(query);
+	try {
+		conn->Select(audit);
+		conn->Select(query);
+	} catch (const ch::ServerException& e) {
+		switch (e.GetCode()) {
+			case ch::UNKNOWN_TABLE:
+				return {{}, {}, {"resource_index_unavailable"}};
+			case ch::SET_SIZE_LIMIT_EXCEEDED:
+			case ch::TOO_MANY_ROWS:
+			case ch::TOO_MANY_ROWS_OR_BYTES:
+				return {{}, {}, {"resource_index_budget"}};
+			default:
+				throw;
+		}
+	}
 	conn.done();
-	// Older fact rows predate the materialized view. The caller can still use its bounded per-job scan.
+	if (!missing.empty())
+		boundaries.insert("resource_index_missing_shards");
 	if (matched.size() != allowed.size())
 		boundaries.insert("resource_index_incomplete");
 	return {{matched.begin(), matched.end()},
 	        {snapshots.begin(), snapshots.end()},
-	        {boundaries.begin(), boundaries.end()}};
+	        {boundaries.begin(), boundaries.end()},
+	        missing.empty() ? request.input_cutoff_ns() : 0,
+	        std::move(missing)};
 }
 }  // namespace etrace::storage::clickhouse

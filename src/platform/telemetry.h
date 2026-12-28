@@ -35,6 +35,8 @@ public:
 	prometheus::Gauge& gauge(const std::string& name, const std::string& help = "",
 	                         const std::map<std::string, std::string>& labels = {});
 	prometheus::Family<prometheus::Gauge>& gauge_family(const std::string& name, const std::string& help = "");
+	prometheus::Family<prometheus::Histogram>& histogram_family(const std::string& name,
+	                                                            const std::string& help = "");
 	prometheus::Histogram& histogram(const std::string& name, const std::vector<double>& buckets,
 	                                 const std::string& help = "");
 	void gauge_func(const std::string& name, const std::string& help, std::function<double()> fn);

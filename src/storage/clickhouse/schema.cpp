@@ -102,6 +102,8 @@ std::string quote_ident(const std::string& s) {
 }
 
 void Options::validate() const {
+	if (worker_contract_revision > 1)
+		throw Error("unsupported worker contract revision");
 	if (worker_jobs.size() > 256)
 		throw Error("too many worker job scopes");
 	for (const auto& job : worker_jobs)
@@ -151,8 +153,8 @@ void decode_fields(config::Fields& f, Options& o) {
 	        "max_execution_time", o.max_execution_time)("max_memory_usage", o.max_memory_usage)(
 	        "max_rows_to_group_by", o.max_rows_to_group_by)("max_open_conns", o.max_open_conns)(
 	        "auto_migrate", o.auto_migrate)("causality_enabled", o.causality_enabled)("worker_jobs", o.worker_jobs)(
-	        "fact_ttl_days", o.fact_ttl_days)("diagnosis_ttl_days", o.diagnosis_ttl_days)("update_causal_ttl",
-	                                                                                      o.update_causal_ttl);
+	        "worker_contract_revision", o.worker_contract_revision)("fact_ttl_days", o.fact_ttl_days)(
+	        "diagnosis_ttl_days", o.diagnosis_ttl_days)("update_causal_ttl", o.update_causal_ttl);
 }
 
 std::vector<std::string> schema_statements(const Options& o) {
@@ -233,6 +235,13 @@ TTL toDateTime(start_time) + INTERVAL {} DAY
 		         "PARTITION BY toDate(stored_at) ORDER BY "
 		         "(tenant,resource_ref,valid_from_ns,job,source,sequence)",
 		         "TTL stored_at + INTERVAL 1 DAY"},
+		        {"causality_resource_index_v2",
+		         "tenant String, resource_ref String, salt UInt8, bucket Int64, valid_from_ns Int64, "
+		         "valid_until_ns Int64, "
+		         "job String, source String, sequence UInt64, received_ns Int64, stored_at DateTime",
+		         "PARTITION BY toDate(stored_at) ORDER BY "
+		         "(tenant,resource_ref,salt,bucket,valid_from_ns,job,source,sequence)",
+		         "TTL stored_at + INTERVAL 1 DAY"},
 		        {"causality_diagnoses_v1",
 		         "tenant String, id String, job String, begin_ns Int64, end_ns Int64, kind UInt8, revision "
 		         "UInt64, cutoff Int64, data String, "
@@ -263,15 +272,17 @@ TTL toDateTime(start_time) + INTERVAL {} DAY
 		};
 		for (auto t : causal) {
 			const bool facts = t.name == "causality_events_v1";
-			t.extra =
-			        std::format("TTL stored_at + INTERVAL {} DAY",
-			                    (facts || t.name == "causality_resource_index_v1") ? o.fact_ttl_days
-			                                                                       : o.diagnosis_ttl_days);
+			t.extra = std::format("TTL stored_at + INTERVAL {} DAY",
+			                      (facts || t.name == "causality_resource_index_v1" ||
+			                       t.name == "causality_resource_index_v2")
+			                              ? o.fact_ttl_days
+			                              : o.diagnosis_ttl_days);
 			auto local = db + "." + quote_ident(o.local_name(t.name));
 			stmts.push_back(std::format("CREATE TABLE IF NOT EXISTS {}{} ({}) ENGINE = {} {} {} {}", local,
 			                            on_cluster, t.columns, engine, t.order, t.extra, settings));
 			const auto extension =
-			        facts ? " ADD COLUMN IF NOT EXISTS event_end Int64 DEFAULT event_time, ADD COLUMN IF "
+			        facts ? " ADD COLUMN IF NOT EXISTS contract_revision UInt32 DEFAULT 0, ADD COLUMN IF "
+			                "NOT EXISTS event_end Int64 DEFAULT event_time, ADD COLUMN IF "
 			                "NOT EXISTS links String, ADD COLUMN IF NOT EXISTS trace_key "
 			                "String, ADD COLUMN IF NOT EXISTS context_kind UInt8, ADD COLUMN IF NOT EXISTS "
 			                "gap_start Int64, ADD COLUMN IF NOT EXISTS gap_end Int64, ADD COLUMN IF NOT "
@@ -297,6 +308,8 @@ TTL toDateTime(start_time) + INTERVAL {} DAY
 				                     : "id";
 				if (t.name == "causality_resource_index_v1")
 					shard = "resource_ref";
+				if (t.name == "causality_resource_index_v2")
+					shard = "resource_ref, salt, bucket";
 				if (t.name == "causality_edges_v1" || t.name == "causality_coverage_v1") {
 					shard = "diagnosis_id";
 				}
@@ -321,6 +334,15 @@ TTL toDateTime(start_time) + INTERVAL {} DAY
 		                    "('topology_binding','storage_io','transfer_segment')",
 		                    table("causality_resource_index_mv_v1"), on_cluster,
 		                    table("causality_resource_index_v1"), table("causality_events_v1")));
+		stmts.push_back(std::format(
+		        "CREATE MATERIALIZED VIEW IF NOT EXISTS {}{} TO {} AS SELECT tenant, "
+		        "arrayJoin(splitByChar(',', links)) AS resource_ref, "
+		        "toUInt8(cityHash64(job,source,sequence)%16) AS salt, "
+		        "intDiv(event_time,60000000000) AS bucket, event_time AS valid_from_ns,event_end AS "
+		        "valid_until_ns,"
+		        "job,source,sequence,received_ns,stored_at FROM {} WHERE links != '' AND normalized=1",
+		        table("causality_resource_index_mv_v2"), on_cluster, table("causality_resource_index_v2"),
+		        table("causality_events_v1")));
 	}
 	return stmts;
 }

@@ -26,6 +26,7 @@ struct WorkerOptions {
 	Duration timeout = 60s;
 	telemetry::Registry* registry = nullptr;
 	std::vector<Reference> references;
+	std::string pool = "default";
 };
 
 void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& coordinator, std::string_view tenant,

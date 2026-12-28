@@ -250,6 +250,11 @@ TEST_F(WorkerRenewal, PinsSolverInputsAcrossTakeover) {
 	v1::WindowInput pinned;
 	ASSERT_TRUE(pinned.ParseFromString(saved.front().data));
 	ASSERT_TRUE(pinned.has_solver_policy());
+	ASSERT_TRUE(pinned.has_manifest());
+	EXPECT_EQ(pinned.manifest().clock_digest().size(), 64u);
+	EXPECT_EQ(pinned.manifest().policy_digest().size(), 64u);
+	EXPECT_EQ(pinned.manifest().cutoff_ns(), job.input_cutoff);
+	EXPECT_EQ(pinned.manifest().fact_count(), static_cast<uint64_t>(pinned.events_size()));
 	EXPECT_EQ(pinned.solver_policy().max_edges(), SolveBudget{}.max_edges);
 	EXPECT_FALSE(pinned.solver_policy().rule_version().empty());
 	EXPECT_FALSE(pinned.solver_policy().algorithm_version().empty());

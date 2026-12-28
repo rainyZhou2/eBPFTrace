@@ -1,8 +1,10 @@
 #include "graph_worker/worker.h"
 #include <algorithm>
 #include <format>
+#include "analysis/probe_plan.h"
 #include "causality/impact.h"
 #include "causality/incremental.h"
+#include "causality/manifest.h"
 #include "causality/solver_policy.h"
 #include "graph_worker/heartbeat.h"
 #include "platform/backoff.h"
@@ -24,12 +26,33 @@ struct Metrics {
 	prometheus::Histogram& load;
 	prometheus::Histogram& solve;
 	prometheus::Histogram& publish;
-	prometheus::Histogram& diagnosis_seconds;
+	prometheus::Family<prometheus::Histogram>& diagnosis_seconds;
+	void timing(std::string stage, std::string status, double seconds) {
+		diagnosis_seconds
+		        .Add({{"stage", std::move(stage)}, {"status", std::move(status)}},
+		             std::vector<double>{.001, .005, .025, .1, .5, 1, 5, 10, 30, 60, 300})
+		        .Observe(seconds);
+	}
 	prometheus::Gauge& oldest;
 	prometheus::Family<prometheus::Counter>& gaps;
 	prometheus::Family<prometheus::Counter>& coverage;
 	prometheus::Family<prometheus::Counter>& closure;
-	void observe(const v1::Diagnosis& d) {
+	void observe(const v1::Diagnosis& d, const v1::WindowInput& input) {
+		std::map<std::tuple<std::string_view, uint64_t, uint64_t>, std::string> ops;
+		for (auto& event : input.events())
+			if (event.has_collective()) {
+				const auto& c = event.collective();
+				auto op = c.operation().name();
+				std::erase_if(op, [](char ch) { return ch == '_' || ch == '-'; });
+				for (char& ch : op)
+					if (ch >= 'A' && ch <= 'Z')
+						ch += 'a' - 'A';
+				static const std::set<std::string> known{
+				        "allreduce", "broadcast", "reducescatter", "reduce",  "allgather", "alltoall",
+				        "send",      "recv",      "gather",        "scatter", "barrier"};
+				ops[{c.group_uuid(), c.membership_epoch(), c.sequence()}] =
+				        known.contains(op) ? op : "other";
+			}
 		for (auto& g : d.evidence_gaps()) {
 			auto provider = g.required_providers().empty()              ? "unknown"
 			                : g.required_providers(0) == "etrace-linux" ? "linux"
@@ -42,16 +65,20 @@ struct Metrics {
 			gaps.Add({{"provider", provider}, {"reason", reason}}).Increment();
 		}
 		for (auto& c : d.coverage_assessments())
-			coverage.Add({{"activity_class", "device"}, {"state", c.state()}}).Increment();
+			coverage.Add({{"activity_class", c.scope().kind() == "gpu_partition" ? "gpu_partition" : "gpu"},
+			              {"state", c.state()}})
+			        .Increment();
 		for (auto& c : d.collectives()) {
 			auto count = c.phases_size() + c.missing_ranks_size();
-			closure.Add({{"state",
+			auto op = ops.find({c.group_uuid(), c.membership_epoch(), c.sequence()});
+			closure.Add({{"operation", op == ops.end() ? "unknown" : op->second},
+			             {"state",
 			              c.descriptor_conflict() ? "conflict" : (c.incomplete() ? "partial" : "closed")},
 			             {"size_bucket", count <= 16 ? "small" : (count <= 256 ? "medium" : "large")}})
 			        .Increment();
 		}
 	}
-	explicit Metrics(telemetry::Registry& reg)
+	explicit Metrics(telemetry::Registry& reg, const std::string& pool)
 	    : failures(reg.counter("etrace_worker_failures_total")),
 	      lost(reg.counter("etrace_worker_lost_leases_total")),
 	      commits(reg.counter("etrace_worker_publications_total", "Publication attempts with confirmed results")),
@@ -65,8 +92,9 @@ struct Metrics {
 	      load(reg.histogram("etrace_worker_input_seconds", {.001, .005, .025, .1, .5, 1, 5, 10, 30})),
 	      solve(reg.histogram("etrace_worker_solver_seconds", {.001, .005, .025, .1, .5, 1, 5, 10, 30})),
 	      publish(reg.histogram("etrace_worker_persist_seconds", {.001, .005, .025, .1, .5, 1, 5, 10, 30})),
-	      diagnosis_seconds(reg.histogram("etrace_diagnosis_seconds", {.005, .025, .1, .5, 1, 5, 10, 30, 60, 300})),
-	      oldest(reg.gauge("etrace_oldest_pending_seconds")),
+	      diagnosis_seconds(reg.histogram_family("etrace_diagnosis_seconds")),
+	      oldest(reg.gauge("etrace_oldest_pending_seconds", "Age of the oldest eligible job",
+	                       {{"worker_pool", pool}})),
 	      gaps(reg.counter_family("etrace_evidence_gaps_total")),
 	      coverage(reg.counter_family("etrace_coverage_windows_total")),
 	      closure(reg.counter_family("etrace_collective_closure_total")) {}
@@ -77,15 +105,20 @@ uint32_t verified_edges(const v1::Diagnosis& d) {
 	        std::ranges::count_if(d.edges(), [](const auto& edge) { return edge.grade() == v1::SEMANTIC; }));
 }
 
-void pin_feedback(v1::SolverPolicy& policy, const v1::Diagnosis& parent) {
+void pin_feedback(v1::SolverPolicy& policy, const v1::Diagnosis& parent, const v1::DiagnosisRequest& child) {
 	policy.set_feedback_available(true);
 	policy.set_previous_unproductive_rounds(std::min(2u, parent.unproductive_rounds()));
 	policy.set_previous_semantic_edges(verified_edges(parent));
 	std::set<std::string> gaps;
-	for (const auto& plan : parent.probe_plans())
+	for (const auto& plan : parent.probe_plans()) {
+		if (!child.capture_ref().empty() &&
+		    plan_identifier(child.parent_id(), child.parent_revision(), plan, child.trigger().policy_epoch()) !=
+		            child.capture_ref())
+			continue;
 		for (const auto& gap : plan.covered_gaps())
 			if (gaps.size() < 64 && gap.size() <= 128)
 				gaps.insert(gap);
+	}
 	for (const auto& gap : gaps)
 		policy.add_previous_gaps(gap);
 }
@@ -124,7 +157,8 @@ v1::WindowInput committed_input(Repository& repo, std::string_view tenant, const
 	v1::WindowInput input;
 	if (rows.size() != 1 || rows.front().data.size() > (33u << 20) ||
 	    sha256_hex(rows.front().data) != rows.front().digest || !input.ParseFromString(rows.front().data) ||
-	    input.revision() || input.tenant() != tenant || input.job_id() != job.request.job_id() ||
+	    (input.has_manifest() && input.manifest().cutoff_ns() != job.input_cutoff) || input.revision() ||
+	    input.tenant() != tenant || input.job_id() != job.request.job_id() ||
 	    input.target().SerializeAsString() != job.request.target().SerializeAsString() ||
 	    input.begin_ns() != job.request.begin_ns() || input.end_ns() != job.request.end_ns())
 		throw InvalidSnapshot();
@@ -217,11 +251,14 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 		    (latest->attempt() > job.attempts || latest->retry_after_ns() > unix_nano(now())))
 			return false;
 		const auto load_start = Clock::now();
+		if (recovery_expired(now()))
+			throw PublicationError("committed_recovery_timeout");
 		auto input = resuming ? committed_input(repo, tenant, job, budget)
 		                      : repo.load(tenant, job, budget.max_events, budget.max_input_bytes);
 		if (recovery_expired(now()))
 			throw PublicationError("committed_recovery_timeout");
 		metrics.load.Observe(std::chrono::duration<double>(Clock::now() - load_start).count());
+		metrics.timing("load", "ok", std::chrono::duration<double>(Clock::now() - load_start).count());
 		if (resuming) {
 			if (!restore_solver_policy(input, budget))
 				throw InvalidSnapshot();
@@ -239,16 +276,24 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 				    parent->graph_revision() != job.request.parent_revision() ||
 				    parent->round() + 1 != job.request.round() || parent->status() != "PARTIAL")
 					throw PublicationError("followup_parent_unavailable", true);
-				pin_feedback(*input.mutable_solver_policy(), *parent);
+				pin_feedback(*input.mutable_solver_policy(), *parent, job.request);
 			}
 		}
+		if (!resuming)
+			seal_snapshot(input, job.input_cutoff);
 		input.clear_revision();
 		auto bytes = input.SerializeAsString();
 		auto fingerprint = sha256_hex(bytes);
+		bool same_facts = false;
+		if (!resuming && job.previous_snapshot_cutoff > 0 && !job.previous_input_hash.empty()) {
+			input.mutable_manifest()->set_cutoff_ns(job.previous_snapshot_cutoff);
+			same_facts = sha256_hex(input.SerializeAsString()) == job.previous_input_hash;
+			input.mutable_manifest()->set_cutoff_ns(job.input_cutoff);
+		}
 		input.set_revision(job.revision);
 		if (budget.interrupted())
 			throw Error("interrupted input load");
-		bool changed = fingerprint != job.previous_input_hash;
+		bool changed = !same_facts && fingerprint != job.previous_input_hash;
 		if (resuming && !changed)
 			throw PublicationError("committed_digest_mismatch");
 		v1::Diagnosis diagnosis;
@@ -265,10 +310,24 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 				metrics.reused.Increment(static_cast<double>(solver.reused_nodes()));
 			}
 			metrics.solve.Observe(std::chrono::duration<double>(Clock::now() - solve_start).count());
+			metrics.timing("solve",
+			               budget.interrupted()
+			                       ? "interrupted"
+			                       : (diagnosis.status() == "COMPLETE"
+			                                  ? "ok"
+			                                  : (diagnosis.status() == "PARTIAL" ? "partial" : "failed")),
+			               std::chrono::duration<double>(Clock::now() - solve_start).count());
 			if (budget.interrupted())
 				throw Error("solve interrupted");
 			diagnosis.set_snapshot_ref(fingerprint);
+			if (input.has_manifest()) {
+				*diagnosis.mutable_manifest() = input.manifest();
+				diagnosis.set_snapshot_state("pinned");
+				diagnosis.set_snapshot_expires_at_ns(repo.snapshot_expiration(job.input_cutoff));
+			}
 			diagnosis.set_parent_id(job.request.parent_id());
+			diagnosis.set_capture_ref(job.request.capture_ref());
+			diagnosis.set_parent_revision(job.request.parent_revision());
 			diagnosis.set_round(job.request.round());
 			apply_feedback(diagnosis, input.solver_policy());
 			if (diagnosis.status() == "COMPLETE" || diagnosis.unproductive_rounds() >= 2 ||
@@ -320,7 +379,7 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 		if (budget.interrupted() || recovery_expired(now()))
 			throw Error("publication timed out");
 		try {
-			repo.publish(tenant, job, diagnosis, fingerprint);
+			repo.publish(tenant, job, diagnosis, same_facts ? job.previous_input_hash : fingerprint);
 		} catch (const RequestConflict&) {
 			throw;
 		} catch (const std::exception& e) {
@@ -331,13 +390,18 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 		}
 		if (!changed)
 			return false;
+		const auto read_start = Clock::now();
 		const auto state = readback(repo, tenant, job, diagnosis);
+		metrics.timing("visibility", state == Visibility::confirmed ? "ok" : "unconfirmed",
+		               std::chrono::duration<double>(Clock::now() - read_start).count());
 		if (state == Visibility::missing)
 			throw PublicationError("publication_unconfirmed", true);
 		if (state == Visibility::confirmed) {
 			metrics.commits.Increment();
-			metrics.observe(diagnosis);
+			metrics.observe(diagnosis, input);
 			metrics.publish.Observe(std::chrono::duration<double>(Clock::now() - persist_start).count());
+			metrics.timing("publish", "ok",
+			               std::chrono::duration<double>(Clock::now() - persist_start).count());
 		}
 		if (state != Visibility::deferred)
 			coordinator.settled(lease);
@@ -360,7 +424,7 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& coordinator, std::string_view tenant,
                 Duration interval, const SolveBudget& budget, const WorkerOptions& opts, const log::Logger& log) {
 	telemetry::Registry fallback(false);
-	Metrics metrics(opts.registry ? *opts.registry : fallback);
+	Metrics metrics(opts.registry ? *opts.registry : fallback, opts.pool);
 	IncrementalSolver solver;
 	constexpr size_t max_backlog_polls = 3;
 	size_t backlog_polls = 0;
@@ -372,10 +436,14 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 			metrics.oldest.Set(
 			        oldest > 0 ? std::max(0., static_cast<double>(unix_nano(now()) - oldest) / 1e9) : 0.);
 			size_t confirmed = 0;
+			const auto dequeued = Clock::now();
 			for (auto& job : jobs) {
 				if (stop.stop_requested())
 					break;
 				auto started = Clock::now();
+				metrics.timing("queue_after_poll", "ok",
+				               std::chrono::duration<double>(started - dequeued).count());
+				const auto before = confirmed;
 				try {
 					confirmed += process_and_confirm(stop, repository, coordinator, tenant, job,
 					                                 budget, opts, solver, metrics, log);
@@ -383,8 +451,8 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 					metrics.failures.Increment();
 					log.warn("worker coordination failed", {{"diagnosis", job.id}, {"err", e}});
 				}
-				metrics.diagnosis_seconds.Observe(
-				        std::chrono::duration<double>(Clock::now() - started).count());
+				metrics.timing("total", before == confirmed ? "deferred" : "published",
+				               std::chrono::duration<double>(Clock::now() - started).count());
 				metrics.latency.Observe(std::chrono::duration<double>(Clock::now() - started).count());
 			}
 			// ClickHouse caps a single job at half the requested batch.

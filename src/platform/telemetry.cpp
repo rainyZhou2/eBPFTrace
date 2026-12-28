@@ -111,9 +111,14 @@ prometheus::Gauge& Registry::gauge(const std::string& name, const std::string& h
 	return gauge_family(name, help).Add(labels);
 }
 
+prometheus::Family<prometheus::Histogram>& Registry::histogram_family(const std::string& name,
+                                                                      const std::string& help) {
+	return prometheus::BuildHistogram().Name(name).Help(help).Register(*prom_);
+}
+
 prometheus::Histogram& Registry::histogram(const std::string& name, const std::vector<double>& buckets,
                                            const std::string& help) {
-	return prometheus::BuildHistogram().Name(name).Help(help).Register(*prom_).Add({}, buckets);
+	return histogram_family(name, help).Add({}, buckets);
 }
 
 void Registry::gauge_func(const std::string& name, const std::string& help, std::function<double()> fn) {

@@ -120,6 +120,11 @@ TEST(ClickHouse, CausalityRetriesLateRevisionAndTenantIsolation) {
 	poll.set_host_id("node");
 	poll.set_job_id("job");
 	EXPECT_EQ(store.probe_plan("tenant", poll).diagnosis_id(), "req");
+	poll.set_feedback_profile(std::string(64, 'a'));
+	auto untrained = store.probe_plan("tenant", poll);
+	EXPECT_EQ(untrained.feedback_profile(), poll.feedback_profile());
+	EXPECT_TRUE(untrained.feedback().empty());
+	poll.clear_feedback_profile();
 	EXPECT_FALSE(store.probe_plan("other", poll).has_plan());
 	poll.set_host_id("other");
 	EXPECT_FALSE(store.probe_plan("tenant", poll).has_plan());

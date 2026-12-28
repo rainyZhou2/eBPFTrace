@@ -185,14 +185,19 @@ v1::ProbeRecommendation probe_recommendation(const std::string& gap) {
 	return result;
 }
 
+std::string fenced_plan_id(const std::string& reservation_digest, uint64_t policy_epoch) {
+	return sha256_hex("plan-v2/" + reservation_digest + "/" + std::to_string(policy_epoch));
+}
+
 std::string plan_identifier(const std::string& id, uint64_t revision, const v1::ProbePlan& plan,
                             uint64_t policy_epoch) {
 	v1::PlanAssignment binding;
 	binding.set_diagnosis_id(id);
 	binding.set_revision(revision);
-	binding.set_policy_epoch(policy_epoch ? policy_epoch : revision);
+	binding.set_policy_epoch(revision);
 	*binding.mutable_plan() = plan;
-	return sha256_hex(binding.SerializeAsString());
+	auto reservation = sha256_hex(binding.SerializeAsString());
+	return policy_epoch ? fenced_plan_id(sha256_hex(reservation), policy_epoch) : reservation;
 }
 
 v1::ProbePlan plan_probes(const v1::Event& observation, const std::set<std::string>& gaps, uint32_t event_budget,

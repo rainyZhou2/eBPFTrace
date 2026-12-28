@@ -2,6 +2,14 @@
 {{- $fullname := include "etrace.fullname" . -}}
 {{- $ns := .Release.Namespace -}}
 {{- $replicas := int (include "etrace.collectorReplicas" .) -}}
+{{- $needsPlanLease := false }}
+{{- if and .Values.causality.enabled .Values.tls.enabled }}
+  {{- range .Values.causality.evidenceGrants }}
+    {{- if eq .provider "etrace-linux" }}
+      {{- $needsPlanLease = true }}
+    {{- end }}
+  {{- end }}
+{{- end }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -43,9 +51,34 @@ data:
     tokens:
       - "${ETRACE_INGEST_TOKEN:?ingest token is required}"
     {{- if and .Values.causality.enabled .Values.tls.enabled }}
+      {{- range $i, $grant := .Values.causality.evidenceGrants }}
+      - "${ETRACE_FACT_TOKEN_{{ $i }}:?fact grant token required}"
+      {{- end }}
     causality_tenant: "${ETRACE_CAUSALITY_TENANT}"
     fact_policy:
+      plan_k8s_enabled: {{ $needsPlanLease }}
       auto_diagnose: {{ .Values.causality.autoDiagnose }}
+      trigger_wait_ns: {{ int64 .Values.causality.triggerWaitNs }}
+      trigger_p99_ns: {{ int64 .Values.causality.triggerP99Ns }}
+      trigger_step_ns: {{ int64 .Values.causality.triggerStepNs }}
+      trigger_ttft_ns: {{ int64 .Values.causality.triggerTtftNs }}
+      trigger_tpot_ns: {{ int64 .Values.causality.triggerTpotNs }}
+      {{- if .Values.causality.evidenceGrants }}
+      evidence_grants:
+        {{- range $i, $grant := .Values.causality.evidenceGrants }}
+        - job: {{ required "fact grant job required" $grant.job | quote }}
+          host: {{ required "fact grant host required" $grant.host | quote }}
+          provider: {{ required "fact grant provider required" $grant.provider | quote }}
+          token: "${ETRACE_FACT_TOKEN_{{ $i }}}"
+        {{- end }}
+      {{- $coverage := list }}
+      {{- range $i, $grant := .Values.causality.evidenceGrants }}
+        {{- if eq $grant.provider "etrace-device-coverage" }}
+          {{- $coverage = append $coverage (printf "${ETRACE_FACT_TOKEN_%d}" $i) }}
+        {{- end }}
+      {{- end }}
+      coverage_tokens: {{ toJson $coverage }}
+      {{- end }}
     {{- end }}
     storage:
       driver: clickhouse
@@ -81,11 +114,14 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/config: {{ printf "%s-%v-%v" .Values.global.clusterTier .Values.tls.enabled .Values.causality.enabled | sha256sum }}
+        checksum/config: {{ printf "%s-%v-%v" .Values.global.clusterTier .Values.tls.enabled (toJson .Values.causality) | sha256sum }}
       labels:
         {{- include "etrace.componentLabels" (dict "root" . "component" "collector") | nindent 8 }}
     spec:
-      automountServiceAccountToken: false
+      automountServiceAccountToken: {{ $needsPlanLease }}
+      {{- if $needsPlanLease }}
+      serviceAccountName: {{ required "set causality.planServiceAccount to the tenant budget service account" .Values.causality.planServiceAccount | quote }}
+      {{- end }}
       terminationGracePeriodSeconds: 30
       {{- with .Values.global.imagePullSecrets }}
       imagePullSecrets:
@@ -138,6 +174,15 @@ spec:
                 secretKeyRef:
                   name: {{ include "etrace.authSecretName" . }}
                   key: {{ .Values.auth.keys.ingestToken }}
+            {{- if and .Values.causality.enabled .Values.tls.enabled }}
+            {{- range $i, $grant := .Values.causality.evidenceGrants }}
+            - name: ETRACE_FACT_TOKEN_{{ $i }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ required "fact grant secretName required" $grant.secretName | quote }}
+                  key: {{ required "fact grant secretKey required" $grant.secretKey | quote }}
+            {{- end }}
+            {{- end }}
             - name: CLICKHOUSE_USER
               valueFrom:
                 secretKeyRef:

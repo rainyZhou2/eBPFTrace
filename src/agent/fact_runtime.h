@@ -40,6 +40,7 @@ struct FactOptions {
 	std::vector<std::string> startup_probes;
 	std::string kill_file;
 	std::optional<causality::v1::ProbeProfile> probe_profile;
+	size_t trigger_reserve() const { return trigger_p99_ns ? 32768 : triggers() ? 1024 : 0; }
 	bool triggers() const { return auto_followups || trigger_wait_ns || trigger_p99_ns || slo.enabled(); }
 	void validate() const;
 };
@@ -88,10 +89,11 @@ private:
 	std::atomic<uint64_t> event_count_{0}, exported_bytes_{0};
 	std::mutex telemetry_mutex_;
 	causality::v1::CaptureTelemetry telemetry_;
+	causality::v1::PlanAssignment feedback_;
 	prometheus::Gauge& synced_;
 	prometheus::Gauge& clock_error_;
 	std::atomic<uint64_t> gaps_{0};
-	prometheus::Histogram& apply_latency_;
+	prometheus::Family<prometheus::Histogram>& apply_latency_;
 	prometheus::Counter& persisted_;
 	prometheus::Counter& dropped_;
 	prometheus::Counter& retries_;

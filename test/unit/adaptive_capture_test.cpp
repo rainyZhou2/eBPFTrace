@@ -4,6 +4,7 @@
 #include "agent/policy/capture.h"
 #include "agent/source/fact_pipeline.h"
 #include "agent/source/time_sync.h"
+#include "analysis/probe_plan.h"
 #include "collector/causality/capture.h"
 #include "collector/grpc.h"
 #include "platform/grpc.h"
@@ -39,10 +40,12 @@ TEST(Capture, TrustedCoverageAndBackpressureOverGrpc) {
 		void write_facts(std::string_view, const v1::FactBatch&) override { ++batches; }
 	} sink;
 	collector::FactPolicy p;
+	telemetry::Registry registry(false);
 	p.job_rate = {true, .01, 2};
 	p.coverage_tokens = {"provider"};
+	p.evidence_grants = {{"provider", "train", "node", "etrace-device-coverage"}};
 	collector::GrpcHandler handler(sink, collector::Auth({"provider", "sdk"}, false, false), {},
-	                               log::Logger::discard(), &sink, "tenant", p);
+	                               log::Logger::discard(), &sink, "tenant", p, &registry);
 	grpcx::ServerConfig sc;
 	sc.listen = "127.0.0.1:0";
 	sc.graceful_timeout = 1s;
@@ -86,6 +89,10 @@ TEST(Capture, TrustedCoverageAndBackpressureOverGrpc) {
 		EXPECT_NE(std::string(error.what()).find("code = 8"), std::string::npos);
 	}
 	EXPECT_EQ(sink.batches.load(), 1u);
+	const auto metrics = registry.text();
+	EXPECT_NE(metrics.find("etrace_diagnosis_seconds_count"), std::string::npos);
+	EXPECT_NE(metrics.find("stage=\"write\""), std::string::npos);
+	EXPECT_EQ(metrics.find("job=\"train\""), std::string::npos);
 }
 TEST(Capture, KeepsFrozenStartAndRequiresNewWait) {
 	agent::policy::Capture session(0, 0, true);
@@ -232,6 +239,153 @@ TEST(Capture, DeliveryRangesSeparateHolesAndSources) {
 	EXPECT_EQ(gaps[1].last_missing(), 2);
 	EXPECT_EQ(gaps[1].first_time_ns(), base + 1);
 	EXPECT_EQ(gaps[1].last_time_ns(), base + 1002);
+}
+}  // namespace
+}  // namespace etrace
+
+namespace etrace {
+namespace {
+TEST(Capture, PercentileSeparatesWaitFamiliesAndDeduplicatesFacts) {
+	agent::policy::HistoryRing history(8);
+	agent::policy::Capture session(0, 999, false);
+	v1::FactBatch b;
+	for (unsigned i = 1; i < 100; ++i)
+		*b.add_events() = wait_event(base, i);
+	*b.add_events() = wait_event(base, 99);
+	auto& other = *b.add_events();
+	other = wait_event(base, 100);
+	other.mutable_wait()->set_completion_relation(v1::LOCK_RELEASE);
+	EXPECT_FALSE(session.detect(b, history, base + 2000));
+	b.clear_events();
+	*b.add_events() = wait_event(base, 101);
+	ASSERT_TRUE(session.detect(b, history, base + 2000));
+	for (auto& id : b.trigger().samples())
+		EXPECT_NE(id.sequence(), 100u);
+}
+TEST(Capture, PercentileCarriesReproducibleWindowAndCollectorFloor) {
+	agent::policy::HistoryRing history(8);
+	agent::policy::Capture session(0, 999, false);
+	v1::FactBatch batch;
+	for (size_t i = 1; i <= 100; ++i)
+		*batch.add_events() = wait_event(base, i);
+	ASSERT_TRUE(session.detect(batch, history, base + 2000));
+	const auto& t = batch.trigger();
+	EXPECT_EQ(t.sample_count(), 100u);
+	EXPECT_EQ(t.quantile_method(), "nearest_rank");
+	EXPECT_EQ(t.quantile_ns(), 1000u);
+	EXPECT_EQ(t.sample_window_begin_ns(), base);
+	EXPECT_EQ(t.sample_window_end_ns(), base + 2000);
+	EXPECT_FALSE(t.workload_class().empty());
+	EXPECT_FALSE(collector::capture_request(batch, nullptr, base + 2001, {.p99_ns = 1001}));
+	EXPECT_TRUE(collector::capture_request(batch, nullptr, base + 2001, {.p99_ns = 999}));
+	batch.mutable_trigger()->set_sample_count(99);
+	EXPECT_FALSE(collector::capture_request(batch, nullptr, base + 2001, {.p99_ns = 999}));
+}
+TEST(Capture, ComparableReproductionBoundToGrantAndWaitFamily) {
+	agent::policy::HistoryRing history(8);
+	agent::policy::Capture session(0, 0, true);
+	v1::PlanAssignment plan;
+	plan.set_diagnosis_id(std::string(64, 'b'));
+	plan.set_plan_id(std::string(64, 'e'));
+	plan.set_revision(2);
+	plan.set_policy_epoch(3);
+	plan.set_fence(5);
+	plan.set_grant_start_ns(base);
+	plan.set_expires_ns(base + 200000);
+	plan.mutable_plan()->set_host("node");
+	auto parent = wait_event(base - 5000);
+	parent.add_resources()->set_kind("lock");
+	plan.mutable_plan()->set_comparison(causality::comparison_key(parent));
+	session.arm(plan, base, history);
+	v1::FactBatch b;
+	*b.add_events() = wait_event(base + 50, 2);
+	EXPECT_FALSE(session.detect(b, history, base + 2000));
+	b.mutable_events(0)->add_resources()->set_kind("lock");
+	ASSERT_TRUE(session.detect(b, history, base + 2000));
+	auto request = collector::capture_request(b, &plan, base + 2100);
+	ASSERT_TRUE(request);
+	EXPECT_EQ(request->capture_ref(), plan.plan_id());
+	EXPECT_EQ(b.events(0).capture_ref(), plan.plan_id());
+	b.mutable_trigger()->set_fence(4);
+	EXPECT_FALSE(collector::capture_request(b, &plan, base + 2100));
+}
+}  // namespace
+}  // namespace etrace
+
+namespace etrace {
+namespace {
+TEST(Capture, OrdinaryCredentialsBindJobHostProviderAndRawPayload) {
+	struct Sink : collector::Ingester, causality::FactWriter {
+		bool ingest(const model::Batch&) override { return true; }
+		std::atomic<unsigned> batches{0};
+		void write_facts(std::string_view, const v1::FactBatch&) override { ++batches; }
+	} sink;
+	collector::FactPolicy p;
+	p.evidence_grants = {{"sdk", "train", "node", "etrace-cupti"}};
+	collector::GrpcHandler handler(sink, collector::Auth({"sdk", "other"}, false, false), {},
+	                               log::Logger::discard(), &sink, "tenant", p);
+	grpcx::ServerConfig sc;
+	sc.listen = "127.0.0.1:0";
+	sc.graceful_timeout = 1s;
+	grpcx::Server server(sc, log::Logger::discard());
+	server.register_service(&handler);
+	std::jthread listening([&](std::stop_token stop) { server.run(stop); });
+	ASSERT_TRUE(testing::wait_for([&] { return server.bound_port() != 0; }));
+	agent::grpcexp::Options opts;
+	opts.target = "127.0.0.1:" + std::to_string(server.bound_port());
+	opts.token = "sdk";
+	opts.tls.allow_insecure = true;
+	agent::grpcexp::Exporter producer(opts);
+	v1::FactBatch b;
+	b.set_batch_id("delivery");
+	auto& event = *b.add_events();
+	event = wait_event();
+	EXPECT_THROW(producer.export_facts({}, b), agent::PermanentError);
+	event.set_provider("etrace-cupti");
+	EXPECT_NO_THROW(producer.export_facts({}, b));
+	event.set_host_id("remote");
+	EXPECT_THROW(producer.export_facts({}, b), agent::PermanentError);
+	event.set_host_id("node");
+	event.set_job_id("other");
+	EXPECT_THROW(producer.export_facts({}, b), agent::PermanentError);
+	event.set_job_id("train");
+	opts.token = "other";
+	EXPECT_THROW(agent::grpcexp::Exporter(opts).export_facts({}, b), agent::PermanentError);
+	auto& edge = *event.add_dependencies();
+	*edge.mutable_prerequisite() = wait_event(base, 2).id();
+	edge.set_relation(v1::THREAD_ORDER);
+	EXPECT_THROW(producer.export_facts({}, b), agent::PermanentError);
+	EXPECT_EQ(sink.batches.load(), 1u);
+}
+
+TEST(Capture, OnlineProfileRequiresSameKernelGapAndVersion) {
+	v1::ProbeProfile profile;
+	profile.set_kernel("k");
+	profile.set_workload("training");
+	profile.set_job_id("job");
+	profile.set_version("v1");
+	auto& source = *profile.add_sources();
+	source.set_name("probe");
+	source.set_gap("missing");
+	source.set_version("1");
+	v1::PlanAssignment plan;
+	auto& trial = *plan.add_feedback();
+	plan.set_feedback_profile(causality::profile_key(profile));
+	trial.set_profile(plan.feedback_profile());
+	trial.set_source(source.name());
+	trial.set_gap(source.gap());
+	trial.set_version(source.version());
+	trial.set_attempts(31);
+	trial.set_resolved(11);
+	causality::apply_probe_feedback(profile, plan);
+	EXPECT_EQ(source.attempts(), 31u);
+	EXPECT_EQ(source.resolved(), 11u);
+	profile.set_kernel("other");
+	causality::apply_probe_feedback(profile, plan);
+	EXPECT_EQ(source.attempts(), 31u);
+	EXPECT_EQ(causality::probe_recommendation("missing_device_coverage").action(), "MANUAL_NEXT_RUN");
+	EXPECT_EQ(causality::probe_recommendation("clock_unbounded").action(), "UNSUPPORTED");
+	EXPECT_NE(causality::plan_identifier("id", 1, {}, 7), causality::plan_identifier("id", 1, {}, 9));
 }
 }  // namespace
 }  // namespace etrace

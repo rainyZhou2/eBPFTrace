@@ -77,7 +77,15 @@ causality:
   existingSecret: ""
   keys:
     tenant: tenant
-  autoDiagnose: true
+  autoDiagnose: false
+  # Each entry binds job, host and provider to a token from secretName/secretKey.
+  evidenceGrants: []
+  planServiceAccount: ""
+  triggerWaitNs: 0
+  triggerP99Ns: 0
+  triggerStepNs: 0
+  triggerTtftNs: 0
+  triggerTpotNs: 0
 
 agent:
   enabled: true

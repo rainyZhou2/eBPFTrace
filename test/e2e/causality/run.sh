@@ -37,10 +37,9 @@ awk '/^auth:$/ {print; print "  scoped_tokens:"
     print "    - {token: \"${ETRACE_READ_TOKEN}\", jobs: [training-1]}"
     print "    - {token: \"${ETRACE_OTHER_TOKEN}\", jobs: [training-2], read_only: false}"
     next} {print}' ../../../configs/causality/query.yaml > "$KEYS/query.yaml"
-cp ../../../configs/causality/collector.yaml "$KEYS/collector.yaml"
+sed '/^fact_policy:/,$d' ../../../configs/causality/collector.yaml > "$KEYS/collector.yaml"
 cp ../../../configs/causality/agent.yaml "$KEYS/agent.yaml"
 if [ "${ETRACE_KERNEL:-0}" = 1 ]; then
-    printf 'fact_policy: {auto_diagnose: true, plan_k8s_enabled: %s, evidence_grants: [{job: training-1, host: node-0, provider: etrace-linux, token: "${ETRACE_INGEST_TOKEN}"}]}\n' "$plan_lease" >> "$KEYS/collector.yaml"
     echo "  auto_followups: true" >> "$KEYS/agent.yaml"
     echo "  trigger_ttft_ns: 10000000" >> "$KEYS/agent.yaml"
 fi
@@ -52,11 +51,12 @@ if [ "${ETRACE_REPLICATED:-0}" = 1 ]; then
 fi
 if [ "${ETRACE_EVIDENCE:-0}" = 1 ]; then
     export ETRACE_ATTESTOR_TOKEN="$(openssl rand -hex 24)"
-    sed '/^tokens:/s/]$/, "${ETRACE_ATTESTOR_TOKEN}"]/' ../../../configs/causality/collector.yaml > "$KEYS/collector.yaml"
+    sed '/^fact_policy:/,$d; /^tokens:/s/]$/, "${ETRACE_ATTESTOR_TOKEN}"]/' ../../../configs/causality/collector.yaml > "$KEYS/collector.yaml"
     cat >> "$KEYS/collector.yaml" <<'EOF'
 fact_policy:
   coverage_tokens: ["${ETRACE_ATTESTOR_TOKEN}"]
   evidence_grants:
+    - {job: training-1, host: node-0, provider: etrace-device-coverage, token: "${ETRACE_ATTESTOR_TOKEN}"}
     - {job: training-1, host: node-0, provider: etrace-storage, token: "${ETRACE_ATTESTOR_TOKEN}"}
     - {job: training-1, host: node-0, provider: etrace-transport, token: "${ETRACE_ATTESTOR_TOKEN}"}
     - {job: training-1, host: node-1, provider: etrace-transport, token: "${ETRACE_ATTESTOR_TOKEN}"}
@@ -70,6 +70,32 @@ EOF
     mv "$KEYS/scoped.yaml" "$KEYS/query.yaml"
     export ETRACE_IMPACT_TOKEN="$(openssl rand -hex 24)"
 fi
+{
+    if [ "${ETRACE_EVIDENCE:-0}" != 1 ]; then
+        echo 'fact_policy:'
+        if [ "${ETRACE_KERNEL:-0}" = 1 ]; then
+            echo '  auto_diagnose: true'
+            echo '  trigger_ttft_ns: 10000000'
+            echo "  plan_k8s_enabled: $plan_lease"
+        fi
+        echo '  evidence_grants:'
+    fi
+    for host in node-0 node-1; do
+        for provider in etrace-agent etrace.offcpu etrace-pytorch etrace-pytorch-fr etrace-cupti etrace-workload etrace-nccl; do
+            printf '    - {job: training-1, host: %s, provider: %s, token: "${ETRACE_INGEST_TOKEN}"}\n' "$host" "$provider"
+        done
+    done
+    if [ "${ETRACE_KERNEL:-0}" = 1 ] || [ "${ETRACE_CPU_BENCH:-0}" = 1 ]; then
+        echo '    - {job: training-1, host: node-0, provider: etrace-linux, token: "${ETRACE_INGEST_TOKEN}"}'
+    fi
+    if [ "${ETRACE_CPU_BENCH:-0}" = 1 ]; then
+        for mode in sched_base futex_sync; do
+            for provider in etrace-linux etrace.offcpu etrace-agent; do
+                printf '    - {job: benchmark-%s, host: node-0, provider: %s, token: "${ETRACE_INGEST_TOKEN}"}\n' "$mode" "$provider"
+            done
+        done
+    fi
+} >> "$KEYS/collector.yaml"
 cleanup() {
     if [ "${paused:-0}" = 1 ]; then docker compose unpause worker || echo "Worker unpause failed" >&2; fi
     docker compose down --volumes --timeout 10

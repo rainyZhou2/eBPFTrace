@@ -59,7 +59,7 @@ void Config::validate() {
 		auto opts = exporter.options_as<etrace::agent::grpcexp::Options>();
 		if (!opts.tls.enabled || opts.tls.insecure_skip_verify ||
 		    (opts.token.empty() && opts.tls.cert_file.empty()) ||
-		    opts.max_send_msg_bytes < (causality.triggers() ? 66624 : 65600))
+		    opts.max_send_msg_bytes < static_cast<int>(65600 + causality.trigger_reserve()))
 			throw Error(
 			        "facts require authenticated TLS and sufficient send budget for a 64 KiB fact plus "
 			        "metadata");

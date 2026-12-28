@@ -333,3 +333,36 @@ func TestHelmChartTiersLeaseAutoWiringAndObservability(t *testing.T) {
 		t.Fatalf("expected 3 PDBs (collector + query + graph-worker) in large tier, got %d", counts["PodDisruptionBudget"])
 	}
 }
+
+func TestHelmScopedCollectorGrants(t *testing.T) {
+	policy := map[string]interface{}{
+		"evidenceGrants": []interface{}{
+			map[string]interface{}{"host": "node", "job": "training", "provider": "etrace-linux", "secretName": "agent-auth", "secretKey": "token"},
+			map[string]interface{}{"host": "node", "job": "training", "provider": "etrace-device-coverage", "secretName": "attestor-auth", "secretKey": "token"},
+		},
+	}
+	values := map[string]interface{}{"causality": policy}
+	if _, err := renderChart(t, values); err == nil {
+		t.Fatal("Linux grants must use a shared budget service account")
+	}
+	policy["planServiceAccount"] = "plan-budget"
+	objects, err := renderChart(t, values)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, object := range objects {
+		if object.GetKind() == "ConfigMap" {
+			data, ok, _ := unstructured.NestedString(object.Object, "data", "collector.yaml")
+			if !ok {
+				continue
+			}
+			for _, expected := range []string{"plan_k8s_enabled: true", "evidence_grants:", "token: \"${ETRACE_FACT_TOKEN_0}\"", "coverage_tokens: [\"${ETRACE_FACT_TOKEN_1}\"]"} {
+				if !strings.Contains(data, expected) {
+					t.Fatalf("missing %s in %s", expected, data)
+				}
+			}
+			return
+		}
+	}
+	t.Fatal("collector configuration missing")
+}

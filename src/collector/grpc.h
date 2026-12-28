@@ -5,6 +5,7 @@
 #include "platform/ratelimit.h"
 
 #include "collector/auth.h"
+#include "collector/causality/capture.h"
 #include "collector/causality/plan_quota.h"
 #include "collector/service.h"
 #include "core/causality/ingest.h"
@@ -24,6 +25,7 @@ void decode_fields(config::Fields& f, EvidenceGrant& grant);
 
 struct FactPolicy {
 	bool auto_diagnose = false;
+	TriggerThresholds thresholds;
 	uint32_t max_inflight = 32;
 	ratelimit::Policy job_rate{true, 100, 200};
 	ratelimit::Policy tenant_rate{true, 500, 1000};
@@ -66,6 +68,7 @@ private:
 	causality::FactWriter* facts_;
 	std::string tenant_;
 	bool auto_diagnose_;
+	TriggerThresholds thresholds_;
 	std::counting_semaphore<1024> inflight_;
 	ratelimit::Limiter jobs_, tenant_rate_, triggers_;
 	auth::TokenSet coverage_;
@@ -73,6 +76,7 @@ private:
 	prometheus::Counter* throttled_;
 	PlanQuota quota_;
 	prometheus::Family<prometheus::Counter>* decisions_;
+	prometheus::Family<prometheus::Histogram>* timings_;
 };
 
 }  // namespace etrace::collector

@@ -216,11 +216,14 @@ assert page["next_cursor"] and page["input_cutoff_ns"], page
 second = api(impact_path+"?cursor="+page["next_cursor"])
 assert second["targets"][0]["target"] != page["targets"][0]["target"]
 assert second["input_cutoff_ns"] == page["input_cutoff_ns"]
+assert second["index_status"] == page["index_status"]
+assert page["index_status"]["processed_until_ns"] == page["input_cutoff_ns"]
 for route, body, token, code in [
         ("impacts", impact, reader, 403), ("impacts", impact, other, 403),
         (impact_path, None, other, 404), (impact_path+"?cursor="+"a"*64, None, None, 400),
         ("impacts", dict(impact, job_ids=["training-1", "training-2"]), None, 403),
         ("impacts", dict(impact, input_cutoff_ns="1"), None, 400),
+        ("impacts", dict(impact, index_status={"used_fallback": True}), None, 400),
         ("diagnoses", dict(request, impact={"resource":impact["resource"]}), None, 400)]:
     try:
         api(route, body, token)
@@ -304,7 +307,12 @@ if os.environ.get("ETRACE_KERNEL") == "1":
     eventually(scheduler_advanced)
     req = dict(job_id="training-1", begin_ns=str(scenario_begin), end_ns=str(end), target=target["event"])
     path = "diagnoses/" + api("diagnoses", req)["id"]
-    report = eventually(published)
+    def plan_published():
+        current = published()
+        if current and current.get("suggested_probe_plan"):
+            return current
+
+    report = eventually(plan_published)
     rev = report["graph_revision"]
     graph = api(path + "/graph?type=edges&limit=500&revision=" + rev)
     links = [e for e in graph["edges"] if e["grade"] == "SEMANTIC"]

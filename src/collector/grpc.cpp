@@ -1,4 +1,5 @@
 #include "collector/grpc.h"
+#include "core/causality/evidence.h"
 
 #include <set>
 #include <string_view>
@@ -16,12 +17,68 @@
 #include "wire/wire.h"
 
 namespace etrace::collector {
+namespace {
+namespace v1 = causality::v1;
+const std::set<std::string_view> providers{"etrace-storage", "etrace-transport", "etrace-linux",
+                                           "etrace-agent",   "etrace.offcpu",    "etrace-cupti",
+                                           "etrace-nccl",    "etrace-pytorch",   "etrace-pytorch-fr",
+                                           "etrace-rdma",    "etrace-workload",  "etrace-device-coverage"};
+
+bool permitted_payload(const v1::Event& e) {
+	const auto& provider = e.provider();
+	if (provider == "etrace-linux")
+		return !e.has_storage_io() && !e.has_transfer_segment() && !e.has_topology_binding() &&
+		       !e.has_device_stall() && !e.has_coverage_manifest() && !e.has_collective() &&
+		       !e.has_group_membership() && !e.has_workload_phase() && !e.has_batch_membership();
+	if (!e.dependencies().empty())
+		return false;
+	if (e.has_gap())
+		return true;
+	if (provider == "etrace-agent")
+		return e.has_capabilities() && e.capabilities().sources().empty();
+	if (provider == "etrace.offcpu")
+		return e.has_observation() && e.observation().kind() >= v1::ObservedInterval::OFF_CPU_BLOCKED &&
+		       e.observation().kind() <= v1::ObservedInterval::GPU_HOST_WAIT;
+	if (provider == "etrace-device-coverage")
+		return causality::valid_device_evidence(e);
+	if (provider == "etrace-storage")
+		return e.has_storage_io() || e.has_topology_binding();
+	if (provider == "etrace-transport")
+		return e.has_transfer_segment();
+	if (provider == "etrace-cupti")
+		return e.has_activity() || e.has_wait() || e.has_synchronization() || e.has_lifecycle();
+	if (provider == "etrace-rdma")
+		return e.has_rdma();
+	if (provider == "etrace-workload")
+		return e.has_workload_phase() || e.has_batch_membership();
+	return e.has_collective() || e.has_group_membership() || causality::valid_progress_service(e, e.host_id()) ||
+	       !causality::latency_kind(e).empty();
+}
+
+bool granted(const std::vector<EvidenceGrant>& grants, const std::optional<std::string>& credential,
+             const std::string& job, const std::string& host, std::string_view provider) {
+	return credential && std::ranges::any_of(grants, [&](const auto& grant) {
+		       return grant.job == job && grant.host == host && grant.provider == provider &&
+		              auth::constant_time_equal(*credential, grant.token);
+	       });
+}
+
+std::optional<std::string> bearer(const grpc::ServerContext& ctx) {
+	if (ctx.client_metadata().count("authorization") != 1)
+		return {};
+	const auto& value = ctx.client_metadata().find("authorization")->second;
+	return auth::bearer_token({value.data(), value.size()});
+}
+}  // namespace
 
 void decode_fields(config::Fields& f, EvidenceGrant& g) {
 	f("job", g.job)("host", g.host)("token", g.token)("provider", g.provider);
 }
 
 void decode_fields(config::Fields& f, FactPolicy& p) {
+	auto& t = p.thresholds;
+	f("trigger_wait_ns", t.wait_ns)("trigger_p99_ns", t.p99_ns)("trigger_step_ns", t.step_ns)(
+	        "trigger_ttft_ns", t.ttft_ns)("trigger_tpot_ns", t.tpot_ns);
 	f("max_inflight", p.max_inflight)("auto_diagnose", p.auto_diagnose)("job_rate", p.job_rate)(
 	        "tenant_rate", p.tenant_rate)("coverage_tokens", p.coverage_tokens)(
 	        "evidence_grants", p.evidence_grants)("plan_host_limit", p.plan_host_limit)("plan_k8s_enabled",
@@ -30,12 +87,14 @@ void decode_fields(config::Fields& f, FactPolicy& p) {
 void FactPolicy::validate() const {
 	if (!plan_host_limit || plan_host_limit > 256)
 		throw Error("invalid tenant plan budget");
-	if (evidence_grants.size() > 256)
+	if (std::max({thresholds.wait_ns, thresholds.p99_ns, thresholds.step_ns, thresholds.ttft_ns,
+	              thresholds.tpot_ns}) > 60000000000ULL)
+		throw Error("invalid trigger threshold");
+	if (evidence_grants.size() > 4096)
 		throw Error("too many evidence grants");
 	for (const auto& g : evidence_grants)
 		if (g.job.empty() || g.job.size() > 256 || g.host.empty() || g.host.size() > 256 || g.token.empty() ||
-		    (g.provider != "etrace-storage" && g.provider != "etrace-transport" &&
-		     g.provider != "etrace-linux"))
+		    !providers.contains(g.provider))
 			throw Error("invalid evidence grant");
 	job_rate.validate();
 	tenant_rate.validate();
@@ -54,6 +113,7 @@ GrpcHandler::GrpcHandler(Ingester& ing, Auth auth, wire::Limits limits, log::Log
       facts_(facts),
       tenant_(std::move(tenant)),
       auto_diagnose_(policy.auto_diagnose),
+      thresholds_(policy.thresholds),
       inflight_((policy.validate(), policy.max_inflight)),
       jobs_(policy.job_rate),
       tenant_rate_(policy.tenant_rate),
@@ -63,7 +123,8 @@ GrpcHandler::GrpcHandler(Ingester& ing, Auth auth, wire::Limits limits, log::Log
       throttled_(reg ? &reg->counter("etrace_collector_fact_throttled_total") : nullptr),
       quota_(policy.plan_host_limit, leases, std::move(ns)),
       decisions_(reg ? &reg->counter_family("etrace_plan_decisions_total", "Plan grants and admission rejections")
-                     : nullptr) {
+                     : nullptr),
+      timings_(reg ? &reg->histogram_family("etrace_diagnosis_seconds") : nullptr) {
 	if (policy.plan_k8s_enabled && !leases)
 		throw Error("missing distributed budget coordinator");
 }
@@ -91,6 +152,10 @@ grpc::Status GrpcHandler::Push(grpc::ServerContext* ctx, const etrace::v1::PushR
 		if (ctx->IsCancelled()) {
 			return grpc::Status(grpc::StatusCode::CANCELLED, "context canceled");
 		}
+		if (facts_ && b.resource.labels.contains("job_attempt") &&
+		    !granted(grants_, bearer(*ctx), b.resource.labels.at("job_attempt"), b.resource.node,
+		             "etrace.offcpu"))
+			return {grpc::StatusCode::INVALID_ARGUMENT, "untrusted legacy fact scope"};
 		resp->set_duplicate(ingester_.ingest(b));
 		if (facts_) {
 			write_legacy_observations(*facts_, tenant_, b);
@@ -137,27 +202,67 @@ grpc::Status GrpcHandler::ReportPlanOutcome(grpc::ServerContext* ctx, const caus
 		return {grpc::StatusCode::PERMISSION_DENIED, "agent not authorized"};
 	const auto& state = receipt->state();
 	if (receipt->ByteSizeLong() > 4096 || !is_lower_hex(receipt->diagnosis_id(), 64) ||
-	    !is_lower_hex(receipt->plan_id(), 64) || !receipt->revision() ||
-	    receipt->policy_epoch() != receipt->revision() || receipt->observed_ns() <= 0 ||
-	    receipt->reason().size() > 128 ||
+	    !is_lower_hex(receipt->plan_id(), 64) || !receipt->revision() || !receipt->fence() ||
+	    receipt->fence() >= INT64_MAX || receipt->policy_epoch() != 2 * receipt->fence() ||
+	    receipt->observed_ns() <= 0 || receipt->observed_ns() > unix_nano(now() + 5s) ||
+	    receipt->observed_ns() < unix_nano(now() - 24h) || receipt->reason().size() > 128 ||
 	    (state != "ACCEPTED" && state != "APPLIED" && state != "EXPIRED" && state != "FAILED" &&
 	     state != "REJECTED" && state != "REVOKED"))
 		return {grpc::StatusCode::INVALID_ARGUMENT, "invalid outcome"};
 	if (!jobs_.allow(receipt->job_id()) || !tenant_rate_.allow(tenant_))
 		return {grpc::StatusCode::RESOURCE_EXHAUSTED, "outcome ingress budget"};
 	try {
+		auto grant = grant_for(*repo, tenant_, receipt->diagnosis_id(), receipt->revision(), receipt->fence());
+		if (!grant)
+			return {grpc::StatusCode::UNAVAILABLE, "assignment audit not yet visible"};
+		const auto terminal = state == "EXPIRED" || state == "REVOKED";
+		const auto& plan = grant->plan();
+		if (grant->plan_id() != receipt->plan_id() || plan.host() != receipt->host() ||
+		    plan.provider() != "etrace-linux" ||
+		    receipt->closed_gaps() > static_cast<uint32_t>(plan.covered_gaps_size()) ||
+		    (state == "APPLIED" && !std::ranges::equal(plan.sources(), receipt->active_probes())) ||
+		    ((state == "APPLIED" || terminal) &&
+		     (receipt->started_ns() <= 0 || receipt->started_ns() > receipt->observed_ns() ||
+		      receipt->started_ns() >= grant->expires_ns())) ||
+		    (terminal && (receipt->stopped_ns() < receipt->started_ns() ||
+		                  receipt->stopped_ns() > receipt->observed_ns())) ||
+		    (state == "REVOKED" && receipt->revocation_epoch() != receipt->policy_epoch() + 1) ||
+		    (state != "REVOKED" && receipt->revocation_epoch()) ||
+		    (state != "APPLIED" && !receipt->active_probes().empty()) ||
+		    plan.incremental_cost().SerializeAsString() != receipt->estimated_cost().SerializeAsString())
+			return {grpc::StatusCode::INVALID_ARGUMENT, "invalid assignment receipt"};
 		auto report = repo->diagnosis(tenant_, receipt->diagnosis_id(), receipt->revision());
-		if (!report || report->job_id() != receipt->job_id() ||
-		    !std::ranges::any_of(report->probe_plans(), [&](auto& p) {
-			    return p.host() == receipt->host() && p.provider() == "etrace-linux" &&
-			           (state != "APPLIED" || std::ranges::equal(p.sources(), receipt->active_probes())) &&
-			           causality::plan_identifier(receipt->diagnosis_id(), receipt->revision(), p) ==
-			                   receipt->plan_id();
-		    }))
-			return {grpc::StatusCode::NOT_FOUND, "assignment not found"};
+		if (!report || report->job_id() != receipt->job_id())
+			return {grpc::StatusCode::INVALID_ARGUMENT, "outcome scope mismatch"};
+		auto history = repo->artifacts(tenant_, receipt->diagnosis_id(), receipt->revision(), 0,
+		                               causality::ArtifactKind::plan_outcome, 256);
+		bool accepted = false, applied = false, finished = false;
+		for (const auto& row : history) {
+			v1::PlanOutcome previous;
+			if (!previous.ParseFromString(row.data) || previous.plan_id() != receipt->plan_id())
+				continue;
+			if (row.data == receipt->SerializeAsString())
+				return grpc::Status::OK;
+			accepted |= previous.state() == "ACCEPTED";
+			applied |= previous.state() == "APPLIED";
+			finished |= previous.state() != "ACCEPTED" && previous.state() != "APPLIED";
+		}
+		if (finished || (state == "ACCEPTED" && accepted) || (state == "APPLIED" && applied) ||
+		    (applied && (state == "FAILED" || state == "REJECTED")))
+			return {grpc::StatusCode::INVALID_ARGUMENT, "invalid receipt transition"};
+		if ((state == "APPLIED" && !accepted) || (terminal && !applied))
+			return {grpc::StatusCode::UNAVAILABLE, "prior outcome not yet visible"};
 		const auto bytes = receipt->SerializeAsString();
 		repo->save_artifact(tenant_, receipt->diagnosis_id(), receipt->revision(), 0,
 		                    causality::ArtifactKind::plan_outcome, {sha256_hex(bytes), bytes});
+		if (decisions_)
+			decisions_
+			        ->Add({{"planner_version", plan.planner_version().empty() ? "v1"
+			                                   : plan.has_incremental_cost()  ? "v3"
+			                                                                  : "v2"},
+			               {"decision", state},
+			               {"reason", "agent_receipt"}})
+			        .Increment();
 		return grpc::Status::OK;
 	} catch (const std::exception& e) {
 		log_.warn("plan audit persistence failed", {{"err", e}});
@@ -173,7 +278,9 @@ grpc::Status GrpcHandler::PollPlan(grpc::ServerContext* ctx, const causality::v1
 	if (!repository)
 		return {grpc::StatusCode::UNIMPLEMENTED, "diagnostics disabled"};
 	if (req->job_id().empty() || req->job_id().size() > 128 || req->host_id().empty() ||
-	    req->host_id().size() > 256)
+	    req->host_id().size() > 256 ||
+	    (!req->active_capture_ref().empty() && !is_lower_hex(req->active_capture_ref(), 64)) ||
+	    (!req->feedback_profile().empty() && !is_lower_hex(req->feedback_profile(), 64)))
 		return {grpc::StatusCode::INVALID_ARGUMENT, "invalid probe scope"};
 	std::set<std::string_view> hosts;
 	bool authorized_host = false;
@@ -195,32 +302,68 @@ grpc::Status GrpcHandler::PollPlan(grpc::ServerContext* ctx, const causality::v1
 		return {grpc::StatusCode::RESOURCE_EXHAUSTED, "plan poll budget"};
 	try {
 		*resp = repository->probe_plan(tenant_, *req);
-		if (resp->has_plan() && !resp->plan().planner_version().empty()) {
-			resp->set_policy_epoch(resp->revision());
-			resp->set_plan_id(
-			        causality::plan_identifier(resp->diagnosis_id(), resp->revision(), resp->plan()));
+		const auto instant = unix_nano(now());
+		std::vector<std::string> eligible;
+		for (const auto& host : resp->priority_hosts())
+			if (hosts.contains(host))
+				eligible.push_back(host);
+		resp->clear_priority_hosts();
+		if (eligible.empty() && resp->has_plan())
+			eligible.push_back(resp->plan().host());
+		const auto count = static_cast<uint32_t>(hosts.size());
+		int64_t start = 0;
+		uint64_t fence = 0;
+		const auto& plan = resp->plan();
+		const auto version = plan.planner_version().empty()           ? "v1"
+		                     : plan.planner_version() == "profile-v3" ? "v3"
+		                                                              : "v2";
+		if (resp->has_plan() &&
+		    !(resp->closed_gaps() && resp->closed_gaps() >= static_cast<uint32_t>(plan.covered_gaps_size())) &&
+		    plan.host() == req->host_id() && plan.provider() == "etrace-linux" &&
+		    (req->control_version() == 2 || plan.planner_version().empty()) &&
+		    PlanQuota::schedule(*resp, eligible, count, instant) &&
+		    !repository->cancelled(tenant_, resp->diagnosis_id())) {
+			auto id = causality::plan_identifier(resp->diagnosis_id(), resp->revision(), plan);
+			fence = quota_.reserve(tenant_, req->job_id(), req->host_id(), id, count, instant,
+			                       resp->expires_ns(), &start);
 		}
-		if (resp->has_plan()) {
-			auto id = resp->plan_id().empty() ? causality::plan_identifier(resp->diagnosis_id(),
-			                                                               resp->revision(), resp->plan())
-			                                  : resp->plan_id();
-			auto token_id = quota_.reserve(tenant_, req->job_id(), req->host_id(), id,
-			                               static_cast<uint32_t>(hosts.size()), unix_nano(now()),
-			                               resp->expires_ns());
-			if (decisions_)
-				decisions_
-				        ->Add({{"decision", token_id ? "granted" : "rejected"},
-				               {"reason", token_id ? "eligible" : "budget_or_conflict"},
-				               {"planner_version",
-				                resp->plan().planner_version().empty()
-				                        ? "v1"
-				                        : (resp->plan().planner_version() == "profile-v3" ? "v3"
-				                                                                          : "v2")}})
-				        .Increment();
-			if (!token_id || repository->cancelled(tenant_, resp->diagnosis_id()))
-				resp->Clear();
-			else
-				resp->set_fence(token_id);
+		if (decisions_ && resp->has_plan())
+			decisions_
+			        ->Add({{"decision", fence ? "granted" : "rejected"},
+			               {"reason", fence ? "eligible" : "budget_or_conflict"},
+			               {"planner_version", version}})
+			        .Increment();
+		if (!fence || !start || repository->cancelled(tenant_, resp->diagnosis_id())) {
+			auto epoch = req->active_capture_ref().empty()
+			                     ? 0
+			                     : quota_.revoke(tenant_, req->job_id(), req->host_id(),
+			                                     req->active_capture_ref(), instant);
+			auto feedback = std::move(*resp->mutable_feedback());
+			auto profile = resp->feedback_profile();
+			auto closed = resp->closed_gaps();
+			resp->Clear();
+			*resp->mutable_feedback() = std::move(feedback);
+			resp->set_feedback_profile(std::move(profile));
+			resp->set_closed_gaps(closed);
+			resp->set_policy_epoch(epoch);
+			resp->set_revoked(epoch != 0);
+		} else {
+			resp->set_fence(fence);
+			resp->set_grant_start_ns(start);
+			resp->set_policy_epoch(2 * fence);
+			resp->set_plan_id(causality::plan_identifier(resp->diagnosis_id(), resp->revision(), plan,
+			                                             resp->policy_epoch()));
+			if (instant == start ||
+			    !grant_for(*repository, tenant_, resp->diagnosis_id(), resp->revision(), fence)) {
+				auto grant = *resp;
+				grant.clear_feedback();
+				grant.clear_feedback_profile();
+				grant.clear_closed_gaps();
+				auto bytes = grant.SerializeAsString();
+				repository->save_artifact(
+				        tenant_, resp->diagnosis_id(), resp->revision(), static_cast<int64_t>(fence),
+				        causality::ArtifactKind::plan_outcome, {sha256_hex(bytes), bytes});
+			}
 		}
 		return grpc::Status::OK;
 	} catch (const std::exception& e) {
@@ -239,7 +382,7 @@ grpc::Status GrpcHandler::PushFacts(grpc::ServerContext* ctx, const causality::v
 	}
 	if (req->batch_id().empty() || req->batch_id().size() > 128 || req->events().empty() ||
 	    static_cast<size_t>(req->events_size()) > causality::kFactBatchLimit ||
-	    req->ByteSizeLong() > causality::kFactBatchBytes) {
+	    req->ByteSizeLong() > causality::kFactBatchBytes || req->trigger().ByteSizeLong() > 32768) {
 		return {grpc::StatusCode::INVALID_ARGUMENT, "invalid fact batch limits"};
 	}
 	const auto& first = req->events(0);
@@ -254,20 +397,13 @@ grpc::Status GrpcHandler::PushFacts(grpc::ServerContext* ctx, const causality::v
 		std::counting_semaphore<1024>& slots;
 		~Slot() { slots.release(); }
 	} slot{inflight_};
-	bool trusted = false;
-	std::optional<std::string> credential;
-	if (ctx->client_metadata().count("authorization") == 1) {
-		const auto& value = ctx->client_metadata().find("authorization")->second;
-		credential = auth::bearer_token({value.data(), value.size()});
-		trusted = credential && coverage_.contains(*credential);
-	}
+	auto phase_start = std::chrono::steady_clock::now();
+	const auto credential = bearer(*ctx);
+	const auto trusted = credential && coverage_.contains(*credential);
 	for (const auto& event : req->events()) {
-		if ((event.has_storage_io() || event.has_topology_binding() || event.has_transfer_segment()) &&
-		    (!credential || !std::ranges::any_of(grants_, [&](const auto& g) {
-			    return g.host == event.host_id() && g.job == event.job_id() &&
-			           g.provider == event.provider() && auth::constant_time_equal(*credential, g.token);
-		    })))
-			return {grpc::StatusCode::INVALID_ARGUMENT, "untrusted infrastructure evidence"};
+		if (!granted(grants_, credential, event.job_id(), event.host_id(), event.provider()) ||
+		    !permitted_payload(event))
+			return {grpc::StatusCode::INVALID_ARGUMENT, "untrusted fact scope or payload"};
 		if ((event.has_device_stall() || event.has_coverage_manifest()) &&
 		    (!trusted || !causality::valid_device_evidence(event)))
 			return {grpc::StatusCode::INVALID_ARGUMENT, "untrusted device coverage"};
@@ -279,18 +415,36 @@ grpc::Status GrpcHandler::PushFacts(grpc::ServerContext* ctx, const causality::v
 	if (ctx->IsCancelled()) {
 		return {grpc::StatusCode::CANCELLED, "context canceled"};
 	}
+	const char* stage = "ingest";
+	auto observe = [&](const char* status) {
+		const auto at = std::chrono::steady_clock::now();
+		if (timings_)
+			timings_->Add({{"stage", stage}, {"status", status}},
+			              std::vector<double>{.001, .005, .025, .1, .5, 1, 5, 10, 30, 60, 300})
+			        .Observe(std::chrono::duration<double>(at - phase_start).count());
+		phase_start = at;
+	};
+	observe("ok");
+	stage = "write";
 	try {
 		facts_->write_facts(tenant_, *req);
+		observe("ok");
 		if (auto_diagnose_ && req->has_trigger() && !ctx->IsCancelled()) {
+			stage = "capture";
 			auto* repo = dynamic_cast<causality::Repository*>(facts_);
-			if (repo && triggers_.allow(first.job_id()) &&
-			    submit_capture(*repo, tenant_, *req, unix_nano(now())))
+			if (repo && granted(grants_, credential, first.job_id(), first.host_id(), "etrace-linux") &&
+			    triggers_.allow(first.job_id()) &&
+			    submit_capture(*repo, tenant_, *req, unix_nano(now()), thresholds_)) {
+				observe("ok");
 				log_.info("capture submitted", {{"job", first.job_id()}, {"batch", req->batch_id()}});
-			else
+			} else {
+				observe("declined");
 				log_.warn("capture declined", {{"job", first.job_id()}, {"batch", req->batch_id()}});
+			}
 		}
 		return grpc::Status::OK;
 	} catch (const std::exception& e) {
+		observe("error");
 		log_.warn("write causality facts failed", {{"err", e}});
 		return {grpc::StatusCode::UNAVAILABLE, "storage unavailable"};
 	}

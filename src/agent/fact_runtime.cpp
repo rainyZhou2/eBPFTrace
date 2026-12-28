@@ -154,7 +154,7 @@ FactRuntime::FactRuntime(FactOptions options, const grpcexp::Options& transport,
                  .job_id = options_.job_id,
                  .max_batch_bytes =
                          std::min(causality::kFactBatchBytes, static_cast<size_t>(transport.max_send_msg_bytes)) -
-                         (options_.triggers() ? 1024u : 0u),
+                         options_.trigger_reserve(),
                  .clock_error_ns = options_.clock_error_ns}),
       controller_(
               {.max_events_per_second = options_.events_per_second,
@@ -162,11 +162,14 @@ FactRuntime::FactRuntime(FactOptions options, const grpcexp::Options& transport,
                .cooldown = std::min<Duration>(
                        300s, options_.probe_cooldown + policy::host_probe_jitter(host_, options_.max_probe_jitter))},
               options_.history_capacity),
-      capture_(options_.trigger_wait_ns, options_.trigger_p99_ns, options_.auto_followups, options_.slo),
+      capture_(options_.trigger_wait_ns, options_.trigger_p99_ns, options_.auto_followups, options_.slo,
+               options_.probe_profile ? options_.probe_profile->workload() : ""),
       synced_(deps.registry.gauge("etrace_agent_clock_synced")),
       clock_error_(deps.registry.gauge("etrace_agent_clock_error_ns")),
-      apply_latency_(
-              deps.registry.histogram("etrace_plan_apply_seconds", {.0001, .001, .005, .01, .05, .1, .5, 1, 5, 10})),
+      apply_latency_(prometheus::BuildHistogram()
+                             .Name("etrace_plan_apply_seconds")
+                             .Help("Local activation duration by cluster tier and outcome")
+                             .Register(deps.registry.prom())),
       persisted_(deps.registry.counter("etrace_agent_facts_persisted_total")),
       dropped_(deps.registry.counter("etrace_agent_fact_rejected_total")),
       retries_(deps.registry.counter("etrace_agent_fact_retries_total")),
@@ -327,6 +330,8 @@ void FactRuntime::heartbeat() {
 	{
 		std::lock_guard lock(telemetry_mutex_);
 		*stats = telemetry_;
+		if (options_.probe_profile)
+			causality::apply_probe_feedback(*caps.mutable_capabilities()->mutable_profile(), feedback_);
 	}
 	for (const auto& probe : caps.capabilities().sources())
 		if (probe.active())
@@ -516,6 +521,20 @@ void FactRuntime::control(std::stop_token stop) {
 	v1::PlanRequest req;
 	req.set_host_id(host_);
 	req.set_job_id(options_.job_id);
+	req.set_control_version(2);
+	uint64_t policy_epoch = 0;
+	auto refresh_profile = Clock::time_point::min();
+	auto next_pressure = Clock::time_point::min();
+	unsigned high_pressure = 0;
+	bool blocked = false;
+	auto restored = Clock::time_point{};
+	auto observe_apply = [&](Clock::time_point started, const char* state) {
+		const auto& tier = options_.cluster_tier;
+		apply_latency_
+		        .Add({{"tier", tier.empty() ? "custom" : tier}, {"outcome", state}},
+		             std::vector<double>{.0001, .001, .005, .01, .05, .1, .5, 1, 5, 10})
+		        .Observe(std::chrono::duration<double>(Clock::now() - started).count());
+	};
 	std::pair<std::string, uint64_t> last;
 	v1::PlanAssignment active;
 	std::map<std::string, std::pair<uint64_t, Clock::time_point>> applied;
@@ -528,6 +547,8 @@ void FactRuntime::control(std::stop_token stop) {
 	auto drops = losses();
 	auto activated = Clock::time_point{};
 	uint64_t start_events = 0, start_bytes = 0, start_drops = 0;
+	policy::CaiTelemetry health, before;
+	int64_t started_ns = 0;
 	auto audit = [&](const v1::PlanAssignment& plan, const char* state, const char* reason) {
 		if (plan.plan_id().empty())
 			return;
@@ -542,7 +563,35 @@ void FactRuntime::control(std::stop_token stop) {
 		receipt.set_state(state);
 		receipt.set_reason(reason);
 		receipt.set_fence(plan.fence());
+		if (plan.plan().has_incremental_cost())
+			*receipt.mutable_estimated_cost() = plan.plan().incremental_cost();
+		if (receipt.state() == "REVOKED")
+			receipt.set_revocation_epoch(plan.policy_epoch() + 1);
 		if (active.plan_id() == plan.plan_id() && activated != Clock::time_point{}) {
+			receipt.set_started_ns(started_ns);
+			receipt.set_closed_gaps(active.closed_gaps());
+			if (receipt.state() == "REVOKED" || receipt.state() == "EXPIRED" ||
+			    receipt.state() == "FAILED") {
+				receipt.set_stopped_ns(receipt.observed_ns());
+			}
+			if (receipt.stopped_ns() && last_tick > activated) {
+				auto& cost = *receipt.mutable_incremental_cost();
+				auto delta = [](uint64_t value, uint64_t initial) {
+					return value - std::min(value, initial);
+				};
+				auto ppm = [](double ratio) {
+					return static_cast<uint64_t>(std::clamp(ratio, 0.0, 1024.0) * 1000000);
+				};
+				cost.set_user_cpu_ppm(ppm(health.cpu_ratio - before.cpu_ratio));
+				if (health.bpf_runtime_known && before.bpf_runtime_known)
+					cost.set_bpf_cpu_ppm(ppm(health.bpf_cpu_ratio - before.bpf_cpu_ratio));
+				if (health.rss_bytes != UINT64_MAX)
+					cost.set_rss_bytes(delta(health.rss_bytes, before.rss_bytes));
+				cost.set_map_bytes(delta(health.map_bytes, before.map_bytes));
+				cost.set_queue_ppm(ppm(health.queue_saturation - before.queue_saturation));
+				cost.set_export_bytes_per_second(
+				        delta(health.export_bytes_per_second, before.export_bytes_per_second));
+			}
 			receipt.set_losses(losses() - start_drops);
 			receipt.set_event_count(event_count_.load() - start_events);
 			receipt.set_exported_bytes(exported_bytes_.load() - start_bytes);
@@ -558,7 +607,6 @@ void FactRuntime::control(std::stop_token stop) {
 			           {{"err", e}, {"state", state}, {"plan_id", plan.plan_id()}});
 		}
 	};
-	policy::CaiTelemetry health;
 	health.max_rss_bytes = options_.max_rss_bytes;
 	health.max_map_bytes = options_.max_map_bytes;
 	health.max_cpu_ratio = options_.max_cpu_ratio;
@@ -573,6 +621,7 @@ void FactRuntime::control(std::stop_token stop) {
 				audit(active,
 				      action.state == policy::CaiState::cooldown && !cancel ? "EXPIRED" : "REVOKED",
 				      "baseline_restored");
+				policy_epoch = std::max(policy_epoch, active.policy_epoch() + 1);
 				active.Clear();
 			}
 			return action;
@@ -589,6 +638,22 @@ void FactRuntime::control(std::stop_token stop) {
 		health.kill_switch =
 		        !options_.kill_file.empty() && (std::filesystem::exists(options_.kill_file, ec) || ec);
 		health.queue_saturation = static_cast<double>(queue_.bytes()) / max_bytes_;
+		if (t >= next_pressure) {
+			next_pressure = t + 5s;
+			high_pressure = health.queue_saturation > .8 ? std::min(3u, high_pressure + 1) : 0;
+			blocked |= high_pressure == 3;
+		}
+		blocked |= health.queue_saturation > health.max_queue_saturation;
+		if (blocked) {
+			if (health.queue_saturation >= .6 || !health.healthy())
+				restored = {};
+			else if (restored == Clock::time_point{})
+				restored = t;
+			else if (t - restored >= options_.probe_cooldown) {
+				blocked = false;
+				restored = {};
+			}
+		}
 		if (t - last_tick >= 1s) {
 			auto current = std::clock();
 			auto interval = std::chrono::duration<double>(t - last_tick).count();
@@ -655,7 +720,17 @@ void FactRuntime::control(std::stop_token stop) {
 		next = t + 2s;
 		v1::PlanAssignment assigned;
 		try {
+			req.set_active_capture_ref(active.plan_id());
+			req.clear_feedback_profile();
+			if (options_.probe_profile && t >= refresh_profile)
+				req.set_feedback_profile(causality::profile_key(*options_.probe_profile));
 			assigned = transport_.poll_plan(stop, req);
+			if (!req.feedback_profile().empty() && assigned.feedback_profile() == req.feedback_profile()) {
+				std::lock_guard lock(telemetry_mutex_);
+				feedback_.set_feedback_profile(assigned.feedback_profile());
+				*feedback_.mutable_feedback() = assigned.feedback();
+				refresh_profile = t + 60s;
+			}
 		} catch (const std::exception& e) {
 			if (stop.stop_requested())
 				break;
@@ -668,7 +743,15 @@ void FactRuntime::control(std::stop_token stop) {
 		if (stop.stop_requested())
 			break;
 		sample(Clock::now());
-		if (!health.allows_expansion() || !assigned.has_plan() || assigned.expires_ns() <= unix_nano(now())) {
+		if ((assigned.has_plan() || assigned.revoked()) && assigned.policy_epoch() < policy_epoch)
+			continue;
+		if (active.has_plan() && assigned.closed_gaps())
+			active.set_closed_gaps(std::min(assigned.closed_gaps(),
+			                                static_cast<uint32_t>(active.plan().covered_gaps_size())));
+		if (assigned.revoked())
+			policy_epoch = std::max(policy_epoch, assigned.policy_epoch());
+		if (assigned.revoked() || !health.allows_expansion() || !assigned.has_plan() ||
+		    assigned.expires_ns() <= unix_nano(now())) {
 			if (controller_.state() == policy::CaiState::targeted) {
 				capture_.cancel();
 				capture_allowed_ = false;
@@ -677,21 +760,19 @@ void FactRuntime::control(std::stop_token stop) {
 			continue;
 		}
 		if ((!assigned.plan().planner_version().empty() &&
-		     (assigned.policy_epoch() != assigned.revision() ||
+		     (!assigned.fence() || assigned.fence() >= INT64_MAX ||
+		      assigned.policy_epoch() != 2 * assigned.fence() || assigned.grant_start_ns() <= 0 ||
+		      assigned.grant_start_ns() >= assigned.expires_ns() ||
 		      assigned.plan_id() != causality::plan_identifier(assigned.diagnosis_id(), assigned.revision(),
-		                                                       assigned.plan()))) ||
+		                                                       assigned.plan(), assigned.policy_epoch()))) ||
 		    !is_lower_hex(assigned.diagnosis_id(), 64) || !assigned.revision()) {
 			capture_.cancel();
 			capture_allowed_ = false;
 			update(true);
 			continue;
 		}
-		if (active.has_plan() && active.plan_id() == assigned.plan_id() && active.fence() != assigned.fence()) {
-			capture_.cancel();
-			capture_allowed_ = false;
-			update(true);
+		if (assigned.policy_epoch() && assigned.policy_epoch() == policy_epoch)
 			continue;
-		}
 		std::erase_if(applied, [&](const auto& item) { return t >= item.second.second; });
 		const auto key = std::pair{assigned.diagnosis_id(), assigned.revision()};
 		if (auto previous = applied.find(key.first);
@@ -706,16 +787,23 @@ void FactRuntime::control(std::stop_token stop) {
 		}
 		if (controller_.state() != policy::CaiState::baseline || key == last || assigned.round() >= 3)
 			continue;
+		policy_epoch = std::max(policy_epoch, assigned.policy_epoch());
 		const auto& plan = assigned.plan();
 		if (plan.host() != host_ || plan.provider() != "etrace-linux" || plan.sources_size() > 8)
 			continue;
+		if (blocked) {
+			audit(assigned, "REJECTED", "queue_pressure");
+			continue;
+		}
 		auto capabilities = catalog(source_->capabilities(), options_);
 		auto remaining = (assigned.expires_ns() - unix_nano(now())) / 1000000000;
 		if (remaining <= 0 || remaining > 300)
 			continue;
 		capabilities.set_host_id(host_);
-		auto allowed = causality::authorized_plan(plan, capabilities, options_.events_per_second, 8,
-		                                          static_cast<uint32_t>(remaining));
+		capabilities.set_job_id(options_.job_id);
+		auto allowed =
+		        causality::authorized_plan(plan, capabilities, options_.events_per_second,
+		                                   options_.max_active_sources, static_cast<uint32_t>(remaining));
 		if (!allowed) {
 			audit(assigned, "REJECTED", "local_policy_mismatch");
 			continue;
@@ -724,9 +812,8 @@ void FactRuntime::control(std::stop_token stop) {
 		const auto started = Clock::now();
 		try {
 			action = controller_.apply_plan(Clock::now(), *allowed, health);
-			apply_latency_.Observe(std::chrono::duration<double>(Clock::now() - started).count());
 		} catch (const Error& e) {
-			apply_latency_.Observe(std::chrono::duration<double>(Clock::now() - started).count());
+			observe_apply(started, "failed");
 			log_.warn("targeted probes unavailable", {{"err", e}, {"diagnosis", assigned.diagnosis_id()}});
 			update(true);
 			report_loss("probe_reconfiguration_failed", 1);
@@ -734,6 +821,7 @@ void FactRuntime::control(std::stop_token stop) {
 			continue;
 		}
 		if (!action.probes_changed) {
+			observe_apply(started, "rejected");
 			audit(assigned, "REJECTED", "controller_declined");
 			continue;
 		}
@@ -741,6 +829,8 @@ void FactRuntime::control(std::stop_token stop) {
 		applied[key.first] = {key.second, Clock::now() + 300s};
 		active = assigned;
 		activated = Clock::now();
+		started_ns = unix_nano(now());
+		before = health;
 		start_events = event_count_.load();
 		start_bytes = exported_bytes_.load();
 		start_drops = losses();
@@ -749,10 +839,13 @@ void FactRuntime::control(std::stop_token stop) {
 			    return std::ranges::any_of(probes.sources,
 			                               [&](auto& c) { return c.name() == name && c.active(); });
 		    })) {
+			observe_apply(started, "failed");
 			audit(assigned, "FAILED", "activation_unconfirmed");
+			active.Clear();
 			update(true);
 			continue;
 		}
+		observe_apply(started, "applied");
 		audit(assigned, "APPLIED", "activation_verified");
 		capture_.arm(assigned, unix_nano(now()), controller_.history());
 		log_.info("targeted probes enabled", {{"diagnosis", last.first},

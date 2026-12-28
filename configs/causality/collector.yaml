@@ -12,3 +12,10 @@ storage:
     password: "${CLICKHOUSE_PASSWORD}"
     causality_enabled: true
     auto_migrate: true
+fact_policy:
+  evidence_grants:
+    - {job: "${ETRACE_JOB_ID:?job attempt required}", host: "${NODE_NAME:?node required}", provider: etrace-agent, token: "${ETRACE_INGEST_TOKEN}"}
+    - {job: "${ETRACE_JOB_ID:?job attempt required}", host: "${NODE_NAME:?node required}", provider: etrace.offcpu, token: "${ETRACE_INGEST_TOKEN}"}
+    - {job: "${ETRACE_JOB_ID:?job attempt required}", host: "${NODE_NAME:?node required}", provider: etrace-linux, token: "${ETRACE_INGEST_TOKEN}"}
+    - {job: "${ETRACE_JOB_ID:?job attempt required}", host: "${NODE_NAME:?node required}", provider: etrace-pytorch, token: "${ETRACE_INGEST_TOKEN}"}
+    - {job: "${ETRACE_JOB_ID:?job attempt required}", host: "${NODE_NAME:?node required}", provider: etrace-workload, token: "${ETRACE_INGEST_TOKEN}"}

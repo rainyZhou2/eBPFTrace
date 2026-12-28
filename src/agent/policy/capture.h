@@ -1,5 +1,6 @@
 #pragma once
-#include <array>
+#include <deque>
+#include <map>
 #include <optional>
 #include "agent/policy/control_loop.h"
 #include "causality/v1/service.pb.h"
@@ -11,7 +12,7 @@ struct SloThresholds {
 };
 class Capture {
 public:
-	Capture(uint64_t wait_ns, uint64_t p99_ns, bool followups, SloThresholds slo = {});
+	Capture(uint64_t wait_ns, uint64_t p99_ns, bool followups, SloThresholds slo = {}, std::string workload = {});
 	void arm(const causality::v1::PlanAssignment& assignment, int64_t now, const HistoryRing& history);
 	void cancel();
 	bool detect(causality::v1::FactBatch& batch, const HistoryRing& history, int64_t now);
@@ -21,6 +22,8 @@ private:
 		std::string id;
 		uint64_t revision;
 		int64_t begin, start, expiry;
+		std::string ref, comparison;
+		uint64_t epoch, fence;
 		bool fired = false;
 	};
 	std::mutex mutex_;
@@ -29,8 +32,12 @@ private:
 	uint64_t wait_ns_, p99_ns_;
 	bool followups_;
 	SloThresholds slo_;
-	std::array<uint64_t, 100> samples_{};
-	size_t count_ = 0;
-	int64_t sample_start_ = 0;
+	struct Sample {
+		int64_t time;
+		uint64_t duration;
+		causality::v1::EventId id;
+	};
+	std::map<std::string, std::deque<Sample>> samples_;
+	std::string workload_;
 };
 }  // namespace etrace::agent::policy

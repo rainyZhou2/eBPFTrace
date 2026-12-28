@@ -1,7 +1,9 @@
 #include "collector/causality/plan_quota.h"
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include "analysis/probe_plan.h"
 #include "graph_worker/k8s_lease.h"
+#include "platform/digest.h"
 
 namespace etrace::collector {
 namespace {
@@ -53,6 +55,50 @@ TEST(PlanQuota, LocalLimitsScaleAndRejectStaleOrOverlongLeases) {
 		auto id = std::to_string(i);
 		EXPECT_EQ(quota.reserve("tenant", "job", id, id, 100, 100, 1000) > 0, i < 4);
 	}
+}
+
+TEST(PlanQuota, DistributedRevocationCannotRegrantAStaleResponse) {
+	Ledger ledger;
+	PlanQuota a(2, &ledger, "ns"), b(2, &ledger, "ns");
+	const int64_t now = 1000000000LL;
+	const auto deadline = now + 15000000000LL;
+	int64_t start = 0;
+	auto fence = a.reserve("tenant", "job", "node", "plan", 3, now, deadline, &start);
+	ASSERT_GT(fence, 0u);
+	EXPECT_EQ(start, now);
+	EXPECT_EQ(b.reserve("tenant", "job", "node", "plan", 3, now + 1, deadline, &start), fence);
+	EXPECT_EQ(start, now);
+	const auto ref = causality::fenced_plan_id(sha256_hex("plan"), fence * 2);
+	EXPECT_FALSE(b.revoke("tenant", "job", "node", std::string(64, 'a'), now + 2));
+	EXPECT_EQ(a.reserve("tenant", "job", "node", "plan", 3, now + 2, deadline), fence);
+	auto epoch = b.revoke("tenant", "job", "node", ref, now + 2);
+	EXPECT_GT(epoch, fence * 2);
+	EXPECT_FALSE(a.reserve("tenant", "job", "node", "plan", 3, now + 3, deadline));
+	const auto next = deadline + 3000000000LL;
+	auto successor = a.reserve("tenant", "job", "node", "new", 3, next, next + 1000);
+	EXPECT_GT(2 * successor, epoch);
+	EXPECT_FALSE(b.revoke("tenant", "job", "node", ref, next + 1));
+	EXPECT_EQ(b.reserve("tenant", "job", "node", "new", 3, next + 2, next + 1000), successor);
+}
+
+TEST(PlanQuota, RotatesAdmissionAtFixedBoundariesWithDrainMargin) {
+	const int64_t now = 1000000000LL;
+	const auto deadline = now + 30000000000LL;
+	std::vector<std::string> order{"late", "healthy", "critical"};
+	auto assigned = [&](int host, int seconds) {
+		causality::v1::PlanAssignment plan;
+		plan.set_issued_ns(now);
+		plan.set_expires_ns(deadline);
+		plan.mutable_plan()->set_host(order.at(host));
+		return PlanQuota::schedule(plan, order, 3, now + seconds * 1000000000LL);
+	};
+	EXPECT_TRUE(assigned(0, 0));
+	EXPECT_FALSE(assigned(0, 8));
+	EXPECT_FALSE(assigned(2, 0));
+	EXPECT_TRUE(assigned(1, 10));
+	EXPECT_FALSE(assigned(1, 20));
+	EXPECT_TRUE(assigned(2, 20));
+	EXPECT_FALSE(assigned(2, 30));
 }
 }  // namespace
 }  // namespace etrace::collector

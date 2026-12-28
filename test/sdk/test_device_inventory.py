@@ -73,6 +73,43 @@ class DeviceInventory(unittest.TestCase):
             self.policy["inventory_sha256"] = pin(self.inventory)
         return attest_inventory(self.policy, self.inventory, self.receipts, self.events, [])
 
+    def changes(self):
+        before, current = self.inventory.pop("frames")
+        remote = current["owners"][1]
+        self.inventory.update(version=2, last_seq=3, changes=[
+            dict(sequence=1, at_ns=1, complete=True, owner_count=2, snapshot=before["owners"]),
+            dict(sequence=2, at_ns=80, complete=True, owner_count=3, attach=[remote], detach=[]),
+            dict(sequence=3, at_ns=240, complete=True, owner_count=2, attach=[],
+                 detach=[dict(host_tgid=remote["host_tgid"], process_generation=remote["process_generation"])])])
+        return self.inventory["changes"]
+
+    def test_replays_allocator_changes_and_seals_the_stable_owner_interval(self):
+        self.changes()
+        config, proofs = self.run_inventory(True)
+        self.assertEqual(len(config["device_sources"]), 3)
+        self.assertEqual(len(proofs), 6)
+        for bad in ("generation", "count", "sequence", "stale", "crossing", "double", "partial", "ambiguous"):
+            self.setUp()
+            initial, enter, leave = self.changes()
+            if bad == "generation":
+                leave["detach"][0]["process_generation"] += 1
+            if bad == "count":
+                enter["owner_count"] -= 1
+            if bad == "sequence":
+                leave["sequence"] += 1
+            if bad == "stale":
+                leave["at_ns"] = 75
+            if bad == "crossing":
+                leave["at_ns"] = 140
+            if bad == "double":
+                enter["attach"] *= 2
+            if bad == "partial":
+                initial["complete"] = False
+            if bad == "ambiguous":
+                self.inventory["frames"] = []
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                self.run_inventory(True)
+
     def test_cross_job_owners_require_already_authorized_job_streams(self):
         config, proofs = self.run_inventory()
         self.assertEqual(len(config["device_sources"]), 3)

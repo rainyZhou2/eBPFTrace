@@ -16,6 +16,7 @@ from typing import Any
 
 from etrace_capabilities import read_document, supports
 from etrace_phases import phase_name
+from etrace_owners import owner_frames
 
 
 def _integer(value: Any, bits: int = 64, minimum: int = 0) -> int:
@@ -344,7 +345,7 @@ def _uuid(device):
 
 def _selected_frame(policy, inventory):
     digest = hashlib.sha256(json.dumps(inventory, separators=(",", ":"), sort_keys=True, allow_nan=False).encode())
-    if (policy["inventory_sha256"] != digest.hexdigest() or _integer(inventory["version"]) != 1
+    if (policy["inventory_sha256"] != digest.hexdigest() or _integer(inventory["version"]) not in (1, 2)
             or inventory["sealed"] is not True or inventory["sampled"] is not False or _integer(inventory["dropped"])
             or inventory.get("gaps") or inventory.get("gap") or inventory["sharing"] not in ("mps", "shared")
             or _integer(policy["inventory_epoch"], minimum=1) != _integer(inventory["inventory_epoch"])
@@ -357,7 +358,7 @@ def _selected_frame(policy, inventory):
     start = _integer(policy["begin_ns"], 63, 1)
     stop = _integer(policy["end_ns"], 63, start + 1)
     uncertainty = _integer(inventory["clock_error_ns"], 63)
-    frames = inventory["frames"]
+    frames = owner_frames(inventory)
     first = _integer(inventory["first_seq"], minimum=1)
     if (not isinstance(frames, list) or not 1 <= len(frames) <= 256
             or _integer(inventory["last_seq"]) != first + len(frames) - 1):

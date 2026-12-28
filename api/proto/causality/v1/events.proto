@@ -103,6 +103,8 @@ message Event {
   ReplayResource replay_resource = 15;
   ControlGroup delay_controls = 39;
   DeviceAllocation allocation = 40;
+  string workload_class = 41;
+  string probe_source = 42;
   optional uint64 replay_release_ns = 19; // Offset from the replay origin, independent of queueing.
   ExecutionScope execution_scope = 16;
   string capture_ref = 17;
@@ -185,6 +187,8 @@ message CoverageHeartbeat {
   uint64 dropped = 5;
   bool invalidated = 6;
   ClockStamp watermark = 7;
+  optional uint64 agent_received = 8;
+  optional uint64 agent_persisted = 9;
 }
 
 message DeviceActivity {
@@ -508,6 +512,7 @@ message WorkloadPhase {
   optional uint32 expert_id = 45;
   uint32 routed_tokens = 46;
   uint64 producer_epoch = 47;
+  uint32 expected_contributors = 48;
 }
 
 message BatchMember {
@@ -696,6 +701,7 @@ message ReplayGate {
   bool complete = 2;
   bool no_cancellation = 3;
   bool equivalent = 4;
+  optional uint64 cancellation_barrier_ns = 5;
 }
 
 message ControlGroup {

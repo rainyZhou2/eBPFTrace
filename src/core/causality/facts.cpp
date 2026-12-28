@@ -129,7 +129,9 @@ bool valid_device_evidence(const v1::Event& event) {
 }
 
 bool valid(const v1::Event& event) {
-	if (event.schema_version() != 1 || event.contract_revision() > 1 || event.capture_ref().size() > 256 ||
+	if (event.workload_class().size() > 128 || event.probe_source().size() > 128 ||
+	    (!event.probe_source().empty() && event.provider() != "etrace-linux") ||
+	    event.schema_version() != 1 || event.contract_revision() > 1 || event.capture_ref().size() > 256 ||
 	    !valid(event.id()) || !bounded(event.job_id()) || !bounded(event.host_id()) ||
 	    !bounded(event.provider(), 128) || !valid_stamp(event.stamp()) ||
 	    event.payload_case() == v1::Event::PAYLOAD_NOT_SET || event.resources_size() > 32 ||

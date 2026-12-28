@@ -320,6 +320,7 @@ message Diagnosis {
   uint32 unproductive_rounds = 39;
   repeated EvidenceGap evidence_gaps = 36;
   uint32 closed_gaps = 40;
+  repeated ProbeTrial resolved_trials = 47;
   string snapshot_state = 50;
   sint64 snapshot_expires_at_ns = 51;
   SnapshotManifest manifest = 52;

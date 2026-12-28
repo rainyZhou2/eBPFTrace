@@ -7,6 +7,7 @@
 
 #include "analysis/probe_plan.h"
 #include "causality/collective_graph.h"
+#include "platform/digest.h"
 
 namespace etrace::causality::detail {
 namespace {
@@ -205,11 +206,21 @@ void attach_plans(Solved& result, const Window& window, const std::set<std::stri
 			critical.insert(event->host_id());
 	bool control_selected = false;
 	auto uncovered = reasons;
-	for (auto& [host, plan] : selected) {
-		if (out.probe_plans_size() >= 64) {
-			mark_boundary(out, plan.capability_evidence(), "probe_plan_budget_exhausted");
-			break;
+	std::vector<v1::ProbePlan*> eligible;
+	const auto comparison = comparison_key(target);
+	std::set<std::string_view> comparable;
+	if (!comparison.empty())
+		for (const auto& id : evidence) {
+			const auto& candidate = *window.events.at(id);
+			if (comparison_key(candidate) == comparison)
+				comparable.insert(candidate.host_id());
 		}
+	for (auto& [host, plan] : selected) {
+		if (host != target_host && !comparison.empty() && !comparable.contains(host))
+			continue;
+		if (!target.workload_class().empty() && !plan.workload_class().empty() &&
+		    plan.workload_class() != target.workload_class())
+			continue;
 		const auto& caps = window.events.at(key(plan.capability_evidence()))->capabilities();
 		const auto& telemetry = caps.telemetry();
 		const auto healthy = caps.has_telemetry() && telemetry.policy_state() == "BASELINE" &&
@@ -217,24 +228,36 @@ void attach_plans(Solved& result, const Window& window, const std::set<std::stri
 		                     !telemetry.lost_records();
 		if (late.contains(host))
 			plan.set_host_role("late_member");
-		else if (!control_selected && controls.contains(host) && healthy) {
+		else if (!control_selected && comparable.contains(host) && controls.contains(host) && healthy) {
 			plan.set_host_role("healthy_control");
 			control_selected = true;
 		} else if (critical.contains(host) || host == target_host)
 			plan.set_host_role("critical_resource");
 		else
 			plan.set_host_role("candidate");
-		const auto comparison = comparison_key(target);
-		if (!target.workload_class().empty() && !plan.workload_class().empty() &&
-		    plan.workload_class() != target.workload_class())
-			continue;
 		if (!target.workload_class().empty())
 			plan.set_workload_class(target.workload_class());
-		if (host != target_host && !comparison.empty() && std::ranges::none_of(evidence, [&](const auto& id) {
-			    const auto& candidate = *window.events.at(id);
-			    return candidate.host_id() == host && comparison_key(candidate) == comparison;
-		    }))
-			continue;
+		eligible.push_back(&plan);
+	}
+	auto priority = [](const v1::ProbePlan* plan) {
+		const auto& role = plan->host_role();
+		return role == "late_member" ? 0 : role == "healthy_control" ? 1 : role == "critical_resource" ? 2 : 3;
+	};
+	std::ranges::stable_sort(eligible, {}, priority);
+	if (eligible.size() > 64) {
+		for (auto first = eligible.begin(); first != eligible.end();) {
+			auto next = std::find_if(first, eligible.end(),
+			                         [&](auto* p) { return priority(p) != priority(*first); });
+			const auto size = static_cast<size_t>(next - first);
+			std::rotate(first, first + (out.graph_revision() ? out.graph_revision() - 1 : 0) % size, next);
+			first = next;
+		}
+		mark_boundary(out, eligible[64]->capability_evidence(), "probe_plan_budget_exhausted");
+		eligible.resize(64);
+	}
+	for (auto* candidate : eligible) {
+		auto& plan = *candidate;
+		const auto& host = plan.host();
 		plan.set_comparison(comparison);
 		if (auto finish = end(target); finish && finish->has_normalized_ns())
 			plan.set_target_end_ns(finish->normalized_ns());
@@ -249,7 +272,7 @@ void attach_plans(Solved& result, const Window& window, const std::set<std::stri
 	}
 	std::vector<const v1::CapabilitySnapshot*> inventories;
 	for (const auto& [scope, event] : latest)
-		if (scope.first == target_host)
+		if (scope.first == target_host || comparable.contains(scope.first))
 			inventories.push_back(&event->capabilities());
 	for (const auto& gap : uncovered) {
 		if (out.probe_recommendations_size() >= 64)
@@ -284,7 +307,13 @@ void describe(v1::GraphNode& node, const v1::Event& event) {
 		node.set_rank(event.collective().rank());
 		node.set_operation(v1::Phase_Name(event.collective().phase()));
 	} else if (event.has_workload_phase()) {
-		node.set_operation(event.workload_phase().phase());
+		const auto& phase = event.workload_phase();
+		node.set_operation(phase.phase());
+		node.set_stage_key(
+		        sha256_hex(std::format("{}/{}/{}/{}/{}/{}/{}/{}", workload_shape(phase), phase.attempt(),
+		                               phase.microbatch(), phase.pipeline_stage(), phase.has_token_index(),
+		                               phase.token_index(), phase.batch_generation(), phase.branch()))
+		                .substr(0, 24));
 		if (event.workload_phase().has_rank())
 			node.set_rank(event.workload_phase().rank());
 	} else if (event.has_transition()) {

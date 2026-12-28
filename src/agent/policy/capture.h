@@ -1,4 +1,5 @@
 #pragma once
+#include <condition_variable>
 #include <deque>
 #include <map>
 #include <mutex>
@@ -15,19 +16,23 @@ struct SloThresholds {
 enum class Delivery { persisted, exported, lost };
 struct ProbeCounts {
 	uint64_t events = 0, bytes = 0, losses = 0;
+	std::map<std::string, causality::v1::ProbeDelivery> deliveries;
 };
 
 class ProbeAccounting {
 public:
-	void start(const causality::v1::PlanAssignment& grant);
+	void start(const causality::v1::PlanAssignment& grant, const causality::v1::CapabilitySnapshot& catalog = {});
 	void bind(causality::v1::Event& event);
+	void reject(const std::string& id, const std::string& source);
 	void record(const causality::v1::FactBatch& batch, Delivery stage);
 	ProbeCounts finish(const std::string& id);
 
 private:
 	std::mutex mutex_;
 	std::string id_;
-	std::vector<std::string> sources_;
+	std::map<std::string, std::string> versions_;
+	bool closing_ = false;
+	std::condition_variable drained_;
 	ProbeCounts counts_;
 };
 
@@ -59,6 +64,12 @@ private:
 		causality::v1::EventId id;
 	};
 	std::map<std::string, std::deque<Sample>> samples_;
+	struct Cohort {
+		std::string digest;
+		int64_t expires;
+	};
+	std::map<std::string, Cohort> cohorts_;
+	void classify(causality::v1::FactBatch& batch, int64_t now);
 	std::string workload_;
 };
 }  // namespace etrace::agent::policy

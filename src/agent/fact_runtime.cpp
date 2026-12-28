@@ -249,9 +249,14 @@ causality::Status FactRuntime::emit(v1::Event e) {
 		accounting_.bind(e);
 	}
 	e.mutable_id()->set_source_instance(instance_ + e.id().source_instance());
+	const auto capture = e.capture_ref();
+	const auto source = capture.empty() ? std::string{} : e.probe_source();
 	auto status = pipeline_.emit(std::move(e));
-	if (!status.ok())
+	if (!status.ok()) {
+		if (!capture.empty())
+			accounting_.reject(capture, source);
 		dropped_.Increment();
+	}
 	return status;
 }
 
@@ -367,6 +372,7 @@ void FactRuntime::persist() {
 		auto before = queue_.evicted();
 		std::vector<spool::Record> losses;
 		try {
+			pipeline_.update_persisted_counts(batch);
 			queue_.put(batch.SerializeAsString(), &losses);
 			accounting_.record(batch, policy::Delivery::persisted);
 			pipeline_.persisted(batch);
@@ -588,6 +594,7 @@ void FactRuntime::control(std::stop_token stop) {
 				receipt.set_stopped_ns(receipt.observed_ns());
 			}
 			if (receipt.stopped_ns() && last_tick > activated) {
+				receipt.set_shared_cost_measurement(true);
 				auto& cost = *receipt.mutable_incremental_cost();
 				auto delta = [](uint64_t value, uint64_t initial) {
 					return value - std::min(value, initial);
@@ -606,10 +613,14 @@ void FactRuntime::control(std::stop_token stop) {
 				        delta(health.export_bytes_per_second, before.export_bytes_per_second));
 			}
 			if (receipt.stopped_ns()) {
+				if (!flush(stop).ok())
+					log_.warn("pending probe flush failed", {{"plan_id", plan.plan_id()}});
 				auto counters = accounting_.finish(plan.plan_id());
 				receipt.set_losses(counters.losses);
 				receipt.set_event_count(counters.events);
 				receipt.set_exported_bytes(counters.bytes);
+				for (auto& [_, delivery] : counters.deliveries)
+					*receipt.add_deliveries() = std::move(delivery);
 			}
 			receipt.set_duration_ns(
 			        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - activated).count());
@@ -847,7 +858,7 @@ void FactRuntime::control(std::stop_token stop) {
 		activated = Clock::now();
 		started_ns = unix_nano(now());
 		before = health;
-		accounting_.start(assigned);
+		accounting_.start(assigned, capabilities.capabilities());
 		const auto probes = source_->capabilities();
 		if (!std::ranges::all_of(allowed->sources(), [&](auto& name) {
 			    return std::ranges::any_of(probes.sources,

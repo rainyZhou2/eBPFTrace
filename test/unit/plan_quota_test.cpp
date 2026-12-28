@@ -45,6 +45,26 @@ TEST(PlanQuota, SmallTtlRotatesAcrossRevisionsWithoutExtendingDeadlines) {
 	}
 }
 
+TEST(PlanQuota, GrantsSurviveHandoffAndPrioritizeUnservedPeers) {
+	Ledger ledger;
+	PlanQuota first(2, &ledger, "ns"), next(2, &ledger, "ns");
+	const auto issued = unix_nano(etrace::now());
+	auto attempt = [&](PlanQuota& quota, std::string host, int64_t at) {
+		causality::v1::PlanAssignment assignment;
+		assignment.set_issued_ns(at);
+		assignment.set_revision(1);
+		assignment.set_expires_ns(at + 8000000000LL);
+		assignment.mutable_plan()->set_host(host);
+		int64_t start = 0;
+		return quota.reserve_plan("tenant", "job", host, assignment, {"a", "b"}, 2, at, start);
+	};
+	auto token = attempt(first, "a", issued);
+	ASSERT_NE(token, 0u);
+	EXPECT_EQ(token, attempt(next, "a", issued));
+	EXPECT_EQ(attempt(next, "a", issued + 11000000000LL), 0u);
+	EXPECT_GT(attempt(next, "b", issued + 11000000000LL), token);
+}
+
 TEST(PlanQuota, IndependentCollectorsUseOneFencedBudget) {
 	Ledger ledger;
 	PlanQuota a(2, &ledger, "ns"), b(2, &ledger, "ns");

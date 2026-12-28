@@ -104,6 +104,28 @@ struct Candidate {
 
 }  // namespace
 
+std::string workload_shape(const v1::WorkloadPhase& w) {
+	v1::WorkloadPhase shape;
+	shape.set_run_key(w.run_key());
+	shape.set_workload_kind(w.workload_kind());
+	shape.set_phase(w.phase());
+	shape.set_engine_version(w.engine_version());
+	shape.set_engine_epoch(w.engine_epoch());
+	shape.set_model_version(w.model_version());
+	shape.set_model_id(w.model_id());
+	shape.set_measurement_scope(w.measurement_scope());
+	shape.set_parallel_group(w.parallel_group());
+	shape.set_parallel_mode(w.parallel_mode());
+	shape.set_step_contract(w.step_contract());
+	shape.set_world_size(w.world_size());
+	shape.set_input_tokens(w.input_tokens());
+	shape.set_output_tokens(w.output_tokens());
+	shape.set_reused_tokens(w.reused_tokens());
+	shape.set_draft_tokens(w.draft_tokens());
+	shape.set_accepted_tokens(w.accepted_tokens());
+	return sha256_hex(shape.SerializeAsString());
+}
+
 std::string comparison_key(const v1::Event& e) {
 	std::string key;
 	auto append = [&](std::string_view field) {
@@ -111,28 +133,40 @@ std::string comparison_key(const v1::Event& e) {
 		key += field;
 	};
 	append(e.provider());
+	if (!e.workload_cohort().empty())
+		append(e.workload_cohort());
+	if (!e.probe_source().empty())
+		append(e.probe_source());
 	if (!e.workload_class().empty() && e.workload_class() != "unclassified")
 		append(e.workload_class());
 	auto phase = latency_kind(e);
 	if (!phase.empty()) {
 		append(phase);
-		if (e.has_workload_phase()) {
-			const auto& w = e.workload_phase();
-			for (const auto* field :
-			     {&w.run_key(), &w.workload_kind(), &w.engine_version(), &w.model_version(),
-			      &w.measurement_scope(), &w.parallel_group(), &w.step_contract()})
-				append(*field);
-			append(std::to_string(w.engine_epoch()));
-			append(w.model_id());
-			append(std::to_string(w.output_tokens()));
-			append(std::to_string(w.input_tokens()));
-			append(std::to_string(w.reused_tokens()));
-			append(std::to_string(w.rank()));
-		}
+		if (e.has_workload_phase())
+			append(workload_shape(e.workload_phase()));
 	} else if (e.has_wait() || e.has_synchronization()) {
-		append("wait");
-		append(v1::Relation_Name(e.wait().completion_relation()));
-		append(v1::Predicate_Name(e.wait().mode()));
+		const auto& wait = e.wait();
+		const bool lock =
+		        e.provider() == "etrace-linux" &&
+		        std::ranges::any_of(e.resources(), [](const auto& id) { return id.kind() == "lock"; });
+		const bool acquisition =
+		        e.has_synchronization() && e.synchronization().action() == v1::Synchronization::ACQUIRE;
+		const bool lock_wait = e.has_wait() &&
+		                       (wait.completion_relation() == v1::LOCK_RELEASE ||
+		                        wait.completion_relation() == v1::RELATION_UNSPECIFIED) &&
+		                       (wait.mode() == v1::ALL || wait.mode() == v1::PREDICATE_UNSPECIFIED);
+		if (lock && (acquisition || lock_wait)) {
+			append("lock_acquisition");
+			for (const auto& id : e.resources())
+				if (id.kind() == "lock_mode")
+					append(id.opaque_id());
+		} else {
+			append(e.has_wait() ? "wait" : "synchronization");
+			if (e.has_synchronization())
+				append(v1::Synchronization::Action_Name(e.synchronization().action()));
+			append(v1::Relation_Name(wait.completion_relation()));
+			append(v1::Predicate_Name(wait.mode()));
+		}
 		std::set<std::string_view> families;
 		for (const auto& resource : e.resources())
 			families.insert(resource.kind());
@@ -167,12 +201,33 @@ void resolve_probe_trials(v1::Diagnosis& result, const v1::WindowInput& input, c
 	std::set<std::string_view> resolved;
 	if (!result.truncated() && !request.capture_ref().empty() && request.trials_size() <= 64) {
 		std::map<EventKey, std::vector<EventKey>> parents;
+		std::map<std::string_view, std::vector<EventKey>> members;
+		std::map<EventKey, std::vector<std::string_view>> gates;
+		for (const auto& edge : result.aggregate_edges()) {
+			if (edge.grade() != v1::SEMANTIC)
+				continue;
+			const auto& a = edge.prerequisite();
+			const auto& b = edge.dependent();
+			if (a.has_event() && b.has_aggregate_id())
+				members[b.aggregate_id()].push_back(key(a.event()));
+			else if (a.has_aggregate_id() && b.has_event())
+				gates[key(b.event())].push_back(a.aggregate_id());
+		}
 		for (const auto& edge : result.edges())
 			if (edge.grade() == v1::SEMANTIC)
 				parents[key(edge.dependent())].push_back(key(edge.prerequisite()));
 		std::vector<EventKey> queue{key(result.target())};
 		std::set<EventKey> visited;
 		for (size_t i = 0; i < queue.size(); ++i) {
+			auto links = gates.find(queue[i]);
+			if (links != gates.end())
+				for (const auto& gate : links->second) {
+					auto candidates = members.extract(gate);
+					if (!candidates.empty())
+						for (auto id : candidates.mapped())
+							if (visited.insert(id).second)
+								queue.push_back(id);
+				}
 			auto it = parents.find(queue[i]);
 			if (it == parents.end())
 				continue;
@@ -180,14 +235,35 @@ void resolve_probe_trials(v1::Diagnosis& result, const v1::WindowInput& input, c
 				if (visited.insert(id).second)
 					queue.push_back(id);
 		}
-		std::set<std::string_view> witnesses;
+		using Witness = std::tuple<std::string_view, std::string_view, std::string_view>;
+		std::set<Witness> witnesses;
+		std::map<Witness, std::set<std::string_view>> advertised;
+		for (const auto& caps : input.events()) {
+			if (caps.provider() != "etrace-linux" || !caps.has_capabilities())
+				continue;
+			for (const auto& source : caps.capabilities().sources())
+				if (source.active() && source.unavailable_reason().empty())
+					for (const auto& gap : source.resolves())
+						if (resolves(source, gap) && !source.version().empty())
+							advertised[{caps.host_id(), source.name(), source.version()}]
+							        .insert(gap);
+		}
 		for (const auto& event : input.events())
 			if (event.capture_ref() == request.capture_ref() && event.provider() == "etrace-linux" &&
-			    !event.has_gap() && visited.contains(key(event.id())))
-				witnesses.insert(event.probe_source());
+			    !event.has_gap() && visited.contains(key(event.id()))) {
+				if (event.probe_version().empty())
+					witnesses.emplace(event.probe_source(), "", "");
+				else
+					for (auto gap :
+					     advertised[{event.host_id(), event.probe_source(), event.probe_version()}])
+						witnesses.emplace(event.probe_source(), event.probe_version(), gap);
+			}
 		for (const auto& trial : request.trials()) {
 			const auto& gap = trial.gap();
-			if (!witnesses.contains(trial.source()) || trial.source().empty() ||
+			if (!witnesses.contains(
+			            {trial.source(), trial.version(),
+			             trial.version().empty() ? std::string_view{} : std::string_view(gap)}) ||
+			    trial.source().empty() ||
 			    std::ranges::find(prior.previous_gaps(), gap) == prior.previous_gaps().end() ||
 			    std::ranges::find(result.unknown_reasons(), gap) != result.unknown_reasons().end())
 				continue;
@@ -236,6 +312,15 @@ v1::ProbeRecommendation probe_recommendation(const std::string& gap,
 				result.set_reason("unavailable_or_unversioned_source");
 				continue;
 			}
+			if (!std::ranges::all_of(source.prerequisites(), [&](const auto& dependency) {
+				    return std::ranges::any_of(inventory->sources(), [&](const auto& entry) {
+					    return entry.name() == dependency && !entry.version().empty() &&
+					           entry.unavailable_reason().empty() && entry.active();
+				    });
+			    })) {
+				result.set_reason("missing_active_prerequisite");
+				continue;
+			}
 			if (source.active() || source.configurable()) {
 				result.set_reason(source.active() ? "active_source_insufficient"
 				                                  : "live_plan_ineligible");
@@ -246,18 +331,8 @@ v1::ProbeRecommendation probe_recommendation(const std::string& gap,
 			return result;
 		}
 	}
-	if (listed)
-		return result;
-	static const std::set<std::string_view> device{"missing_device_coverage", "incomplete_device_window",
-	                                               "missing_end_manifest",    "missing_activity_source",
-	                                               "missing_heartbeat",       "missing_cupti"};
-	static const std::set<std::string_view> peer{"missing_peer_phase", "communication_progress_unknown",
-	                                             "missing_membership", "membership_incomplete"};
-	if (device.contains(gap) || peer.contains(gap)) {
-		result.set_action("MANUAL_NEXT_RUN");
-		result.set_reason(device.contains(gap) ? "verify_device_manifest_and_activity_capture"
-		                                       : "enable_authorized_phase_instrumentation");
-	}
+	if (!listed)
+		result.set_reason("missing_versioned_capability");
 	return result;
 }
 

@@ -217,6 +217,21 @@ grpc::Status GrpcHandler::ReportPlanOutcome(grpc::ServerContext* ctx, const caus
 			return {grpc::StatusCode::UNAVAILABLE, "assignment audit not yet visible"};
 		const auto terminal = state == "EXPIRED" || state == "REVOKED";
 		const auto& plan = grant->plan();
+		if (!receipt->deliveries().empty()) {
+			std::set<std::string> missing(plan.sources().begin(), plan.sources().end());
+			uint64_t events = 0, bytes = 0, losses = 0;
+			for (const auto& row : receipt->deliveries()) {
+				if (!missing.erase(row.source()) || events > UINT64_MAX - row.events() ||
+				    bytes > UINT64_MAX - row.exported_bytes())
+					return {grpc::StatusCode::INVALID_ARGUMENT, "invalid delivery source"};
+				events += row.events();
+				bytes += row.exported_bytes();
+				losses += std::min(UINT64_MAX - losses, row.losses());
+			}
+			if (!receipt->stopped_ns() || !missing.empty() || events != receipt->event_count() ||
+			    bytes != receipt->exported_bytes() || losses != receipt->losses())
+				return {grpc::StatusCode::INVALID_ARGUMENT, "inconsistent probe totals"};
+		}
 		if (grant->plan_id() != receipt->plan_id() || plan.host() != receipt->host() ||
 		    plan.provider() != "etrace-linux" ||
 		    receipt->closed_gaps() > static_cast<uint32_t>(plan.covered_gaps_size()) ||
@@ -322,11 +337,9 @@ grpc::Status GrpcHandler::PollPlan(grpc::ServerContext* ctx, const causality::v1
 		    plan.host() == req->host_id() && plan.provider() == "etrace-linux" &&
 		    (plan.planner_version().empty() || !plan.comparison().empty()) &&
 		    (req->control_version() == 2 || plan.planner_version().empty()) &&
-		    PlanQuota::schedule(*resp, eligible, count, instant) &&
 		    !repository->cancelled(tenant_, resp->diagnosis_id())) {
 			auto id = causality::plan_identifier(resp->diagnosis_id(), resp->revision(), plan);
-			fence = quota_.reserve(tenant_, req->job_id(), req->host_id(), id, count, instant,
-			                       resp->expires_ns(), &start);
+			fence = quota_.reserve_plan(tenant_, req->job_id(), id, *resp, eligible, count, instant, start);
 		}
 		if (decisions_ && resp->has_plan())
 			decisions_

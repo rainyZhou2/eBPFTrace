@@ -17,6 +17,7 @@ class DiagnosisRequest;
 std::string fenced_plan_id(const std::string& reservation_digest, uint64_t policy_epoch);
 std::string plan_identifier(const std::string& id, uint64_t revision, const v1::ProbePlan& plan,
                             uint64_t policy_epoch = 0);
+std::string workload_shape(const v1::WorkloadPhase& phase);
 std::string comparison_key(const v1::Event& target);
 std::string profile_key(const v1::ProbeProfile& profile);
 void resolve_probe_trials(v1::Diagnosis& result, const v1::WindowInput& input, const v1::DiagnosisRequest& request);

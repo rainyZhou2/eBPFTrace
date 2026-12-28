@@ -1,8 +1,10 @@
 #include "agent/policy/capture.h"
 #include <algorithm>
 #include <array>
+#include <utility>
 #include "analysis/probe_plan.h"
 #include "core/causality/facts.h"
+#include "platform/digest.h"
 
 namespace etrace::agent::policy {
 namespace v1 = causality::v1;
@@ -15,17 +17,43 @@ int64_t history_start(const HistoryRing& history, int64_t start) {
 	return std::max<int64_t>(begin, start - 60000000000LL);
 }
 }  // namespace
-void ProbeAccounting::start(const v1::PlanAssignment& grant) {
+void ProbeAccounting::start(const v1::PlanAssignment& grant, const v1::CapabilitySnapshot& catalog) {
 	std::lock_guard lock(mutex_);
 	id_ = grant.plan_id();
-	sources_.assign(grant.plan().sources().begin(), grant.plan().sources().end());
+	closing_ = false;
+	versions_.clear();
+	for (const auto& source : catalog.sources())
+		versions_.emplace(source.name(), source.version());
 	counts_ = {};
+	for (const auto& source : grant.plan().sources())
+		counts_.deliveries[source].set_source(source);
 }
 
 void ProbeAccounting::bind(v1::Event& event) {
 	std::lock_guard lock(mutex_);
-	if (std::ranges::find(sources_, event.probe_source()) != sources_.end())
+	auto it = counts_.deliveries.find(event.probe_source());
+	if (!closing_ && it != counts_.deliveries.end()) {
 		event.set_capture_ref(id_);
+		auto version = versions_.find(event.probe_source());
+		if (version != versions_.end())
+			event.set_probe_version(version->second);
+		it->second.set_pending(it->second.pending() + 1);
+	}
+}
+
+void ProbeAccounting::reject(const std::string& id, const std::string& source) {
+	std::lock_guard lock(mutex_);
+	if (id != id_)
+		return;
+	auto it = counts_.deliveries.find(source);
+	if (it == counts_.deliveries.end() || !it->second.pending())
+		return;
+	auto& delivery = it->second;
+	delivery.set_pending(delivery.pending() - 1);
+	if (delivery.losses() < UINT64_MAX)
+		delivery.set_losses(delivery.losses() + 1);
+	if (closing_)
+		drained_.notify_all();
 }
 
 void ProbeAccounting::record(const v1::FactBatch& batch, Delivery stage) {
@@ -33,26 +61,44 @@ void ProbeAccounting::record(const v1::FactBatch& batch, Delivery stage) {
 	if (id_.empty())
 		return;
 	for (const auto& e : batch.events()) {
-		if (e.capture_ref() != id_ || std::ranges::find(sources_, e.probe_source()) == sources_.end())
+		auto it = counts_.deliveries.find(e.probe_source());
+		if (e.capture_ref() != id_ || it == counts_.deliveries.end())
 			continue;
-		if (stage == Delivery::lost)
-			++counts_.losses;
-		else if (stage == Delivery::exported)
-			counts_.bytes += e.ByteSizeLong();
-		else if (e.has_gap())
-			++counts_.losses;
-		else
-			++counts_.events;
+		auto& delivery = it->second;
+		if (stage != Delivery::persisted && delivery.pending())
+			delivery.set_pending(delivery.pending() - 1);
+		if (stage == Delivery::exported) {
+			delivery.set_exported_bytes(delivery.exported_bytes() + e.ByteSizeLong());
+		} else if (stage == Delivery::persisted && e.has_gap()) {
+			const auto first = e.gap().first_missing(), last = e.gap().last_missing();
+			const auto lost = first && last >= first ? last - first + 1 : 1;
+			delivery.set_losses(delivery.losses() + std::min(UINT64_MAX - delivery.losses(), lost));
+		} else if (stage == Delivery::lost) {
+			if (delivery.losses() < UINT64_MAX)
+				delivery.set_losses(delivery.losses() + 1);
+		} else {
+			delivery.set_events(delivery.events() + 1);
+		}
 	}
+	if (closing_)
+		drained_.notify_all();
 }
 
 ProbeCounts ProbeAccounting::finish(const std::string& id) {
-	std::lock_guard lock(mutex_);
-	if (id_ != id)
+	std::unique_lock lock(mutex_);
+	if (id_ != id || closing_)
 		return {};
+	closing_ = true;
+	drained_.wait_for(lock, std::chrono::milliseconds(750), [&] {
+		return std::ranges::all_of(counts_.deliveries, [](const auto& item) { return !item.second.pending(); });
+	});
+	for (const auto& [_, delivery] : counts_.deliveries) {
+		counts_.events += delivery.events();
+		counts_.losses += std::min(UINT64_MAX - counts_.losses, delivery.losses());
+		counts_.bytes += delivery.exported_bytes();
+	}
 	id_.clear();
-	sources_.clear();
-	return counts_;
+	return std::exchange(counts_, {});
 }
 
 Capture::Capture(uint64_t wait_ns, uint64_t p99_ns, bool followups, SloThresholds slo, std::string workload)
@@ -73,13 +119,66 @@ void Capture::cancel() {
 	active_.reset();
 	samples_.clear();
 }
-bool Capture::detect(v1::FactBatch& batch, const HistoryRing& history, int64_t now) {
-	for (auto& event : *batch.mutable_events()) {
-		if (event.provider() == "etrace-linux" || event.provider() == "etrace.offcpu" ||
-		    !causality::latency_kind(event).empty())
-			event.set_workload_class(workload_.empty() ? "unclassified" : workload_);
+void Capture::classify(v1::FactBatch& batch, int64_t now) {
+	constexpr int64_t ttl = 60000000000LL;
+	constexpr size_t maximum = 4096;
+	auto trace = [](const v1::Event& e) {
+		return e.trace_id().empty() ? std::string{} : "t" + e.trace_id() + e.span_id();
+	};
+	auto remember = [&](const std::string& key, const std::string& digest) {
+		if (key.empty() || now > INT64_MAX - ttl)
+			return;
+		if (cohorts_.size() >= maximum && !cohorts_.contains(key))
+			cohorts_.erase(cohorts_.begin());
+		auto [it, fresh] = cohorts_.try_emplace(key, Cohort{digest, now + ttl});
+		if (!fresh && it->second.expires <= now)
+			it->second = {digest, now + ttl};
+		else if (!fresh && it->second.digest != digest)
+			it->second.digest.clear();
+	};
+	for (const auto& event : batch.events()) {
+		if (event.has_workload_phase()) {
+			const auto& w = event.workload_phase();
+			const auto cohort = causality::workload_shape(w);
+			remember(trace(event), cohort);
+			if (w.has_boundary_ref())
+				remember("b" + w.boundary_ref().SerializeAsString(), cohort);
+		} else if (event.has_batch_membership() && event.batch_membership().has_boundary_ref()) {
+			const auto& m = event.batch_membership();
+			remember("m" + m.boundary_ref().SerializeAsString(),
+			         sha256_hex(m.phase() + "/" + std::to_string(m.members_size())));
+		}
 	}
+	for (auto& event : *batch.mutable_events()) {
+		if (event.provider() != "etrace-linux" && event.provider() != "etrace.offcpu" &&
+		    causality::latency_kind(event).empty())
+			continue;
+		event.set_workload_class(workload_.empty() ? "unclassified" : workload_);
+		if (cohorts_.empty())
+			continue;
+		std::string shape;
+		auto id = event.id().SerializeAsString();
+		bool ambiguous = false;
+		for (const auto& key : {"b" + id, trace(event), "m" + id}) {
+			const auto it = cohorts_.find(key);
+			if (it == cohorts_.end() || it->second.expires <= now)
+				continue;
+			const auto& value = it->second.digest;
+			if (value.empty() || (key.starts_with("t") && !shape.empty() && shape != value))
+				ambiguous = true;
+			else if (value != shape)
+				shape += value;
+		}
+		if (ambiguous)
+			event.set_workload_cohort(sha256_hex("ambiguous/" + id));
+		else if (!shape.empty())
+			event.set_workload_cohort(sha256_hex(shape));
+	}
+}
+
+bool Capture::detect(v1::FactBatch& batch, const HistoryRing& history, int64_t now) {
 	std::lock_guard lock(mutex_);
+	classify(batch, now);
 	if (active_ && active_->expiry <= now)
 		active_.reset();
 	if ((active_ && active_->fired) ||

@@ -81,6 +81,109 @@ TEST(Capture, ProbeAccountingAndFeedbackExcludeBaselineAndUnrelatedEdges) {
 	EXPECT_EQ(result.closed_gaps(), 0u);
 }
 
+TEST(Capture, CohortsAndPeerRankRespectRequestShape) {
+	auto event = wait_event();
+	v1::FactBatch batch;
+	*batch.add_events() = event;
+	auto& phase = *batch.add_events()->mutable_workload_phase();
+	phase.set_input_tokens(100);
+	phase.set_rank(1);
+	*phase.mutable_boundary_ref() = event.id();
+	agent::policy::Capture capture(0, 0, false);
+	agent::policy::HistoryRing ring;
+	capture.detect(batch, ring, base);
+	EXPECT_EQ(batch.events(0).workload_cohort().size(), 64u);
+	const auto shape = causality::workload_shape(phase);
+	phase.set_rank(2);
+	EXPECT_EQ(shape, causality::workload_shape(phase));
+	phase.set_input_tokens(101);
+	EXPECT_NE(shape, causality::workload_shape(phase));
+	EXPECT_NE(causality::comparison_key(batch.events(0)), causality::comparison_key(event));
+}
+
+TEST(Capture, LocalRejectionClearsOnlyAnOutstandingMatchingSource) {
+	agent::policy::ProbeAccounting meter;
+	v1::PlanAssignment grant;
+	grant.set_plan_id("current");
+	grant.mutable_plan()->add_sources("sched");
+	meter.start(grant);
+	v1::Event event;
+	event.set_probe_source("sched");
+	meter.bind(event);
+	meter.reject("previous", "sched");
+	meter.reject("current", "block");
+	meter.reject(event.capture_ref(), event.probe_source());
+	meter.reject(event.capture_ref(), event.probe_source());
+	auto totals = meter.finish(grant.plan_id());
+	EXPECT_EQ(totals.losses, 1u);
+	EXPECT_EQ(totals.deliveries.at("sched").pending(), 0u);
+}
+
+TEST(Capture, TerminalAccountingWaitsForLateDeliveryAndCountsRanges) {
+	agent::policy::ProbeAccounting meter;
+	v1::PlanAssignment grant;
+	grant.set_plan_id(std::string(64, 'a'));
+	grant.mutable_plan()->add_sources("block");
+	grant.mutable_plan()->add_sources("sched");
+	meter.start(grant);
+	v1::FactBatch batch;
+	auto* gap = batch.add_events();
+	gap->set_probe_source("block");
+	gap->mutable_gap()->set_first_missing(8);
+	gap->mutable_gap()->set_last_missing(13);
+	meter.bind(*gap);
+	meter.record(batch, agent::policy::Delivery::persisted);
+	std::jthread sender([&] { meter.record(batch, agent::policy::Delivery::exported); });
+	auto totals = meter.finish(grant.plan_id());
+	EXPECT_EQ(totals.losses, 6u);
+	EXPECT_EQ(totals.deliveries.at("block").pending(), 0u);
+	EXPECT_EQ(totals.deliveries.at("block").exported_bytes(), gap->ByteSizeLong());
+	EXPECT_EQ(totals.deliveries.at("sched").losses(), 0u);
+}
+
+TEST(Capture, AggregateFeedbackRequiresTheActualSourceVersionAndAdvertisedGap) {
+	v1::DiagnosisRequest command;
+	command.set_capture_ref("plan");
+	auto* trial = command.add_trials();
+	trial->set_gap("missing_block_service");
+	trial->set_source("block");
+	trial->set_version("core/2");
+	v1::WindowInput input;
+	input.mutable_solver_policy()->set_feedback_available(true);
+	input.mutable_solver_policy()->add_previous_gaps(trial->gap());
+	auto& proof = *input.add_events();
+	proof = wait_event(base, 2);
+	proof.set_probe_source("block");
+	proof.set_capture_ref("plan");
+	proof.set_probe_version("core/2");
+	auto& caps = *input.add_events();
+	caps.set_host_id(proof.host_id());
+	caps.set_provider("etrace-linux");
+	auto* source = caps.mutable_capabilities()->add_sources();
+	source->set_name("block");
+	source->set_active(true);
+	source->set_version("core/1");
+	source->add_resolves(trial->gap());
+	v1::Diagnosis result;
+	*result.mutable_target() = wait_event().id();
+	auto* a = result.add_aggregate_edges();
+	a->set_grade(v1::SEMANTIC);
+	*a->mutable_prerequisite()->mutable_event() = proof.id();
+	a->mutable_dependent()->set_aggregate_id("gate");
+	auto* b = result.add_aggregate_edges();
+	b->set_grade(v1::SEMANTIC);
+	b->mutable_prerequisite()->set_aggregate_id("gate");
+	*b->mutable_dependent()->mutable_event() = result.target();
+	causality::resolve_probe_trials(result, input, command);
+	EXPECT_EQ(result.closed_gaps(), 0u);
+	source->set_version("core/2");
+	causality::resolve_probe_trials(result, input, command);
+	EXPECT_EQ(result.closed_gaps(), 1u);
+	source->clear_resolves();
+	causality::resolve_probe_trials(result, input, command);
+	EXPECT_EQ(result.closed_gaps(), 0u);
+}
+
 TEST(Capture, TrustedCoverageAndBackpressureOverGrpc) {
 	struct Sink : collector::Ingester, causality::FactWriter {
 		bool ingest(const model::Batch&) override { return true; }
@@ -369,6 +472,28 @@ TEST(Capture, PercentileCarriesReproducibleWindowAndCollectorFloor) {
 	batch.mutable_trigger()->set_sample_count(99);
 	EXPECT_FALSE(collector::capture_request(batch, nullptr, base + 2001, {.p99_ns = 999}));
 }
+TEST(Capture, LockAcquisitionAndItsWaitHaveTheSameFamilyButExcludeOtherModes) {
+	auto acquisition = wait_event();
+	acquisition.mutable_synchronization()->set_action(v1::Synchronization::ACQUIRE);
+	acquisition.add_resources()->set_kind("lock");
+	auto wait = acquisition;
+	wait.mutable_wait()->set_mode(v1::ALL);
+	wait.mutable_wait()->set_completion_relation(v1::LOCK_RELEASE);
+	const auto expected = causality::comparison_key(acquisition);
+	EXPECT_EQ(causality::comparison_key(wait), expected);
+	acquisition.mutable_synchronization()->set_action(v1::Synchronization::RELEASE);
+	EXPECT_NE(causality::comparison_key(acquisition), expected);
+	wait.mutable_wait()->set_mode(v1::ANY);
+	EXPECT_NE(causality::comparison_key(wait), expected);
+	wait.mutable_wait()->set_mode(v1::ALL);
+	auto& mode = *wait.add_resources();
+	mode.set_kind("lock_mode");
+	mode.set_opaque_id("read");
+	const auto shared = causality::comparison_key(wait);
+	mode.set_opaque_id("write");
+	EXPECT_NE(causality::comparison_key(wait), shared);
+}
+
 TEST(Capture, ComparableReproductionBoundToGrantAndWaitFamily) {
 	agent::policy::HistoryRing history(8);
 	agent::policy::Capture session(0, 0, true);
@@ -471,7 +596,9 @@ TEST(Capture, OnlineProfileRequiresSameKernelGapAndVersion) {
 	profile.set_kernel("other");
 	causality::apply_probe_feedback(profile, plan);
 	EXPECT_EQ(source.attempts(), 31u);
-	EXPECT_EQ(causality::probe_recommendation("missing_device_coverage").action(), "MANUAL_NEXT_RUN");
+	auto absent = causality::probe_recommendation("missing_device_coverage");
+	EXPECT_EQ(absent.action(), "UNSUPPORTED");
+	EXPECT_EQ(absent.reason(), "missing_versioned_capability");
 	EXPECT_EQ(causality::probe_recommendation("clock_unbounded").action(), "UNSUPPORTED");
 	v1::CapabilitySnapshot inventory;
 	auto& probe = *inventory.add_sources();

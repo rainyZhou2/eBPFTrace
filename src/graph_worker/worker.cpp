@@ -320,7 +320,9 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 				if (state == Visibility::confirmed) {
 					metrics.replays.Increment();
 					if (opts.shadow)
-						opts.shadow->offer(input);
+						opts.shadow->offer(input, job.request.has_impact()
+						                                  ? &job.request.impact()
+						                                  : nullptr);
 				}
 				if (state != Visibility::deferred)
 					coordinator.settled(*acquired);
@@ -378,7 +380,7 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 			metrics.commits.Increment();
 			metrics.evidence.observe(diagnosis, input);
 			if (opts.shadow)
-				opts.shadow->offer(input);
+				opts.shadow->offer(input, job.request.has_impact() ? &job.request.impact() : nullptr);
 			metrics.publish.Observe(std::chrono::duration<double>(Clock::now() - persist_start).count());
 			metrics.timing("publish", "ok",
 			               std::chrono::duration<double>(Clock::now() - persist_start).count());

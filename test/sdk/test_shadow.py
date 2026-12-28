@@ -74,6 +74,24 @@ class Shadow(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 shadow.watch(inbox, out, left, right, limit=1, seconds=1, timeout=1)
 
+    def test_preserves_impact_scope_before_acknowledgement(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            inbox = root / "inbox"
+            inbox.mkdir(mode=0o700)
+            data = b"{}"
+            content = inbox / (shadow.digest(data) + ".impact.pb")
+            content.write_bytes(data)
+            check = "assert '--impact' in sys.argv"
+            left = solver(root / "old", report(impact_summary=dict(filter=dict(resource=dict(id="a")))), check)
+            right = solver(root / "new", report(impact_summary=dict(filter=dict(resource=dict(id="b")))), check)
+            stats = shadow.watch(inbox, root / "failed", left, right, consume=True, limit=1, seconds=5)
+            self.assertEqual(stats["failed"], 1)
+            self.assertTrue(content.exists())
+            stats = shadow.watch(inbox, root / "success", left, left, consume=True, limit=1, seconds=5)
+            self.assertEqual(stats["compared"], 1)
+            self.assertFalse(content.exists())
+
     def test_acknowledges_only_durable_content_addressed_inputs(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

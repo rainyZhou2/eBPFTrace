@@ -1,6 +1,9 @@
 #include "app/causality.h"
+#include "causality/impact.h"
+#include "causality/manifest.h"
 #include "causality/solver_policy.h"
 #include "causality/stage_replay.h"
+#include "causality/v1/shadow.pb.h"
 
 #include <google/protobuf/json/json.h>
 
@@ -10,6 +13,7 @@
 #include <utility>
 
 #include "causality/engine.h"
+#include "core/causality/facts.h"
 #include "core/causality/ingest.h"
 #include "platform/flags.h"
 
@@ -18,6 +22,8 @@ namespace {
 
 using etrace::causality::kFactBatchBytes;
 using etrace::causality::SolveBudget;
+using etrace::causality::stable;
+using etrace::causality::verify_manifest;
 namespace facts = etrace::causality::v1;
 
 template <class Message>
@@ -74,20 +80,34 @@ void push(std::stop_token stop, const PushConfig& c) {
 
 int replay(const std::vector<std::string>& args, std::ostream& out, std::ostream& err) {
 	std::string path = "-", preceding;
-	bool json_input = false;
+	bool json_input = false, impact = false;
 	flags::FlagSet parser("causality-replay", err);
 	parser.string("input", path, "WindowInput binary protobuf file, or - for stdin");
 	parser.string("preceding", preceding, "preceding sealed window ending at the current window start");
+	parser.boolean("impact", impact, "replay a sealed impact window with its original resource filter");
 	parser.boolean("json", json_input, "read WindowInput as protobuf JSON");
 	try {
 		parser.parse(args);
 		SolveBudget budget;
-		auto input = read_input<facts::WindowInput>(path, budget.max_input_bytes, json_input);
+		facts::WindowInput input;
+		facts::ImpactFilter filter;
+		if (impact) {
+			if (!preceding.empty())
+				throw Error("impact replay requires one sealed window");
+			auto envelope = read_input<facts::ImpactReplay>(path, budget.max_input_bytes, json_input);
+			input.Swap(envelope.mutable_window());
+			filter.Swap(envelope.mutable_filter());
+			if (!input.has_manifest() || !verify_manifest(input) || input.revision() != 1 ||
+			    input.target().ByteSizeLong() || !stable(filter.resource()) ||
+			    filter.input_cutoff_ns() <= 0 || filter.input_cutoff_ns() != input.manifest().cutoff_ns())
+				throw Error("invalid impact snapshot or resource filter");
+		} else
+			input = read_input<facts::WindowInput>(path, budget.max_input_bytes, json_input);
 		facts::Diagnosis result;
 		if (preceding.empty()) {
 			if (!restore_solver_policy(input, budget))
 				throw Error("unsupported solver policy or budget");
-			result = solve(input, budget);
+			result = impact ? solve_impact(input, filter, budget) : solve(input, budget);
 		} else {
 			if (preceding == "-" && path == "-")
 				throw Error("only one window may use stdin");

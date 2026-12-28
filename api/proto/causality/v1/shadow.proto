@@ -1,0 +1,11 @@
+syntax = "proto3";
+
+package etrace.causality.v1;
+
+import "causality/v1/events.proto";
+import "causality/v1/diagnosis.proto";
+
+message ImpactReplay {
+  WindowInput window = 1;
+  ImpactFilter filter = 2;
+}

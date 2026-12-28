@@ -10,6 +10,7 @@
 #include <memory>
 #include <utility>
 
+#include "causality/v1/shadow.pb.h"
 #include "platform/digest.h"
 #include "platform/error.h"
 
@@ -38,11 +39,11 @@ int directory(const std::string& path) {
 	return std::exchange(handle.fd, -1);
 }
 
-bool publish(const std::string& path, const std::string& data) {
+bool publish(const std::string& path, const std::string& data, bool impact) {
 	File dir(directory(path));
 	if (flock(dir.fd, LOCK_EX | LOCK_NB))
 		return false;
-	const auto name = sha256_hex(data) + ".pb";
+	const auto name = sha256_hex(data) + (impact ? ".impact.pb" : ".pb");
 	constexpr auto pending = ".etrace.pending";
 	if (unlinkat(dir.fd, pending, 0) && errno != ENOENT)
 		return false;
@@ -99,13 +100,22 @@ ShadowInbox::ShadowInbox(std::string path, telemetry::Registry& registry)
 	writer_ = std::jthread([this](std::stop_token stop) { drain(stop); });
 }
 
-void ShadowInbox::offer(const v1::WindowInput& input) noexcept {
+void ShadowInbox::offer(const v1::WindowInput& input, const v1::ImpactFilter* filter) noexcept {
 	try {
 		if (input.has_manifest() && input.revision() && input.ByteSizeLong() <= max_input) {
-			auto data = input.SerializeAsString();
+			std::string data;
+			if (filter) {
+				v1::ImpactReplay replay;
+				*replay.mutable_window() = input;
+				*replay.mutable_filter() = *filter;
+				if (replay.ByteSizeLong() <= max_input)
+					data = replay.SerializeAsString();
+			} else
+				data = input.SerializeAsString();
 			std::lock_guard guard(mutex_);
 			if (pending_.empty() && !data.empty()) {
 				pending_ = std::move(data);
+				impact_ = filter != nullptr;
 				ready_.notify_one();
 				return;
 			}
@@ -121,13 +131,15 @@ void ShadowInbox::drain(std::stop_token stop) noexcept {
 	for (;;) {
 		try {
 			std::string data;
+			bool impact;
 			{
 				std::unique_lock guard(mutex_);
 				if (!ready_.wait(guard, stop, [&] { return !pending_.empty(); }))
 					return;
 				data.swap(pending_);
+				impact = impact_;
 			}
-			if (publish(directory_, data))
+			if (publish(directory_, data, impact))
 				written_.Increment();
 			else
 				dropped_.Increment();

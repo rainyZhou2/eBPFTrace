@@ -98,16 +98,22 @@ def executable(binary):
     return binary
 
 
-def solve(source, binary, as_json, timeout):
+def solve(source, binary, as_json, timeout, impact=False):
     cmd = [str(executable(binary)), "causality-replay"]
     if as_json:
         cmd.append("--json")
+    if impact:
+        cmd.append("--impact")
     code, output = execute(cmd, source, timeout, MAX_RESULT)
     if code:
         raise subprocess.CalledProcessError(code, cmd)
     report = json.loads(output)
     if not isinstance(report, dict) or not report.get("status") or report["status"] == "FAILED":
         raise ValueError("invalid solver response")
+    if impact:
+        summary = report.get("impact_summary")
+        if not isinstance(summary, dict) or not isinstance(summary.get("filter"), dict) or not summary["filter"].get("resource"):
+            raise ValueError("missing impact filter")
     return report
 
 
@@ -127,12 +133,18 @@ def _cutoff(window, before, after):
     return str(next(iter(cutoffs))) if cutoffs else None
 
 
-def _pair(source, baseline, candidate, as_json, timeout, deadline):
+def _pair(source, baseline, candidate, as_json, timeout, deadline, impact=False):
     if not 0 < len(source) <= MAX_INPUT or not 0 < timeout <= 300:
         raise ValueError("invalid input or timeout")
     window = json.loads(source) if as_json else {}
-    before = solve(source, baseline, as_json, min(timeout, deadline - time.monotonic()))
-    after = solve(source, candidate, as_json, min(timeout, deadline - time.monotonic()))
+    if impact and as_json:
+        if not isinstance(window, dict) or not isinstance(window.get("window"), dict):
+            raise ValueError("missing impact window")
+        window = window["window"]
+    before = solve(source, baseline, as_json, min(timeout, deadline - time.monotonic()), impact)
+    after = solve(source, candidate, as_json, min(timeout, deadline - time.monotonic()), impact)
+    if impact and before["impact_summary"]["filter"] != after["impact_summary"]["filter"]:
+        raise ValueError("inconsistent impact filter")
     cutoff = _cutoff(window, before, after)
     for name, field in (("tenant", "tenant"), ("job_id", "job_id"), ("revision", "graph_revision")):
         if name in window and str(window[name]) != str(before.get(field)):
@@ -143,8 +155,8 @@ def _pair(source, baseline, candidate, as_json, timeout, deadline):
     return result, reports
 
 
-def shadow(source, baseline, candidate, as_json=False, timeout=30):
-    return _pair(source, baseline, candidate, as_json, timeout, time.monotonic() + 2 * timeout)[0]
+def shadow(source, baseline, candidate, as_json=False, timeout=30, impact=False):
+    return _pair(source, baseline, candidate, as_json, timeout, time.monotonic() + 2 * timeout, impact)[0]
 
 
 def _read(path):
@@ -204,17 +216,18 @@ def watch(inbox, output, baseline, candidate, *, as_json=False, limit=100, secon
                     original = path.lstat()
                     data = _read(path)
                     snapshot = digest(data)
-                    if consume and path.name != snapshot + ".pb":
+                    impact = path.name.endswith((".impact.pb", ".impact.json"))
+                    if consume and path.name != snapshot + (".impact.pb" if impact else ".pb"):
                         raise ValueError("content address mismatch")
                     entry["snapshot"] = snapshot
-                    if snapshot in snapshots:
+                    if (snapshot, impact) in snapshots:
                         report["duplicates"] += 1
                         entry["status"] = "duplicate"
                     else:
                         if any((p.stat().st_ino, p.stat().st_mtime_ns) != (v.st_ino, v.st_mtime_ns)
                                for p, v in zip(versions, initial)):
                             raise ValueError("solver version changed")
-                        diff, rows = _pair(data, *versions, as_json, timeout, deadline)
+                        diff, rows = _pair(data, *versions, as_json, timeout, deadline, impact)
                         rows["diff"] = canonical(diff).encode()
                         remaining -= sum(map(len, rows.values()))
                         if remaining < 0:
@@ -227,7 +240,7 @@ def watch(inbox, output, baseline, candidate, *, as_json=False, limit=100, secon
                                     os.fsync(stream.fileno())
                             if consume:
                                 _sync_dir(output / side)
-                        snapshots.add(snapshot)
+                        snapshots.add((snapshot, impact))
                         report["compared"] += 1
                         report["changed"] += int(bool(diff["changes"]))
                         entry["status"] = "changed" if diff["changes"] else "equal"
@@ -275,7 +288,8 @@ def main():
                            timeout=args.timeout, limit=args.limit, seconds=args.seconds, consume=args.consume)
             print(canonical(report))
             return 2 if report["failed"] or not report["compared"] else int(bool(report["changed"]))
-        result = shadow(_read(args.input), args.baseline, args.candidate, args.json, args.timeout)
+        result = shadow(_read(args.input), args.baseline, args.candidate, args.json, args.timeout,
+                        args.input.name.endswith((".impact.pb", ".impact.json")))
     except ERRORS as exc:
         parser.error("shadow comparison unavailable (" + type(exc).__name__ + ")")
     print(canonical(result))

@@ -1,7 +1,10 @@
 #include <gtest/gtest.h>
 #include <atomic>
+#include <sstream>
 #include <thread>
+#include "app/causality.h"
 #include "causality/manifest.h"
+#include "causality/v1/shadow.pb.h"
 #include "graph_worker/heartbeat.h"
 #include "graph_worker/shadow.h"
 #include "graph_worker/worker.h"
@@ -192,6 +195,44 @@ TEST_F(WorkerRenewal, ShadowOnlyReceivesConfirmedSealedRevisions) {
 		ASSERT_TRUE(restored.ParseFromString(bytes));
 		EXPECT_EQ(restored.revision(), job.revision);
 		EXPECT_TRUE(verify_manifest(restored));
+		++count;
+	}
+	EXPECT_EQ(count, 1u);
+}
+
+TEST_F(WorkerRenewal, ImpactReplayPreservesResourceAndRejectsChangedCutoff) {
+	testing::TempDir inbox;
+	telemetry::Registry registry(false);
+	input.clear_target();
+	job.request.clear_target();
+	auto& filter = *job.request.mutable_impact();
+	filter.set_input_cutoff_ns(job.input_cutoff);
+	auto& resource = *filter.mutable_resource();
+	resource.set_kind("nvme");
+	resource.set_scope("host");
+	resource.set_generation(3);
+	resource.set_opaque_id("d");
+	{
+		ShadowInbox shadow(inbox.path(), registry);
+		attempt(Fault::none, 8, &shadow);
+	}
+	ASSERT_EQ(successes, 1);
+	size_t count = 0;
+	for (const auto& entry : std::filesystem::directory_iterator(inbox.path())) {
+		auto path = entry.path().string();
+		auto bytes = testing::read_file(path);
+		ASSERT_EQ(entry.path().filename(), sha256_hex(bytes) + ".impact.pb");
+		v1::ImpactReplay replay;
+		ASSERT_TRUE(replay.ParseFromString(bytes));
+		ASSERT_EQ(replay.filter().SerializeAsString(), filter.SerializeAsString());
+		EXPECT_TRUE(verify_manifest(replay.window()));
+		std::ostringstream output, errors;
+		const std::vector<std::string> args{"--impact", "--input", path};
+		EXPECT_EQ(app::causality_cli::replay(args, output, errors), 0) << errors.str();
+		EXPECT_NE(output.str().find("nvme"), std::string::npos);
+		replay.mutable_filter()->set_input_cutoff_ns(job.input_cutoff + 1);
+		testing::write_file(path, replay.SerializeAsString());
+		EXPECT_EQ(app::causality_cli::replay(args, output, errors), 1);
 		++count;
 	}
 	EXPECT_EQ(count, 1u);

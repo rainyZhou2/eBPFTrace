@@ -93,6 +93,8 @@ The reader calculates deltas, checks transport endpoints and pairs observed inte
 
 Set the graph worker `shadow_inbox` to a dedicated absolute local path owned by the worker with mode 0700. Each replica needs its own volume and a single reader under the same UID. Limit access to the worker tenant. Use encrypted storage with the same retention controls as the input snapshot. Only confirmed publications enter the inbox. Each file is named by the SHA-256 of its replay bytes including revision. The worker admits one queued snapshot up to 32 MiB, up to 128 files and 512 MiB on disk. Monitor `etrace_shadow_dropped_total` and `etrace_shadow_written_total`. Dropped snapshots reduce shadow coverage.
 
+Impact snapshots use the suffix `.impact.pb` and include the sealed window and its resource filter. The watcher passes `--impact` to both replay binaries. An unsupported binary or mismatched filter leaves the snapshot in the inbox for retry.
+
 Run a bounded watch with separate solver executables and a new archive directory per run.
 
 ```sh

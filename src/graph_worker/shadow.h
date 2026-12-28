@@ -5,7 +5,7 @@
 #include <string>
 #include <thread>
 
-#include "causality/v1/events.pb.h"
+#include "causality/v1/diagnosis.pb.h"
 #include "platform/telemetry.h"
 
 namespace etrace::causality {
@@ -14,7 +14,7 @@ public:
 	ShadowInbox(std::string directory, telemetry::Registry& registry);
 	ShadowInbox(const ShadowInbox&) = delete;
 	ShadowInbox& operator=(const ShadowInbox&) = delete;
-	void offer(const v1::WindowInput& input) noexcept;
+	void offer(const v1::WindowInput& input, const v1::ImpactFilter* filter = nullptr) noexcept;
 
 private:
 	void drain(std::stop_token stop) noexcept;
@@ -24,6 +24,7 @@ private:
 	std::mutex mutex_;
 	std::condition_variable_any ready_;
 	std::string pending_;
+	bool impact_ = false;
 	std::jthread writer_;
 };
 }  // namespace etrace::causality

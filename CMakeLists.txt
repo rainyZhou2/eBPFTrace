@@ -90,7 +90,12 @@ add_custom_command(
   COMMAND $<TARGET_FILE:protobuf::protoc> -I ${PROTO_DIR} --cpp_out=${PROTO_OUT} ${CAUSALITY_PROTO_FILES}
   DEPENDS ${CAUSALITY_PROTO_FILES}
   VERBATIM)
-add_library(etrace_causality_proto STATIC ${CAUSALITY_PROTO_SRCS})
+add_custom_command(
+  OUTPUT ${CAUSALITY_PROTO_OUT}/shadow.pb.cc ${CAUSALITY_PROTO_OUT}/shadow.pb.h
+  COMMAND $<TARGET_FILE:protobuf::protoc> -I ${PROTO_DIR} --cpp_out=${PROTO_OUT} ${CAUSALITY_PROTO_DIR}/shadow.proto
+  DEPENDS ${CAUSALITY_PROTO_DIR}/shadow.proto ${CAUSALITY_PROTO_FILES}
+  VERBATIM)
+add_library(etrace_causality_proto STATIC ${CAUSALITY_PROTO_SRCS} ${CAUSALITY_PROTO_OUT}/shadow.pb.cc)
 target_include_directories(etrace_causality_proto PUBLIC ${PROTO_OUT})
 target_link_libraries(etrace_causality_proto PUBLIC protobuf::libprotobuf)
 set(PROTO_SRCS ${PROTO_OUT}/etrace/v1/ingest.pb.cc ${PROTO_OUT}/etrace/v1/ingest.grpc.pb.cc)

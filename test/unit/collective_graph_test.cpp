@@ -1,19 +1,25 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <sstream>
 #include <string>
 
 #include "analysis/chakra.h"
+#include "app/causality.h"
 #include "causality/collective_graph.h"
 #include "causality/engine.h"
 #include "causality/incremental.h"
+#include "causality/manifest.h"
+#include "causality/solver_policy.h"
+#include "causality/stage_replay.h"
 #include "core/causality/facts.h"
 #include "platform/digest.h"
+#include "testutil.h"
 
 namespace etrace::causality {
 namespace {
 
-class CollectiveGraphTest : public testing::Test {
+class CollectiveGraphTest : public ::testing::Test {
 protected:
 	v1::WindowInput input;
 	void SetUp() override {
@@ -349,6 +355,92 @@ TEST_F(CollectiveGraphTest, TemporalCutsMergeNonByteAlignedMembership) {
 	EXPECT_EQ(root.second_upper_ns(), 2000000000);
 	EXPECT_EQ(root.maximum_ready_ns(), 2000000001);
 	EXPECT_EQ(root.ready_bitmap(), std::string(1, 7));
+}
+
+TEST_F(CollectiveGraphTest, JoinsOnlyProvenAdjacentStagesAtOneCutoff) {
+	phase(0, v1::DEVICE_READY, 2);
+	const auto anchor = phase(1, v1::DEVICE_READY, 2).id();
+	input.set_end_ns(1000);
+	input.clear_revision();
+	pin_solver_policy(input, {});
+	seal_snapshot(input, 100000);
+	auto previous = input;
+	input.clear_events();
+	input.set_begin_ns(1000);
+	input.set_end_ns(100000);
+	phase(0, v1::DEVICE_COMPLETE, 2);
+	seal_snapshot(input, 100000);
+	auto report = replay_stages(previous, input);
+	ASSERT_NE(report.status(), "FAILED") << report.DebugString();
+	ASSERT_EQ(report.aggregate_nodes_size(), 1);
+	EXPECT_EQ(report.aggregate_edges_size(), 3);
+	EXPECT_EQ(report.manifest().fact_count(), 3u);
+	EXPECT_EQ(report.snapshot_ref().size(), 64u);
+	EXPECT_EQ(report.snapshot_state(), "offline_replay");
+	EXPECT_EQ(key(report.aggregate_nodes(0).members(1).evidence()), key(anchor));
+	EXPECT_EQ(report.graph_revision(), 0u);
+	EXPECT_EQ(replay_stages(previous, input).SerializeAsString(), report.SerializeAsString());
+
+	auto context = input;
+	*context.add_sequence_context() = previous.events(0);
+	seal_snapshot(context, 100000);
+	EXPECT_EQ(replay_stages(previous, context).manifest().fact_count(), 3u);
+	context.mutable_sequence_context(0)->mutable_collective()->set_attempt(7);
+	seal_snapshot(context, 100000);
+	EXPECT_EQ(replay_stages(previous, context).unknown_reasons(0), "conflicting_stage_context");
+
+	auto bad = previous;
+	bad.set_job_id("other");
+	EXPECT_EQ(replay_stages(bad, input).status(), "FAILED");
+	bad = previous;
+	bad.set_end_ns(1001);
+	EXPECT_EQ(replay_stages(bad, input).status(), "FAILED");
+	bad.set_end_ns(999);
+	EXPECT_EQ(replay_stages(bad, input).status(), "FAILED");
+	bad = previous;
+	bad.mutable_manifest()->set_cutoff_ns(100001);
+	EXPECT_EQ(replay_stages(bad, input).status(), "FAILED");
+	bad = previous;
+	bad.mutable_events(0)->mutable_stamp()->set_raw_ns(199);
+	EXPECT_EQ(replay_stages(bad, input).status(), "FAILED");
+	bad = previous;
+	bad.mutable_events(0)->mutable_collective()->set_attempt(2);
+	seal_snapshot(bad, 100000);
+	EXPECT_EQ(replay_stages(bad, input).status(), "FAILED");
+	bad = previous;
+	bad.set_truncated(true);
+	EXPECT_EQ(replay_stages(bad, input).unknown_reasons(0), "window_too_large");
+	SolveBudget small;
+	small.max_events = 2;
+	EXPECT_EQ(replay_stages(previous, input, small).unknown_reasons(0), "window_too_large");
+	previous.clear_manifest();
+	EXPECT_EQ(replay_stages(previous, input).status(), "FAILED");
+}
+
+TEST_F(CollectiveGraphTest, ReplayCommandChecksStageAnchorsBeforePublishingOfflineOutput) {
+	phase(0, v1::DEVICE_READY, 2);
+	phase(1, v1::DEVICE_READY, 2);
+	input.set_end_ns(1000);
+	input.clear_revision();
+	pin_solver_policy(input, {});
+	seal_snapshot(input, 100000);
+	testing::TempDir dir;
+	testing::write_file(dir / "left.pb", input.SerializeAsString());
+	input.clear_events();
+	input.set_begin_ns(1000);
+	input.set_end_ns(100000);
+	phase(0, v1::DEVICE_COMPLETE, 2);
+	seal_snapshot(input, 100000);
+	testing::write_file(dir / "right.pb", input.SerializeAsString());
+	std::ostringstream out, err;
+	auto replay = [&](const std::string& path) {
+		return app::causality_cli::replay({"--input", dir / "right.pb", "--preceding", path}, out, err);
+	};
+	ASSERT_EQ(replay(dir / "left.pb"), 0) << err.str();
+	EXPECT_NE(out.str().find("offline_replay"), std::string::npos);
+	out.str("");
+	EXPECT_EQ(replay(dir / "right.pb"), 2);
+	EXPECT_NE(out.str().find("incompatible_stage_snapshots"), std::string::npos);
 }
 
 TEST_F(CollectiveGraphTest, LateRankSurvivesDiscoveryLimit) {

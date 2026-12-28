@@ -1,11 +1,13 @@
 #include "app/causality.h"
 #include "causality/solver_policy.h"
+#include "causality/stage_replay.h"
 
 #include <google/protobuf/json/json.h>
 
 #include <array>
 #include <fstream>
 #include <iostream>
+#include <utility>
 
 #include "causality/engine.h"
 #include "core/causality/ingest.h"
@@ -71,18 +73,31 @@ void push(std::stop_token stop, const PushConfig& c) {
 }
 
 int replay(const std::vector<std::string>& args, std::ostream& out, std::ostream& err) {
-	std::string path = "-";
+	std::string path = "-", preceding;
 	bool json_input = false;
 	flags::FlagSet parser("causality-replay", err);
 	parser.string("input", path, "WindowInput binary protobuf file, or - for stdin");
+	parser.string("preceding", preceding, "preceding sealed window ending at the current window start");
 	parser.boolean("json", json_input, "read WindowInput as protobuf JSON");
 	try {
 		parser.parse(args);
 		SolveBudget budget;
 		auto input = read_input<facts::WindowInput>(path, budget.max_input_bytes, json_input);
-		if (!restore_solver_policy(input, budget))
-			throw Error("unsupported solver policy or budget");
-		const auto result = solve(input, budget);
+		facts::Diagnosis result;
+		if (preceding.empty()) {
+			if (!restore_solver_policy(input, budget))
+				throw Error("unsupported solver policy or budget");
+			result = solve(input, budget);
+		} else {
+			if (preceding == "-" && path == "-")
+				throw Error("only one window may use stdin");
+			const auto bytes = input.ByteSizeLong();
+			if (bytes >= budget.max_input_bytes)
+				throw Error("window_too_large");
+			auto previous =
+			        read_input<facts::WindowInput>(preceding, budget.max_input_bytes - bytes, json_input);
+			result = replay_stages(std::move(previous), std::move(input), budget);
+		}
 		std::string json;
 		google::protobuf::json::PrintOptions options;
 		options.preserve_proto_field_names = true;

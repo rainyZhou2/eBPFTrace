@@ -8,7 +8,7 @@ import tempfile
 import time
 
 
-def execute(command, payload, timeout, maximum):
+def execute(command, payload, timeout, maximum, *, env=None):
     if timeout <= 0:
         raise subprocess.TimeoutExpired(command, timeout)
     deadline = time.monotonic() + timeout
@@ -16,7 +16,7 @@ def execute(command, payload, timeout, maximum):
         source.write(payload)
         source.seek(0)
         with subprocess.Popen(command, stdin=source, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              cwd=work, start_new_session=True) as child, selectors.DefaultSelector() as ready:
+                              cwd=work, start_new_session=True, env=env) as child, selectors.DefaultSelector() as ready:
             try:
                 ready.register(child.stdout, selectors.EVENT_READ)
                 output = bytearray()

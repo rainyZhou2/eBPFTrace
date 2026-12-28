@@ -8,6 +8,7 @@ import stat
 import sys
 
 from fault_reference import PROFILES
+from reference_observer import claims
 
 _LIMIT = 1 << 20
 _BINDING = ("id", "attempt", "family", "profile", "mode", "operation_id")
@@ -85,7 +86,10 @@ def measure(rows, result):
             stages.add("local_cqe")
         require(len(events) == len(rows) and events.keys() == stages)
         result.update(sender=events["send"]["node"], receiver=events["delivered"]["node"],
-                      transport=result["profile"])
+                      transport=events["send"].get("transport", result["profile"]))
+        if "transport" in events["send"]:
+            require(all(event["transport"] == result["transport"] for event in rows))
+            result["observed_transport"] = True
         for name, event in events.items():
             expected = result["sender"] if name in ("send", "local_cqe") else result["receiver"]
             require(event["node"] == expected)
@@ -111,7 +115,11 @@ def measure(rows, result):
     for row in rows[1:]:
         kind = row["kind"]
         bucket = destinations[family][kind]
-        result.setdefault(bucket, []).append({key: row[key] for key in columns[kind]})
+        item = {key: row[key] for key in columns[kind]}
+        if kind == "target" and "status" in row:
+            require(row["status"] in ("SATISFIED", "ERROR", "TIMED_OUT", "CANCELLED"))
+            item["status"] = row["status"]
+        result.setdefault(bucket, []).append(item)
     require(all(result.get(key) for key in destinations[family].values()))
 
 
@@ -123,7 +131,12 @@ def observe(query):
     try:
         info = os.fstat(root)
         require(info.st_uid in (0, os.geteuid()) and not info.st_mode & 0o077)
-        streams = [read_stream(root, query, role) for role in ("monitor", "workload", "diagnosis")]
+        streams = [read_stream(root, query, role) for role in ("monitor", "workload")]
+        if os.environ.get("ETRACE_REFERENCE_QUERY") and streams[0]["mode"] != "off":
+            binding = {k: streams[0][k] for k in (*_BINDING, "replay_digest") if k in streams[0]}
+            streams.append(claims(os.environ["ETRACE_REFERENCE_QUERY"], path, binding))
+        else:
+            streams.append(read_stream(root, query, "diagnosis"))
     finally:
         os.close(root)
     sensor, workload, diagnosis = streams
@@ -137,6 +150,8 @@ def observe(query):
     result["clock_error_ns"] = max(counter(s["clock_error_ns"]) for s in streams)
     monitor(sensor["records"], result)
     measure(workload["records"], result)
+    if "revision" in diagnosis:
+        result["diagnosis"] = {k: diagnosis[k] for k in ("diagnosis_id", "revision", "snapshot")}
     result["confirmed_stages"] = []
     for claim in diagnosis["records"]:
         require(claim["kind"] == "claim" and claim["level"] in ("L0", "L1", "L2", "L3")

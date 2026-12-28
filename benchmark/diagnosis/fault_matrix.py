@@ -279,7 +279,8 @@ def _local(trial):
 
 def _execute(trial, command, timeout, local, observer):
     deadline = time.monotonic() + timeout
-    code, raw = execute(command, json.dumps(trial).encode(), timeout, MAX_RESULT)
+    runner_env = {k: v for k, v in os.environ.items() if not k.startswith("ETRACE_REFERENCE_")}
+    code, raw = execute(command, json.dumps(trial).encode(), timeout, MAX_RESULT, env=runner_env)
     if code == 77:
         return dict(status="SKIPPED", reason="runner_unavailable")
     if code:
@@ -302,9 +303,10 @@ def _execute(trial, command, timeout, local, observer):
     return row
 
 
-def run(output, trials, *, timeout, local=False, runner=None, observer=None, builtin=False, fixture=None):
+def run(output, trials, *, timeout, local=False, runner=None, observer=None, builtin=False, fixture=None, allocation=None):
     if (type(timeout) is not int or not 1 <= timeout <= 3600 or sum(map(bool, (local, runner, builtin))) > 1
-            or (fixture and not builtin) or (builtin and any(t["family"] not in PROFILES for t in trials))
+            or (fixture and allocation) or ((fixture or allocation) and not builtin)
+            or (builtin and any(t["family"] not in PROFILES for t in trials))
             or not trials or len(trials) > 10000 or len({t["id"] for t in trials}) != len(trials)):
         raise ValueError("invalid execution contract")
     command = [sys.executable, str(Path(__file__).resolve()), "--child"] if local else None
@@ -312,6 +314,8 @@ def run(output, trials, *, timeout, local=False, runner=None, observer=None, bui
         command = [sys.executable, str(Path(__file__).resolve().with_name("isolated.py"))]
         if fixture:
             command.extend(["--fixture", str(Path(fixture).absolute())])
+        if allocation:
+            command.extend(["--allocation", str(Path(allocation).absolute()), "--timeout", str(timeout)])
     if observer:
         observer = Path(observer).resolve(strict=True)
         if (not observer.is_file() or not os.access(observer, os.X_OK) or not (runner or builtin)
@@ -372,7 +376,9 @@ def main():
     cli.add_argument("output", type=Path)
     cli.add_argument("--families", "--tiers", choices=tuple(CASES), nargs="+")
     cli.add_argument("--observer", type=Path)
-    cli.add_argument("--fixture", type=Path)
+    resources = cli.add_mutually_exclusive_group()
+    resources.add_argument("--fixture", type=Path)
+    resources.add_argument("--allocation", type=Path)
     cli.add_argument("--modes", choices=MODES, nargs="+", default=MODES)
     cli.add_argument("--seed", type=int, default=71)
     cli.add_argument("--repetitions", type=int, default=1)
@@ -387,7 +393,7 @@ def main():
     trials = plan(seed=args.seed, repetitions=args.repetitions, families=families, modes=args.modes,
                   delay_ms=args.delay_ms)
     result = run(args.output, trials, timeout=args.timeout, local=args.local, runner=args.isolated_runner,
-                 observer=args.observer, builtin=args.builtin, fixture=args.fixture)
+                 observer=args.observer, builtin=args.builtin, fixture=args.fixture, allocation=args.allocation)
     print(json.dumps(result))
     return 1 if result["failed"] else 77 if result["skipped"] else 0
 

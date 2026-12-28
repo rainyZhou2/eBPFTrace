@@ -2,6 +2,7 @@
 """One bounded trial on a dedicated allocation. Started by fault_matrix.py."""
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from datetime import timedelta
 import hashlib
 import json
@@ -125,7 +126,11 @@ def _model(torch, profile, device, rank, seed):
     return model, torch.optim.SGD(model.parameters(), lr=.01)
 
 
-def _rank(rank, world, trial, root):
+def _rank(rank, world, trial, root, cgroup):
+    measurements = {}
+    if cgroup and rank == world - 1:
+        from training_limits import attach
+        attach(cgroup)
     import torch
     import torch.distributed as dist
     torch.set_num_threads(1)
@@ -156,6 +161,11 @@ def _rank(rank, world, trial, root):
                     _gpu_step(torch, dist, groups, rank, device, case, cause)
                 else:
                     torch.manual_seed(seed + (0 if profile == "tp" else rank))
+                    if cgroup and rank == world - 1 and iteration:
+                        from training_limits import measure
+                        span, counters = measure(cgroup, trial)
+                        spans.append(span)
+                        measurements[case] = counters
                     cause("dataloader")
                     inputs = torch.randn((64 if profile == "tp" else 32, 64), device=device)
                     optimizer.zero_grad(set_to_none=True)
@@ -194,14 +204,14 @@ def _rank(rank, world, trial, root):
                 end = time.monotonic_ns()
                 if pending:
                     pending.result()
-        record = dict(rank=rank, begin_ns=start, end_ns=end, injected=spans,
+        record = dict(rank=rank, begin_ns=start, end_ns=end, injected=spans, **measurements,
                       device=torch.cuda.get_device_name(rank), torch=str(torch.__version__))
         (root / f"rank-{rank}").write_text(json.dumps(record))
     finally:
         dist.destroy_process_group()
 
 
-def _native(trial):
+def _native(trial, limits=None):
     if not os.environ.get("CUDA_VISIBLE_DEVICES"):
         return None
     import torch
@@ -211,21 +221,27 @@ def _native(trial):
     before = dict(files=sorted(os.listdir()), delay_ms=0)
     with tempfile.TemporaryDirectory(dir=Path.cwd()) as private:
         root = Path(private)
-        torch.multiprocessing.spawn(_rank, args=(world, trial, root), nprocs=world)
+        group = nullcontext(None)
+        if limits:
+            from training_limits import child
+            group = child(limits, trial)
+        with group as cgroup:
+            torch.multiprocessing.spawn(_rank, args=(world, trial, root, cgroup), nprocs=world)
         ranks = [json.loads((root / f"rank-{rank}").read_text()) for rank in range(world)]
     after = dict(files=sorted(os.listdir()), delay_ms=0)
     spans = [span for row in ranks for span in row.pop("injected")]
+    observations = dict(operation_id=trial["id"], operations=ranks)
+    if limits:
+        observations.update(replay_digest=_request(trial)["replay_digest"], counters=ranks[-1][trial["case"]])
+        before.update(cgroup_present=False)
+        after.update(cgroup_present=cgroup.exists())
     return dict(**trial, restored=before == after, before=before, after=after,
                 start_ns=min(r["begin_ns"] for r in ranks), completion_ns=max(r["end_ns"] for r in ranks),
                 restored_ns=time.monotonic_ns(), injected=spans,
-                observations=dict(operation_id=trial["id"], operations=ranks))
+                observations=observations)
 
 
-def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--fixture", type=Path)
-    args = parser.parse_args()
-    trial = json.loads(sys.stdin.buffer.read(4096))
+def validate(trial):
     family = trial["family"]
     if (family not in PROFILES or trial["profile"] not in PROFILES[family] or trial["case"] not in CASES[family]
             or trial["mode"] not in ("off", "host", "baseline", "targeted", "framework")
@@ -234,28 +250,57 @@ def main():
             or not 0 <= trial["workload_seed"] < 1 << 31 or type(trial["delay_ms"]) is not int
             or not 0 <= trial["delay_ms"] <= 2000 or (trial["case"] == "control") != (trial["delay_ms"] == 0)):
         raise ValueError("invalid isolated trial")
+
+
+def _dedicated(trial, params):
+    family = trial["family"]
+    if family == "T1":
+        import transfer_trial as workload
+    elif family == "T4":
+        import engine_trial as workload
+    elif family == "T5":
+        import storage_trial as workload
+    else:
+        if not params.get("delegated_cgroup"):
+            return None
+        return _native(trial, params)
+    return workload.run(trial, _request(trial), params)
+
+
+def main():
+    from allocation import lease, unique
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--fixture", type=Path)
+    group.add_argument("--allocation", type=Path)
+    parser.add_argument("--timeout", type=int, default=60)
+    args = parser.parse_args()
+    raw = sys.stdin.buffer.read(4097)
+    if len(raw) > 4096:
+        raise ValueError("oversized trial")
+    trial = json.loads(raw, object_pairs_hook=unique)
+    validate(trial)
     os.environ.update(ETRACE_TRIAL_ID=trial["id"], ETRACE_TRIAL_ATTEMPT=trial["attempt"],
                       ETRACE_TRIAL_MODE=trial["mode"])
-    if family in ("T1", "T4", "T5") or trial["case"] in ("cpu_quota", "memory_reclaim"):
-        result = _fixture(trial, args.fixture)
-    else:
-        # Preserve a single machine-readable stdout record even when NCCL logs to stdout.
-        with os.fdopen(os.dup(1), "w") as output:
-            os.dup2(2, 1)
-            try:
-                result = _native(trial)
-            except ModuleNotFoundError as error:
-                if error.name == "torch":
-                    return 77
-                raise
-            if result is None:
-                return 77
-            print(json.dumps(result, allow_nan=False), file=output)
-            return 0
-    if result is None:
+    dedicated = trial["family"] in ("T1", "T4", "T5") or trial["case"] in ("cpu_quota", "memory_reclaim")
+    params = lease(args.allocation, trial, args.timeout)
+    if args.allocation and params is None:
         return 77
-    print(json.dumps(result, allow_nan=False))
-    return 0
+    with os.fdopen(os.dup(1), "w") as output:
+        os.dup2(2, 1)
+        try:
+            if dedicated:
+                result = _dedicated(trial, params) if params is not None else _fixture(trial, args.fixture)
+            else:
+                result = _native(trial)
+        except ModuleNotFoundError as error:
+            if error.name == "torch":
+                return 77
+            raise
+        if result is None:
+            return 77
+        print(json.dumps(result, allow_nan=False), file=output)
+        return 0
 
 
 if __name__ == "__main__":

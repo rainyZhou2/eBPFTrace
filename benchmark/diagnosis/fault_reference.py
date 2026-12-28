@@ -86,12 +86,53 @@ def _storage(ref, case, begin, end):
     _require(all(item["io_id"] == io_id for item in logs))
     committed = _time(ref["commit_ns"], begin, end)
     _time(ref["consumed_ns"], committed, end)
-    completed = {item["target"] for item in logs if _time(item["ack_ns"], begin, ref["restored_ns"]) <= committed}
+    completed = {item["target"] for item in logs if _time(item["ack_ns"], begin, ref["restored_ns"]) <= committed
+                 and item.get("status", "SATISFIED") == "SATISFIED"}
     _require(0 < _count(ref["required_acks"]) <= len(completed))
     if case in ("ec_quorum", "bypass"):
         _require(len(completed) < len({item["target"] for item in logs}))
     if case == "retry":
         _require(len({row["attempt"] for row in logs}) >= 2)
+
+
+def _compare(operations, independent, keys, times, error):
+    def keyed(rows):
+        result = {tuple(row[k] for k in keys): row for row in _recorded(rows)}
+        _require(len(result) == len(rows))
+        return result
+    actual, observed = keyed(operations), keyed(independent)
+    _require(actual.keys() == observed.keys())
+    for k, row in actual.items():
+        for field in times:
+            _require(abs(_count(row[field]) - _count(observed[k][field])) <= error)
+
+
+def _check_measurements(family, case, observations, ref, error):
+    operations = observations.get("operations")
+    if operations is None:
+        return
+    if family == "T1":
+        _require(ref.get("observed_transport") is True)
+        _compare(operations, [ref], (), ("send_ns", "delivered_ns", "consumed_ns"), error)
+    elif family == "T4":
+        _compare(operations, ref["requests"], ("request_id", "tokens", "input_tokens"),
+                 ("arrival_ns", "first_ns", "last_ns"), error)
+        if case in ("queue", "prefill", "decode"):
+            _require(any(event["phase"] == case for event in ref["engine_events"]))
+    elif family == "T5":
+        _require(observations["required_acks"] == ref["required_acks"])
+        _compare(operations, ref["target_logs"], ("target", "attempt", "status"), ("ack_ns",), error)
+        for field in ("commit_ns", "consumed_ns"):
+            _require(abs(_count(observations[field]) - _count(ref[field])) <= error)
+        if case == "retry":
+            _require(any(r["attempt"] == 1 and r["status"] != "SATISFIED" for r in operations))
+            _require(any(r["attempt"] == 2 and r["status"] == "SATISFIED" for r in operations))
+    else:
+        _compare(operations, ref["timeline"] if family == "T0" else ref["steps"], ("rank",),
+                 ("begin_ns", "end_ns"), error)
+        if "counters" in observations:
+            counters = observations["counters"]
+            _require(_count(counters["after"]) - _count(counters["before"]) == ref[case + "_delta"])
 
 
 def verdict(trial, result, ref):
@@ -135,6 +176,7 @@ def verdict(trial, result, ref):
         _storage(ref, case, begin, end)
     else:
         raise ValueError("unknown experiment tier")
+    _check_measurements(family, case, result["observations"], ref, error)
     confirmed = ref["confirmed_stages"]
     _require(isinstance(confirmed, list) and len(confirmed) == len(set(confirmed)))
     expected_causes = set() if case in ("control", "bypass", "ec_quorum", "checkpoint_async") else set(expected)

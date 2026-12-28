@@ -304,8 +304,10 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 		if (!subtract(waits, coverage.opaque, known, scans, nullptr) ||
 		    !subtract(possible, coverage.opaque, potential, scans, nullptr))
 			return fail("activity_budget_exhausted");
-		if (potential.empty())
+		if (potential.empty()) {
+			assessment.set_state("PARTIAL");
 			return {};
+		}
 		waits.swap(known);
 		possible.swap(potential);
 	}

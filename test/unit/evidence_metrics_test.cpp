@@ -59,6 +59,25 @@ TEST(EvidenceMetrics, SeparatesActivityClassFromDeviceType) {
 	for (const auto* kind : {"compute", "copy", "communication"})
 		EXPECT_EQ(coverage.Add({{"activity_class", kind}, {"state", "VERIFIED"}}).Value(), 1);
 }
+TEST(EvidenceMetrics, UnknownCommunicationProgressDoesNotDowngradeVerifiedActivity) {
+	telemetry::Registry registry(false);
+	EvidenceMetrics evidence(registry);
+	v1::Diagnosis report;
+	auto& assessment = *report.add_coverage_assessments();
+	assessment.mutable_scope()->set_kind("gpu");
+	assessment.set_state("PARTIAL");
+	assessment.add_reason_codes("communication_progress_unknown");
+	assessment.add_evidence_refs()->set_sequence(1);
+	assessment.add_evidence_refs()->set_sequence(2);
+	evidence.observe(report, {});
+	auto& coverage = registry.counter_family("etrace_coverage_windows_total");
+	EXPECT_EQ(coverage.Add({{"activity_class", "communication"}, {"state", "PARTIAL"}}).Value(), 1);
+	EXPECT_EQ(coverage.Add({{"activity_class", "compute"}, {"state", "VERIFIED"}}).Value(), 1);
+	assessment.add_reason_codes("incomplete_device_window");
+	evidence.observe(report, {});
+	EXPECT_EQ(coverage.Add({{"activity_class", "compute"}, {"state", "PARTIAL"}}).Value(), 1);
+}
+
 TEST(EvidenceMetrics, BoundsLabelsAndRecordsEachRequiredProviderOnce) {
 	telemetry::Registry registry(false);
 	EvidenceMetrics evidence(registry);

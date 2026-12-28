@@ -65,8 +65,14 @@ void EvidenceMetrics::observe(const v1::Diagnosis& d, const v1::WindowInput& inp
 		static const std::set<std::string_view> known{"VERIFIED", "PARTIAL", "CONFLICT", "UNKNOWN"};
 		const auto state = known.contains(c.state()) ? c.state() : "UNKNOWN";
 		if (c.scope().kind() == "gpu_partition" || c.scope().kind() == "gpu") {
-			for (const auto* activity : {"compute", "copy", "communication"})
-				coverage.Add({{"activity_class", activity}, {"state", state}}).Increment();
+			const bool progress_only = state == "PARTIAL" && c.reason_codes_size() == 1 &&
+			                           c.reason_codes(0) == "communication_progress_unknown" &&
+			                           c.evidence_refs_size() >= 2;
+			for (const auto* activity : {"compute", "copy"})
+				coverage.Add({{"activity_class", activity},
+				              {"state", progress_only ? "VERIFIED" : state}})
+				        .Increment();
+			coverage.Add({{"activity_class", "communication"}, {"state", state}}).Increment();
 		} else {
 			coverage.Add({{"activity_class", "unknown"}, {"state", state}}).Increment();
 		}

@@ -6,6 +6,7 @@
 #include "causality/incremental.h"
 #include "causality/manifest.h"
 #include "causality/solver_policy.h"
+#include "graph_worker/evidence_metrics.h"
 #include "graph_worker/heartbeat.h"
 #include "platform/backoff.h"
 #include "platform/digest.h"
@@ -34,50 +35,7 @@ struct Metrics {
 		        .Observe(seconds);
 	}
 	prometheus::Gauge& oldest;
-	prometheus::Family<prometheus::Counter>& gaps;
-	prometheus::Family<prometheus::Counter>& coverage;
-	prometheus::Family<prometheus::Counter>& closure;
-	void observe(const v1::Diagnosis& d, const v1::WindowInput& input) {
-		std::map<std::tuple<std::string_view, uint64_t, uint64_t>, std::string> ops;
-		for (auto& event : input.events())
-			if (event.has_collective()) {
-				const auto& c = event.collective();
-				auto op = c.operation().name();
-				std::erase_if(op, [](char ch) { return ch == '_' || ch == '-'; });
-				for (char& ch : op)
-					if (ch >= 'A' && ch <= 'Z')
-						ch += 'a' - 'A';
-				static const std::set<std::string> known{
-				        "allreduce", "broadcast", "reducescatter", "reduce",  "allgather", "alltoall",
-				        "send",      "recv",      "gather",        "scatter", "barrier"};
-				ops[{c.group_uuid(), c.membership_epoch(), c.sequence()}] =
-				        known.contains(op) ? op : "other";
-			}
-		for (auto& g : d.evidence_gaps()) {
-			auto provider = g.required_providers().empty()              ? "unknown"
-			                : g.required_providers(0) == "etrace-linux" ? "linux"
-			                                                            : "other";
-			auto reason = g.code().starts_with("missing_")                 ? "missing"
-			              : g.code().find("budget") != std::string::npos   ? "budget"
-			              : g.code().find("clock") != std::string::npos    ? "clock"
-			              : g.code().find("conflict") != std::string::npos ? "conflict"
-			                                                               : "unverified";
-			gaps.Add({{"provider", provider}, {"reason", reason}}).Increment();
-		}
-		for (auto& c : d.coverage_assessments())
-			coverage.Add({{"activity_class", c.scope().kind() == "gpu_partition" ? "gpu_partition" : "gpu"},
-			              {"state", c.state()}})
-			        .Increment();
-		for (auto& c : d.collectives()) {
-			auto count = c.phases_size() + c.missing_ranks_size();
-			auto op = ops.find({c.group_uuid(), c.membership_epoch(), c.sequence()});
-			closure.Add({{"operation", op == ops.end() ? "unknown" : op->second},
-			             {"state",
-			              c.descriptor_conflict() ? "conflict" : (c.incomplete() ? "partial" : "closed")},
-			             {"size_bucket", count <= 16 ? "small" : (count <= 256 ? "medium" : "large")}})
-			        .Increment();
-		}
-	}
+	EvidenceMetrics evidence;
 	explicit Metrics(telemetry::Registry& reg, const std::string& pool)
 	    : failures(reg.counter("etrace_worker_failures_total")),
 	      lost(reg.counter("etrace_worker_lost_leases_total")),
@@ -95,9 +53,7 @@ struct Metrics {
 	      diagnosis_seconds(reg.histogram_family("etrace_diagnosis_seconds")),
 	      oldest(reg.gauge("etrace_oldest_pending_seconds", "Age of the oldest eligible job",
 	                       {{"worker_pool", pool}})),
-	      gaps(reg.counter_family("etrace_evidence_gaps_total")),
-	      coverage(reg.counter_family("etrace_coverage_windows_total")),
-	      closure(reg.counter_family("etrace_collective_closure_total")) {}
+	      evidence(reg) {}
 };
 
 uint32_t verified_edges(const v1::Diagnosis& d) {
@@ -398,7 +354,7 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 			throw PublicationError("publication_unconfirmed", true);
 		if (state == Visibility::confirmed) {
 			metrics.commits.Increment();
-			metrics.observe(diagnosis, input);
+			metrics.evidence.observe(diagnosis, input);
 			metrics.publish.Observe(std::chrono::duration<double>(Clock::now() - persist_start).count());
 			metrics.timing("publish", "ok",
 			               std::chrono::duration<double>(Clock::now() - persist_start).count());

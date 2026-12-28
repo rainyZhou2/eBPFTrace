@@ -78,6 +78,8 @@ struct Model {
 	std::map<size_t, size_t> pool_of;
 	std::optional<IncrementalDag> dag;
 	int64_t earliest = INT64_MAX;
+	std::map<size_t, uint64_t> deadlines;
+	std::map<size_t, uint64_t> queued_starts;
 
 	std::string prepare(detail::Solved& result, const v1::WindowInput& input, bool strict,
 	                    std::map<size_t, size_t> thresholds) {
@@ -100,10 +102,7 @@ struct Model {
 			if (spec.discipline() != v1::ReplayResource::FIFO_PRIORITY || !spec.capacity() ||
 			    !has_resource(e, spec.pool()) || e.execution().kind() == v1::TARGET_BOUNDARY)
 				return "unknown_resource_discipline";
-			if (strict && (spec.pool().scope() != e.host_id() || !spec.members_complete() ||
-			               !spec.no_external_occupancy() || !spec.initially_empty() ||
-			               !spec.service_excludes_queueing() || !spec.non_preemptive() ||
-			               !e.has_replay_release_ns() || input.targeted_slice()))
+			if (strict && (!detail::verified_pool_member(e) || input.targeted_slice()))
 				return "incomplete_resource_pool";
 			auto [it, inserted] = pool_index.emplace(Pool{e.host_id(), key(spec.pool())}, pools.size());
 			if (inserted)
@@ -112,10 +111,41 @@ struct Model {
 				return "invalid_resource_capacity";
 			pool_of.emplace(i, it->second);
 		}
+		for (const auto& [index, _] : pool_of) {
+			const auto& e = *result.events[index];
+			if (!e.has_storage_io())
+				continue;
+			if (e.storage_io().phase() != v1::StorageIO::DEVICE_SERVICE ||
+			    !e.storage_io().accepted().empty() || e.storage_io().has_retry_after() ||
+			    !detail::verified_pool_member(e))
+				return "incomplete_resource_pool";
+			queued_starts.emplace(index, distance(earliest, e.stamp().normalized_ns()));
+		}
+		for (const auto& threshold : thresholds) {
+			const auto i = threshold.first;
+			const auto& event = *result.events[i];
+			if (!event.has_wait())
+				continue;
+			const auto start = distance(earliest, event.stamp().normalized_ns());
+			if (event.wait().has_timeout_ns()) {
+				uint64_t deadline;
+				if (!add_duration(start, event.wait().timeout_ns(), deadline))
+					return "invalid_timeout";
+				deadlines.emplace(i, deadline);
+			}
+			for (auto index : result.graph[i].prerequisites) {
+				const auto& parent = *result.events[index];
+				if (!parent.has_replay_resource())
+					continue;
+				if (parent.replay_release_ns() < start)
+					return "invalid_release";
+				queued_starts.emplace(index, distance(earliest, parent.stamp().normalized_ns()));
+			}
+		}
 		if (pools.empty()) {
 			dag.emplace(std::move(result.graph), 0, std::move(thresholds));
 		} else {
-			if (result.graph.size() != result.events.size())
+			if (result.graph.size() < result.events.size())
 				return "incomplete_resource_pool";
 			for (const auto& other : input.events()) {
 				auto unmodeled = [&](const v1::Identity& id) {
@@ -129,15 +159,24 @@ struct Model {
 				    std::ranges::any_of(other.resources(), unmodeled))
 					return "incomplete_resource_pool";
 			}
-			for (size_t i = 0; i < result.events.size(); ++i) {
+			for (size_t i = 0; i < result.graph.size(); ++i) {
 				auto& task = tasks.emplace_back();
-				task.duration_ns = result.graph[i].duration.value();
+				if (!result.graph[i].duration)
+					return "unmodeled_service";
+				task.duration_ns = *result.graph[i].duration;
+				task.prerequisites = std::move(result.graph[i].prerequisites);
+				if (auto threshold = thresholds.find(i); threshold != thresholds.end())
+					task.minimum_ready = threshold->second;
+				if (i >= result.events.size()) {
+					if (task.duration_ns)
+						return "unmodeled_service";
+					continue;
+				}
 				task.release_ns = result.graph[i].release_ns;
 				task.source = result.events[i]->id().source_instance();
 				task.sequence = result.events[i]->id().sequence();
 				if (strict && task.duration_ns && !result.events[i]->has_replay_release_ns())
 					return "unknown_release";
-				task.prerequisites = std::move(result.graph[i].prerequisites);
 				if (auto pool = pool_of.find(i); pool != pool_of.end()) {
 					task.resource_pool = pools[pool->second].name;
 					task.priority = result.events[i]->replay_resource().priority();
@@ -151,10 +190,24 @@ struct Model {
 	                            std::vector<uint64_t>* finishes = nullptr) {
 		if (budget.interrupted())
 			return {};
+		std::vector<uint64_t> scratch;
+		if (!deadlines.empty() && !finishes)
+			finishes = &scratch;
+		auto on_time = [&](const auto& values) {
+			for (const auto& [index, deadline] : deadlines) {
+				if (index >= values.size() || values[index] >= deadline) {
+					output.set_status("timeout_outcome_changed");
+					return false;
+				}
+			}
+			return true;
+		};
 		if (dag) {
 			auto duration = dag->replay(scenario.reductions, budget, finishes);
 			if (!duration)
 				output.set_status("invalid_graph");
+			if (duration && finishes && !on_time(*finishes))
+				return {};
 			return duration;
 		}
 		auto resources = pools;
@@ -165,6 +218,15 @@ struct Model {
 			output.set_status(result.status);
 			return {};
 		}
+		if (scenario.reductions.empty() && scenario.capacities.empty()) {
+			for (const auto& [index, expected] : queued_starts)
+				if (result.start_ns[index] != expected) {
+					output.set_status("queue_baseline_mismatch");
+					return {};
+				}
+		}
+		if (!on_time(result.finish_ns))
+			return {};
 		if (finishes)
 			*finishes = std::move(result.finish_ns);
 		return result.makespan_ns;
@@ -197,6 +259,8 @@ std::string_view event_operation_name(const v1::Event& event) {
 	return {};
 }
 
+}  // namespace
+
 bool matches_class(const v1::Event& event, const v1::Intervention& change) {
 	if (change.has_match_operation() && !change.match_operation().empty()) {
 		if (event_operation_name(event) != change.match_operation()) {
@@ -218,6 +282,7 @@ bool matches_class(const v1::Event& event, const v1::Intervention& change) {
 	return true;
 }
 
+namespace {
 struct Interventions {
 	Scenario joint;
 	Scenario minimum;
@@ -434,7 +499,7 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 		return simulation;
 	}
 	if (!thresholds.empty())
-		simulation.add_assumptions("equivalent_candidates_equal_release_with_verified_exit_cost");
+		simulation.add_assumptions("equivalent_candidates_with_verified_exit_cost_and_release");
 	Model model;
 	if (auto error = model.prepare(result, input, strict, std::move(thresholds)); !error.empty()) {
 		simulation.set_status(error);
@@ -480,7 +545,8 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 		simulation.clear_scenario_ns();
 		return simulation;
 	}
-	detail::allocation_delta(result, baseline_finishes, finishes, simulation);
+	detail::allocation_delta(result, baseline_finishes, finishes, model.node_durations,
+	                         interventions.joint.reductions, simulation);
 	if (before) {
 		const auto after =
 		        detail::gpu_busy_time(result, model.node_durations, finishes, interventions.joint.reductions);

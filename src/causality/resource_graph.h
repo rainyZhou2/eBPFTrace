@@ -36,11 +36,17 @@ private:
 		EventKey waiter;
 		EventKey owner;
 		const v1::WaitCondition* condition = nullptr;
-		int64_t active_from = INT64_MAX;
-		int64_t active_until = INT64_MIN;
 	};
 
+	using Members = std::set<Participant>;
+	using Component = std::vector<Participant>;
+	std::vector<Component> components(const Members& nodes, bool verified) const;
+	Members blocked_actors() const;
+	DeadlockCandidate describe(const Component& component, bool confirmed) const;
+
 	std::map<Participant, std::vector<Target>> adj_;
+	std::map<EventKey, std::vector<EventKey>> renewals_;
+
 	bool has_gaps_ = false;
 	bool truncated_ = false;
 	size_t edge_count_ = 0;

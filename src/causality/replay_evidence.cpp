@@ -1,13 +1,10 @@
 #include "causality/replay_evidence.h"
 #include <algorithm>
 #include "analysis/storage_io.h"
+#include "causality/rules.h"
 #include "platform/hex.h"
 
 namespace etrace::causality::detail {
-namespace {
-bool exact(const v1::ClockStamp& t) {
-	return t.has_normalized_ns() && t.has_uncertainty_ns() && !t.uncertainty_ns();
-}
 bool measured_exit(const v1::ReplayGate& gate) {
 	return gate.complete() && gate.equivalent() &&
 	       (gate.no_cancellation()
@@ -15,6 +12,19 @@ bool measured_exit(const v1::ReplayGate& gate) {
 	                : gate.has_cancellation_barrier_ns() && gate.cancellation_barrier_ns() <= INT64_MAX);
 }
 
+bool verified_pool_member(const v1::Event& event) {
+	const auto& pool = event.replay_resource();
+	return event.has_replay_release_ns() && stable(pool.pool()) && pool.pool().scope() == event.host_id() &&
+	       has_resource(event, pool.pool()) && pool.capacity() &&
+	       pool.discipline() == v1::ReplayResource::FIFO_PRIORITY && pool.members_complete() &&
+	       pool.initially_empty() && pool.no_external_occupancy() && pool.non_preemptive() &&
+	       pool.service_excludes_queueing();
+}
+
+namespace {
+bool exact(const v1::ClockStamp& t) {
+	return t.has_normalized_ns() && t.has_uncertainty_ns() && !t.uncertainty_ns();
+}
 bool predicate_race(const v1::Event& e) {
 	return e.has_wait() && (e.wait().mode() == v1::ANY || e.wait().mode() == v1::QUORUM);
 }
@@ -46,9 +56,11 @@ bool bind_wait(Solved& result, const Window& window, size_t i, size_t& remaining
 	for (auto& ref : gate.candidates()) {
 		const auto* e = window.find_event(key(ref));
 		if (!e || budget.interrupted() || !seen.insert(key(ref)).second || !window.contains_interval(*e) ||
-		    e->host_id() != event.host_id() || e->job_id() != event.job_id() || e->has_replay_resource() ||
-		    e->has_actor() || e->replay_release_ns() || !exact(e->stamp()) ||
-		    e->stamp().normalized_ns() != event.stamp().normalized_ns())
+		    e->host_id() != event.host_id() || e->job_id() != event.job_id() || e->has_actor() ||
+		    !exact(e->stamp()) || e->stamp().normalized_ns() < event.stamp().normalized_ns() ||
+		    (!e->has_replay_resource() &&
+		     (e->replay_release_ns() || e->stamp().normalized_ns() != event.stamp().normalized_ns())) ||
+		    (e->has_replay_resource() && (!verified_pool_member(*e) || predicate_race(*e))))
 			return false;
 		const bool nested = predicate_race(*e);
 		if (!nested && (e->execution().kind() != v1::RESOURCE_SERVICE ||
@@ -112,10 +124,13 @@ std::optional<int64_t> bind_storage_chain(Solved& result, const Window& window, 
 	auto* work = &service;
 	while (work) {
 		const auto& io = work->storage_io();
-		if (budget.interrupted() || !window.contains_interval(*work) || work->has_replay_resource() ||
-		    work->replay_release_ns() || work->dependencies_size() || work->has_actor() ||
-		    (io.phase() != IO::DEVICE_QUEUE && io.phase() != IO::DEVICE_SERVICE) || !exact(work->stamp()) ||
-		    !exact(io.end()) || (io.has_retry_after() && !io.accepted().empty()))
+		if (budget.interrupted() || !window.contains_interval(*work) ||
+		    (work->has_replay_resource() &&
+		     (work != &service || !verified_pool_member(*work) || io.attempt() != 1 || io.has_retry_after() ||
+		      !io.accepted().empty())) ||
+		    (!work->has_replay_resource() && work->replay_release_ns()) || work->dependencies_size() ||
+		    work->has_actor() || (io.phase() != IO::DEVICE_QUEUE && io.phase() != IO::DEVICE_SERVICE) ||
+		    !exact(work->stamp()) || !exact(io.end()) || (io.has_retry_after() && !io.accepted().empty()))
 			return {};
 		const auto length = elapsed(work->stamp(), io.end());
 		uint64_t cost = 0;
@@ -190,8 +205,8 @@ bool bind_replica_races(Solved& result, const v1::WindowInput& input, const Solv
                         std::map<size_t, size_t>& thresholds) {
 	if (!std::ranges::any_of(result.events, race))
 		return true;
-	if (input.targeted_slice() || result.events.size() != result.graph.size() ||
-	    std::ranges::any_of(result.events, [](auto* e) { return e->has_replay_resource(); }))
+	if (input.targeted_slice() || result.events.size() > result.graph.size() ||
+	    result.graph.size() > budget.max_events)
 		return false;
 	v1::Diagnosis checks;
 	Window window(input, budget, checks);
@@ -204,6 +219,20 @@ bool bind_replica_races(Solved& result, const v1::WindowInput& input, const Solv
 		remaining -= node.prerequisites.size();
 	}
 	const auto count = result.events.size();
+	const auto extra = result.graph.size() - count;
+	std::vector<DagNode> gates;
+	std::vector<std::pair<size_t, size_t>> references;
+	if (extra) {
+		for (size_t i = 0; i < count; ++i) {
+			const auto& parents = result.graph[i].prerequisites;
+			for (size_t j = 0; j < parents.size(); ++j)
+				if (parents[j] >= count)
+					references.emplace_back(i, j);
+		}
+		for (size_t i = count; i < result.graph.size(); ++i)
+			gates.emplace_back(std::move(result.graph[i]));
+		result.graph.resize(count);
+	}
 	for (size_t i = 0; i < result.events.size(); ++i) {
 		const auto& commit = *result.events[i];
 		if (!race(&commit))
@@ -236,8 +265,7 @@ bool bind_replica_races(Solved& result, const v1::WindowInput& input, const Solv
 			if (a.accepted_size() != 1 || ack->dependencies_size() || ack->has_actor() || a.has_end())
 				return false;
 			const auto* service = window.find_event(key(a.accepted(0)));
-			if (!service || service->has_replay_resource() || service->replay_release_ns() ||
-			    !window.contains_interval(*service) ||
+			if (!service || !window.contains_interval(*service) ||
 			    !storage_binding(window, *service, *ack, a.target()) ||
 			    !targets.insert(key(a.target())).second ||
 			    (io.acknowledgement() == v1::QUORUM &&
@@ -257,10 +285,13 @@ bool bind_replica_races(Solved& result, const v1::WindowInput& input, const Solv
 				return false;
 			auto begin = bind_storage_chain(result, window, *service, selected ? parent->second : i,
 			                                selected, remaining, budget);
-			if (!begin || (common_start && *common_start != *begin) ||
-			    (ack_overhead && *ack_overhead != overhead))
+			if (!begin || (ack_overhead && *ack_overhead != overhead))
 				return false;
-			common_start = begin;
+			if (!service->has_replay_resource()) {
+				if (common_start && *common_start != *begin)
+					return false;
+				common_start = begin;
+			}
 			ack_overhead = overhead;
 			if (selected)
 				latest_winner = std::max(latest_winner, end.normalized_ns());
@@ -270,9 +301,10 @@ bool bind_replica_races(Solved& result, const v1::WindowInput& input, const Solv
 		if (!observed.empty() || earliest_loser < latest_winner)
 			return false;
 		if (gate.has_cancellation_barrier_ns()) {
+			uint64_t exit_cost;
 			if (!ack_overhead || !exact(commit.stamp()) || latest_winner > commit.stamp().normalized_ns() ||
-			    distance(latest_winner, commit.stamp().normalized_ns()) !=
-			            *ack_overhead + gate.cancellation_barrier_ns())
+			    !add_duration(*ack_overhead, gate.cancellation_barrier_ns(), exit_cost) ||
+			    distance(latest_winner, commit.stamp().normalized_ns()) != exit_cost)
 				return false;
 			uint64_t duration = 0;
 			if (!result.graph[i].duration ||
@@ -282,11 +314,45 @@ bool bind_replica_races(Solved& result, const v1::WindowInput& input, const Solv
 		}
 		thresholds.emplace(i, io.required());
 	}
+	if (result.events.size() > budget.max_events - extra)
+		return false;
+	const auto inserted = result.events.size() - count;
+	for (const auto& [child, pos] : references)
+		result.graph[child].prerequisites[pos] += inserted;
+	for (auto& node : gates) {
+		for (auto& parent : node.prerequisites)
+			if (parent >= count)
+				parent += inserted;
+		result.graph.emplace_back(std::move(node));
+	}
 	return true;
 }
 
 bool progress_modeled(const Solved& result, size_t node) {
 	const auto& e = *result.events[node];
+	if (e.has_collective() && e.collective().phase() == v1::DEVICE_COMPLETE) {
+		if (const auto* scope = local_resource(e, "nccl_copy_scope")) {
+			if (!stable(*scope) || !exact(e.stamp()))
+				return false;
+			uint64_t bytes = 0;
+			const bool send = e.collective().role() == v1::CollectiveActivity::SEND;
+			for (auto position : result.graph[node].prerequisites) {
+				if (position >= result.events.size())
+					continue;
+				const auto& work = *result.events[position];
+				if (!has_resource(work, *scope))
+					continue;
+				const auto moved = peer_copy_bytes(work, send);
+				if (!moved || moved > e.collective().bytes() - bytes ||
+				    work.activity().activity_kind() != "communication_progress" ||
+				    !exact(work.stamp()) || !exact(work.activity().end()) ||
+				    !result.graph[position].duration.value_or(0))
+					return false;
+				bytes += moved;
+			}
+			return bytes && bytes == e.collective().bytes();
+		}
+	}
 	const auto& ref = e.has_activity() ? e.activity().progress_service() : e.collective().progress_service();
 	if (!valid(ref))
 		return false;
@@ -311,7 +377,8 @@ bool progress_modeled(const Solved& result, size_t node) {
 }
 
 void allocation_delta(const Solved& result, const std::vector<uint64_t>& baseline,
-                      const std::vector<uint64_t>& scenario, v1::Simulation& simulation) {
+                      const std::vector<uint64_t>& scenario, const std::vector<uint64_t>& durations,
+                      const std::map<size_t, uint64_t>& reductions, v1::Simulation& simulation) {
 	using Interval = std::pair<uint64_t, uint64_t>;
 	struct Lease {
 		const v1::DeviceAllocation* terms = nullptr;
@@ -335,6 +402,12 @@ void allocation_delta(const Solved& result, const std::vector<uint64_t>& baselin
 		    i >= baseline.size() || i >= scenario.size() || baseline[i] > a.end_ns() ||
 		    baseline[i] < a.begin_ns() || scenario[i] < a.begin_ns() ||
 		    (!a.release_on_completion() && scenario[i] > a.end_ns()))
+			return;
+		if (i >= durations.size() || baseline[i] - a.begin_ns() < durations[i])
+			return;
+		const auto change = reductions.find(i);
+		const uint64_t reduction = change == reductions.end() ? 0 : change->second;
+		if (durations[i] < reduction || scenario[i] - a.begin_ns() < durations[i] - reduction)
 			return;
 		digest = a.model_digest();
 		scope = a.billing_scope();
@@ -393,7 +466,8 @@ std::optional<uint64_t> gpu_busy_time(const Solved& result, const std::vector<ui
 		const auto& name = e.activity().activity_kind();
 		if (name == "cuda_nccl_kernel")
 			return {};
-		if (name != "cuda_kernel" && name != "cuda_memcpy" && name != "cuda_memset")
+		if (name != "cuda_kernel" && name != "cuda_memcpy" && name != "cuda_memset" &&
+		    !(name == "communication_progress" && local_resource(e, "nccl_copy_scope")))
 			continue;
 		auto* gpu = device(e);
 		if (!gpu || e.provider() != "etrace-cupti" || (!kind.empty() && kind != gpu->kind()) ||

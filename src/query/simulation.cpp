@@ -1,4 +1,5 @@
 #include "query/simulation.h"
+#include "causality/replay.h"
 #include "causality/solver_policy.h"
 
 #include <google/protobuf/io/coded_stream.h>
@@ -372,6 +373,23 @@ causality::v1::Simulation validated_simulation(const v1::WindowInput& input, con
 	sim.mutable_applicability()->insert(v.domain.begin(), v.domain.end());
 	if (auto failure = evaluate(training, holdout, sim, policy.max_relative_error, cost); !failure.empty())
 		return reject(failure);
+	if (!sim.allocation_model_digest().empty()) {
+		const auto model = v.domain.find("allocation_model");
+		const auto billing = v.domain.find("billing_scope");
+		const bool matched = model != v.domain.end() && model->second == sim.allocation_model_digest() &&
+		                     billing != v.domain.end() && !billing->second.empty() &&
+		                     std::ranges::all_of(input.events(), [&](const auto& event) {
+			                     return !event.has_allocation() ||
+			                            (event.allocation().billing_scope() == billing->second &&
+			                             event.allocation().model_digest() == model->second);
+		                     });
+		if (!matched) {
+			sim.clear_gpu_allocated_delta_ns();
+			sim.clear_partition_allocated_delta_ns();
+			sim.clear_allocation_model_digest();
+			sim.add_assumptions("allocation_domain_unverified");
+		}
+	}
 	if (auto idle = idle_capacity(v, policy.max_relative_error, cost.target); idle && sim.signed_delta_ns() > 0) {
 		sim.set_recoverable_idle_ns(*idle);
 		sim.add_assumptions("independently_calibrated_idle_gpu_ns");
@@ -415,7 +433,7 @@ std::optional<Calibration> SimulationService::calibration(const std::string& id,
 void SimulationService::validate_impact(const std::string& id, const std::string& job, const std::string& snapshot,
                                         v1::ImpactTarget& target, const SolveBudget& budget) const {
 	if (!policy_.publish_predictions || budget.interrupted() || target.strongest_claim() != "L2" ||
-	    !target.has_delay_ns() || !target.delay_ns().has_upper_ns() || target.control_refs_size() != 4 ||
+	    !target.has_delay_ns() || !target.delay_ns().has_upper_ns() || target.control_refs_size() < 4 ||
 	    target.witness_refs().empty() || !target.witness_refs(0).has_event())
 		return;
 	const Calibration* selected = nullptr;
@@ -432,18 +450,7 @@ void SimulationService::validate_impact(const std::string& id, const std::string
 	if (!selected)
 		return;
 	const auto changes = selected->changes();
-	auto proven = [&](const v1::Intervention& change) {
-		if (!change.has_event() || !change.reduction_ns())
-			return false;
-		if (key(change.event()) == key(target.witness_refs(0).event()))
-			return true;
-		return std::ranges::any_of(target.paths(), [&](const auto& p) {
-			return p.has_delay_ns() && p.delay_ns().has_upper_ns() && p.control_refs_size() == 4 &&
-			       !p.refs().empty() && p.refs(0).has_event() &&
-			       key(change.event()) == key(p.refs(0).event());
-		});
-	};
-	if (changes.empty() || !std::ranges::all_of(changes, proven))
+	if (changes.empty())
 		return;
 	auto input = repo_.snapshot(tenant_, id, 1, budget.max_events, budget.max_input_bytes);
 	if (!input || input->tenant() != tenant_ || input->job_id() != job || input->revision() != 1 ||
@@ -454,6 +461,45 @@ void SimulationService::validate_impact(const std::string& id, const std::string
 		return;
 	input->set_revision(1);
 	*input->mutable_target() = target.target();
+	std::set<EventKey> proven;
+	auto remember = [&](const auto& refs) {
+		for (const auto& ref : refs)
+			if (ref.has_event())
+				proven.insert(key(ref.event()));
+	};
+	remember(target.witness_refs());
+	for (const auto& path : target.paths())
+		if (path.has_delay_ns() && path.delay_ns().has_upper_ns() && path.control_refs_size() >= 4)
+			remember(path.refs());
+	for (const auto& change : changes) {
+		if (!valid_intervention(change) || budget.interrupted())
+			return;
+		if (change.has_event() && !proven.contains(key(change.event())))
+			return;
+		if (change.has_speedup_percent()) {
+			bool matched = false;
+			for (const auto& e : input->events()) {
+				if (!matches_class(e, change))
+					continue;
+				if (!proven.contains(key(e.id())))
+					return;
+				matched = true;
+			}
+			if (!matched)
+				return;
+		}
+		if (change.has_capacity()) {
+			const auto member = std::ranges::find_if(
+			        input->events(), [&](const auto& e) { return key(e.id()) == key(change.event()); });
+			if (member == input->events().end() || !member->has_replay_resource())
+				return;
+			for (const auto& e : input->events())
+				if (e.host_id() == member->host_id() && e.has_replay_resource() &&
+				    key(e.replay_resource().pool()) == key(member->replay_resource().pool()) &&
+				    !proven.contains(key(e.id())))
+					return;
+		}
+	}
 	auto restored = budget;
 	if (!restore_solver_policy(*input, restored))
 		return;

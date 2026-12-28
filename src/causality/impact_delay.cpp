@@ -1,5 +1,6 @@
 #include "causality/impact_delay.h"
 #include "analysis/storage_io.h"
+#include "causality/replay_evidence.h"
 #include "platform/hex.h"
 
 namespace etrace::causality::detail {
@@ -13,8 +14,7 @@ bool exact(const v1::ClockStamp& s) {
 bool verified_winners(const Window& window, const v1::Event& event, v1::ImpactTarget& target) {
 	const auto& io = event.storage_io();
 	const auto& gate = io.replay_gate();
-	if (!gate.complete() || !gate.equivalent() || !gate.no_cancellation() || gate.has_cancellation_barrier_ns() ||
-	    gate.candidates_size() < io.accepted_size() || window.incomplete_candidates)
+	if (!measured_exit(gate) || gate.candidates_size() < io.accepted_size() || window.incomplete_candidates)
 		return false;
 	std::set<EventKey> winners;
 	for (const auto& id : io.accepted())
@@ -44,6 +44,10 @@ bool verified_winners(const Window& window, const v1::Event& event, v1::ImpactTa
 		*target.add_contradicting_refs() = alternative->id();
 		return false;
 	}
+	if (gate.has_cancellation_barrier_ns() &&
+	    (!exact(event.stamp()) || latest > event.stamp().normalized_ns() ||
+	     distance(latest, event.stamp().normalized_ns()) != gate.cancellation_barrier_ns()))
+		return false;
 	return reasons.empty() && winners.empty();
 }
 
@@ -53,8 +57,10 @@ bool verified_wait(const Solved& result, const Window& window, size_t child, v1:
 	const auto& gate = wait.replay_gate();
 	const auto& accepted = result.graph[child].prerequisites;
 	const size_t required = wait.mode() == v1::ANY ? 1 : wait.quorum();
-	if (!required || accepted.size() != required || !gate.complete() || !gate.equivalent() ||
-	    !gate.no_cancellation() || gate.has_cancellation_barrier_ns() || wait.has_timeout_ns() ||
+	if (!required || accepted.size() != required || !measured_exit(gate) ||
+	    (wait.has_timeout_ns() &&
+	     (!exact(event.stamp()) || event.stamp().normalized_ns() > wait.end().normalized_ns() ||
+	      distance(event.stamp().normalized_ns(), wait.end().normalized_ns()) >= wait.timeout_ns())) ||
 	    wait.completion_relation() != v1::EXECUTION_ORDER || wait.outcome() != v1::SATISFIED ||
 	    gate.candidates_size() != wait.prerequisites_size() || !exact(wait.end()) || window.incomplete_candidates)
 		return false;
@@ -64,6 +70,7 @@ bool verified_wait(const Solved& result, const Window& window, size_t child, v1:
 			return false;
 	std::set<size_t> winners(accepted.begin(), accepted.end());
 	int64_t latest = INT64_MIN;
+	const v1::Event* alternative = nullptr;
 	for (const auto& ref : gate.candidates()) {
 		const auto* e = window.find_event(key(ref));
 		if (!e || e->host_id() != event.host_id() || e->job_id() != event.job_id() ||
@@ -91,12 +98,15 @@ bool verified_wait(const Solved& result, const Window& window, size_t child, v1:
 		auto pos = result.positions.find(key(ref));
 		if (pos != result.positions.end() && winners.erase(pos->second))
 			latest = std::max(latest, finish.normalized_ns());
-		else if (finish.normalized_ns() <= wait.end().normalized_ns()) {
-			*target.add_contradicting_refs() = ref;
-			return false;
-		}
+		else if (!alternative || finish.normalized_ns() < alternative->execution().end().normalized_ns())
+			alternative = e;
 	}
-	return winners.empty() && fences.empty() && latest == wait.end().normalized_ns();
+	if (alternative && alternative->execution().end().normalized_ns() <= latest) {
+		*target.add_contradicting_refs() = alternative->id();
+		return false;
+	}
+	return winners.empty() && fences.empty() && latest <= wait.end().normalized_ns() &&
+	       distance(latest, wait.end().normalized_ns()) == gate.cancellation_barrier_ns();
 }
 
 const v1::ControlGroup& controls(const v1::Event& e) {
@@ -215,6 +225,26 @@ bool overlapping_work(const v1::Event& seed, const v1::Event& other) {
 	return !a || !b || (a->earliest < end(seed)->normalized_ns() && b->latest > seed.stamp().normalized_ns());
 }
 
+bool uncontended(const Window& window, const v1::Event& event) {
+	if (!event.has_replay_resource())
+		return true;
+	if (!verified_pool_member(event) || window.incomplete_index || window.incomplete_candidates)
+		return false;
+	const auto& spec = event.replay_resource();
+	const auto members = window.events_for_resource(key(spec.pool()));
+	if (members.empty() || members.size() > spec.capacity())
+		return false;
+	for (const auto* member : members) {
+		if (window.interrupted() || !verified_pool_member(*member) || !window.contains_interval(*member) ||
+		    !window.lifecycle_allows(*member, spec.pool()) ||
+		    window.gaps.contains(member->id().source_instance()) ||
+		    member->replay_resource().capacity() != spec.capacity() ||
+		    key(member->replay_resource().pool()) != key(spec.pool()))
+			return false;
+	}
+	return true;
+}
+
 bool independent_controls(const Window& window, const v1::Event& seed, const v1::Identity& origin,
                           const std::set<EventKey>& participants, uint64_t duration, uint64_t cap,
                           v1::ImpactTarget& target) {
@@ -236,7 +266,8 @@ bool independent_controls(const Window& window, const v1::Event& seed, const v1:
 		    !equivalent(window, seed, *e) || !end(*e) || !exact(e->stamp()) || !exact(*end(*e)) ||
 		    !window.contains_interval(*e) || e->has_replay_resource() || e->replay_release_ns() ||
 		    e->dependencies_size() || e->workload_class() != seed.workload_class() ||
-		    e->provider() != seed.provider() || e->contract_revision() != seed.contract_revision())
+		    e->workload_cohort() != seed.workload_cohort() || e->provider() != seed.provider() ||
+		    e->contract_revision() != seed.contract_revision())
 			return missing("comparable_baseline", e);
 		for (const auto& group : seed.resources())
 			if (group.kind() == "collective_group" &&
@@ -279,7 +310,8 @@ bool independent_controls(const Window& window, const v1::Event& seed, const v1:
 				return missing("incomplete_impact_graph", nullptr);
 			if (&seed == e || !controls(*e).independent() ||
 			    controls(*e).context_digest() != c.context_digest() ||
-			    e->workload_class() != seed.workload_class())
+			    e->workload_class() != seed.workload_class() ||
+			    e->workload_cohort() != seed.workload_cohort())
 				continue;
 			const auto* device = resource_of(*e, origin.kind());
 			if (!device || !end(*e) ||
@@ -315,7 +347,7 @@ void assess_delay(const Solved& result, const Window& window, const std::vector<
 		return missing("comparable_baseline");
 	if (!c.independent() || !is_lower_hex(c.context_digest(), 64))
 		return missing("shared_confounder");
-	if (!end(seed) || !exact(seed.stamp()) || !exact(*end(seed)) || seed.has_replay_resource() ||
+	if (!end(seed) || !exact(seed.stamp()) || !exact(*end(seed)) || !uncontended(window, seed) ||
 	    seed.replay_release_ns() ||
 	    (seed.has_storage_io() &&
 	     (io.outcome() != v1::SATISFIED || io.operation().empty() || io.phase() != IO::DEVICE_SERVICE ||
@@ -337,7 +369,7 @@ void assess_delay(const Solved& result, const Window& window, const std::vector<
 			const auto& child = *result.events[child_index];
 			participants.insert(key(child.id()));
 			const auto& at = dependency_time(child, false);
-			if (!exact(at) || *before > at.normalized_ns() || child.has_replay_resource())
+			if (!exact(at) || *before > at.normalized_ns() || !uncontended(window, child))
 				return missing("unverified_delay_path");
 			const auto& s = child.storage_io();
 			if (s.phase() == IO::CONSUME || child.has_wait()) {
@@ -387,6 +419,12 @@ void assess_delay(const Solved& result, const Window& window, const std::vector<
 		return missing("unverified_resource");
 	for (auto* other : window.events_for_resource(key(*origin))) {
 		if (!participants.contains(key(other->id())) && overlapping_work(seed, *other)) {
+			if (seed.has_replay_resource() && other->has_replay_resource() &&
+			    key(seed.replay_resource().pool()) == key(other->replay_resource().pool()) &&
+			    controls(*other).independent() && is_lower_hex(controls(*other).context_digest(), 64) &&
+			    seed.has_actor() && other->has_actor() && stable(seed.actor()) && stable(other->actor()) &&
+			    key(seed.actor()) != key(other->actor()) && verified_pool_member(*other))
+				continue;
 			*target.add_contradicting_refs() = other->id();
 			return missing("shared_confounder");
 		}

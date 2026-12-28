@@ -222,6 +222,15 @@ TEST_F(ImpactPath, ClosedAnyAndQuorumKeepWitnessAndRejectFasterUnselectedWork) {
 	EXPECT_EQ(t.paths(0).competing_refs(0).source_instance(), "alternate");
 	gate->set_no_cancellation(false);
 	EXPECT_FALSE(target().has_delay_ns());
+	gate->set_cancellation_barrier_ns(4);
+	*w->mutable_end() = stamp(184);
+	w->set_timeout_ns(90);
+	EXPECT_TRUE(target().has_delay_ns());
+	w->set_timeout_ns(84);
+	EXPECT_FALSE(target().has_delay_ns());
+	w->clear_timeout_ns();
+	*w->mutable_end() = stamp(180);
+	gate->clear_cancellation_barrier_ns();
 	gate->set_no_cancellation(true);
 	*alternate.mutable_execution()->mutable_end() = stamp(165);
 	t = target();
@@ -234,6 +243,38 @@ TEST_F(ImpactPath, ClosedAnyAndQuorumKeepWitnessAndRejectFasterUnselectedWork) {
 	t = target();
 	EXPECT_EQ(t.strongest_claim(), "L2") << t.DebugString();
 	EXPECT_EQ(t.delay_ns().upper_ns(), 15);
+}
+
+TEST_F(ImpactPath, ConcurrentPoolNeedsSpareCapacityAndProvenIndependentOccupants) {
+	auto& seed = measured("cpu", true);
+	auto& done = service("target", 180, 180);
+	done.mutable_execution()->set_kind(v1::TARGET_BOUNDARY);
+	link(seed, done);
+	auto& other = service("other", 120, 140);
+	*other.add_resources() = filter.resource();
+	other.mutable_delay_controls()->set_context_digest(std::string(64, 'b'));
+	other.mutable_delay_controls()->set_independent(true);
+	for (auto* e : {&seed, &other}) {
+		*e->mutable_actor() = resource("thread", e->id().source_instance(), "a");
+		e->set_replay_release_ns(0);
+		auto& pool = *e->mutable_replay_resource();
+		*pool.mutable_pool() = *e->add_resources() = resource("replay_pool", "cpu", "a");
+		pool.set_capacity(3);
+		pool.set_discipline(v1::ReplayResource::FIFO_PRIORITY);
+		pool.set_members_complete(true);
+		pool.set_initially_empty(true);
+		pool.set_no_external_occupancy(true);
+		pool.set_non_preemptive(true);
+		pool.set_service_excludes_queueing(true);
+	}
+	auto observed = target();
+	EXPECT_EQ(observed.strongest_claim(), "L2") << observed.DebugString();
+	other.mutable_replay_resource()->set_members_complete(false);
+	EXPECT_FALSE(target().has_delay_ns());
+	other.mutable_replay_resource()->set_members_complete(true);
+	other.mutable_replay_resource()->set_capacity(1);
+	seed.mutable_replay_resource()->set_capacity(1);
+	EXPECT_FALSE(target().has_delay_ns());
 }
 
 TEST_F(ImpactPath, UnmodeledConcurrentServicePreventsAttributionAndNamesCounterevidence) {

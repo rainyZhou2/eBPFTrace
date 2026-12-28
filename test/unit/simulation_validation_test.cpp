@@ -56,10 +56,17 @@ TEST(ReplayDeviceTime, UsesRealDeviceIdentityAndClearsUnvalidatedDeltas) {
 	allocation.set_end_ns(100);
 	allocation.set_release_on_completion(true);
 	auto record = testing::approved(input, {.source_instance = "svc", .sequence = 1, .reduction_ns = 20}, 100, 80);
+	auto policy = testing::publication();
 	auto run = [&]() {
-		return validated_simulation(input, record.diagnosis_id, record.changes(), &record,
-		                            testing::publication(), 100);
+		return validated_simulation(input, record.diagnosis_id, record.changes(), &record, policy, 100);
 	};
+	EXPECT_FALSE(run().has_gpu_allocated_delta_ns());
+	policy.domain["allocation_model"] = allocation.model_digest();
+	policy.domain["billing_scope"] = "other";
+	record.validation.domain = policy.domain;
+	EXPECT_FALSE(run().has_gpu_allocated_delta_ns());
+	policy.domain["billing_scope"] = allocation.billing_scope();
+	record.validation.domain = policy.domain;
 	auto sim = run();
 	ASSERT_TRUE(sim.has_gpu_busy_delta_ns()) << sim.DebugString();
 	EXPECT_EQ(sim.gpu_busy_delta_ns(), 20);
@@ -68,6 +75,9 @@ TEST(ReplayDeviceTime, UsesRealDeviceIdentityAndClearsUnvalidatedDeltas) {
 	auto fixed = causality::simulate(input, record.changes(), true);
 	ASSERT_TRUE(fixed.has_gpu_allocated_delta_ns());
 	EXPECT_EQ(fixed.gpu_allocated_delta_ns(), 0);
+	allocation.set_begin_ns(1);
+	EXPECT_FALSE(causality::simulate(input, record.changes(), true).has_gpu_allocated_delta_ns());
+	allocation.set_begin_ns(0);
 	allocation.set_release_on_completion(true);
 	for (auto& row : record.validation.holdout)
 		row.scenario_ns = 110;

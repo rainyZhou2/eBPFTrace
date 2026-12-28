@@ -41,17 +41,44 @@ SimResult simulate_discrete_events(const std::vector<SimTask>& tasks, const std:
 
 	std::vector<std::vector<size_t>> dependents(tasks.size());
 	std::vector<size_t> pending(tasks.size());
+	std::vector<size_t> last_edge(tasks.size(), tasks.size());
+	bool has_threshold = false;
 	for (size_t i = 0; i < tasks.size(); ++i) {
 		pending[i] = tasks[i].prerequisites.size();
+		if (tasks[i].minimum_ready > pending[i]) {
+			out.status = "invalid_quorum";
+			return out;
+		}
+		has_threshold |= tasks[i].minimum_ready != 0;
 		for (auto p : tasks[i].prerequisites) {
-			if (p >= tasks.size()) {
+			if (p >= tasks.size() || last_edge[p] == i) {
 				out.status = "invalid_graph";
 				return out;
 			}
+			last_edge[p] = i;
 			dependents[p].push_back(i);
 		}
 	}
 
+	if (has_threshold) {
+		// A winning subset must never hide a cycle in the remaining alternatives.
+		auto incoming = pending;
+		std::vector<size_t> order;
+		for (size_t i = 0; i < tasks.size(); ++i) {
+			if (!incoming[i])
+				order.push_back(i);
+			if (tasks[i].minimum_ready)
+				pending[i] = tasks[i].minimum_ready;
+		}
+		for (size_t i = 0; i < order.size(); ++i)
+			for (auto child : dependents[order[i]])
+				if (!--incoming[child])
+					order.push_back(child);
+		if (order.size() != tasks.size()) {
+			out.status = "causal_cycle";
+			return out;
+		}
+	}
 	out.start_ns.assign(tasks.size(), 0);
 	out.finish_ns.assign(tasks.size(), 0);
 	std::vector<uint64_t> ready_at(tasks.size(), 0);
@@ -84,7 +111,21 @@ SimResult simulate_discrete_events(const std::vector<SimTask>& tasks, const std:
 	}
 
 	size_t completed = 0;
-	while (!pq.empty()) {
+	using Completion = std::pair<uint64_t, size_t>;
+	std::priority_queue<Completion, std::vector<Completion>, std::greater<>> completions;
+	while (!pq.empty() || !completions.empty()) {
+		if (!completions.empty() && (pq.empty() || completions.top().first <= pq.top().ready_ns)) {
+			const auto [finish, parent] = completions.top();
+			completions.pop();
+			for (auto child : dependents[parent]) {
+				if (!pending[child])
+					continue;
+				ready_at[child] = finish;
+				if (!--pending[child])
+					enqueue(child);
+			}
+			continue;
+		}
 		const auto item = pq.top();
 		pq.pop();
 		const size_t u = item.id;
@@ -118,12 +159,8 @@ SimResult simulate_discrete_events(const std::vector<SimTask>& tasks, const std:
 		}
 
 		++completed;
-		for (auto child : dependents[u]) {
-			ready_at[child] = std::max(ready_at[child], finish);
-			if (--pending[child] == 0) {
-				enqueue(child);
-			}
-		}
+		if (!dependents[u].empty())
+			completions.emplace(finish, u);
 	}
 
 	if (completed != tasks.size()) {

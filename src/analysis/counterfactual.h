@@ -22,6 +22,7 @@ struct SimTask {
 	uint64_t release_ns = 0;
 	std::string source;
 	uint64_t sequence = 0;
+	size_t minimum_ready = 0;
 };
 
 struct SimResult {

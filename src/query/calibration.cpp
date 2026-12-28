@@ -26,6 +26,9 @@ bool valid_domain(const std::map<std::string, std::string>& domain) {
 		if (!domain.contains(key))
 			return false;
 	}
+	if (domain.contains("allocation_model") != domain.contains("billing_scope") ||
+	    (domain.contains("allocation_model") && !is_lower_hex(domain.at("allocation_model"), 64)))
+		return false;
 	return domain.size() <= 32 && std::ranges::all_of(domain, [](const auto& pair) {
 		       return bounded(pair.first) && bounded(pair.second);
 	       });

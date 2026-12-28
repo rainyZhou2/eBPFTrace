@@ -363,6 +363,51 @@ TEST(StorageIO, ReplayReevaluatesOnlyCompleteNonCancellingReplicaRaces) {
 	gate.set_no_cancellation(false);
 	EXPECT_FALSE(simulate(trace.input, {change}, check).has_signed_delta_ns());
 }
+TEST(StorageIO, ReplicaRaceAdmitsOnlyValidatedPoolReleaseAndService) {
+	StorageTrace trace;
+	const auto& other = trace.replica("other", 100);
+	const auto& first = trace.replica("first", 60);
+	trace.join(first);
+	auto& commit = *trace.input.mutable_events(4)->mutable_storage_io();
+	commit.set_acknowledgement(v1::ANY);
+	auto& gate = *commit.mutable_replay_gate();
+	gate.set_complete(true);
+	gate.set_equivalent(true);
+	gate.set_no_cancellation(true);
+	*gate.add_candidates() = first.id();
+	*gate.add_candidates() = other.id();
+	for (int index : {0, 2}) {
+		auto& event = *trace.input.mutable_events(index);
+		auto& pool = *event.mutable_replay_resource();
+		*pool.mutable_pool() = *event.add_resources() =
+		        StorageTrace::identity("replay_pool", "io", event.host_id());
+		pool.set_discipline(v1::ReplayResource::FIFO_PRIORITY);
+		pool.set_capacity(1);
+		pool.set_members_complete(true);
+		pool.set_initially_empty(true);
+		pool.set_no_external_occupancy(true);
+		pool.set_service_excludes_queueing(true);
+		pool.set_non_preemptive(true);
+		event.set_replay_release_ns(0);
+	}
+	auto& late = *trace.input.mutable_events(0);
+	late.mutable_stamp()->set_normalized_ns(10);
+	late.mutable_stamp()->set_raw_ns(10);
+	late.set_replay_release_ns(10);
+	v1::Intervention change;
+	*change.mutable_event() = late.id();
+	change.set_reduction_ns(80);
+	CalibrationCheck check{true, .01, 60,
+	                       CalibrationScope{"tenant", "job", "io6", 1, 1, scenario_key({change}), false, true}};
+	const auto prediction = simulate(trace.input, {change}, check);
+	ASSERT_TRUE(prediction.has_signed_delta_ns()) << prediction.DebugString();
+	EXPECT_EQ(prediction.signed_delta_ns(), 40);
+	late.set_replay_release_ns(9);
+	EXPECT_EQ(simulate(trace.input, {change}, check).status(), "queue_baseline_mismatch");
+	late.mutable_replay_resource()->set_initially_empty(false);
+	EXPECT_FALSE(simulate(trace.input, {change}, check).has_signed_delta_ns());
+}
+
 TEST(StorageIO, UsesIndependentControlsAndDoesNotChargeParallelSlack) {
 	StorageTrace t;
 	auto& winner = t.replica("A", 100);

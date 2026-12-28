@@ -496,6 +496,124 @@ TEST_F(LocalSolver, CrossHostCycleRequiresExplicitJobWideExclusiveOwnership) {
 	EXPECT_FALSE(reason(solve(input), "confirmed_wait_for_cycle"));
 }
 
+TEST_F(LocalSolver, RenewableJobPermitsRequireContinuousAndUnambiguousOwnership) {
+	auto permit = identity("exclusive_lease", "allocation");
+	permit.set_scope("job");
+	auto& held = slice("held", 12, 12);
+	*held.mutable_resources(0) = permit;
+	*held.mutable_actor() = identity("thread", "allocator");
+	held.mutable_synchronization()->set_action(v1::Synchronization::ACQUIRE);
+	held.mutable_synchronization()->set_outcome(v1::SATISFIED);
+	held.mutable_synchronization()->set_lease_until_ns(100);
+	auto& renewed = slice("earlier-source-name", 75, 75);
+	*renewed.mutable_actor() = held.actor();
+	*renewed.mutable_resources(0) = permit;
+	*renewed.mutable_synchronization() = held.synchronization();
+	renewed.mutable_synchronization()->set_lease_until_ns(1200);
+	auto& stalled = slice("wait", 40, 40);
+	*stalled.mutable_actor() = held.actor();
+	stalled.mutable_wait()->set_wait_id("stalled");
+	stalled.mutable_wait()->set_mode(v1::ALL);
+	*stalled.mutable_wait()->add_prerequisites() = permit;
+	auto out = solve(input);
+	ASSERT_TRUE(reason(out, "confirmed_wait_for_cycle"));
+	EXPECT_EQ(out.wait_cycles(0).evidence_refs_size(), 3);
+
+	renewed.mutable_synchronization()->set_lease_until_ns(999);
+	EXPECT_FALSE(reason(solve(input), "confirmed_wait_for_cycle"));
+	renewed.mutable_synchronization()->set_lease_until_ns(1200);
+	stamp(renewed.mutable_stamp(), 101);
+	EXPECT_FALSE(reason(solve(input), "confirmed_wait_for_cycle"));
+	stamp(renewed.mutable_stamp(), 75);
+	renewed.mutable_stamp()->set_uncertainty_ns(25);
+	EXPECT_FALSE(reason(solve(input), "confirmed_wait_for_cycle"));
+	renewed.mutable_stamp()->set_uncertainty_ns(0);
+	renewed.mutable_actor()->set_generation(2);
+	EXPECT_FALSE(reason(solve(input), "confirmed_wait_for_cycle"));
+	renewed.mutable_actor()->set_generation(1);
+	auto& released = slice("release", 101, 101);
+	*released.mutable_actor() = held.actor();
+	*released.mutable_resources(0) = permit;
+	released.mutable_synchronization()->set_action(v1::Synchronization::RELEASE);
+	released.mutable_synchronization()->set_outcome(v1::SATISFIED);
+	*input.mutable_target() = stalled.id();
+	EXPECT_TRUE(solve(input).wait_cycles().empty());
+}
+
+TEST_F(LocalSolver, DistributedPermitPoolRequiresEnoughIndependentlyHeldBranches) {
+	auto hold = [&](std::string host, uint64_t begin) -> v1::Event& {
+		auto& event = slice("hold-" + host, begin, begin);
+		event.set_host_id(host);
+		*event.mutable_resources(0) = identity("exclusive_slot", host);
+		event.mutable_resources(0)->set_scope("job");
+		*event.mutable_actor() = identity("thread", "worker");
+		event.mutable_actor()->set_scope(host);
+		event.mutable_synchronization()->set_action(v1::Synchronization::ACQUIRE);
+		event.mutable_synchronization()->set_outcome(v1::SATISFIED);
+		return event;
+	};
+	auto& a = hold("a", 20);
+	auto& b = hold("b", 21);
+	auto& c = hold("c", 22);
+	auto wait = [&](const v1::Event& holder, const v1::Event& dependency) -> v1::Event& {
+		auto& event = slice("wait-" + holder.host_id(), 40, 40);
+		event.set_host_id(holder.host_id());
+		*event.mutable_actor() = holder.actor();
+		event.mutable_wait()->set_wait_id("pool-wait");
+		event.mutable_wait()->set_mode(v1::ALL);
+		*event.mutable_wait()->add_prerequisites() = dependency.resources(0);
+		return event;
+	};
+	wait(b, a);
+	auto& waiter = wait(c, a);
+	auto& root = wait(a, b);
+	auto& pool = *root.mutable_wait();
+	pool.set_mode(v1::ANY);
+	pool.set_alternatives_complete(true);
+	*pool.add_prerequisites() = c.resources(0);
+	auto out = solve(input);
+	ASSERT_TRUE(reason(out, "confirmed_wait_for_cycle"));
+	ASSERT_EQ(out.wait_cycles_size(), 1);
+	EXPECT_EQ(out.wait_cycles(0).evidence_refs_size(), 6);
+	*pool.add_prerequisites() = b.resources(0);
+	EXPECT_FALSE(reason(solve(input), "confirmed_wait_for_cycle"));
+	pool.mutable_prerequisites(2)->set_opaque_id("spare");
+	EXPECT_FALSE(reason(solve(input), "confirmed_wait_for_cycle"));
+	pool.set_mode(v1::QUORUM);
+	pool.set_quorum(2);
+	EXPECT_TRUE(reason(solve(input), "confirmed_wait_for_cycle"));
+	pool.set_alternatives_complete(false);
+	EXPECT_FALSE(reason(solve(input), "confirmed_wait_for_cycle"));
+	pool.set_alternatives_complete(true);
+	waiter.mutable_wait()->set_timeout_ns(10);
+	EXPECT_FALSE(reason(solve(input), "confirmed_wait_for_cycle"));
+	waiter.mutable_wait()->clear_timeout_ns();
+	SolveBudget limit;
+	limit.max_edges = 2;
+	out = solve(input, limit);
+	EXPECT_TRUE(out.truncated());
+	EXPECT_FALSE(reason(out, "confirmed_wait_for_cycle"));
+	auto& created = slice("pool-created", 12, 12);
+	created.set_host_id("coordinator");
+	created.mutable_lifecycle()->set_action(v1::ResourceLifecycle::CREATE);
+	*created.mutable_lifecycle()->mutable_resource() = b.resources(0);
+	*input.mutable_target() = root.id();
+	EXPECT_TRUE(reason(solve(input), "confirmed_wait_for_cycle"));
+	created.mutable_lifecycle()->set_action(v1::ResourceLifecycle::DESTROY);
+	stamp(created.mutable_stamp(), 75);
+	EXPECT_FALSE(reason(solve(input), "confirmed_wait_for_cycle"));
+	created.mutable_lifecycle()->set_action(v1::ResourceLifecycle::CREATE);
+	stamp(created.mutable_stamp(), 12);
+	auto& resolved = slice("resolved", 40, 50);
+	resolved.set_host_id(waiter.host_id());
+	*resolved.mutable_actor() = waiter.actor();
+	*resolved.mutable_wait() = waiter.wait();
+	stamp(resolved.mutable_wait()->mutable_end(), 50);
+	resolved.mutable_wait()->set_outcome(v1::CANCELLED);
+	*input.mutable_target() = root.id();
+	EXPECT_FALSE(reason(solve(input), "confirmed_wait_for_cycle"));
+}
+
 TEST_F(LocalSolver, NestedLosingGateRecomputesBothWinnersAndRejectsMissingProof) {
 	auto& a = slice("a", 10, 80);
 	auto& b = slice("b", 10, 100);
@@ -589,6 +707,55 @@ TEST_F(LocalSolver, ReplayClosedWaitReselectsWinner) {
 	check.observed_baseline_ns = 60;
 	EXPECT_EQ(simulate(input, {change}, check).benefit_ns(), 20);
 	*gate.mutable_candidates(1) = first.id();
+	EXPECT_FALSE(simulate(input, {change}, check).has_benefit_ns());
+}
+
+TEST_F(LocalSolver, QueuedWaitRequiresBaselineAndRecomputesDeadlineOnCapacityChange) {
+	auto& first = slice("a", 10, 50);
+	auto& second = slice("b", 50, 70);
+	*second.mutable_resources(0) = identity("execution_fence", "other");
+	for (auto* e : {&first, &second}) {
+		e->set_replay_release_ns(0);
+		auto& spec = *e->mutable_replay_resource();
+		*spec.mutable_pool() = *e->add_resources() = identity("replay_pool", "disk");
+		spec.set_capacity(1);
+		spec.set_discipline(v1::ReplayResource::FIFO_PRIORITY);
+		spec.set_members_complete(true);
+		spec.set_initially_empty(true);
+		spec.set_no_external_occupancy(true);
+		spec.set_non_preemptive(true);
+		spec.set_service_excludes_queueing(true);
+	}
+	auto& target = slice("wait", 10, 50);
+	*target.add_resources() = second.resources(0);
+	auto& wait = *target.mutable_wait();
+	wait.set_wait_id("queued");
+	wait.set_mode(v1::ANY);
+	wait.set_outcome(v1::SATISFIED);
+	wait.set_completion_relation(v1::EXECUTION_ORDER);
+	stamp(wait.mutable_end(), 50);
+	wait.set_timeout_ns(45);
+	auto& gate = *wait.mutable_replay_gate();
+	gate.set_no_cancellation(true);
+	gate.set_equivalent(true);
+	gate.set_complete(true);
+	for (auto* e : {&first, &second}) {
+		*wait.add_prerequisites() = e->resources(0);
+		*gate.add_candidates() = e->id();
+	}
+	after(target, first);
+	v1::Intervention change;
+	*change.mutable_event() = first.id();
+	change.set_capacity(2);
+	CalibrationCheck check{true, .01, 40,
+	                       CalibrationScope{"tenant", "job", "wait", 1, 4, scenario_key({change}), false, true}};
+	auto sim = simulate(input, {change}, check);
+	ASSERT_TRUE(sim.has_benefit_ns()) << sim.DebugString();
+	EXPECT_EQ(sim.benefit_ns(), 20);
+	stamp(second.mutable_stamp(), 49);
+	EXPECT_EQ(simulate(input, {change}, check).status(), "queue_baseline_mismatch");
+	stamp(second.mutable_stamp(), 50);
+	second.mutable_replay_resource()->set_members_complete(false);
 	EXPECT_FALSE(simulate(input, {change}, check).has_benefit_ns());
 }
 

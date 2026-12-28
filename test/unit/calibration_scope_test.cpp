@@ -232,6 +232,23 @@ TEST(CalibrationScope, V03CapacityRegressionRetainsSignedEffectsWithoutUnsignedB
 	EXPECT_EQ(regression.validation().ci95_upper_ns(), -45000000);
 }
 
+TEST(ReplayDiscipline, QuorumUsesCompletionOrderAndChecksAllAlternatives) {
+	using namespace causality;
+	std::vector<SimTask> tasks{{.duration_ns = 90, .resource_pool = "gpu"},
+	                           {.duration_ns = 9, .resource_pool = "gpu", .release_ns = 1},
+	                           {.duration_ns = 7, .release_ns = 5},
+	                           {.duration_ns = 3, .prerequisites = {0, 1, 2}, .minimum_ready = 2}};
+	EXPECT_EQ(simulate_discrete_events(tasks, {{"gpu", 2}}, 3).makespan_ns, 15u);
+	EXPECT_EQ(simulate_discrete_events(tasks, {{"gpu", 1}}, 3).makespan_ns, 93u);
+	EXPECT_EQ(simulate_discrete_events(tasks, {{"gpu", 1}}, 3, {{0, 85}}).makespan_ns, 15u);
+	tasks[0].prerequisites = {3};
+	EXPECT_EQ(simulate_discrete_events(tasks, {{"gpu", 2}}, 3).status, "causal_cycle");
+	tasks[3].prerequisites = {1, 1, 2};
+	EXPECT_EQ(simulate_discrete_events(tasks, {{"gpu", 2}}, 3).status, "invalid_graph");
+	tasks[3].minimum_ready = 4;
+	EXPECT_EQ(simulate_discrete_events(tasks, {{"gpu", 2}}, 3).status, "invalid_quorum");
+}
+
 TEST(CalibrationScope, ReleasesConstrainFixedGraphAndResourceTiesUseStableEventKeys) {
 	using namespace causality;
 	std::vector<DagNode> graph{{20, {1}, 45}, {60, {}}};

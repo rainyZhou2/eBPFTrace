@@ -58,7 +58,7 @@ class WorkloadCallbacks:
         self._queued_members = 0
         self._ready = threading.Condition()
         self._closed = False
-        self._overflow = 0
+        self._gaps = {}
         self._reported = 0
         self.dropped = 0
         self.delivery_errors = 0
@@ -105,6 +105,13 @@ class WorkloadCallbacks:
                     provider="etrace-workload", contract_revision=self._revision,
                     stamp=self._stamp(begin), **payload)
 
+    def _drop(self, reason):
+        with self._ready:
+            self.dropped += 1
+            if self._revision and not self._closed:
+                self._gaps[reason] = self._gaps.get(reason, 0) + 1
+                self._ready.notify()
+
     def _enqueue(self, event, latency=None):
         self._check_owner()
         if not self._revision:
@@ -113,8 +120,7 @@ class WorkloadCallbacks:
                 return
         members = len(event.get("batch_membership", {}).get("members", ()))
         if len(self._pending) == self._pending.maxlen or self._queued_members + members > 16384:
-            self.dropped += 1
-            self._overflow += 1
+            self._drop("workload_queue_overflow")
             return
         self._queued_members += members
         self._pending.append((event if self._revision else None, latency, members))
@@ -131,19 +137,21 @@ class WorkloadCallbacks:
     def _deliver(self):
         while True:
             with self._ready:
-                self._ready.wait_for(lambda: self._closed or self._pending)
+                self._ready.wait_for(lambda: self._closed or self._pending or self._gaps)
                 if self._pending:
                     event, latency, members = self._pending.popleft()
                     self._queued_members -= members
-                elif self._overflow == self._reported or not self._revision:
+                elif not self._gaps:
                     return
                 else:
                     event, latency = None, None
                 gap = None
-                if self._revision and self._overflow > self._reported:
-                    gap = dict(first_missing=str(self._reported + 1), last_missing=str(self._overflow),
-                               reason="workload_queue_overflow")
-                    self._reported = self._overflow
+                if self._gaps:
+                    reason = next(iter(self._gaps))
+                    count = self._gaps.pop(reason)
+                    gap = dict(first_missing=str(self._reported + 1), last_missing=str(self._reported + count),
+                               reason=reason)
+                    self._reported += count
             try:
                 if gap and not self._sender._send(self._event(time.time_ns(), gap=gap)):
                     self.delivery_errors += 1

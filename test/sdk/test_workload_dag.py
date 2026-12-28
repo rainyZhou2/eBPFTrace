@@ -80,7 +80,7 @@ class WorkloadDagTest(unittest.TestCase):
         self.assertEqual(self.capture.phases("KV_CONSUME")[0]["producer_epoch"], "3")
 
     def test_sglang_overlap_result_identity_and_uninstall(self):
-        req = Obj(rid="secret-request-id", output_ids=[], finished=lambda: True)
+        req = Obj(rid="secret-request-id", output_ids=[], finished=lambda: True, finished_reason=Obj(is_error=False))
         native = Obj(reqs=[req], forward_mode=Obj(name="EXTEND"))
 
         class Scheduler:
@@ -108,6 +108,47 @@ class WorkloadDagTest(unittest.TestCase):
         self.assertNotIn(req.rid, json.dumps(self.capture.events))
         self.assertEqual(len(self.capture.phases("FINISH")), 1)
         self.assertEqual(len(self.capture.phases("QUEUE")), 1)
+
+    def test_cancelled_overlap_cannot_consume_reused_request_or_drop_live_peer(self):
+        cancelled = Obj(rid="old", output_ids=[1], finished=lambda: True, finished_reason=Obj(is_error=False))
+        live = Obj(rid="live", output_ids=[2], finished=lambda: True, finished_reason=Obj(is_error=False))
+        failed = Obj(rid="failed", output_ids=[], finished=lambda: True, finished_reason=Obj(is_error=True))
+        scheduler = Obj(_add_request_to_queue=lambda req: None, run_batch=lambda batch: Native(),
+                        abort_request=lambda req: None, process_batch_result=lambda batch, result: None)
+        batch = Obj(reqs=[cancelled, live, failed], forward_mode=Obj(name="EXTEND"))
+        with inference.SchedulerCallbacks(self.capture, "sglang", engine_version="0.5.6", **self.options) as cb:
+            with patch("importlib.metadata.version", return_value="0.5.6"), cb.attach(scheduler) as hooks:
+                for req in batch.reqs:
+                    scheduler._add_request_to_queue(req)
+                result = scheduler.run_batch(batch)
+                scheduler.abort_request(Obj(abort_all=False, rid="old"))
+                scheduler._add_request_to_queue(Obj(rid="old"))
+                scheduler.process_batch_result(batch, result)
+                self.assertEqual(hooks.errors, 1)
+                scheduler.abort_request(Obj(abort_all=True))
+        self.assertEqual(len(self.capture.phases("CANCEL")), 2)
+        self.assertEqual([p["result"] for p in self.capture.phases("FINISH")], ["SATISFIED", "ERROR"])
+        self.assertEqual(len(self.capture.phases("OUTPUT")), 1)
+        self.assertNotIn("batch_id", self.capture.phases("OUTPUT")[0])
+        self.assertEqual([e["gap"]["reason"] for e in self.capture.events if "gap" in e],
+                         ["workload_unverified_batch"])
+        self.assertFalse(any("batch_membership" in x for x in self.capture.events))
+
+    def test_vllm_abort_and_unknown_finish_reason_cannot_become_success(self):
+        requests = {rid: Obj(request_id=rid, num_computed_tokens=1, num_prompt_tokens=1) for rid in "abc"}
+        batch = Native(num_scheduled_tokens=dict.fromkeys(requests, 1), total_num_scheduled_tokens=3,
+                       scheduled_cached_reqs=Obj(req_ids=[], resumed_from_preemption=[]))
+        result = {0: Obj(outputs=[Obj(request_id=rid, new_token_ids=[], finish_reason=reason)
+                                  for rid, reason in zip(requests, (2, 7, 0))])}
+        scheduler = Obj(requests=requests, add_request=lambda request: None, schedule=lambda: batch,
+                        update_from_output=lambda batch, result: result, finish_requests=lambda *args: None)
+        with inference.SchedulerCallbacks(self.capture, "vllm", engine_version="0.11.0", **self.options) as cb:
+            with patch("importlib.metadata.version", return_value="0.11.0"), cb.attach(scheduler):
+                for req in requests.values():
+                    scheduler.add_request(req)
+                self.assertIs(scheduler.update_from_output(scheduler.schedule(), result), result)
+        self.assertEqual([p["result"] for p in self.capture.phases("CANCEL")], ["CANCELLED"])
+        self.assertEqual([p["result"] for p in self.capture.phases("FINISH")], ["ERROR", "SATISFIED"])
 
     def test_vllm_actual_output_and_failure_isolation(self):
         req = Obj(request_id="private-id", num_computed_tokens=3, num_prompt_tokens=3)

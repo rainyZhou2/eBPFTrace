@@ -14,6 +14,21 @@ def _arg(args, kwargs, name, index=0):
     return args[index] if len(args) > index else kwargs[name]
 
 
+def _vllm_outcome(reason):
+    if reason is None:
+        return None
+    if isinstance(reason, bool) or not isinstance(reason, int):
+        return "ERROR"
+    return {0: "SATISFIED", 1: "SATISFIED", 2: "CANCELLED"}.get(reason, "ERROR")
+
+
+def _sglang_outcome(req):
+    if not req.finished():
+        return None
+    reason = getattr(req, "finished_reason", None)
+    return "SATISFIED" if getattr(reason, "is_error", None) is False else "ERROR"
+
+
 class SchedulerHooks:
     """Attach on a quiescent, single-threaded scheduler. No model or token objects are retained."""
 
@@ -74,10 +89,11 @@ class SchedulerHooks:
             function(*args)
         except Exception:
             # Library callbacks must preserve both scheduler return values and scheduler exceptions.
-            self.errors += 1
-            with self._cb._ready:
-                self._cb.dropped += 1
-                self._cb._overflow += 1
+            self._gap("scheduler_callback_error")
+
+    def _gap(self, reason):
+        self.errors += 1
+        self._cb._drop(reason)
 
     def _wrap(self, name, original):
         @wraps(original)
@@ -133,12 +149,13 @@ class SchedulerHooks:
             if len(batch.reqs) > 256:
                 raise ValueError("scheduler batch capacity")
             if batch.reqs:
-                outputs = [(r.rid, len(r.output_ids) - self._counts[r.rid], r.finished()) for r in batch.reqs]
+                outputs = [(r.rid, len(r.output_ids) - self._counts.get(r.rid, 0), _sglang_outcome(r))
+                           for r in batch.reqs]
                 self._complete(_arg(args, kwargs, "result", 1), outputs, end)
         else:
             batch = _arg(args, kwargs, "scheduler_output")
             if batch.num_scheduled_tokens:
-                outputs = [(o.request_id, len(o.new_token_ids), o.finish_reason is not None)
+                outputs = [(o.request_id, len(o.new_token_ids), _vllm_outcome(o.finish_reason))
                            for group in result.values() for o in group.outputs]
                 self._complete(batch, outputs, end)
 
@@ -186,17 +203,24 @@ class SchedulerHooks:
         if ref() is not ticket or len({row[0] for row in outputs}) != len(outputs):
             raise ValueError("ambiguous completion")
         members = dict(zip(ids, snapshot.members))
-        for rid, count, _ in outputs:
-            if count < 0 or members[rid] is not self._handles[rid]:
-                raise ValueError("stale scheduler output")
-        self._cb.completed(snapshot, end)
-        for rid, count, done in outputs:
+        current = self._cb._current_members(snapshot)
+        active = {rid for rid, member in members.items() if member in current and self._handles.get(rid) is member}
+        if any(rid not in members or (rid in active and count < 0) for rid, count, _ in outputs):
+            raise ValueError("invalid scheduler output")
+        binding = {}
+        if len(active) == len(ids):
+            self._cb.completed(snapshot, end)
+            binding = dict(batch_id=snapshot.batch_id, generation=snapshot.generation)
+        else:
+            self._gap("workload_unverified_batch")
+        for rid, count, outcome in outputs:
+            if rid not in active:
+                continue
             if count:
-                self._cb.output(self._handles[rid], end, token_index=self._counts[rid], tokens=count,
-                                batch_id=snapshot.batch_id, generation=snapshot.generation)
+                self._cb.output(members[rid], end, token_index=self._counts[rid], tokens=count, **binding)
                 self._counts[rid] += count
-            if done:
-                self._retire(rid, end, "SATISFIED")
+            if outcome is not None:
+                self._retire(rid, end, outcome)
 
     def _retire(self, rid, end, result):
         self._cb.finish(self._handles[rid], end, result=result)

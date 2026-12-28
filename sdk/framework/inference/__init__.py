@@ -285,6 +285,16 @@ class SchedulerCallbacks(InferenceCallbacks):
         """Install and restore instance-local callbacks on the scheduler thread."""
         return SchedulerHooks(self, scheduler, request_identity)
 
+    def _current_members(self, scheduled):
+        self._check_owner()
+        with self._ready:
+            members = []
+            for key, generation in zip(scheduled.members, scheduled.participation):
+                state = self._active.get((key.unit_key, key.branch))
+                if state and state[0] is key and state[1].participation == generation:
+                    members.append(key)
+            return frozenset(members)
+
     def completed(self, scheduled, end_ns, *, result="SATISFIED", boundary_ref=None):
         self._check_owner()
         if not isinstance(scheduled, ScheduledBatch):

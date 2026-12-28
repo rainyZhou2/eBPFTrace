@@ -37,7 +37,10 @@ class RuntimeEvidence(unittest.TestCase):
         events = []
         sender = Obj(emit=lambda op, phase, *a, **kw: events.append((op, phase)))
         torch.distributed.all_gather_into_tensor = torch.distributed.reduce_scatter_tensor = lambda *a, **k: None
-        metadata = lambda name, seq: dict(retry_generation=2, channel=0, segment=seq)
+
+        def metadata(name, seq):
+            return dict(retry_generation=2, channel=0, segment=seq)
+
         with patch.dict("sys.modules", {"torch": torch}):
             trace = ProcessGroupTrace(sender, object(), group_uuid="group", membership_epoch=1,
                                       invocation_metadata=metadata)
@@ -164,7 +167,10 @@ class RuntimeEvidence(unittest.TestCase):
         scheduler = Obj(_add_request_to_queue=lambda req: None, run_batch=lambda batch: Native(),
                         abort_request=lambda req: None, process_batch_result=lambda batch, result: None,
                         send_kv_chunk=lambda req, last_chunk: setattr(req, "start_send_idx", 1))
-        route = lambda key, req: inference.SplitKV("node", "decode-" + key.unit_key, 2)
+
+        def route(key, req):
+            return inference.SplitKV("node", "decode-" + key.unit_key, 2)
+
         with inference.SchedulerCallbacks(self.capture, "sglang", engine_version="0.5.6", **self.options) as cb:
             with cb.attach(scheduler, cache=self.cache, split=route, request_identity=lambda rid: (rid, 1, "main")) as hooks:
                 for rid in ("one", "two"):

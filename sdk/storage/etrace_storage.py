@@ -6,6 +6,7 @@ import json
 import re
 import sys
 
+from _device import verify_physical
 from _placement import Placement
 from _records import Batch, InvalidCapture, canonical, digest, identity, number, outcome, require, token
 
@@ -78,14 +79,15 @@ class Trace:
             key = request_key(request)
             require(key not in self.requests, "duplicate client attempt")
             self.requests[key] = request
-        self.observations, physical = {}, set()
+        self.observations, physical = {}, {}
         require(len(self.requests) <= 16384 and len(capture["services"]) <= 16384, "request budget")
+        verify_physical(capture["services"], self.requests, request_key, same_content)
         for service in capture["services"]:
             target = placement.devices[service["target"]]
             key = (target["host"], target["host_boot"], target["device"], target["device_generation"],
                    token(service.get("physical_id", service["io_id"])))
-            require(key not in physical, "duplicate physical I/O")
-            physical.add(key)
+            require(key not in physical or (physical[key] and "bio_generation" in service), "duplicate physical I/O")
+            physical[key] = "bio_generation" in service
             for child in projections(service, self.requests):
                 name = token(child["io_id"])
                 require(name not in self.observations and len(self.observations) < 16384,
@@ -162,6 +164,10 @@ class Trace:
         physical = identity("storage_io", host, digest(d["host_boot"], token(s.get("physical_id", io_id))), d["device_generation"])
         role = identity("replica_role", host, token(s["role"]), d["target_generation"])
         resources = [disk, endpoint, resource, physical, role, *self.placement.resources(request, s, endpoint)]
+        if "bio_generation" in s:
+            resources.append(identity("storage_bio", host, s["physical_id"], s["bio_generation"]))
+            if "page_lineage" in s:
+                resources.append(identity("storage_pages", host, digest(s["page_lineage"]), d["device_generation"]))
         fields = dict(self.fields(request), actual_hit=True, device=disk, target=endpoint,
                       fragment_id=token(s["fragment"]))
         body = dict(fields, phase="DEVICE_SERVICE", outcome=outcome(s["status"]), end=b.stamp(finish))

@@ -80,3 +80,25 @@ class StorageExtents(unittest.TestCase):
         b.update(writeback_id="wb", writeback_ns=30)
         with self.assertRaises(ValueError):
             services(data)
+
+    def test_device_log_requires_prior_failure_and_positive_completion_on_retry(self):
+        from _device import Callbacks
+        data = capture()
+        data["requests"].append(dict(data["requests"][0], attempt=2, issue_ns=45))
+        device = Callbacks(data, "server", "boot")
+        for attempt, name in ((1, "failed"), (2, "io")):
+            device.accept("TARGET", [name, "request", str(attempt), "t", "disk", "2", "3", "a", "head",
+                                    "0", "4096", "WRITE", "0", "failed" if attempt == 2 else "",
+                                    "5" if attempt == 2 else "0", "cluster", "node", "chunk", "chain", "1"])
+            device.accept("BIO_SUBMIT", ["bio", str(attempt), "0", "4096", "20" if attempt == 1 else "50", name])
+            device.accept("BIO_END", ["bio", str(attempt), "40" if attempt == 1 else "60",
+                                     "ERROR" if attempt == 1 else "SATISFIED", "0" if attempt == 1 else "4096"])
+        device.accept("CONFIRM", ["io", "70"])
+        data["services"] = list(device.hits())
+        data["commit"]["attempt"] = 2
+        rows = services(data)
+        self.assertEqual(rows[1]["storage_io"]["retry_after"], rows[0]["id"])
+        self.assertEqual(rows[2]["storage_io"]["accepted"], [rows[1]["id"]])
+        data["services"][1]["backoff_ns"] = 6
+        with self.assertRaises(ValueError):
+            services(data)

@@ -9,6 +9,7 @@ import stat
 import sys
 import zlib
 
+from _device import Callbacks, KINDS
 from _records import InvalidCapture, canonical, number, outcome, require, token
 from etrace_storage import export, unique_object
 
@@ -17,7 +18,7 @@ MAX_BYTES = 32 << 20
 MAX_LINE = 16384
 ROLES = {
     "client": {"3FS", "OBJECT", "COMMIT", "MULTIPART", "S3_RETRY"},
-    "server": {"ISSUE", "MERGE", "DISPATCH", "COMPLETE", "DURABLE", "ACK",
+    "server": KINDS | {"MINIO_BIND", "ISSUE", "MERGE", "DISPATCH", "COMPLETE", "DURABLE", "ACK",
                "COMPLETE_WRITE", "WRITEBACK", "MERGED_ACK", "3FS_BIND"},
     "trainer": {"CHECKPOINT", "JOIN"},
 }
@@ -217,8 +218,17 @@ def assemble(base, sources):
         require(role in ROLES and identity not in seen, "duplicate source or role")
         seen.add(identity)
         scope = [token(base[k]) for k in ("job", "cluster", "capture_id", "snapshot_ref")] + [host, boot, role]
+        device = Callbacks(base, host, boot) if role == "server" else None
         for kind, row in _journal(Path(path), scope, remaining):
-            if role == "server":
+            if kind in KINDS:
+                device.accept(kind, row)
+            elif kind == "MINIO_BIND":
+                name, op, *fields = row
+                member = device.logical[token(name)]
+                require(base["backend"] == "object" and "object_token" not in member and member["operation"] == op,
+                        "conflicting audit evidence")
+                member.update(_object(fields, base["endpoint_scope"]))
+            elif role == "server":
                 service_log.progress(kind, row, host, boot)
             elif kind in ("3FS", "OBJECT"):
                 require(len(result["requests"]) < 16384, "request count exceeded")
@@ -243,6 +253,11 @@ def assemble(base, sources):
                 future, generation, begin, end, status = row
                 result["join"] = dict(host=host, future_id=token(future), generation=integer(generation),
                                       begin_ns=integer(begin), end_ns=integer(end), status=outcome(status))
+        if device and device.count:
+            for hit in device.hits():
+                require(hit["io_id"] not in service_log.rows and len(service_log.rows) < 16384,
+                        "duplicate physical I/O")
+                service_log.rows[hit["io_id"]] = hit
     require("checkpoint" in result and result["requests"] and service_log.rows, "missing execution source")
     require(all("complete_ns" in row for row in service_log.rows.values()), "missing terminal completion")
     wire = {}

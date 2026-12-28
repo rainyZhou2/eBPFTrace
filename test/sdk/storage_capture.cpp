@@ -31,7 +31,7 @@ struct StorageEventTrace {
 };
 
 struct Mapper {
-	std::string request(int tag, size_t index) const { return tag == 9 && !index ? "request" : "other"; }
+	std::string request(int tag, size_t index) const { return tag == 9 && !index ? "request" : "second"; }
 	std::string chunk(int id) const { return id == 23 ? "chunk" : "other"; }
 	std::string chain(int id) const { return id == 5 ? "chain" : "other"; }
 	std::string version(int id) const { return std::to_string(id); }
@@ -44,7 +44,8 @@ int main(int argc, char** argv) {
 	if (argc != 3)
 		return 2;
 	const std::string mode = argv[2];
-	const bool merged = mode == "merged" || mode == "both";
+	const bool device = mode == "device" || mode == "invalid-page";
+	const bool merged = mode == "merged" || mode == "both" || device;
 	const bool multipart = mode == "multipart";
 	const bool object = mode == "object" || multipart;
 	Scope scope{"job", "cluster", "capture", "snap", "trainer", "trainer-boot", Role::Client};
@@ -79,9 +80,12 @@ int main(int argc, char** argv) {
 			worker.join();
 		return client.seal() && client.dropped() == 0 ? 0 : 1;
 	}
-	const bool native = mode == "rpc" || mode == "stale" || mode == "foreign";
+	const bool native = device || mode == "rpc" || mode == "stale" || mode == "foreign";
+	WriteReq rpc;
+	if (device)
+		rpc.payload.length = 2048;
 	const Mapper mapper;
-	bool accepted = native   ? ThreeFSObserver::write(client, WriteReq{}, {"inode", 3, 0, "table", "1"}, 10, mapper)
+	bool accepted = native   ? ThreeFSObserver::write(client, rpc, {"inode", 3, 0, "table", "1"}, 10, mapper)
 	                : object ? client.request(request, key)
 	                         : client.request(request, file);
 	if (mode == "invalid")
@@ -109,46 +113,71 @@ int main(int argc, char** argv) {
 	scope.host = "server";
 	scope.boot = "boot";
 	Journal server(argv[1], "server", scope);
-	PhysicalIO io{"request", 1, "io", "t", "disk", 3, 2, "head", "a", 0, 4096, 20, !object};
-	if (mode == "split" || mode == "short") {
-		io.length = 2048;
-		auto part = io;
-		part.io_id = "first";
-		io.offset = 2048;
-		if (mode == "short")
-			part.length = 4096;
-		if (!server.issue(part) || !server.writeback("first", "wb", 15, 19) ||
-		    !server.complete_write("first", 55, Outcome::Satisfied, 2048))
-			return 12;
+	if (device) {
+		StorageEventTrace trace;
+		trace.updateReq = rpc;
+		TargetBinding binding{"io", "disk", "head", "a", 3, 2, true};
+		if (!ThreeFSObserver::receive(server, trace, binding, 0, mapper))
+			return 20;
+		binding.id = "second-io";
+		trace.updateReq.tag = 10;
+		trace.updateReq.payload.offset = 2048;
+		const std::array<std::string_view, 2> owners{"io", "second-io"};
+		const DeviceRef bio{"bio", 3}, tail{"bio", 4};
+		if (!ThreeFSObserver::receive(server, trace, binding, 0, mapper) ||
+		    !server.dirty("io", {"page", 1}, 0, 2048, 14) ||
+		    !server.dirty("second-io", {"page", 2}, 2048, 2048, 15) ||
+		    !server.page_writeback("io", {"page", 1}, "wb", 17) ||
+		    !server.page_writeback("second-io", {"page", mode == "invalid-page" ? 1u : 2u}, "wb", 18) ||
+		    !server.submit_bio(bio, 0, 4096, 20, owners) || !server.dispatch_bio(bio, 24) ||
+		    !server.end_bio(bio, 40, Outcome::Satisfied, 3072) ||
+		    !server.submit_bio(tail, 3072, 1024, 45, std::span(owners).last(1)) ||
+		    !server.end_bio(tail, 60, Outcome::Satisfied, 1024) ||
+		    !server.flush_target("io", 70, 80) || !server.flush_target("second-io", 70, 80) ||
+		    !server.confirm("io", 81) || !server.confirm("second-io", 82))
+			return 21;
+	} else {
+		PhysicalIO io{"request", 1, "io", "t", "disk", 3, 2, "head", "a", 0, 4096, 20, !object};
+		if (mode == "split" || mode == "short") {
+			io.length = 2048;
+			auto part = io;
+			part.io_id = "first";
+			io.offset = 2048;
+			if (mode == "short")
+				part.length = 4096;
+			if (!server.issue(part) || !server.writeback("first", "wb", 15, 19) ||
+			    !server.complete_write("first", 55, Outcome::Satisfied, 2048))
+				return 12;
+		}
+		if (merged)
+			io.physical_id = "bio";
+		const std::array<RequestRef, 2> members{{{"request", 1}, {"second", 1}}};
+		const bool split = mode == "split" || mode == "short";
+		StorageEventTrace trace;
+		if (mode == "stale")
+			trace.updateReq.payload.key.chunkId = 24;
+		if (mode == "foreign")
+			trace.targetId = 14;
+		const bool issued = native ? ThreeFSObserver::update(server, trace, io, 0, mapper)
+		                           : server.issue(io, object ? &key : nullptr);
+		if (mode == "foreign")
+			return !issued && !server.seal() && server.dropped() == 1 ? 0 : 1;
+		if (!issued || (split && !server.writeback("io", "wb", 15, 19)) || (merged && !server.merge("io", members)) ||
+		    !server.dispatch("io", 24) || !server.complete("io", 70, Outcome::Satisfied))
+			return 5;
+		if (!object && mode != "missing" && !server.durable("io", 71, 80))
+			return 6;
+		const std::array<std::string_view, 2> segments{"first", "io"};
+		auto parts = std::span<const std::string_view>(segments).first(split ? 2 : 0);
+		if (!server.ack("io", 81, Outcome::Satisfied, parts))
+			return 7;
+		if (multipart &&
+		    (!server.issue({"second", 1, "io2", "u", "other", 3, 2, "tail", "b", 4096, 4096, 21, false}, &second) ||
+		     !server.complete("io2", 75, Outcome::Satisfied) || !server.ack("io2", 82, Outcome::Satisfied)))
+			return 13;
+		if (mode == "both" && !server.merged_ack("io", {"second", 1}, "projection", 83, Outcome::Satisfied))
+			return 15;
 	}
-	if (merged)
-		io.physical_id = "bio";
-	const std::array<RequestRef, 2> members{{{"request", 1}, {"second", 1}}};
-	const bool split = mode == "split" || mode == "short";
-	StorageEventTrace trace;
-	if (mode == "stale")
-		trace.updateReq.payload.key.chunkId = 24;
-	if (mode == "foreign")
-		trace.targetId = 14;
-	const bool issued = native ? ThreeFSObserver::update(server, trace, io, 0, mapper)
-	                           : server.issue(io, object ? &key : nullptr);
-	if (mode == "foreign")
-		return !issued && !server.seal() && server.dropped() == 1 ? 0 : 1;
-	if (!issued || (split && !server.writeback("io", "wb", 15, 19)) || (merged && !server.merge("io", members)) ||
-	    !server.dispatch("io", 24) || !server.complete("io", 70, Outcome::Satisfied))
-		return 5;
-	if (!object && mode != "missing" && !server.durable("io", 71, 80))
-		return 6;
-	const std::array<std::string_view, 2> segments{"first", "io"};
-	auto parts = std::span<const std::string_view>(segments).first(split ? 2 : 0);
-	if (!server.ack("io", 81, Outcome::Satisfied, parts))
-		return 7;
-	if (multipart &&
-	    (!server.issue({"second", 1, "io2", "u", "other", 3, 2, "tail", "b", 4096, 4096, 21, false}, &second) ||
-	     !server.complete("io2", 75, Outcome::Satisfied) || !server.ack("io2", 82, Outcome::Satisfied)))
-		return 13;
-	if (mode == "both" && !server.merged_ack("io", {"second", 1}, "projection", 83, Outcome::Satisfied))
-		return 15;
 	if (!server.seal())
 		return 7;
 	scope.role = Role::Trainer;

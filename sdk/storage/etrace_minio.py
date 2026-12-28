@@ -98,3 +98,35 @@ def seal_server(path, base, entries, hits, *, host, boot, deployment, opaque):
     require(count, "audit alone cannot establish physical I/O")
     spool.extend(_row("SEAL", count, zlib.crc32(spool)))
     _publish(path, spool)
+
+
+def seal_device(path, base, entries, callbacks, *, host, boot, deployment, opaque):
+    """Bind a Go target journal to independently tokenized MinIO audit responses."""
+    from pathlib import Path
+    from _device import Callbacks, KINDS
+    from storage_capture import _journal
+
+    require(base["backend"] == "object" and deployment, "invalid object source")
+    endpoint = token(base["endpoint_scope"])
+    requests, uploads = _audit(entries, deployment, opaque)
+    scope = [token(base[k]) for k in ("job", "cluster", "capture_id", "snapshot_ref")] + [host, boot, "server"]
+    device = Callbacks(base, host, boot)
+    spool = bytearray(_row("ETRACE_STORAGE_1", *scope))
+    for kind, fields in _journal(Path(callbacks), scope, [MAX_BYTES]):
+        require(kind in KINDS, "unexpected device record")
+        device.accept(kind, fields)
+        spool.extend(_row(kind, *fields))
+    for hit in device.hits():
+        require(hit["request_id"] in requests, "unaudited operation")
+    count = device.count
+    for name, target in device.logical.items():
+        op, bucket, obj, version, upload, part, success = requests[target["request_id"]]
+        if upload:
+            version = uploads[bucket, obj, upload]
+        require(target["operation"] == op and (success or "ack_ns" not in target), "contradictory audit status")
+        binding = _row("MINIO_BIND", name, op, endpoint, bucket, obj, version, upload, part)
+        require(count < 65536 and len(spool) + len(binding) + 64 <= MAX_BYTES, "device journal capacity")
+        spool.extend(binding)
+        count += 1
+    spool.extend(_row("SEAL", count, zlib.crc32(spool)))
+    _publish(path, spool)

@@ -42,6 +42,19 @@ struct ObjectKey {
 	uint32_t part_no;
 };
 
+struct TargetBinding {
+	std::string id, device, role, fragment;
+	uint64_t target_generation, device_generation;
+	bool buffered;
+	std::string retry_of{};
+	uint64_t backoff_ns = 0;
+};
+
+struct DeviceRef {
+	std::string_view id;
+	uint64_t generation;
+};
+
 struct PhysicalIO {
 	std::string request_id;
 	uint64_t attempt;
@@ -84,6 +97,16 @@ public:
 
 	[[nodiscard]] bool request(const Request&, const ThreeFSKey&) noexcept;
 	[[nodiscard]] bool request(const Request&, const ObjectKey&) noexcept;
+	[[nodiscard]] bool dirty(std::string_view target, DeviceRef page, uint64_t offset, uint64_t length,
+	                         uint64_t at) noexcept;
+	[[nodiscard]] bool page_writeback(std::string_view target, DeviceRef page, std::string_view writeback,
+	                                  uint64_t at) noexcept;
+	[[nodiscard]] bool submit_bio(DeviceRef bio, uint64_t offset, uint64_t length, uint64_t at,
+	                              std::span<const std::string_view> targets) noexcept;
+	[[nodiscard]] bool dispatch_bio(DeviceRef bio, uint64_t at) noexcept;
+	[[nodiscard]] bool end_bio(DeviceRef bio, uint64_t at, Outcome, uint64_t transferred) noexcept;
+	[[nodiscard]] bool flush_target(std::string_view target, uint64_t begin, uint64_t end) noexcept;
+	[[nodiscard]] bool confirm(std::string_view target, uint64_t at) noexcept;
 	[[nodiscard]] bool issue(const PhysicalIO&, const ObjectKey* observed = nullptr) noexcept;
 	[[nodiscard]] bool merge(std::string_view io, std::span<const RequestRef> requests) noexcept;
 	[[nodiscard]] bool dispatch(std::string_view io, uint64_t at_ns) noexcept;
@@ -109,6 +132,9 @@ public:
 private:
 	friend class ThreeFSObserver;
 	[[nodiscard]] bool reject() noexcept;
+	[[nodiscard]] bool target_threefs(const TargetBinding&, const Request&, std::string_view target,
+	                                  std::string_view cluster, std::string_view node, std::string_view chunk,
+	                                  std::string_view chain, std::string_view version) noexcept;
 	[[nodiscard]] bool bind_threefs(std::string_view io, std::string_view cluster, std::string_view node,
 	                                std::string_view chunk, std::string_view chain, std::string_view version,
 	                                Operation op, uint64_t offset, uint64_t length) noexcept;

@@ -329,3 +329,76 @@ uint64_t Journal::dropped() const noexcept {
 }
 
 }  // namespace etrace::storage
+
+namespace etrace::storage {
+namespace {
+std::string reference(DeviceRef ref) {
+	check(ref.generation > 0);
+	return token(ref.id) + "\t" + std::to_string(ref.generation);
+}
+}  // namespace
+
+bool Journal::target_threefs(const TargetBinding& b, const Request& req, std::string_view target,
+                             std::string_view cluster, std::string_view node, std::string_view chunk,
+                             std::string_view chain, std::string_view version) noexcept {
+	return impl_->enqueue(Role::Server, [&] {
+		check(req.attempt && b.target_generation && b.device_generation && (req.operation == Operation::Write || !b.buffered));
+		return "TARGET\t" + token(b.id) + "\t" + token(req.request_id) + "\t" + std::to_string(req.attempt) +
+		       "\t" + token(target) + "\t" + token(b.device) + "\t" + std::to_string(b.device_generation) +
+		       "\t" + std::to_string(b.target_generation) + "\t" + token(b.fragment) + "\t" + token(b.role) +
+		       "\t" + std::to_string(req.offset) + "\t" + std::to_string(req.length) +
+		       (req.operation == Operation::Write ? "\tWRITE\t" : "\tREAD\t") + std::to_string(b.buffered) +
+		       "\t" + optional_token(b.retry_of) + "\t" + std::to_string(b.backoff_ns) + "\t" + token(cluster) +
+		       "\t" + token(node) + "\t" + token(chunk) + "\t" + token(chain) + "\t" + token(version);
+	});
+}
+
+bool Journal::dirty(std::string_view target, DeviceRef page, uint64_t offset, uint64_t length, uint64_t at) noexcept {
+	return impl_->enqueue(Role::Server, [&] {
+		return "DIRTY\t" + token(target) + "\t" + reference(page) + "\t" + std::to_string(offset) + "\t" +
+		       std::to_string(length) + "\t" + std::to_string(at);
+	});
+}
+
+bool Journal::page_writeback(std::string_view target, DeviceRef page, std::string_view writeback, uint64_t at) noexcept {
+	return impl_->enqueue(Role::Server, [&] {
+		return "PAGE_WRITEBACK\t" + token(target) + "\t" + reference(page) + "\t" + token(writeback) +
+		       "\t" + std::to_string(at);
+	});
+}
+
+bool Journal::submit_bio(DeviceRef bio, uint64_t offset, uint64_t length, uint64_t at,
+                         std::span<const std::string_view> targets) noexcept {
+	return impl_->enqueue(Role::Server, [&] {
+		check(!targets.empty() && length && at);
+		return "BIO_SUBMIT\t" + reference(bio) + "\t" + std::to_string(offset) + "\t" +
+		       std::to_string(length) + "\t" + std::to_string(at) + names(targets);
+	});
+}
+
+bool Journal::dispatch_bio(DeviceRef bio, uint64_t at) noexcept {
+	return impl_->enqueue(Role::Server, [&] {
+		return "BIO_DISPATCH\t" + reference(bio) + "\t" + std::to_string(at);
+	});
+}
+
+bool Journal::end_bio(DeviceRef bio, uint64_t at, Outcome outcome, uint64_t transferred) noexcept {
+	return impl_->enqueue(Role::Server, [&] {
+		check((outcome == Outcome::Satisfied) == (transferred != 0));
+		return "BIO_END\t" + reference(bio) + "\t" + std::to_string(at) + "\t" + status(outcome) +
+		       "\t" + std::to_string(transferred);
+	});
+}
+
+bool Journal::flush_target(std::string_view target, uint64_t begin, uint64_t end) noexcept {
+	return impl_->enqueue(Role::Server, [&] {
+		return "FLUSH\t" + token(target) + "\t" + std::to_string(begin) + "\t" + std::to_string(end);
+	});
+}
+
+bool Journal::confirm(std::string_view target, uint64_t at) noexcept {
+	return impl_->enqueue(Role::Server, [&] {
+		return "CONFIRM\t" + token(target) + "\t" + std::to_string(at);
+	});
+}
+}  // namespace etrace::storage

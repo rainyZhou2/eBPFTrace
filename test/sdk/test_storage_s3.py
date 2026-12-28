@@ -123,3 +123,42 @@ class MinioAudit(unittest.TestCase):
             self.assertNotIn(b"private", path.read_bytes())
             scope = ["job", "cluster", "capture", "snap", "server", "boot", "server"]
             self.assertEqual([k for k, _ in _journal(path, scope, [MAX_BYTES])], ["ISSUE", "COMPLETE", "ACK"])
+
+    def test_go_target_journal_audit_and_client_binding(self):
+        import os
+        import shutil
+        import subprocess
+        from etrace_minio import seal_device
+        from storage_capture import assemble
+        import zlib
+        if not shutil.which("go"):
+            self.skipTest("Go compiler unavailable")
+        base = objects()
+        for key in ("services", "requests", "commit", "join", "checkpoint"):
+            base.pop(key)
+        entry = dict(version="1", deploymentid="d1", trigger="incoming", requestID="private-request",
+                     api=dict(name="GetObject", bucket="private-bucket", object="private-object", statusCode=200),
+                     responseHeader={"X-Amz-Version-Id": "private-version"})
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            journal, server = root / "device", root / "server"
+            subprocess.run(["go", "test", "-count=1", "target.go", "target_test.go"],
+                           cwd=Path(__file__).resolve().parents[2] / "sdk/storage/minio",
+                           timeout=120, capture_output=True, check=True,
+                           env=dict(os.environ, ETRACE_TEST_DEVICE_JOURNAL=str(journal)))
+            args = dict(host="server", boot="boot", deployment="d1", opaque=opaque)
+            with self.assertRaises(ValueError):
+                seal_device(server, base, [dict(entry, requestID="other")], journal, **args)
+            seal_device(server, base, [entry], journal, **args)
+            self.assertNotIn(b"private", server.read_bytes())
+            sources = [("server", "server", "boot", server)]
+            for role, body in (("client", "OBJECT\trequest\t1\tREAD\t0\t4096\t10\tendpoint\tbucket\tobject\tv1\t\t0"),
+                               ("trainer", "CHECKPOINT\tckpt\t3\ts\tf\t1\t0\t0")):
+                path = root / role
+                text = f"ETRACE_STORAGE_1\tjob\tcluster\tcapture\tsnap\ttrainer\ttrainer-boot\t{role}\n{body}\n".encode()
+                path.write_bytes(text + f"SEAL\t1\t{zlib.crc32(text)}\n".encode())
+                path.chmod(0o600)
+                sources.append((role, "trainer", "trainer-boot", path))
+            data = assemble(base, sources)
+            self.assertEqual(data["services"][0]["bio_generation"], 11)
+            self.assertEqual(data["services"][0]["ack_ns"], 75)

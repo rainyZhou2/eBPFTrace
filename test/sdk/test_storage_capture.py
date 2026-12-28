@@ -175,3 +175,24 @@ class NativeStorage(unittest.TestCase):
             observer.seal(root / "bound", base, host="trainer", boot="trainer-boot", commit=commit)
             sources[0] = ("client", "trainer", "trainer-boot", root / "bound")
             self.assertEqual(storage_capture.assemble(base, sources)["commit"], commit)
+
+    def test_bound_target_hooks_reconstruct_merged_bio_short_completion_and_page_generation(self):
+        from etrace_storage import export
+        root, base = self.prepare("device")
+        data = self.assemble(root, base)
+        rows = data["services"]
+        self.assertEqual(sorted(s["length"] for s in rows), [1024, 1024, 2048])
+        self.assertEqual(len({s["physical_id"] for s in rows}), 2)
+        self.assertEqual(sum(len(s.get("segments", [])) for s in rows), 3)
+        result = export(data, job="job", cluster="cluster", host="server")
+        if os.environ.get("ETRACE_PROTO_TEST"):
+            from causality.v1.service_pb2 import FactBatch
+            from google.protobuf.json_format import ParseDict
+            ParseDict(result, FactBatch())
+        for event in result["events"]:
+            if "storage_io" in event:
+                self.assertTrue({"storage_pages", "storage_bio", "storage_writeback"}
+                                <= {r["kind"] for r in event["resources"]})
+        root, base = self.prepare("invalid-page")
+        with self.assertRaises(ValueError):
+            self.assemble(root, base)

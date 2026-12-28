@@ -67,7 +67,50 @@ public:
 		return journal.reject();
 	}
 
+	template <class StorageEventTrace, class Mapper>
+	[[nodiscard]] static bool receive(Journal& journal, const StorageEventTrace& trace,
+	                                  const TargetBinding& binding, uint64_t chunk_base,
+	                                  const Mapper& mapper) noexcept {
+		try {
+			const auto& rpc = trace.updateReq;
+			if (rpc.payload.isWrite())
+				return target(journal, binding, rpc, rpc.payload, 0, Operation::Write, chunk_base,
+				              trace.clusterId, mapper.node(trace.nodeId), mapper.target(trace.targetId), mapper);
+		} catch (...) {
+			return journal.reject();
+		}
+		return journal.reject();
+	}
+
+	template <class BatchReadReq, class Mapper, class Node, class Target>
+	[[nodiscard]] static bool receive_read(Journal& journal, const BatchReadReq& req, size_t index,
+	                                       std::string_view cluster, const Node& node, const Target& target_id,
+	                                       const TargetBinding& binding, uint64_t chunk_base,
+	                                       const Mapper& mapper) noexcept {
+		try {
+			return target(journal, binding, req, req.payloads.at(index), index, Operation::Read, chunk_base,
+			              cluster, mapper.node(node), mapper.target(target_id), mapper);
+		} catch (...) {
+			return journal.reject();
+		}
+	}
+
 private:
+	template <class Rpc, class Payload, class Mapper>
+	static bool target(Journal& journal, const TargetBinding& binding, const Rpc& rpc, const Payload& payload,
+	                   size_t index, Operation op, uint64_t base, std::string_view cluster, std::string_view node,
+	                   std::string_view target_id, const Mapper& mapper) {
+		const auto& key = payload.key;
+		if (!payload.length || base > std::numeric_limits<uint64_t>::max() - payload.offset ||
+		    base + payload.offset > std::numeric_limits<uint64_t>::max() - payload.length)
+			return journal.reject();
+		return journal.target_threefs(
+		        binding, {mapper.request(rpc.tag, index), uint64_t{rpc.retryCount} + 1, op,
+		                  base + payload.offset, payload.length, 0},
+		        target_id, cluster, node, mapper.chunk(key.chunkId), mapper.chain(key.vChainId.chainId),
+		        mapper.version(key.vChainId.chainVer));
+	}
+
 	template <class Rpc, class Payload, class Mapper>
 	static bool client(Journal& journal, const Rpc& rpc, const Payload& payload, size_t index, Operation op,
 	                   const FilePlacement& file, uint64_t at, const Mapper& mapper) {

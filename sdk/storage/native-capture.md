@@ -49,3 +49,21 @@ python3 sdk/storage/storage_capture.py --job job --cluster cluster --host traine
 ```
 
 The converter rejects unsealed, symlinked, foreign or oversized files and reuses the existing storage exporter for all placement, range, delivery and consumption validation. It emits one FactBatch to stdout. Add `--manifest` to inspect coverage before sending through the existing authenticated push path. One export accepts at most 256 sources and 32 MiB of journals. Monitor loss, fsync latency, spool capacity and rejected captures. Stop hooks, drain producers, seal complete captures and preserve already acknowledged batches during rollback. No storage placement or disk configuration changes are required.
+
+## Native target and BIO callbacks
+
+Use the typed callbacks when the application can preserve a logical target ID into a trusted device observer. The C++ and Go producers share the server journal. Each callback records an observed boundary. The importer reconstructs the per-request services, split sets, physical identities, merged extents, queue and service times, page lineage and flush relationships.
+
+| Instrumentation boundary | 3FS | MinIO |
+|---|---|---|
+| Client RPC | `ThreeFSObserver::write` or `read` | Botocore `S3Observer` |
+| Target selected by the server | `ThreeFSObserver::receive` on StorageEventTrace or `receive_read` on BatchReadReq | [Go Recorder.Open](minio/target.go) on the local disk handler using the mapped wire request ID |
+| Dirtying and writeback of a buffered range | `Journal::dirty`, `page_writeback` | `Dirty`, `Writeback` |
+| Submission, optional dispatch, completion | `submit_bio`, `dispatch_bio`, `end_bio` | `Submit`, `Dispatch`, `Complete` |
+| Successful flush and actual protocol ACK | `flush_target`, `confirm` | `Flush`, `Confirm` |
+
+Use a trusted device registry for target and device generations. Keep the callback's logical operation ID stable within the capture. Map every contributing target ID in file-byte order at BIO submission. Page and BIO IDs are opaque tokens with a positive generation per reuse. Record transferred bytes on success and zero on failure. A short successful write affects only the completed prefix. Later BIOs must cover the tail exactly before a successful ACK. A failed attempt gets no delivery ACK. When a later request explicitly retries it, carry its operation ID in retry_of and the observed backoff. Each acknowledged buffered target requires one common writeback ID across all its segments. Missing, overlapping, late or ambiguous evidence rejects the capture.
+
+For Go, build the stdlib-only package under `sdk/storage/minio` in the instrumented server tree. Supply the host boot and snapshot scope to `New`. After draining the callbacks, call `Recorder.Seal` on an exclusive 0600 staging file, sync it and publish under an immutable name. On a trusted collector, call `etrace_minio.seal_device(output_path, base, audit_entries, native_path, host=..., boot=..., deployment=..., opaque=...)`. This matches each observed operation to the independently mapped MinIO audit and produces a server journal for `storage_capture.py`. The raw Go journal alone lacks the audit binding and cannot authorize an object hit.
+
+Retain source journals alongside the replay window. Existing v1 facts contain storage_bio, storage_writeback and a digest of the page lineage. Individual page IDs and timestamps remain in the protected journal. The bridge can verify explicit callbacks only. A stock server requires deployment-specific RPC and backend call sites plus a kernel or storage observer that propagates the operation through page dirtying, BIO submission and completion. Neither the success of a file write nor an HTTP response supplies that mapping. Disable these call sites before rolling back the journal reader. Old readers reject the additional record types. Check hook losses and seal failures before publishing.

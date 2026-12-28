@@ -131,6 +131,7 @@ model::OffCPUEvent to_event(const RawEvent& e, int64_t mono_to_wall, const Stack
 	out.chain = to_chain(e.chain, lookup);
 	out.start = from_unix_nano(static_cast<int64_t>(e.start_ns) + mono_to_wall);
 	out.end = from_unix_nano(static_cast<int64_t>(e.end_ns) + mono_to_wall);
+	out.thread_birth_ns = (uint64_t{e.birth_hi} << 32) | e.birth_lo;
 	out.reason = reason(e.reason);
 	out.trace = trace_of(e.trace);
 	if (e.reason == kBpfReasonGpu) {

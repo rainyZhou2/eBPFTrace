@@ -1,7 +1,9 @@
 #pragma once
 #include <deque>
 #include <map>
+#include <mutex>
 #include <optional>
+#include <vector>
 #include "agent/policy/control_loop.h"
 #include "causality/v1/service.pb.h"
 
@@ -10,6 +12,25 @@ struct SloThresholds {
 	uint64_t step_ns = 0, ttft_ns = 0, tpot_ns = 0;
 	bool enabled() const { return step_ns || ttft_ns || tpot_ns; }
 };
+enum class Delivery { persisted, exported, lost };
+struct ProbeCounts {
+	uint64_t events = 0, bytes = 0, losses = 0;
+};
+
+class ProbeAccounting {
+public:
+	void start(const causality::v1::PlanAssignment& grant);
+	void bind(causality::v1::Event& event);
+	void record(const causality::v1::FactBatch& batch, Delivery stage);
+	ProbeCounts finish(const std::string& id);
+
+private:
+	std::mutex mutex_;
+	std::string id_;
+	std::vector<std::string> sources_;
+	ProbeCounts counts_;
+};
+
 class Capture {
 public:
 	Capture(uint64_t wait_ns, uint64_t p99_ns, bool followups, SloThresholds slo = {}, std::string workload = {});

@@ -3,7 +3,9 @@
 #include <set>
 #include <thread>
 
+#include <unistd.h>
 #include "agent/source/fact_pipeline.h"
+#include "agent/source/process_scope.h"
 #include "app/agent.h"
 #include "core/causality/ingest.h"
 #include "graph_worker/lease.h"
@@ -66,6 +68,26 @@ TEST(FactDelivery, RejectsOtherJobAndNeverCombinesGapsFromDifferentSources) {
 	EXPECT_EQ(gaps["io"], 1u);
 }
 
+TEST(FactDelivery, HostThreadScopeRejectsReusedGenerations) {
+	auto pid = std::to_string(::getpid());
+	const auto birth = agent::birth_ns("/proc/self");
+	ASSERT_NE(birth, 0u);
+	auto event = wait_event("thread", 1);
+	event.set_host_id("node");
+	auto& actor = *event.mutable_actor();
+	actor.set_kind("thread");
+	actor.set_scope("node");
+	actor.set_opaque_id(pid + ":" + pid);
+	actor.set_generation(birth);
+	agent::HostScopes scopes("/proc");
+	ASSERT_TRUE(scopes.bind(event));
+	EXPECT_EQ(event.execution_scope().host_tgid(), static_cast<uint32_t>(::getpid()));
+	EXPECT_EQ(event.execution_scope().owner().generation(), birth);
+	event.clear_execution_scope();
+	actor.set_generation(birth + 1);
+	EXPECT_FALSE(scopes.bind(event));
+	EXPECT_FALSE(event.has_execution_scope());
+}
 TEST(FactDelivery, AcceptsLegacyAndIndividualPthreadGroups) {
 	agent::FactOptions options{.job_id = "job", .linux_events = true};
 	options.target_pid = 1;

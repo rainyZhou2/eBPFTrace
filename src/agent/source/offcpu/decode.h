@@ -86,11 +86,11 @@ struct RawEvent {
 	uint8_t gpu_api;
 	uint8_t gpu_op;
 	uint8_t gpu_kernel_kind;
-	uint8_t pad[4];
+	uint32_t birth_lo;
 	uint64_t gpu_kernel;
 	uint64_t gpu_stream;
 	uint32_t gpu_launches;
-	uint32_t pad2;
+	uint32_t birth_hi;
 	RawChain chain;
 };
 static_assert(sizeof(RawEvent) == 512);

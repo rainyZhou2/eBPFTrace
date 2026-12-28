@@ -128,6 +128,7 @@ struct OffCPUEvent {
 	OffCPUReason reason = OffCPUReason::unknown;
 	TraceContext trace;
 	GPUWait gpu;
+	uint64_t thread_birth_ns = 0;
 
 	Duration duration() const { return end - start; }
 };

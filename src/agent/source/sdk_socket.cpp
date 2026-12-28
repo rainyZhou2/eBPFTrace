@@ -20,7 +20,7 @@
 #include <filesystem>
 #include <fstream>
 #include <set>
-#include <sstream>
+#include "agent/source/process_scope.h"
 
 #include "platform/error.h"
 
@@ -28,38 +28,6 @@ namespace etrace::agent {
 namespace {
 [[noreturn]] void fail(const char* what) {
 	throw Error(std::string("fact socket ") + what + ": " + std::strerror(errno));
-}
-uint64_t birth_ns(const std::string& dir) {
-	std::ifstream stream(dir + "/stat");
-	std::string line;
-	if (!std::getline(stream, line))
-		return 0;
-	const auto end = line.rfind(')');
-	if (end == std::string::npos)
-		return 0;
-	std::istringstream fields(line.substr(end + 1));
-	for (int i = 3; i < 22; ++i)
-		if (!(fields >> line))
-			return 0;
-	uint64_t ticks = 0;
-	const long hz = ::sysconf(_SC_CLK_TCK);
-	if (!(fields >> ticks) || hz <= 0 || ticks / hz > UINT64_MAX / 1000000000ULL)
-		return 0;
-	return (ticks / hz) * 1000000000ULL + (ticks % hz) * 1000000000ULL / hz;
-}
-uint32_t namespace_id(const std::string& dir) {
-	std::ifstream stream(dir + "/status");
-	std::string line;
-	while (std::getline(stream, line)) {
-		if (!line.starts_with("NSpid:"))
-			continue;
-		std::istringstream fields(line.substr(6));
-		uint32_t value = 0, id = 0;
-		while (fields >> id)
-			value = id;
-		return value;
-	}
-	return 0;
 }
 }  // namespace
 
@@ -198,21 +166,8 @@ bool SdkSocket::assign_scope(causality::v1::Event& e, int pid) {
 		if (found != peers_.end())
 			peers_.erase(found);
 		auto fresh = std::make_unique<Peer>(pid);
-		const auto generation = birth_ns(proc);
-		const auto local = namespace_id(proc);
-		struct stat info{};
-		if (!generation || !local || ::stat((proc + "/ns/pid").c_str(), &info) || !fresh->active())
+		if (!read_process_scope(proc, boot_, host_, pid, fresh->base) || !fresh->active())
 			return false;
-		auto& base = fresh->base;
-		base.set_host_boot_id(boot_);
-		base.set_host_tgid(pid);
-		base.set_namespace_tgid(local);
-		base.set_pid_namespace(info.st_ino);
-		auto* process = base.mutable_process();
-		process->set_kind("process");
-		process->set_scope(host_);
-		process->set_opaque_id(boot_ + ":" + std::to_string(pid));
-		process->set_generation(generation);
 		if (peers_.size() >= 256)
 			peers_.erase(peers_.begin());
 		found = peers_.emplace(pid, std::move(fresh)).first;
@@ -287,7 +242,11 @@ bool SdkSocket::process(std::string_view bytes, int pid) {
 	namespace v1 = causality::v1;
 	v1::Event e;
 	if (!google::protobuf::json::JsonStringToMessage(bytes, &e).ok() || !causality::valid(e.id()) ||
-	    e.has_capabilities() || e.has_execution_scope() || !e.dependencies().empty() ||
+	    e.has_capabilities() || e.has_execution_scope() || !e.dependencies().empty() || !e.probe_source().empty() ||
+	    !e.workload_class().empty() ||
+	    (!e.capture_ref().empty() &&
+	     (!coverage_pid_ || !e.has_device_stall() || e.capture_ref().size() > 256 ||
+	      std::ranges::any_of(e.capture_ref(), [](unsigned char c) { return c < 32 || c == 127; }))) ||
 	    (e.has_device_stall() || e.has_coverage_manifest()) != (coverage_pid_ != 0))
 		return false;
 	if (coverage_pid_) {
@@ -324,7 +283,8 @@ bool SdkSocket::process(std::string_view bytes, int pid) {
 	if (e.has_lifecycle())
 		fill(e.mutable_lifecycle()->mutable_resource());
 	if ((e.has_activity() || e.has_collective() || e.has_rdma() || e.has_execution() || e.has_synchronization() ||
-	     e.has_wait()) &&
+	     e.has_wait() || e.has_observation() || e.has_workload_phase() || e.has_batch_membership() ||
+	     e.has_lifecycle()) &&
 	    !assign_scope(e, pid)) {
 		e.clear_execution_scope();
 		if (e.actor().kind() == "thread")

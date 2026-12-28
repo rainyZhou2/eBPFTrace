@@ -194,8 +194,8 @@ bool valid_workload(const v1::Event& e) {
 	                    &w.rank_set_digest(), &w.operation_id(), &w.checkpoint_id(), &w.resource_id()})
 		if (!field->empty() && !label(*field))
 			return false;
-	if (w.expected_contributors() > 64 || w.required_operations_size() > 64 || w.accepted_tokens() > w.output_tokens() ||
-	    (w.phase() == "TPOT" && w.output_tokens() == 1))
+	if (w.expected_contributors() > 64 || w.required_operations_size() > 64 ||
+	    w.accepted_tokens() > w.output_tokens() || (w.phase() == "TPOT" && w.output_tokens() == 1))
 		return false;
 	std::set<std::string_view> required;
 	for (const auto& name : w.required_operations())

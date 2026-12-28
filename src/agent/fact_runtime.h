@@ -75,6 +75,7 @@ private:
 
 	FactOptions options_;
 	std::string host_;
+	std::string proc_root_;
 	std::string instance_;
 	int64_t max_bytes_;
 	backoff::Policy retry_;
@@ -85,6 +86,7 @@ private:
 	FactPipeline pipeline_;
 	policy::ControlLoop controller_;
 	policy::Capture capture_;
+	policy::ProbeAccounting accounting_;
 	std::atomic<bool> write_error_{false}, capture_allowed_{false}, policy_changed_{false};
 	std::atomic<uint64_t> event_count_{0}, exported_bytes_{0};
 	std::mutex telemetry_mutex_;

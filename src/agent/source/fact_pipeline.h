@@ -39,6 +39,7 @@ public:
 	causality::Status emit(causality::v1::Event event) override;
 	causality::Status flush(std::stop_token st) override;
 
+	void persisted(const causality::v1::FactBatch& batch);
 	void set_sync(TimeSync sync);
 	uint64_t epoch() const;
 	void add_clock_sample(const std::string& domain, causality::ClockSample sample);
@@ -52,6 +53,10 @@ private:
 	uint64_t sync_epoch_ = 0;
 	causality::ClockCalibrator calibrator_;
 	causality::ReorderWindow reorder_;
+	struct DeliveryCounts {
+		uint64_t received = 0, persisted = 0;
+	};
+	std::unordered_map<std::string, DeliveryCounts> activity_counts_;
 	std::unordered_map<std::string, uint64_t> seq_by_source_;
 	std::atomic<uint64_t> dropped_{0};
 	std::map<std::string, causality::v1::Event> gaps_;

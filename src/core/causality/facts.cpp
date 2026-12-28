@@ -130,12 +130,11 @@ bool valid_device_evidence(const v1::Event& event) {
 
 bool valid(const v1::Event& event) {
 	if (event.workload_class().size() > 128 || event.probe_source().size() > 128 ||
-	    (!event.probe_source().empty() && event.provider() != "etrace-linux") ||
-	    event.schema_version() != 1 || event.contract_revision() > 1 || event.capture_ref().size() > 256 ||
-	    !valid(event.id()) || !bounded(event.job_id()) || !bounded(event.host_id()) ||
-	    !bounded(event.provider(), 128) || !valid_stamp(event.stamp()) ||
-	    event.payload_case() == v1::Event::PAYLOAD_NOT_SET || event.resources_size() > 32 ||
-	    event.dependencies_size() > 64 || event.ByteSizeLong() > 65536 ||
+	    (!event.probe_source().empty() && event.provider() != "etrace-linux") || event.schema_version() != 1 ||
+	    event.contract_revision() > 1 || event.capture_ref().size() > 256 || !valid(event.id()) ||
+	    !bounded(event.job_id()) || !bounded(event.host_id()) || !bounded(event.provider(), 128) ||
+	    !valid_stamp(event.stamp()) || event.payload_case() == v1::Event::PAYLOAD_NOT_SET ||
+	    event.resources_size() > 32 || event.dependencies_size() > 64 || event.ByteSizeLong() > 65536 ||
 	    (!event.trace_id().empty() && event.trace_id().size() != 16) ||
 	    (!event.span_id().empty() && event.span_id().size() != 8) || (event.has_actor() && !valid(event.actor()))) {
 		return false;

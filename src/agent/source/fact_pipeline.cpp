@@ -94,6 +94,17 @@ void FactPipeline::add_clock_sample(const std::string& domain, causality::ClockS
 	calibrator_.add_sample(domain, sample);
 }
 
+void FactPipeline::persisted(const v1::FactBatch& batch) {
+	std::lock_guard lock(mu_);
+	for (const auto& event : batch.events()) {
+		if (!event.has_activity() || event.activity().has_coverage_heartbeat())
+			continue;
+		auto it = activity_counts_.find(event.id().source_instance());
+		if (it != activity_counts_.end())
+			++it->second.persisted;
+	}
+}
+
 causality::Status FactPipeline::emit(v1::Event event) {
 	using causality::Status;
 	std::lock_guard lock(mu_);
@@ -153,13 +164,22 @@ causality::Status FactPipeline::emit(v1::Event event) {
 	};
 	normalize(event.mutable_stamp());
 	normalize(finish(event));
-	if (event.activity().coverage_heartbeat().has_watermark())
-		normalize(event.mutable_activity()->mutable_coverage_heartbeat()->mutable_watermark());
+	if (event.activity().has_coverage_heartbeat()) {
+		auto& pulse = *event.mutable_activity()->mutable_coverage_heartbeat();
+		if (pulse.has_watermark())
+			normalize(pulse.mutable_watermark());
+		const auto it = activity_counts_.find(pulse.source());
+		const auto counts = it == activity_counts_.end() ? DeliveryCounts{} : it->second;
+		pulse.set_agent_received(counts.received);
+		pulse.set_agent_persisted(counts.persisted);
+	}
 	if (event.has_coverage_manifest() && event.coverage_manifest().has_watermark())
 		normalize(event.mutable_coverage_manifest()->mutable_watermark());
 	if (!causality::valid(event))
 		return Status::Invalid("invalid fact");
 	seq_by_source_[source] = std::max(seq, id->sequence());
+	if (event.provider() == "etrace-cupti" && event.has_activity() && !event.activity().has_coverage_heartbeat())
+		++activity_counts_[source].received;
 	auto size = event.ByteSizeLong();
 	if (reorder_.buffered() >= cfg_.max_buffered_events || size > cfg_.max_buffered_bytes - bytes_) {
 		++dropped_;

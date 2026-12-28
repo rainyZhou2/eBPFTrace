@@ -15,6 +15,7 @@
 
 #include "agent/policy/cluster_profile.h"
 #include "agent/source/linux/catalog.h"
+#include "agent/source/process_scope.h"
 #include "analysis/probe_plan.h"
 #include "core/causality/ingest.h"
 #include "platform/digest.h"
@@ -142,6 +143,7 @@ FactRuntime::FactRuntime(FactOptions options, const grpcexp::Options& transport,
                          const std::string& dir, int64_t max_bytes, const backoff::Policy& retry, Deps deps)
     : options_(std::move(options)),
       host_(std::move(host)),
+      proc_root_(deps.proc_root),
       instance_(random_hex(16) + "-"),
       max_bytes_(max_bytes),
       retry_(retry),
@@ -242,6 +244,10 @@ void FactRuntime::sample_clock() {
 }
 
 causality::Status FactRuntime::emit(v1::Event e) {
+	if (e.provider() == "etrace-linux" && !e.has_capabilities()) {
+		e.set_probe_source(e.id().source_instance());
+		accounting_.bind(e);
+	}
 	e.mutable_id()->set_source_instance(instance_ + e.id().source_instance());
 	auto status = pipeline_.emit(std::move(e));
 	if (!status.ok())
@@ -254,6 +260,8 @@ causality::Status FactRuntime::flush(std::stop_token stop) {
 }
 
 void FactRuntime::observe(const model::Batch& batch) {
+	HostScopes scopes(proc_root_);
+	const auto tick = 1000000000ULL / std::max(1L, sysconf(_SC_CLK_TCK));
 	if (batch.gpu_identity_gaps)
 		report_loss("gpu_identity_incomplete", batch.gpu_identity_gaps);
 	for (const auto& event : batch.events) {
@@ -267,8 +275,10 @@ void FactRuntime::observe(const model::Batch& batch) {
 		actor->set_kind("thread");
 		actor->set_opaque_id(std::format("{}:{}", event.task.pid, event.task.tid));
 		actor->set_scope(host_);
-		// The legacy record does not carry a thread birth time.
-		actor->set_partial(true);
+		e.set_host_id(host_);
+		actor->set_generation(event.thread_birth_ns / tick * tick);
+		if (!scopes.bind(e))
+			actor->set_partial(true);
 		if (event.trace.valid()) {
 			e.set_trace_id(event.trace.trace_id.data(), event.trace.trace_id.size());
 			e.set_span_id(event.trace.span_id.data(), event.trace.span_id.size());
@@ -304,6 +314,7 @@ void FactRuntime::report_loss(std::string reason, uint64_t count) {
 	submit_gap(std::move(gap));
 }
 void FactRuntime::report_batch_loss(const v1::FactBatch& batch, const std::string& reason) {
+	accounting_.record(batch, policy::Delivery::lost);
 	auto ranges = delivery_gaps(batch, reason);
 	for (auto& gap : ranges)
 		submit_gap(std::move(gap));
@@ -357,6 +368,8 @@ void FactRuntime::persist() {
 		std::vector<spool::Record> losses;
 		try {
 			queue_.put(batch.SerializeAsString(), &losses);
+			accounting_.record(batch, policy::Delivery::persisted);
+			pipeline_.persisted(batch);
 			persisted_.Increment(batch.events_size());
 			for (auto& event : batch.events()) {
 				if (event.has_gap())
@@ -496,6 +509,7 @@ void FactRuntime::ship(std::stop_token stop) {
 			}
 			try {
 				transport_.export_facts(stop, batch);
+				accounting_.record(batch, policy::Delivery::exported);
 				sent_.Increment();
 				exported_bytes_.fetch_add(record->data.size(), std::memory_order_relaxed);
 			} catch (const PermanentError& e) {
@@ -546,7 +560,6 @@ void FactRuntime::control(std::stop_token stop) {
 	auto losses = [this] { return pipeline_.dropped_count() + gaps_.load(std::memory_order_relaxed); };
 	auto drops = losses();
 	auto activated = Clock::time_point{};
-	uint64_t start_events = 0, start_bytes = 0, start_drops = 0;
 	policy::CaiTelemetry health, before;
 	int64_t started_ns = 0;
 	auto audit = [&](const v1::PlanAssignment& plan, const char* state, const char* reason) {
@@ -592,9 +605,12 @@ void FactRuntime::control(std::stop_token stop) {
 				cost.set_export_bytes_per_second(
 				        delta(health.export_bytes_per_second, before.export_bytes_per_second));
 			}
-			receipt.set_losses(losses() - start_drops);
-			receipt.set_event_count(event_count_.load() - start_events);
-			receipt.set_exported_bytes(exported_bytes_.load() - start_bytes);
+			if (receipt.stopped_ns()) {
+				auto counters = accounting_.finish(plan.plan_id());
+				receipt.set_losses(counters.losses);
+				receipt.set_event_count(counters.events);
+				receipt.set_exported_bytes(counters.bytes);
+			}
 			receipt.set_duration_ns(
 			        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - activated).count());
 		}
@@ -831,9 +847,7 @@ void FactRuntime::control(std::stop_token stop) {
 		activated = Clock::now();
 		started_ns = unix_nano(now());
 		before = health;
-		start_events = event_count_.load();
-		start_bytes = exported_bytes_.load();
-		start_drops = losses();
+		accounting_.start(assigned);
 		const auto probes = source_->capabilities();
 		if (!std::ranges::all_of(allowed->sources(), [&](auto& name) {
 			    return std::ranges::any_of(probes.sources,

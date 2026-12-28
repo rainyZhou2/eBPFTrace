@@ -1,4 +1,5 @@
 #include "agent/source/linux/decoder.h"
+#include "agent/source/process_scope.h"
 
 #include <unistd.h>
 
@@ -126,6 +127,7 @@ struct Observations {
 struct Decoder::State {
 	causality::SourceConfig cfg;
 	causality::IEventSink& sink;
+	HostScopes scopes{cfg.proc_root};
 	const uint64_t tick = 1000000000ULL / std::max(1L, sysconf(_SC_CLK_TCK));
 	const std::string salt = random_hex(16);
 	uint64_t epoch = 0;
@@ -226,6 +228,8 @@ struct Decoder::State {
 			miss(source, "event_budget");
 		} else {
 			++sent;
+			if (e.has_actor() && e.actor().kind() == "thread")
+				scopes.bind(e);
 			if (!sink.emit(std::move(e)).ok())
 				miss(source, "sink_backpressure");
 		}

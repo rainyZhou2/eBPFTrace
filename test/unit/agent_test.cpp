@@ -189,6 +189,8 @@ TEST(Offcpu, DecodeEventAndChain) {
 	using namespace agent::offcpu;
 	RawEvent e{};
 	e.start_ns = 1000;
+	e.birth_lo = 13;
+	e.birth_hi = 7;
 	e.end_ns = 5000;
 	e.pid = 11;
 	e.tgid = 10;
@@ -215,6 +217,7 @@ TEST(Offcpu, DecodeEventAndChain) {
 	EXPECT_EQ(ev.task.comm, "api");
 	EXPECT_EQ(ev.task.pid, 10u);
 	EXPECT_EQ(ev.task.tid, 11u);
+	EXPECT_EQ(ev.thread_birth_ns, (uint64_t{7} << 32) + 13);
 	EXPECT_EQ(ev.duration(), Duration(4000));
 	EXPECT_EQ(unix_nano(ev.start), 1000001000);
 	EXPECT_EQ(ev.stack.size(), 2u);

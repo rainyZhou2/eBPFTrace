@@ -48,6 +48,7 @@ struct task_struct {
 	struct thread_info thread_info;
 	struct task_struct *group_leader;
 	__u64 start_time;
+	__u64 start_boottime;
 	int pid;
 	int tgid;
 	char comm[TASK_COMM_LEN];
@@ -358,11 +359,11 @@ struct event {
 	__u8 gpu_api;
 	__u8 gpu_op;
 	__u8 gpu_kernel_kind;
-	__u8 _pad[4];
+	__u32 birth_lo;
 	__u64 gpu_kernel;
 	__u64 gpu_stream;
 	__u32 gpu_launches;
-	__u32 _pad2;
+	__u32 birth_hi;
 	struct chain chain;
 };
 
@@ -1362,7 +1363,7 @@ static __always_inline void accumulate(struct offcpu_key *key, __u64 delta, stru
 
 /* stream and launches describe a GPU wait and are 0 for off-CPU waits. */
 static __always_inline void emit_event(__u64 start_ns, struct trace_ctx *trace, struct offcpu_key *key, __u64 now,
-				       struct chain *c, __u64 stream, __u32 launches)
+				       struct chain *c, __u64 stream, __u32 launches, struct task_struct *task)
 {
 	count_traffic(1);
 	struct event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
@@ -1372,6 +1373,9 @@ static __always_inline void emit_event(__u64 start_ns, struct trace_ctx *trace, 
 		return;
 	}
 	__builtin_memset(e, 0, sizeof(*e));
+	__u64 birth = BPF_CORE_READ(task, start_boottime);
+	e->birth_lo = (__u32)birth;
+	e->birth_hi = birth >> 32;
 	e->start_ns = start_ns;
 	e->end_ns = now;
 	e->pid = key->pid;
@@ -1505,7 +1509,7 @@ static __always_inline void finish_wait(struct task_struct *next, __u64 now, str
 	accumulate(&key, delta, key.chain_id ? c : NULL);
 
 	if (start->sampled && ((emit_traced_events && start->has_trace) || (slow_event_ns && delta >= slow_event_ns)))
-		emit_event(start->ts, start->has_trace ? &start->trace : NULL, &key, now, c, 0, 0);
+		emit_event(start->ts, start->has_trace ? &start->trace : NULL, &key, now, c, 0, 0, next);
 }
 
 #ifdef ETRACE_TASK_STORAGE
@@ -1899,7 +1903,8 @@ int on_gpu_exit(void *ctx)
 	accumulate(&key, delta, key.chain_id ? c : NULL);
 	if (w->sampled &&
 	    ((emit_traced_events && w->has_trace) || (slow_event_ns && delta >= slow_event_ns)))
-		emit_event(w->ts, w->has_trace ? &w->trace : NULL, &key, now, c, w->stream, w->launches);
+		emit_event(w->ts, w->has_trace ? &w->trace : NULL, &key, now, c, w->stream, w->launches,
+		           (void *)bpf_get_current_task_btf());
 out:
 #ifdef ETRACE_TASK_STORAGE
 	g->open = 0;

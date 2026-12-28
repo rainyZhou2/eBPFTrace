@@ -2,13 +2,15 @@
 """Bounded hand-off for opt-in workload callbacks using EventSender's datagram transport."""
 
 from collections import deque
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 import re
 import threading
 import time
 
 from etrace_capabilities import supports
-from etrace_flight_recorder import _number
+from etrace_flight_recorder import _identity, _number
 
 
 def label(value):
@@ -54,6 +56,7 @@ class WorkloadCallbacks:
         self._scope = label(measurement_scope)
         self._revision = contract_revision
         self._owner = os.getpid()
+        self._cuda = ContextVar("etrace_cuda_scope", default=None)
         self._pending = deque(maxlen=queue_capacity)
         self._queued_members = 0
         self._ready = threading.Condition()
@@ -100,7 +103,35 @@ class WorkloadCallbacks:
         return dict(domain="unix", raw_ns=str(ns), normalized_ns=str(ns),
                     uncertainty_ns=str(self._sender.error), calibration_epoch="1")
 
+    @contextmanager
+    def cuda_scope(self, *, device_uuid, session, context, stream, generation, valid_from_ns, valid_until_ns):
+        """Bind callbacks to a registered UUID and a CUPTI stream incarnation over a half-open interval."""
+        self._check_owner()
+        host = self._sender.host
+        device = self._sender._devices.get(_identity("gpu", label(device_uuid), 0, host)["opaque_id"])
+        begin = _number(valid_from_ns, 63, 1)
+        end = _number(valid_until_ns, 63, begin + 1)
+        if not device or _number(stream, 32) == 0xffffffff:
+            raise ValueError("unregistered CUDA device or stream")
+        key = f"{label(session)}:{_number(context, 32, 1)}"
+        resources = [dict(device), _identity("cuda_context", key, 1, host),
+                     _identity("cuda_stream", f"{key}:{stream}", _number(generation, minimum=1), host)]
+        token = self._cuda.set((begin, end, resources))
+        try:
+            yield
+        finally:
+            self._cuda.reset(token)
+
     def _event(self, begin, **payload):
+        binding = self._cuda.get()
+        if binding and "gap" not in payload:
+            start, stop, resources = binding
+            phase = payload.get("workload_phase") or payload["batch_membership"]
+            finish = int(phase["end"]["raw_ns"])
+            if begin - self._sender.error >= start and finish + self._sender.error < stop:
+                payload["resources"] = resources
+            else:
+                self._drop("cuda_scope_outside_lifetime")
         return dict(schema_version=1, job_id=self._sender.job, host_id=self._sender.host,
                     provider="etrace-workload", contract_revision=self._revision,
                     stamp=self._stamp(begin), **payload)

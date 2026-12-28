@@ -4,6 +4,7 @@
 
 #include "agent/source/fact_pipeline.h"
 #include "causality/engine.h"
+#include "causality/window.h"
 #include "core/causality/facts.h"
 
 namespace etrace::causality {
@@ -87,6 +88,77 @@ TEST(ExtendedEvidence, LegacyFactsStayDeliverableWhenAnExtensionIsUnsupported) {
 		for (const auto& e : batch.events())
 			EXPECT_EQ(e.contract_revision(), batch.events(0).contract_revision());
 	}
+}
+
+TEST(ExtendedEvidence, TerminalPulseAccountsForCommittedBatchesWithoutCountingLaterActivity) {
+	agent::FactPipeline pipeline({.host_id = "host", .job_id = "job", .reorder_window_ns = 0});
+	for (int i = 1; i <= 2; ++i) {
+		auto work = event("etrace-cupti", i, i * 10);
+		work.mutable_activity()->set_activity_kind("cuda_kernel");
+		*work.mutable_activity()->mutable_end() = at(i * 10 + 1);
+		ASSERT_TRUE(pipeline.emit(std::move(work)).ok());
+		auto beat = event("etrace-cupti", i, i * 10 + 2);
+		beat.mutable_id()->set_source_instance("session");
+		auto& device = *beat.add_resources();
+		device.set_kind("gpu");
+		device.set_scope("host");
+		device.set_opaque_id("device");
+		device.set_generation(1);
+		beat.mutable_activity()->set_activity_kind("coverage_heartbeat");
+		auto& pulse = *beat.mutable_activity()->mutable_coverage_heartbeat();
+		pulse.set_source("etrace-cupti");
+		pulse.set_epoch(1);
+		pulse.set_last_seq(i);
+		pulse.set_event_count(i);
+		pulse.set_agent_persisted(999);
+		ASSERT_TRUE(pipeline.emit(std::move(beat)).ok());
+	}
+	auto batches = pipeline.drain_batches(100);
+	ASSERT_EQ(batches.size(), 2u);
+	auto& beats = batches.back();
+	ASSERT_EQ(beats.events_size(), 2);
+	pipeline.update_persisted_counts(beats);
+	EXPECT_EQ(beats.events(1).activity().coverage_heartbeat().agent_persisted(), 0u);
+	pipeline.persisted(batches.front());
+	pipeline.update_persisted_counts(beats);
+	for (int i = 0; i < 2; ++i) {
+		const auto& pulse = beats.events(i).activity().coverage_heartbeat();
+		EXPECT_EQ(pulse.agent_received(), pulse.event_count());
+		EXPECT_EQ(pulse.agent_persisted(), pulse.event_count());
+	}
+}
+
+TEST(ExtendedEvidence, KernelSourcesCanMultiplexTasksButSdkSessionsKeepTheirNamespace) {
+	v1::WindowInput input;
+	input.set_job_id("job");
+	input.set_end_ns(100);
+	for (int i = 1; i <= 2; ++i) {
+		auto& e = *input.add_events();
+		e = event("etrace-linux", i, 10 * i);
+		e.mutable_execution()->set_kind(v1::CPU_EXECUTION);
+		*e.mutable_execution()->mutable_end() = at(10 * i + 1);
+		auto& scope = *e.mutable_execution_scope();
+		scope.set_host_boot_id("boot");
+		scope.set_host_tgid(i);
+		scope.set_namespace_tgid(1);
+		scope.set_pid_namespace(i);
+		auto& p = *scope.mutable_process();
+		p.set_generation(1);
+		p.set_kind("process");
+		p.set_scope("host");
+		p.set_opaque_id("boot:" + std::to_string(i));
+		ASSERT_TRUE(valid(e));
+	}
+	v1::Diagnosis d;
+	EXPECT_TRUE(Window(input, {}, d).gaps.empty());
+	for (auto& e : *input.mutable_events()) {
+		e.set_provider("etrace-cupti");
+		e.mutable_id()->set_source_instance("session");
+		e.mutable_execution_scope()->set_host_tgid(1);
+		e.mutable_execution_scope()->mutable_process()->set_opaque_id("boot:1");
+		ASSERT_TRUE(valid(e));
+	}
+	EXPECT_TRUE(Window(input, {}, d).gaps.contains("session"));
 }
 
 TEST(ExtendedEvidence, BatchSurvivesAgentNormalizationAndSerialization) {

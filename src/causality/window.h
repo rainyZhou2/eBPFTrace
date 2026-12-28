@@ -28,6 +28,7 @@ struct Window : public ResourceView {
 
 	std::map<EventKey, const v1::Event*> events;
 	absl::flat_hash_set<std::string_view> gaps;
+	std::map<std::string_view, std::vector<const v1::Event*>> localized_gaps;
 	TopologyIndex topology;
 	MembershipIndex memberships;
 	Collectives collectives;
@@ -36,6 +37,7 @@ struct Window : public ResourceView {
 	bool externally_sliced = false;
 	bool incomplete_candidates = false;
 
+	int64_t end_ns() const noexcept { return end_ns_; }
 	bool contains_interval(const v1::Event& event) const;
 	std::string redundancy(const v1::TopologyBinding& b) const {
 		return topology.redundancy(b, begin_ns_, end_ns_);

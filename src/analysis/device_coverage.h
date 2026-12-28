@@ -14,24 +14,28 @@ using TimeSlices = std::vector<TimeSlice>;
 
 void merge_slices(TimeSlices& slices);
 
+struct Window;
 struct CoverageStream {
 	const DeviceSource* registration = nullptr;
 	const v1::Event* open = nullptr;
 	const v1::Event* close = nullptr;
 	std::vector<const v1::Event*> pulses;
+	bool verified = false;
 };
 struct DeviceCoverage {
 	std::map<std::string_view, CoverageStream> streams;
 	std::vector<const v1::Event*> proof;
 	std::set<ResourceKey> contexts;
-	TimeSlices work, inner_work, compute, inner_compute;
+	TimeSlices work, inner_work, compute, inner_compute, copy, inner_copy;
+	TimeSlices unknown, expired;
+	std::set<std::string_view> classes{"compute", "copy", "communication"};
+	std::string_view partial_issue;
 	TimeSlices opaque;
 	std::string_view issue;
 	bool conflict = false;
 };
 
-std::map<ResourceKey, DeviceCoverage> verify_device_coverage(const v1::WindowInput& input,
-                                                             const std::map<EventKey, const v1::Event*>& events,
+std::map<ResourceKey, DeviceCoverage> verify_device_coverage(const v1::WindowInput& input, const Window& window,
                                                              const SolveBudget& budget);
 
 }  // namespace etrace::causality

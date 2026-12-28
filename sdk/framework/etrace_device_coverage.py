@@ -16,7 +16,8 @@ from typing import Any
 
 from etrace_capabilities import read_document, supports
 from etrace_phases import phase_name
-from etrace_owners import owner_frames
+from etrace_owners import owner_lifetimes
+from etrace_allocator import fetch_inventory, inventory_digest
 
 
 def _integer(value: Any, bits: int = 64, minimum: int = 0) -> int:
@@ -226,14 +227,16 @@ def attest(policy, receipt, captured, blocked):
     host, job, source = policy["host_id"], policy["job_id"], policy["source"]
     device = _gpu(policy["device"], host)
     parent = _gpu(policy["physical_device"], host)
-    if (parent["kind"] != "gpu" or (device["kind"] == "gpu" and device != parent)
+    classes = policy.get("classes", ["communication", "compute", "copy"])
+    if (not isinstance(classes, list) or not 1 <= len(classes) <= 3 or len(set(classes)) != len(classes)
+            or not set(classes) <= {"communication", "compute", "copy"} or parent["kind"] != "gpu" or (device["kind"] == "gpu" and device != parent)
             or (device["kind"] == "gpu_partition" and device["opaque_id"] == parent["opaque_id"])
             or device != _gpu(receipt["device"], host) or parent != _gpu(receipt["physical_device"], host)
             or _integer(receipt["epoch"], minimum=1) != _integer(policy["epoch"], minimum=1)
             or _integer(receipt["first_seq"]) != 1
             or policy.get("sharing", "") not in ("", "mps", "shared")
             or policy["exclusive"] is not (not policy.get("sharing")) or receipt["sampled"] is not False or _integer(receipt["dropped"])
-            or sorted(receipt["classes"]) != ["communication", "compute", "copy"]):
+            or sorted(receipt["classes"]) != sorted(classes)):
         raise ValueError("unverified device coverage")
     if (not isinstance(captured, list) or len(captured) > 50000 or not isinstance(blocked, list)
             or len(blocked) > 50000 or not isinstance(receipt["records"], list)):
@@ -274,11 +277,21 @@ def attest(policy, receipt, captured, blocked):
     activities = [e for (src, _), e in sorted(observed.items()) if src == source]
     if len(activities) != len(receipt["records"]):
         raise ValueError("incomplete activity capture")
+    pulses = [event for event in observed.values()
+              if event.get("activity", {}).get("coverage_heartbeat", {}).get("source") == source]
+    completions = [observed[_event_key(sync["event"])] for sync in syncs]
+    if pulses or "heartbeat_ttl_ns" in policy or any("execution_scope" in e for e in completions + activities):
+        session = next(iter(sessions))
+        _check_pulses(pulses, dict(session=session, epoch=policy["epoch"]), receipt,
+                      _integer(policy.get("heartbeat_ttl_ns", 15_000_000_000), 63, 1))
+        _check_execution(activities, completions, pulses, session, policy, device, parent)
+    kinds = {"cuda_kernel": "compute", "cuda_memcpy": "copy", "cuda_memset": "copy",
+             "cuda_nccl_kernel": "communication", "communication_progress": "communication"}
     for event, row in zip(activities, receipt["records"]):
         kind, begin, end = row
         begin, end = _integer(begin, 63), _integer(end, 63)
         activity = event["activity"]
-        if (kind not in ("cuda_kernel", "cuda_nccl_kernel", "cuda_memcpy", "cuda_memset", "communication_progress")
+        if (kinds.get(kind) not in classes
                 or kind != activity["activity_kind"] or not opened <= begin <= end <= watermark
                 or _integer(event["stamp"]["raw_ns"]) != begin or _integer(activity["end"]["raw_ns"]) != end
                 or any(stamp["domain"] != "unix" for stamp in (event["stamp"], activity["end"]))
@@ -343,9 +356,8 @@ def _uuid(device):
     return raw.decode("ascii")
 
 
-def _selected_frame(policy, inventory):
-    digest = hashlib.sha256(json.dumps(inventory, separators=(",", ":"), sort_keys=True, allow_nan=False).encode())
-    if (policy["inventory_sha256"] != digest.hexdigest() or _integer(inventory["version"]) not in (1, 2)
+def _selected_owners(policy, inventory):
+    if (policy["inventory_sha256"] != inventory_digest(inventory) or _integer(inventory["version"]) not in (1, 2)
             or inventory["sealed"] is not True or inventory["sampled"] is not False or _integer(inventory["dropped"])
             or inventory.get("gaps") or inventory.get("gap") or inventory["sharing"] not in ("mps", "shared")
             or _integer(policy["inventory_epoch"], minimum=1) != _integer(inventory["inventory_epoch"])
@@ -357,27 +369,9 @@ def _selected_frame(policy, inventory):
             raise ValueError("inventory device changed")
     start = _integer(policy["begin_ns"], 63, 1)
     stop = _integer(policy["end_ns"], 63, start + 1)
-    uncertainty = _integer(inventory["clock_error_ns"], 63)
-    frames = owner_frames(inventory)
-    first = _integer(inventory["first_seq"], minimum=1)
-    if (not isinstance(frames, list) or not 1 <= len(frames) <= 256
-            or _integer(inventory["last_seq"]) != first + len(frames) - 1):
-        raise ValueError("invalid inventory range")
-    previous, selected = None, None
-    for i, frame in enumerate(frames, first):
-        begin = _integer(frame["begin_ns"], 63, 1)
-        end = _integer(frame["end_ns"], 63, begin + 1)
-        owners = frame["owners"]
-        if (_integer(frame["sequence"]) != i or frame["complete"] is not True or frame.get("gaps")
-                or not isinstance(owners, list) or len(owners) != _integer(frame["owner_count"], 32)
-                or len(owners) > 256 or previous is not None and previous != begin):
-            raise ValueError("inventory sequence or membership gap")
-        previous = end
-        if begin + uncertainty <= start and stop <= end - uncertainty:
-            selected = begin + uncertainty, end - uncertainty, owners
-    if not selected or _integer(inventory["watermark_ns"], 63) < previous or len(policy["host_boot_id"]) > 64:
-        raise ValueError("owner change or unsealed interval")
-    return selected
+    if len(policy["host_boot_id"]) > 64:
+        raise ValueError("invalid boot identity")
+    return owner_lifetimes(inventory, start, stop, policy["job_id"])
 
 
 def _check_owner_scope(event, owner, host, boot):
@@ -398,36 +392,83 @@ def _check_owner_scope(event, owner, host, boot):
             or _integer(ctx["generation"]) != 1 or ctx not in event["resources"]
             or base64.b64decode(ctx["opaque_id"], validate=True) not in owner["cookies"]):
         raise ValueError("unverified device owner context")
+    if "stream" in scope:
+        stream = scope["stream"]
+        prefix = base64.b64decode(ctx["opaque_id"], validate=True) + b":"
+        token = base64.b64decode(stream["opaque_id"], validate=True)
+        if (stream["kind"] != "cuda_stream" or stream["scope"] != host or stream.get("partial")
+                or not _integer(stream["generation"]) or stream not in event["resources"]
+                or not token.startswith(prefix) or not token[len(prefix):].isdigit()
+                or _integer(token[len(prefix):].decode(), 32) == 0xffffffff):
+            raise ValueError("unverified owner stream")
+
+
+def _check_execution(activities, completions, pulses, session, policy, device, parent):
+    scope = completions[0].get("execution_scope", {})
+    if not scope.get("process"):
+        raise ValueError("missing process identity")
+    owner = dict(host_tgid=scope["host_tgid"], namespace_tgid=scope["namespace_tgid"],
+                 pid_namespace=scope["pid_namespace"], process_generation=scope["process"]["generation"],
+                 cookies={f"{session}:{_integer(ctx)}".encode() for ctx in policy["contexts"]})
+    host, boot = policy["host_id"], scope["host_boot_id"]
+    if not boot or policy.get("host_boot_id", boot) != boot:
+        raise ValueError("invalid capture boot")
+    for event in completions + activities + pulses:
+        _check_owner_scope(event, owner, host, boot)
+    for event in activities + pulses:
+        binding = event["execution_scope"]
+        if (_gpu(binding["device"], host) != device or event["host_id"] != host
+                or event["provider"] != "etrace-cupti"):
+            raise ValueError("owner device changed")
+        if event["activity"].get("coverage_heartbeat"):
+            if (event["activity"]["activity_kind"] != "coverage_heartbeat" or len(event["resources"]) != 1
+                    or _gpu(event["resources"][0], host) != device):
+                raise ValueError("invalid owner heartbeat identity")
+        elif _gpu(binding["physical_device"], host) != parent:
+            raise ValueError("owner physical device changed")
 
 
 def _check_pulses(events, owner, receipt, ttl):
     cursor = _bounds({"stamp": receipt["opened"]})[0]
-    latest_seq, persisted, watermark = 0, 0, 0
-    pulses = sorted(events, key=lambda e: _integer(e["stamp"]["normalized_ns"], 63))
+    latest_seq, persisted, watermark, raw = 0, 0, None, 0
+    closed = _bounds({"stamp": receipt["closed"]})[1]
+    live = False
+    pulses = sorted(events, key=lambda e: _event_key(e["id"]))
     for event in pulses:
         now = _bounds(event)
         pulse = event["activity"]["coverage_heartbeat"]
         seq = _integer(pulse.get("last_seq", 0))
         saved = _integer(pulse["agent_persisted"])
+        if watermark is not None and "watermark" not in pulse:
+            raise ValueError("watermark disappeared")
         if "watermark" in pulse:
             bound = _bounds({"stamp": pulse["watermark"]})
-            if (bound[0] < watermark or bound[0] > now[1]
-                    or bound[0] > _bounds({"stamp": receipt["watermark"]})[1]):
+            mark = pulse["watermark"]
+            if (bound[0] < _bounds({"stamp": receipt["opened"]})[0] or bound[0] > now[1]
+                    or bound[0] > _bounds({"stamp": receipt["watermark"]})[1]
+                    or not raw <= _integer(mark["raw_ns"]) <= _integer(receipt["watermark"]["raw_ns"])
+                    or mark["domain"] != receipt["watermark"]["domain"]
+                    or (watermark is not None and (
+                        _integer(mark["calibration_epoch"]) != _integer(watermark["calibration_epoch"])
+                        or _integer(mark["normalized_ns"]) < _integer(watermark["normalized_ns"])))):
                 raise ValueError("invalid owner watermark")
-            watermark = bound[0]
-        if (now[1] - cursor > ttl or now[0] < cursor or now[1] > _bounds({"stamp": receipt["closed"]})[1]
+            watermark, raw = mark, _integer(mark["raw_ns"])
+        if (now[0] < cursor or now[1] > closed
                 or event["id"]["source_instance"] != owner["session"] or pulse.get("invalidated")
                 or _integer(pulse.get("dropped", 0)) or _integer(pulse["epoch"]) != _integer(owner["epoch"])
                 or not latest_seq <= seq <= _integer(receipt["last_seq"]) or not persisted <= saved <= seq
                 or seq != _integer(pulse.get("event_count", 0)) or seq != _integer(pulse["agent_received"])):
             raise ValueError("missing or conflicting owner heartbeat")
+        live |= 0 < now[1] - cursor <= ttl
         cursor, latest_seq, persisted = now[0], seq, saved
-    if not pulses or _bounds({"stamp": receipt["closed"]})[1] - cursor > ttl:
+    if not watermark or persisted != _integer(receipt["event_count"]):
+        raise ValueError("incomplete persisted watermark")
+    if not pulses or (not live and not 0 < closed - cursor <= ttl):
         raise ValueError("expired owner heartbeat")
 
 
 def _inventory_result(policy, inventory, receipts, captured, blocked):
-    lower, upper, members = _selected_frame(policy, inventory)
+    members = _selected_owners(policy, inventory)
     host, boot, job = policy["host_id"], policy["host_boot_id"], _owner_id(policy["job_id"])
     device, parent = _gpu(policy["device"], host), _gpu(policy["physical_device"], host)
     ttl = _integer(policy["heartbeat_ttl_ns"], 63, 1)
@@ -436,36 +477,34 @@ def _inventory_result(policy, inventory, receipts, captured, blocked):
             or not isinstance(blocked, list) or len(blocked) > 50000):
         raise ValueError("invalid inventory budget")
     by_source = {row["source"]: row for row in receipts}
-    owners, streams, ids, processes, registrations = {}, {}, set(), set(), []
-    servers = 0
+    owners, streams, ids, registrations = {}, {}, set(), []
     for row in members:
         source, attestor, session = (_owner_id(row[k]) for k in ("source", "attestor", "session"))
         if not isinstance(row["contexts"], list) or not 1 <= len(row["contexts"]) <= 256:
             raise ValueError("invalid owner contexts")
         contexts = sorted(_integer(c, 32, 1) for c in row["contexts"])
-        pid = _integer(row["host_tgid"], 32, 1)
-        if (source not in by_source or pid in processes or row["capture_job_id"] != job
+        if (source not in by_source or row["capture_job_id"] != job
                 or row["role"] not in ("client", "server") or not _owner_id(row["job_id"])
                 or len({source, attestor, session}) != 3 or ids.intersection((source, attestor, session))
                 or len(set(contexts)) != len(contexts)):
             raise ValueError("ambiguous or unauthorized owner stream")
-        servers += int(row["role"] == "server")
-        processes.add(pid)
         ids.update((source, attestor, session))
         owners[source] = dict(row, cookies={f"{session}:{ctx}".encode() for ctx in contexts})
         streams[source] = dict(events=[], pulses=[])
         # A Worker pinned to a prior inventory must not accept this frame's manifests under the old ID.
-        seal = json.dumps([policy["inventory_sha256"], job, source, attestor], separators=(",", ":"))
-        proof_id = "owners-" + hashlib.sha256(seal.encode()).hexdigest()
+        seal = json.dumps([policy["inventory_sha256"], job, source, attestor, row["owner_begin_ns"],
+                           row["owner_end_ns"], ttl], separators=(",", ":"))
+        identity = [boot, *(_integer(row[key], minimum=1) for key in (
+            "host_tgid", "namespace_tgid", "pid_namespace", "process_generation")), session]
+        principal = hashlib.sha256("\n".join(map(str, identity)).encode()).hexdigest()
+        proof_id = "owners-" + hashlib.sha256(seal.encode()).hexdigest() + "." + principal
         config = dict(job=job, host=host, device=_uuid(device), generation=device["generation"], source=source,
                       epoch=_integer(row["epoch"], minimum=1), attestor=proof_id, contexts=contexts,
-                      sharing=policy["sharing"], heartbeat_ttl_ns=ttl)
+                      sharing=policy["sharing"], heartbeat_ttl_ns=ttl,
+                      owner_begin_ns=row["owner_begin_ns"], owner_end_ns=row["owner_end_ns"])
         if device != parent:
             config.update(physical_device=_uuid(parent), physical_generation=parent["generation"])
         registrations.append(config)
-    if (not any(o["job_id"] == job and o["role"] == "client" for o in members)
-            or servers != int(policy["sharing"] == "mps")):
-        raise ValueError("missing local owner or MPS server")
     if any(cfg["attestor"] in ids for cfg in registrations):
         raise ValueError("overlapping proof and activity sources")
     syncs = {}
@@ -473,8 +512,12 @@ def _inventory_result(policy, inventory, receipts, captured, blocked):
         opened = _bounds({"stamp": receipt["opened"]})
         watermark = _bounds({"stamp": receipt["watermark"]})
         closed = _bounds({"stamp": receipt["closed"]})
-        if (not lower <= opened[0] <= opened[1] <= _integer(policy["begin_ns"])
-                or not _integer(policy["end_ns"]) <= watermark[0] or closed[1] >= upper
+        row = owners[source]
+        start, stop = _integer(policy["begin_ns"]), _integer(policy["end_ns"])
+        if (opened[0] < row["earliest_open"] or closed[1] >= row["latest_close"]
+                or (row["owner_begin_ns"] == start and opened[1] > start)
+                or (row["owner_end_ns"] == stop and watermark[0] < stop)
+                or opened[1] >= row["owner_end_ns"] or watermark[0] <= row["owner_begin_ns"]
                 or not 1 <= len(receipt["sync_contexts"]) <= 256):
             raise ValueError("owner receipt crosses inventory lifetime")
         for sync in receipt["sync_contexts"]:
@@ -486,9 +529,14 @@ def _inventory_result(policy, inventory, receipts, captured, blocked):
     for event in captured:
         if event.get("job_id") != job:
             raise ValueError("unscoped owner evidence")
-        if "gap" in event:
-            raise ValueError("gap in owner evidence")
         ref = _event_key(event["id"])
+        if "gap" in event:
+            gap = event["gap"]
+            if (gap.get("affected_source", ref[0]) in ids and (
+                    "first_time_ns" not in gap or "last_time_ns" not in gap
+                    or _integer(gap["first_time_ns"], 63) > _integer(gap["last_time_ns"], 63))):
+                raise ValueError("unbounded gap in owner evidence")
+            continue
         if ref in observed:
             if observed[ref] != event:
                 raise ValueError("conflicting owner event")
@@ -507,13 +555,6 @@ def _inventory_result(policy, inventory, receipts, captured, blocked):
         if event["host_id"] != host or event["provider"] != "etrace-cupti":
             raise ValueError("foreign owner evidence")
         _check_owner_scope(event, owners[source], host, boot)
-        scope = event["execution_scope"]
-        if ref not in syncs and (_gpu(scope["device"], host) != device or
-                                 not pulse and _gpu(scope["physical_device"], host) != parent):
-            raise ValueError("owner device changed")
-        if pulse and (event["activity"]["activity_kind"] != "coverage_heartbeat"
-                      or len(event["resources"]) != 1 or _gpu(event["resources"][0], host) != device):
-            raise ValueError("invalid owner heartbeat identity")
         streams[source]["pulses" if pulse else "events"].append(event)
     proofs = []
     protocol = policy.get("protocol_source")
@@ -527,10 +568,9 @@ def _inventory_result(policy, inventory, receipts, captured, blocked):
     for cfg in registrations:
         source = cfg["source"]
         stream, receipt = streams[source], by_source[source]
-        _check_pulses(stream["pulses"], owners[source], receipt, ttl)
         selected = dict(policy, source=source, epoch=cfg["epoch"], attestor=cfg["attestor"], exclusive=False,
                         contexts=cfg["contexts"])
-        events = stream["events"]
+        events = stream["events"] + stream["pulses"]
         if protocol == source:
             events += phases
         proofs.extend(attest(selected, receipt, events, blocked if protocol == source else []))
@@ -599,19 +639,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--receipt", help="CUPTI producer receipt, requires --policy")
     parser.add_argument("--policy", help="Independent attestor registration for one device")
     parser.add_argument("--protocol", help="Trusted measured protocol intervals for this registration")
-    parser.add_argument("--inventory", help="Sealed owner inventory named by the independent policy")
+    origin = parser.add_mutually_exclusive_group()
+    origin.add_argument("--inventory", help="Sealed owner inventory named by the independent policy")
+    origin.add_argument("--allocator", action="store_true",
+                        help="Read a live, sealed owner journal from the Linux allocator peer pinned by --policy")
     parser.add_argument("--device-sources", action="store_true", help="Write validated Worker registrations only")
     args = parser.parse_args(argv)
-    if args.device_sources and (not args.inventory or args.socket):
-        parser.error("--device-sources requires --inventory and no socket")
+    if args.device_sources and (not (args.inventory or args.allocator) or args.socket):
+        parser.error("--device-sources requires --inventory or --allocator and no socket")
     if not args.device_sources and not args.socket:
         parser.error("publication requires --socket")
-    if args.inventory:
+    if args.inventory or args.allocator:
         if not args.receipt or not args.policy or (args.socket and not supports(32, args.socket)):
             parser.error("inventory attestation requires --receipt, --policy and a supported publication mode")
         try:
-            config, proofs = attest_inventory(read_document(args.policy, 65536),
-                                              read_document(args.inventory, 8 << 20),
+            policy = read_document(args.policy, 65536)
+            if args.allocator:
+                inventory = fetch_inventory(policy)
+                policy.setdefault("inventory_sha256", inventory_digest(inventory))
+            else:
+                inventory = read_document(args.inventory, 8 << 20)
+            config, proofs = attest_inventory(policy, inventory,
                                               read_document(args.receipt, 32 << 20)["receipts"],
                                               read_document(args.input, 32 << 20)["events"],
                                               read_document(args.protocol, 32 << 20)["intervals"]
@@ -628,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
         if not args.receipt or not args.policy or not supports(32, args.socket):
             parser.error("attestation requires --receipt, --policy and capability 32")
         policy = read_document(args.policy, 65536)
+        policy.setdefault("heartbeat_ttl_ns", 15_000_000_000)
         receipts = read_document(args.receipt, 32 << 20)["receipts"]
         matches = [r for r in receipts if r["source"] == policy["source"]]
         if len(matches) != 1:

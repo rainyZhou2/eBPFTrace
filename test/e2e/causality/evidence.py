@@ -90,12 +90,25 @@ def phase(rank, seq, ms, name):
     return event("rank"+str(rank), seq, ms, "etrace-pytorch", host, resources=[group], collective=collective)
 
 
-activities = [event("activities", i, t, "etrace-cupti", resources=[gpu],
+context = identity("cuda_context", "session:22")
+process = dict(host_boot_id="boot", host_tgid=11, namespace_tgid=1, pid_namespace=77,
+               process=identity("process", "boot:11"))
+activities = [event("activities", i, t, "etrace-cupti", resources=[gpu, context],
+                    execution_scope=dict(process, device=gpu, physical_device=gpu, context=context),
                     activity=dict(activity_kind="cuda_kernel", end=stamp(t+10))) for i, t in enumerate([25, 50], 1)]
 opened, closed = coverage_manifests(activities, host_id="node-0", job_id=JOB, device=gpu, source="activities",
                                    attestor="proof", first_seq=1, last_seq=2, event_count=2, epoch=3,
                                    opened=stamp(1), closed=stamp(100), watermark=stamp(99), sampled=False,
                                    exclusive=True, dropped=0, classes=["compute","copy","communication"])
+sync = event("session", 1, 97, "etrace-cupti", resources=[context],
+             execution_scope=dict(process, context=context), activity=dict(activity_kind="cuda_sync", end=stamp(99)))
+for marker in (opened, closed):
+    marker["coverage_manifest"]["contexts"] = [dict(id=22, completion=sync["id"])]
+pulse = event("session", 2, 99, "etrace-cupti", resources=[gpu],
+              execution_scope=dict(process, device=gpu, physical_device=gpu),
+              activity=dict(activity_kind="coverage_heartbeat",
+                            coverage_heartbeat=dict(source="activities", epoch=3, last_seq=2, event_count=2,
+                                                    agent_received=2, agent_persisted=2, watermark=stamp(99))))
 peer = phase(1, 1, 90, "DEVICE_READY")
 done = phase(0, 2, 95, "DEVICE_COMPLETE")
 blocked = event("proof", 3, 20, "etrace-device-coverage", device_stall=dict(
@@ -103,7 +116,7 @@ blocked = event("proof", 3, 20, "etrace-device-coverage", device_stall=dict(
     end=stamp(80), upstream_phase=peer["id"], blocked_phase=done["id"], coverage_refs=[opened["id"],closed["id"]]))
 push([opened,closed], trusted=False, denied=True)
 push([peer], trusted=False)
-push([phase(0, 1, 10, "DEVICE_READY"),done,*activities], trusted=False)
+push([phase(0, 1, 10, "DEVICE_READY"),done,*activities,sync,pulse], trusted=False)
 push([closed,blocked,opened])
 gpu_path = submit(done["id"])
 report = published(gpu_path)

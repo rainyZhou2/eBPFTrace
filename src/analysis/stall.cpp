@@ -1,6 +1,7 @@
 #include "analysis/stall.h"
 
 #include "analysis/device_coverage.h"
+#include "causality/window.h"
 
 #include <algorithm>
 #include <optional>
@@ -204,6 +205,8 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 	};
 	const auto requested = outer;
 	for (const auto& [source, stream] : coverage.streams) {
+		if (stream.registration->owner_begin_ns)
+			continue;
 		outer.first = std::max(outer.first, time_range(stream.open->stamp())->latest);
 		outer.second =
 		        std::min(outer.second, time_range(stream.close->coverage_manifest().watermark())->earliest);
@@ -225,23 +228,42 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 		*assessment.add_evidence_refs() = marker->id();
 	}
 	const bool opaque = intersects(coverage.opaque, outer);
-	if (opaque) {
-		assessment.add_reason_codes("communication_progress_unknown");
-		auto cursor = outer.first;
-		auto it = std::ranges::upper_bound(coverage.opaque, cursor, {}, &Interval::second);
-		for (; it != coverage.opaque.end() && it->first < outer.second; ++it) {
+	const bool missing = intersects(coverage.unknown, outer);
+	const bool expired = intersects(coverage.expired, outer);
+	if (outer == requested && !missing && !expired)
+		for (auto name : coverage.classes)
+			if (!opaque || name != "communication")
+				assessment.add_verified_classes(std::string(name));
+	if (coverage.classes.size() != 3)
+		return fail("incomplete_activity_classes");
+	Intervals holes;
+	auto include = [&](const Intervals& slices) {
+		auto it = std::ranges::upper_bound(slices, outer.first, {}, &Interval::second);
+		for (; it != slices.end() && it->first < outer.second; ++it) {
 			if (!scans)
-				return fail("activity_budget_exhausted");
+				return false;
 			--scans;
-			record_interval(assessment, Assessment::COVERED, {cursor, it->first});
-			record_interval(assessment, Assessment::UNVERIFIED,
-			                {std::max(cursor, it->first), std::min(outer.second, it->second)});
-			cursor = it->second;
+			holes.emplace_back(std::max(outer.first, it->first), std::min(outer.second, it->second));
 		}
-		record_interval(assessment, Assessment::COVERED, {cursor, outer.second});
-	} else {
-		record_interval(assessment, Assessment::COVERED, outer);
+		return true;
+	};
+	if (opaque)
+		assessment.add_reason_codes("communication_progress_unknown");
+	if (missing)
+		assessment.add_reason_codes(coverage.partial_issue.empty() ? "incomplete_device_window"
+		                                                           : std::string(coverage.partial_issue));
+	if (expired)
+		assessment.add_reason_codes("heartbeat_expired");
+	if (!include(coverage.opaque) || !include(coverage.unknown) || !include(coverage.expired))
+		return fail("activity_budget_exhausted");
+	merge_slices(holes);
+	auto cursor = outer.first;
+	for (auto gap : holes) {
+		record_interval(assessment, Assessment::COVERED, {cursor, gap.first});
+		record_interval(assessment, Assessment::UNVERIFIED, gap);
+		cursor = gap.second;
 	}
+	record_interval(assessment, Assessment::COVERED, {cursor, outer.second});
 	Intervals waits, possible;
 	for (auto* event : blocked) {
 		const auto& s = event->device_stall();
@@ -254,6 +276,8 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 		});
 		if (stream == coverage.streams.end())
 			return fail("invalid_blocker_binding", "CONFLICT");
+		if (!stream->second.verified)
+			continue;
 		const auto& open = *stream->second.open;
 		const auto& close = *stream->second.close;
 		if (s.device().kind() == "gpu_partition" &&
@@ -269,6 +293,11 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 		const auto to = time_range(s.end());
 		if (!from || !to || from->earliest > to->latest)
 			return fail("blocker_clock_conflict", "CONFLICT");
+		const auto& registration = *stream->second.registration;
+		if (registration.owner_begin_ns &&
+		    (from->earliest < static_cast<int64_t>(registration.owner_begin_ns) ||
+		     to->latest > static_cast<int64_t>(registration.owner_end_ns)))
+			return fail("blocker_owner_conflict", "CONFLICT");
 		const auto peer_id = key(s.upstream_phase());
 		const auto match = gate.ready.find(done.collective().rank());
 		if (match == gate.ready.end() || key(match->second->id()) == peer_id)
@@ -299,10 +328,10 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 		return fail("missing_protocol_blocker");
 	merge_slices(waits);
 	merge_slices(possible);
-	if (opaque) {
+	if (!holes.empty()) {
 		Intervals known, potential;
-		if (!subtract(waits, coverage.opaque, known, scans, nullptr) ||
-		    !subtract(possible, coverage.opaque, potential, scans, nullptr))
+		if (!subtract(waits, holes, known, scans, nullptr) ||
+		    !subtract(possible, holes, potential, scans, nullptr))
 			return fail("activity_budget_exhausted");
 		if (potential.empty()) {
 			assessment.set_state("PARTIAL");
@@ -315,7 +344,7 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 	if (!subtract(waits, coverage.work, result.lower, scans, &assessment) ||
 	    !subtract(possible, coverage.inner_work, result.upper, scans, nullptr))
 		return fail("activity_budget_exhausted");
-	assessment.set_state(opaque || outer != requested ? "PARTIAL" : "VERIFIED");
+	assessment.set_state(!holes.empty() || outer != requested ? "PARTIAL" : "VERIFIED");
 	return result;
 }
 
@@ -351,8 +380,9 @@ void progress_service(v1::Diagnosis& out, const Events& events, std::map<Resourc
 	}
 }
 
-void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Events& events, std::set<EventKey>& evidence,
+void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Window& window, std::set<EventKey>& evidence,
               const SolveBudget& budget) {
+	const auto& events = window.events;
 	std::map<std::string_view, Gate> indexed;
 	for (const auto& node : out.aggregate_nodes()) {
 		if (!node.complete() || node.predicate() != v1::ALL)
@@ -368,7 +398,8 @@ void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Events& ev
 			gate.ready.emplace(member.rank(), ready);
 			gate.by_id.emplace(found->first, ready);
 			auto at = time_range(ready->stamp());
-			if (!at || at->earliest < input.begin_ns() || at->latest >= input.end_ns()) {
+			if (window.gaps.contains(found->first.first) || !at || at->earliest < input.begin_ns() ||
+			    at->latest >= input.end_ns()) {
 				gate.bounded = false;
 				break;
 			}
@@ -376,7 +407,7 @@ void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Events& ev
 			gate.hi.add(ready, at->latest);
 		}
 	}
-	auto coverage = verify_device_coverage(input, events, budget);
+	auto coverage = verify_device_coverage(input, window, budget);
 	progress_service(out, events, coverage);
 	Blockers blockers;
 	for (const auto& [_, e] : events)
@@ -389,8 +420,7 @@ void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Events& ev
 	};
 	Totals physical, partitions;
 	size_t scans = budget.max_edges;
-	const bool consistent = !out.truncated() && !out.coverage().sources_with_gaps() &&
-	                        !out.coverage().rejected_events() && !out.coverage().conflicting_ids();
+	const bool consistent = !out.truncated();
 	std::set<EventKey> visited;
 	for (const auto& edge : out.aggregate_edges()) {
 		if (budget.interrupted())
@@ -408,7 +438,8 @@ void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Events& ev
 		if (c.device().kind() != "gpu" && c.device().kind() != "gpu_partition")
 			partitions.complete = physical.complete = false;
 		auto found = indexed.find(edge.prerequisite().aggregate_id());
-		if (found == indexed.end() || !found->second.bounded || !visited.insert(id).second) {
+		if (found == indexed.end() || !found->second.bounded || window.gaps.contains(id.first) ||
+		    !visited.insert(id).second) {
 			complete = false;
 			continue;
 		}
@@ -455,26 +486,27 @@ void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Events& ev
 		} else if (!device->second.issue.empty()) {
 			assessment.set_state(device->second.conflict ? "CONFLICT" : "PARTIAL");
 			assessment.add_reason_codes(std::string(device->second.issue));
-		} else if (out.coverage().sources_with_gaps() || out.coverage().rejected_events() ||
-		           out.coverage().conflicting_ids()) {
-			assessment.set_state("PARTIAL");
-			assessment.add_reason_codes("coverage_gap");
 		} else {
 			const auto& d = device->second;
 			auto proved = exposed(d, gate, done, blockers[id], inner, outer, assessment, evidence, scans);
-			if (assessment.evidence_refs_size() >= 2 && assessment.state() != "CONFLICT" &&
-			    std::ranges::find(assessment.reason_codes(), "incomplete_device_window") ==
-			            assessment.reason_codes().end()) {
-				auto lo = overlap(d.inner_compute, inner, scans);
-				auto hi = overlap(d.compute, outer, scans);
+			auto overlap_claim = [&](const char* name, const char* kind, const Intervals& inside,
+			                         const Intervals& outside) {
+				if (assessment.state() == "CONFLICT" ||
+				    std::ranges::find(assessment.verified_classes(), name) ==
+				            assessment.verified_classes().end())
+					return;
+				auto lo = overlap(inside, inner, scans);
+				auto hi = overlap(outside, outer, scans);
 				if (lo && hi && *lo <= *hi) {
-					auto& compute = claim(out, done, "overlapped_compute_ns", "L1");
-					compute.set_aggregate_id(edge.prerequisite().aggregate_id());
+					auto& work = claim(out, done, kind, "L1");
+					work.set_aggregate_id(edge.prerequisite().aggregate_id());
 					for (auto* e : d.proof)
-						*compute.add_evidence_refs() = e->id();
-					measure(compute, *lo, *hi);
+						*work.add_evidence_refs() = e->id();
+					measure(work, *lo, *hi);
 				}
-			}
+			};
+			overlap_claim("compute", "overlapped_compute_ns", d.inner_compute, d.compute);
+			overlap_claim("copy", "overlapped_copy_ns", d.inner_copy, d.copy);
 			if (!proved) {
 				record_interval(assessment, Assessment::UNVERIFIED, outer);
 				*loss.mutable_reason_codes() = assessment.reason_codes();
@@ -536,8 +568,9 @@ void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Events& ev
 
 }  // namespace
 
-void measure_stalls(v1::Diagnosis& diagnosis, const v1::WindowInput& input, const Events& events,
+void measure_stalls(v1::Diagnosis& diagnosis, const v1::WindowInput& input, const Window& window,
                     std::set<EventKey>& evidence, const SolveBudget& budget) {
+	const auto& events = window.events;
 	diagnosis.set_metric_semantics_version(2);
 	cpu_wait(diagnosis, input, events);
 	if (const auto target = events.find(key(input.target())); target != events.end()) {
@@ -548,7 +581,7 @@ void measure_stalls(v1::Diagnosis& diagnosis, const v1::WindowInput& input, cons
 		}
 	}
 	if (!diagnosis.collectives().empty())
-		gpu_wait(diagnosis, input, events, evidence, budget);
+		gpu_wait(diagnosis, input, window, evidence, budget);
 }
 
 }  // namespace etrace::causality

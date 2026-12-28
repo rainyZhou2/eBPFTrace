@@ -7,6 +7,8 @@
 
 #include "app/graph_worker.h"
 #include "causality/engine.h"
+#include "causality/manifest.h"
+#include "causality/solver_policy.h"
 #include "core/causality/facts.h"
 #include "platform/digest.h"
 
@@ -132,6 +134,67 @@ protected:
 		return nullptr;
 	}
 };
+
+TEST_F(DeviceEvidence, WorkloadBoundaryRequiresTheSameProcessContextAndStreamGeneration) {
+	input.clear_events();
+	auto& activity = add("activities", 1, 25, "etrace-cupti");
+	activity.mutable_activity()->set_activity_kind("cuda_kernel");
+	activity.mutable_activity()->set_predecessors_complete(true);
+	stamp(activity.mutable_activity()->mutable_end(), 35);
+	auto& event = add("request", 1, 20, "etrace-workload");
+	event.set_contract_revision(1);
+	auto& phase = *event.mutable_workload_phase();
+	phase.set_workload_kind("training");
+	phase.set_engine_epoch(1);
+	phase.set_engine_version("v1");
+	phase.set_run_key("train");
+	phase.set_unit_key("unit");
+	phase.set_phase("STEP");
+	phase.set_attempt(1);
+	phase.set_measurement_scope("training");
+	phase.set_result(v1::SATISFIED);
+	stamp(phase.mutable_end(), 40);
+	*phase.mutable_boundary_ref() = activity.id();
+	*input.mutable_target() = event.id();
+	for (auto* e : {&activity, &event}) {
+		auto& scope = *e->mutable_execution_scope();
+		scope.set_host_boot_id("boot");
+		scope.set_host_tgid(11);
+		scope.set_namespace_tgid(1);
+		scope.set_pid_namespace(77);
+		auto& p = *scope.mutable_process();
+		p.set_kind("process");
+		p.set_scope("host");
+		p.set_generation(9);
+		p.set_opaque_id("boot:11");
+		*scope.mutable_physical_device() = gpu;
+		*scope.mutable_device() = gpu;
+		*e->add_resources() = gpu;
+		auto& context = *scope.mutable_context();
+		context.set_kind("cuda_context");
+		context.set_generation(1);
+		context.set_scope("host");
+		context.set_opaque_id("session:22");
+		*e->add_resources() = context;
+		auto& stream = *scope.mutable_stream();
+		stream.set_kind("cuda_stream");
+		stream.set_generation(5);
+		stream.set_scope("host");
+		stream.set_opaque_id("session:22:0");
+		*e->add_resources() = stream;
+	}
+	EXPECT_EQ(solve(input).edges_size(), 1);
+	auto& scope = *event.mutable_execution_scope();
+	scope.mutable_process()->set_generation(10);
+	EXPECT_TRUE(solve(input).edges().empty());
+	scope.mutable_process()->set_generation(9);
+	scope.mutable_stream()->set_generation(6);
+	event.mutable_resources(2)->set_generation(6);
+	EXPECT_TRUE(solve(input).edges().empty());
+	scope.mutable_stream()->set_opaque_id("session:23:0");
+	event.mutable_resources(2)->set_opaque_id("session:23:0");
+	EXPECT_FALSE(valid(event));
+}
 
 TEST_F(DeviceEvidence, PartitionMustBeBoundToTheRegisteredPhysicalGeneration) {
 	auto parent = gpu;
@@ -295,6 +358,9 @@ TEST_F(DeviceEvidence, HeartbeatCannotReplaceIndependentSealOrHideLoss) {
 	auto* pulse = e.mutable_activity()->mutable_coverage_heartbeat();
 	pulse->set_source("activities");
 	pulse->set_epoch(3);
+	pulse->set_agent_received(0);
+	pulse->set_agent_persisted(0);
+	stamp(pulse->mutable_watermark(), 89);
 	budget.device_sources.front().heartbeat_ttl_ns = 10;
 	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
 	budget.device_sources.front().heartbeat_ttl_ns = 100;
@@ -354,6 +420,214 @@ TEST_F(DeviceEvidence, MpsRequiresEveryClientCompletionBeforeChargingWholeDevice
 	EXPECT_EQ(report.peer_gpu_impact_ns(), 60u) << report.DebugString();
 	input.mutable_events()->DeleteSubrange(7, 1);
 	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
+}
+
+TEST_F(DeviceEvidence, DynamicOwnerOnlyInvalidatesItsDemandIntervalAndPinsProcessOnReplay) {
+	attest();
+	auto& cfg = budget.device_sources.front();
+	cfg.owner_begin_ns = 10;
+	cfg.owner_end_ns = 90;
+	cfg.contexts = {22};
+	cfg.sharing = "shared";
+	cfg.attestor = "owners-" + sha256_hex("inventory") + "." + sha256_hex("boot\n11\n1\n77\n9\nsession");
+	auto& sync = add("session", 1, 90, "etrace-cupti");
+	auto& scope = *sync.mutable_execution_scope();
+	scope.set_host_boot_id("boot");
+	scope.set_host_tgid(11);
+	scope.set_namespace_tgid(1);
+	scope.set_pid_namespace(77);
+	auto& process = *scope.mutable_process();
+	process.set_generation(9);
+	process.set_scope("host");
+	process.set_kind("process");
+	process.set_opaque_id("boot:11");
+	auto& context = *sync.add_resources();
+	context.set_generation(1);
+	context.set_scope("host");
+	context.set_kind("cuda_context");
+	context.set_opaque_id("session:22");
+	*scope.mutable_context() = context;
+	sync.mutable_activity()->set_activity_kind("cuda_sync");
+	stamp(sync.mutable_activity()->mutable_end(), 99);
+	auto& pulse = add("session", 2, 99, "etrace-cupti");
+	*pulse.add_resources() = gpu;
+	auto& caller = *pulse.mutable_execution_scope();
+	caller = scope;
+	caller.clear_context();
+	*caller.mutable_device() = gpu;
+	*caller.mutable_physical_device() = gpu;
+	pulse.mutable_activity()->set_activity_kind("coverage_heartbeat");
+	auto& beat = *pulse.mutable_activity()->mutable_coverage_heartbeat();
+	beat.set_source(cfg.source);
+	beat.set_epoch(cfg.epoch);
+	beat.set_agent_received(0);
+	beat.set_agent_persisted(0);
+	stamp(beat.mutable_watermark(), 99);
+	for (int i : {3, 4}) {
+		auto& marker = *input.mutable_events(i);
+		marker.set_contract_revision(1);
+		marker.mutable_id()->set_source_instance(cfg.attestor);
+		auto& m = *marker.mutable_coverage_manifest();
+		m.set_exclusive(false);
+		m.set_sharing("shared");
+		auto& r = *m.add_contexts();
+		r.set_id(22);
+		*r.mutable_completion() = sync.id();
+	}
+	auto* block = input.mutable_events(5);
+	block->mutable_id()->set_source_instance(cfg.attestor);
+	for (auto& ref : *block->mutable_device_stall()->mutable_coverage_refs())
+		ref.set_source_instance(cfg.attestor);
+	EXPECT_EQ(solve(input, budget).peer_gpu_impact_ns(), 60u);
+	auto joined = cfg;
+	joined.source = "later";
+	joined.attestor = "owners-" + sha256_hex("different") + "." + sha256_hex("later");
+	joined.owner_begin_ns = 35;
+	joined.owner_end_ns = 55;
+	budget.device_sources.push_back(joined);
+	pin_solver_policy(input, budget);
+	seal_snapshot(input, 100);
+	SolveBudget replay;
+	ASSERT_TRUE(restore_solver_policy(input, replay));
+	auto result = solve(input, replay);
+	EXPECT_FALSE(result.has_peer_gpu_impact_ns());
+	auto* loss = lookup(result, "exposed_wait_ns");
+	ASSERT_NE(loss, nullptr);
+	EXPECT_EQ(loss->state(), "PARTIAL");
+	EXPECT_EQ(loss->bounds().lower_ns(), 40u) << result.DebugString();
+	for (auto& e : *input.mutable_events())
+		if (e.has_execution_scope())
+			e.mutable_execution_scope()->mutable_process()->set_generation(10);
+	seal_snapshot(input, 100);
+	auto replaced = solve(input, replay);
+	ASSERT_EQ(replaced.coverage_assessments_size(), 1);
+	EXPECT_EQ(replaced.coverage_assessments(0).state(), "CONFLICT");
+}
+
+TEST_F(DeviceEvidence, StartupAndReplayRejectAliasedSourcesAndDuplicateContextIds) {
+	attest();
+	auto& cfg = budget.device_sources.front();
+	EXPECT_GT(cfg.heartbeat_ttl_ns, 0u);
+	cfg.heartbeat_ttl_ns = 0;
+	EXPECT_FALSE(device_source_error(budget.device_sources).empty());
+	cfg.heartbeat_ttl_ns = 20;
+	cfg.contexts = {22, 22};
+	EXPECT_FALSE(device_source_error(budget.device_sources).empty());
+	pin_solver_policy(input, budget);
+	seal_snapshot(input, 100);
+	SolveBudget restored;
+	EXPECT_FALSE(restore_solver_policy(input, restored));
+	cfg.contexts = {22};
+	auto other = cfg;
+	other.host = "remote";
+	other.source = cfg.attestor;
+	other.attestor = "proof2";
+	budget.device_sources.push_back(other);
+	EXPECT_FALSE(device_source_error(budget.device_sources).empty());
+	pin_solver_policy(input, budget);
+	seal_snapshot(input, 100);
+	EXPECT_FALSE(restore_solver_policy(input, restored));
+}
+
+TEST_F(DeviceEvidence, LocalizedGapKeepsClosedFragmentsAndRejectsMissingTimes) {
+	attest();
+	auto& event = add("delivery", 1, 90, "etrace-agent");
+	auto* gap = event.mutable_gap();
+	gap->set_reason("delivery_loss");
+	gap->set_affected_source("activities");
+	gap->set_first_time_ns(30);
+	gap->set_last_time_ns(39);
+	auto d = solve(input, budget);
+	ASSERT_FALSE(d.has_peer_gpu_impact_ns());
+	auto* loss = lookup(d, "exposed_wait_ns");
+	ASSERT_NE(loss, nullptr);
+	EXPECT_EQ(loss->state(), "PARTIAL");
+	EXPECT_EQ(loss->bounds().lower_ns(), 50u) << d.DebugString();
+	gap->clear_last_time_ns();
+	auto missing = solve(input, budget);
+	ASSERT_NE(lookup(missing, "exposed_wait_ns"), nullptr);
+	EXPECT_FALSE(lookup(missing, "exposed_wait_ns")->has_bounds());
+}
+
+TEST_F(DeviceEvidence, UnrelatedRejectionConflictAndGapDoNotErasePhysicalOrPartitionEvidence) {
+	attest();
+	add("foreign", 1, 3, "etrace-cupti").mutable_gap()->set_reason("lost");
+	add("invalid", 1, 3, "etrace-cupti").set_schema_version(45);
+	add("duplicate", 1, 3, "etrace-cupti").mutable_gap()->set_reason("a");
+	add("duplicate", 1, 3, "etrace-cupti").mutable_gap()->set_reason("b");
+	auto d = solve(input, budget);
+	EXPECT_EQ(d.peer_gpu_impact_ns(), 60u) << d.DebugString();
+	ASSERT_GT(d.coverage().sources_with_gaps(), 0u);
+	ASSERT_GT(d.coverage().rejected_events(), 0u);
+	ASSERT_GT(d.coverage().conflicting_ids(), 0u);
+	for (int i : {0, 2})
+		input.mutable_events(i)->mutable_collective()->mutable_device()->set_kind("gpu_partition");
+	for (int i : {3, 4})
+		input.mutable_events(i)->mutable_coverage_manifest()->mutable_scope()->set_kind("gpu_partition");
+	auto* block = input.mutable_events(5)->mutable_device_stall();
+	block->mutable_device()->set_kind("gpu_partition");
+	block->mutable_physical_device()->set_opaque_id("card");
+	budget.device_sources.front().physical_device = "card";
+	budget.device_sources.front().physical_generation = 1;
+	auto mig = solve(input, budget);
+	EXPECT_EQ(mig.peer_partition_impact_ns(), 60u) << mig.DebugString();
+	EXPECT_FALSE(mig.has_peer_gpu_impact_ns());
+}
+
+TEST_F(DeviceEvidence, ExpiredPulseIntervalIsLocalAndCountsMustCatchUp) {
+	activity(1, 25, 30, "cuda_memcpy");
+	attest();
+	budget.device_sources.front().heartbeat_ttl_ns = 20;
+	int seq = 0;
+	for (int ns : {20, 40, 65, 85}) {
+		auto& event = add("session", ++seq, ns, "etrace-cupti");
+		*event.add_resources() = gpu;
+		event.mutable_activity()->set_activity_kind("coverage_heartbeat");
+		auto* pulse = event.mutable_activity()->mutable_coverage_heartbeat();
+		pulse->set_source("activities");
+		pulse->set_epoch(3);
+		pulse->set_event_count(ns > 30);
+		pulse->set_last_seq(ns > 30);
+		pulse->set_agent_received(ns > 30);
+		pulse->set_agent_persisted(ns == 85);
+		stamp(pulse->mutable_watermark(), ns - 1);
+	}
+	auto d = solve(input, budget);
+	auto* loss = lookup(d, "exposed_wait_ns");
+	ASSERT_NE(loss, nullptr);
+	EXPECT_EQ(loss->state(), "PARTIAL");
+	EXPECT_EQ(loss->bounds().lower_ns(), 30u) << d.DebugString();
+	EXPECT_FALSE(d.has_peer_gpu_impact_ns());
+	budget.device_sources.front().heartbeat_ttl_ns = 30;
+	d = solve(input, budget);
+	EXPECT_EQ(d.peer_gpu_impact_ns(), 55u);
+	ASSERT_NE(lookup(d, "overlapped_copy_ns"), nullptr);
+	EXPECT_EQ(lookup(d, "overlapped_copy_ns")->bounds().lower_ns(), 5u);
+	auto* last = input.mutable_events(10)->mutable_activity()->mutable_coverage_heartbeat();
+	last->set_agent_persisted(0);
+	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
+	last->set_agent_persisted(1);
+	stamp(last->mutable_watermark(), 35);
+	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
+	stamp(last->mutable_watermark(), 84);
+	last->clear_agent_received();
+	last->clear_agent_persisted();
+	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
+}
+
+TEST_F(DeviceEvidence, ComputeOnlyManifestDoesNotCertifyCopyOrExposeWait) {
+	activity(1, 30, 40);
+	attest();
+	for (int i : {4, 5}) {
+		auto* m = input.mutable_events(i)->mutable_coverage_manifest();
+		m->clear_classes();
+		m->add_classes("compute");
+	}
+	auto d = solve(input, budget);
+	EXPECT_FALSE(d.has_peer_gpu_impact_ns());
+	EXPECT_FALSE(lookup(d, "overlapped_copy_ns"));
+	ASSERT_NE(lookup(d, "overlapped_compute_ns"), nullptr);
+	EXPECT_EQ(lookup(d, "overlapped_compute_ns")->bounds().lower_ns(), 10u);
 }
 
 TEST_F(DeviceEvidence, DisplayBudgetDoesNotDropMeasuredIntervals) {

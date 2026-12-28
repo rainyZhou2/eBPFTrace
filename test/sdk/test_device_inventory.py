@@ -54,7 +54,8 @@ class DeviceInventory(unittest.TestCase):
                 dict(common, stamp=stamp(150), id=ref(session, 1), resources=[self.device],
                      execution_scope=dict(scope, device=self.device, physical_device=self.device),
                      activity=dict(activity_kind="coverage_heartbeat", coverage_heartbeat=dict(
-                         source=source, epoch=4, last_seq=1, event_count=1, agent_received=1, agent_persisted=1))),
+                         source=source, epoch=4, last_seq=1, event_count=1, agent_received=1, agent_persisted=1,
+                         watermark=stamp(125)))),
                 dict(common, stamp=stamp(191), id=ref(session, 2), resources=[context],
                      execution_scope=dict(scope, context=context), activity=dict(activity_kind="cuda_sync", end=stamp(200)))])
         self.inventory = dict(version=1, tenant="tenant", host_id="node", host_boot_id="boot",
@@ -201,6 +202,42 @@ class DeviceInventory(unittest.TestCase):
             else:
                 self.receipts[-1]["dropped"] = 1
             with self.subTest(case=bad), self.assertRaises(ValueError):
+                self.run_inventory()
+
+    def test_dynamic_owner_lifetime_and_late_join_gap(self):
+        _, enter, leave = self.changes()
+        enter["at_ns"], leave["at_ns"] = 110, 180
+        receipt = self.receipts[1]
+        receipt.update(opened=stamp(115), watermark=stamp(165), closed=stamp(175),
+                       records=[["cuda_kernel", 120, 125]])
+        receipt["sync_contexts"][0]["completed_ns"] = 165
+        self.events[3]["stamp"] = stamp(120)
+        self.events[5]["stamp"] = stamp(155)
+        self.events[5]["activity"]["end"] = stamp(165)
+        config, proofs = self.run_inventory(True)
+        self.assertEqual(len(proofs), 6)
+        self.assertEqual([(r["owner_begin_ns"], r["owner_end_ns"]) for r in config["device_sources"]],
+                         [(100, 190), (109, 181), (100, 190)])
+        self.assertEqual(proofs[2]["stamp"], stamp(115))
+        self.assertEqual(proofs[3]["coverage_manifest"]["watermark"], stamp(165))
+        self.receipts[1]["opened"] = stamp(109)
+        with self.assertRaises(ValueError):
+            self.run_inventory()
+
+    def test_heartbeat_cannot_regress_or_end_before_agent_catch_up(self):
+        for field in ("agent_received", "agent_persisted", "watermark", "stalled", "backwards"):
+            self.setUp()
+            pulse = self.events[1]["activity"]["coverage_heartbeat"]
+            if field == "stalled":
+                pulse["agent_persisted"] = 0
+            elif field == "backwards":
+                later = copy.deepcopy(self.events[1])
+                later.update(id=ref("session0", 3), stamp=stamp(170))
+                later["activity"]["coverage_heartbeat"]["watermark"] = stamp(124)
+                self.events.append(later)
+            else:
+                del pulse[field]
+            with self.subTest(field=field), self.assertRaises(ValueError):
                 self.run_inventory()
 
     def test_cli_only_writes_valid_worker_config(self):

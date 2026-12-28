@@ -541,7 +541,7 @@ static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budge
 		measure_workload(out, *target->second, window.events, evidence);
 	}
 	if (!out.truncated())
-		measure_stalls(out, input, window.events, evidence, budget);
+		measure_stalls(out, input, window, evidence, budget);
 	if (reasons.contains("clock_order_conflict") && out.coverage_assessments().empty() &&
 	    target->second->has_collective()) {
 		auto* assessment = out.add_coverage_assessments();

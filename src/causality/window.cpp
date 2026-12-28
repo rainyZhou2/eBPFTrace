@@ -126,7 +126,7 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 	}
 
 	std::set<EventKey> conflicts;
-	std::map<std::string_view, ResourceKey> process_generations;
+	std::map<std::string_view, const v1::ExecutionScope*> source_processes;
 	std::map<std::string_view, std::pair<std::string_view, std::string_view>> sources;
 	size_t remaining = budget.max_input_bytes;
 	auto reject = [&](const v1::Event& event) {
@@ -182,9 +182,11 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 		}
 		const auto fingerprint =
 		        std::pair<std::string_view, std::string_view>(event.host_id(), event.provider());
-		if (event.has_execution_scope()) {
-			const auto proc = key(event.execution_scope().process());
-			if (process_generations.emplace(id.first, proc).first->second != proc)
+		// Linux probes multiplex tasks. A single SDK session belongs to one process and PID namespace.
+		if (event.has_execution_scope() && event.provider() != "etrace-linux") {
+			const auto& scope = event.execution_scope();
+			const auto [owner, inserted] = source_processes.emplace(id.first, &scope);
+			if (!inserted && !same_process(*owner->second, scope))
 				gaps.insert(id.first);
 		}
 		auto [source, new_source] = sources.emplace(id.first, fingerprint);
@@ -256,10 +258,6 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 					break;
 				}
 		}
-		if (event->has_gap())
-			gaps.insert(id.first);
-		if (event->has_gap() && !event->gap().affected_source().empty())
-			gaps.insert(event->gap().affected_source());
 		previous = id;
 		if (event->has_collective())
 			collectives.add(*event, memberships);
@@ -269,6 +267,26 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 			resource_index_[key(res)].push_back(event);
 		if (event->has_lifecycle())
 			record_lifecycle(*event);
+	}
+	// A time-bounded report cannot narrow a sequence hole, rejection or identity conflict.
+	for (const auto& [id, event] : events) {
+		if (!event->has_gap())
+			continue;
+		const auto& gap = event->gap();
+		const std::string_view source =
+		        gap.affected_source().empty() ? id.first : std::string_view(gap.affected_source());
+		if (gap.has_first_time_ns() && gap.has_last_time_ns() && gap.first_time_ns() <= gap.last_time_ns())
+			localized_gaps[source].push_back(event);
+		else
+			gaps.insert(source);
+		if (source != id.first)
+			gaps.insert(id.first);
+	}
+	for (auto it = localized_gaps.begin(); it != localized_gaps.end();) {
+		if (!gaps.insert(it->first).second)
+			it = localized_gaps.erase(it);
+		else
+			++it;
 	}
 	for (const auto& [id, event] : events)
 		if (event->has_topology_binding())

@@ -22,7 +22,10 @@ struct DeviceSource {
 	uint64_t physical_generation = 0;
 	std::string sharing;
 	std::vector<uint32_t> contexts;
-	uint64_t heartbeat_ttl_ns = 0;
+	static constexpr uint64_t default_heartbeat_ttl_ns = 15000000000ULL;
+	uint64_t heartbeat_ttl_ns = default_heartbeat_ttl_ns;
+	uint64_t owner_begin_ns = 0;
+	uint64_t owner_end_ns = 0;
 };
 
 struct SolveBudget {

@@ -37,6 +37,27 @@ def _label(value, limit=128):
     return value
 
 
+def invocation_fields(row):
+    """Normalize protocol metadata. Record IDs and observation order never imply a retry."""
+    if not isinstance(row, dict):
+        raise ValueError("invalid collective invocation metadata")
+    attempt = _number(row.get("attempt", row.get("retry_generation", 0)), 32)
+    if "retry_generation" in row and _number(row["retry_generation"], 32) != attempt:
+        raise ValueError("conflicting collective attempts")
+    channel = _number(row["channel"], 32) if "channel" in row else None
+    segment = _number(row["segment"], 32) if "segment" in row else None
+    if segment is not None and channel is None:
+        raise ValueError("segment requires a channel")
+    return attempt, channel, segment
+
+
+def invocation_namespace(namespace, channel, segment):
+    # A separately submitted shard has its own completion. Proxy steps share their parent operation.
+    if channel is None:
+        return namespace
+    return f"{namespace}:channel:{channel}" + ("" if segment is None else f":segment:{segment}")
+
+
 def _identity(kind, value, generation, scope):
     return dict(kind=kind, opaque_id=base64.b64encode(value.encode()).decode("ascii"),
                 generation=generation, scope=scope, partial=not generation)
@@ -205,8 +226,10 @@ def _translate(row, job, host, attempt, epoch, namespace, error):
         count = _number(row["numel"])
         dtype, width = _TYPES[row["dtype"]]
     sequence = row.get("collective_seq_id", row.get("seq_id"))
+    retry, channel, segment = invocation_fields(row)
+    ns = invocation_namespace(f"{namespace}:{attempt}", channel, segment)
     op = Collective(group, epoch, sequence, row["rank"], row["members"], name, count, dtype,
-                    count * width, f"{namespace}:{attempt}", row.get("root"))
+                    count * width, ns, row.get("root"), attempt=retry, channel=channel, segment=segment)
     created = _number(row["time_created_ns"], 63, 1)
     facts = [_fact(op, "ENQUEUED", created, error, host, job, "etrace-pytorch-fr")]
     last = created
@@ -540,7 +563,8 @@ class EventSender:
                 continue
             for fact in facts:
                 c = fact["collective"]
-                key = (group, membership_epoch, c["sequence"], rank, c["phase"])
+                key = (group, membership_epoch, c["sequence_namespace"], c["sequence"], c.get("attempt", 0),
+                       c.get("channel"), c.get("segment"), rank, c["phase"])
                 sent += self._send_collective(fact, key, allow_yield=True)
         return sent
 

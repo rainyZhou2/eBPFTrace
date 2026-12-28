@@ -8,8 +8,8 @@
 
 namespace etrace::causality {
 
-void measure_stalls(v1::Diagnosis& diagnosis, const v1::WindowInput& input,
-                    const std::map<EventKey, const v1::Event*>& events, std::set<EventKey>& evidence,
-                    const SolveBudget& budget);
+struct Window;
+void measure_stalls(v1::Diagnosis& diagnosis, const v1::WindowInput& input, const Window& window,
+                    std::set<EventKey>& evidence, const SolveBudget& budget);
 
 }  // namespace etrace::causality

@@ -1,10 +1,41 @@
 #include "causality/solver_policy.h"
 #include <algorithm>
+#include <map>
 #include <set>
 #include <tuple>
 #include "causality/manifest.h"
 
 namespace etrace::causality {
+std::string_view device_source_error(std::span<const DeviceSource> registrations) {
+	std::set<std::pair<std::string, std::string>> sources;
+	std::map<std::tuple<std::string, std::string, std::string>, const DeviceSource*> devices;
+	if (registrations.size() > 256)
+		return "too many device coverage sources";
+	for (const auto& d : registrations) {
+		for (const auto* field : {&d.job, &d.host, &d.device, &d.source, &d.attestor})
+			if (field->empty() || field->size() > 256)
+				return "invalid device coverage binding";
+		if (!d.heartbeat_ttl_ns || d.heartbeat_ttl_ns > INT64_MAX ||
+		    ((d.owner_begin_ns || d.owner_end_ns) && (!d.owner_begin_ns || d.owner_end_ns <= d.owner_begin_ns ||
+		                                              d.owner_end_ns > INT64_MAX || d.sharing.empty())) ||
+		    !d.epoch || !d.generation || d.source == d.attestor || d.physical_device.size() > 256 ||
+		    d.physical_device.empty() != (d.physical_generation == 0) || d.device == d.physical_device ||
+		    !sources.emplace(d.job, d.source).second || !sources.emplace(d.job, d.attestor).second ||
+		    (!d.sharing.empty() && (d.contexts.empty() || (d.sharing != "mps" && d.sharing != "shared"))) ||
+		    d.contexts.size() > 256 || std::ranges::find(d.contexts, 0u) != d.contexts.end() ||
+		    std::set<uint32_t>(d.contexts.begin(), d.contexts.end()).size() != d.contexts.size())
+			return "invalid or duplicate device coverage source";
+		auto [it, added] = devices.emplace(std::make_tuple(d.job, d.host, d.device), &d);
+		const auto& prev = *it->second;
+		if (!added &&
+		    (d.sharing.empty() || bool(d.owner_begin_ns) != bool(prev.owner_begin_ns) ||
+		     prev.sharing != d.sharing || prev.generation != d.generation ||
+		     prev.physical_generation != d.physical_generation || prev.physical_device != d.physical_device))
+			return "incompatible device coverage sources";
+	}
+	return {};
+}
+
 void pin_solver_policy(v1::WindowInput& input, const SolveBudget& b) {
 	auto& p = *input.mutable_solver_policy();
 	p.Clear();
@@ -36,6 +67,8 @@ void pin_solver_policy(v1::WindowInput& input, const SolveBudget& b) {
 		item->set_physical_generation(d.physical_generation);
 		item->set_sharing(d.sharing);
 		item->set_heartbeat_ttl_ns(d.heartbeat_ttl_ns);
+		item->set_owner_begin_ns(d.owner_begin_ns);
+		item->set_owner_end_ns(d.owner_end_ns);
 		for (auto id : d.contexts)
 			item->add_contexts(id);
 	}
@@ -76,30 +109,27 @@ bool restore_solver_policy(const v1::WindowInput& input, SolveBudget& budget) {
 	    }))
 		return false;
 	b.trusted_memberships.assign(p.trusted_memberships().begin(), p.trusted_memberships().end());
-	std::set<std::pair<std::string_view, std::string_view>> seen;
 	for (const auto& d : p.devices()) {
-		if (!d.generation() || !d.epoch() || d.source() == d.attestor() ||
-		    d.physical_device().empty() != (d.physical_generation() == 0) || d.physical_device().size() > 256 ||
-		    !seen.emplace(d.host(), d.source()).second || d.contexts_size() > 256 ||
-		    (!d.sharing().empty() &&
-		     (d.contexts().empty() || (d.sharing() != "mps" && d.sharing() != "shared"))))
+		if (d.contexts_size() > 256 || ((d.owner_begin_ns() || d.owner_end_ns()) && !d.heartbeat_ttl_ns()))
 			return false;
-		for (auto* field : {&d.host(), &d.device(), &d.source(), &d.attestor()})
-			if (field->empty() || field->size() > 256)
-				return false;
-		b.device_sources.push_back({input.job_id(),
-		                            d.host(),
-		                            d.device(),
-		                            d.generation(),
-		                            d.source(),
-		                            d.epoch(),
-		                            d.attestor(),
-		                            d.physical_device(),
-		                            d.physical_generation(),
-		                            d.sharing(),
-		                            {d.contexts().begin(), d.contexts().end()},
-		                            d.heartbeat_ttl_ns()});
+		b.device_sources.push_back(
+		        {input.job_id(),
+		         d.host(),
+		         d.device(),
+		         d.generation(),
+		         d.source(),
+		         d.epoch(),
+		         d.attestor(),
+		         d.physical_device(),
+		         d.physical_generation(),
+		         d.sharing(),
+		         {d.contexts().begin(), d.contexts().end()},
+		         d.heartbeat_ttl_ns() ? d.heartbeat_ttl_ns() : DeviceSource::default_heartbeat_ttl_ns,
+		         d.owner_begin_ns(),
+		         d.owner_end_ns()});
 	}
+	if (!device_source_error(b.device_sources).empty())
+		return false;
 	budget = std::move(b);
 	return true;
 }

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 
+#include "causality/window.h"
 #include "platform/digest.h"
 
 namespace etrace::causality {
@@ -21,10 +22,34 @@ void merge_slices(TimeSlices& slices) {
 }
 
 namespace {
-using Events = std::map<EventKey, const v1::Event*>;
+bool owner_matches(const DeviceSource& config, const v1::ExecutionScope& scope, std::string_view session) {
+	// The allocator verifier pins both the inventory digest and the Linux/CUPTI principal in this ID.
+	const auto principal = scope.host_boot_id() + "\n" + std::to_string(scope.host_tgid()) + "\n" +
+	                       std::to_string(scope.namespace_tgid()) + "\n" + std::to_string(scope.pid_namespace()) +
+	                       "\n" + std::to_string(scope.process().generation()) + "\n" + std::string(session);
+	return config.attestor.starts_with("owners-") && config.attestor.size() == 7 + 64 + 1 + 64 &&
+	       config.attestor.ends_with("." + sha256_hex(principal));
+}
 
-std::string_view verify_stream(DeviceCoverage& coverage, CoverageStream& stream, const Events& events,
+bool apply_gaps(DeviceCoverage& coverage, const Window& window, std::string_view source) {
+	if (!window.gaps.contains(source))
+		return true;
+	const auto found = window.localized_gaps.find(source);
+	if (found == window.localized_gaps.end())
+		return false;
+	for (const auto* report : found->second) {
+		const auto& gap = report->gap();
+		const auto last = gap.last_time_ns();
+		coverage.unknown.emplace_back(gap.first_time_ns(), last == INT64_MAX ? last : last + 1);
+		coverage.proof.push_back(report);
+	}
+	coverage.partial_issue = "coverage_gap";
+	return true;
+}
+
+std::string_view verify_stream(DeviceCoverage& coverage, CoverageStream& stream, const Window& window,
                                const SolveBudget& budget) {
+	const auto& events = window.events;
 	if (!stream.open)
 		return "missing_start_manifest";
 	if (!stream.close)
@@ -39,11 +64,15 @@ std::string_view verify_stream(DeviceCoverage& coverage, CoverageStream& stream,
 	if (begin.exclusive() != config.sharing.empty() || end.exclusive() != config.sharing.empty() ||
 	    begin.sharing() != config.sharing || end.sharing() != config.sharing)
 		return "unobserved_contexts";
-	for (auto* m : {&begin, &end}) {
-		if (std::set<std::string>(m->classes().begin(), m->classes().end()) !=
-		    std::set<std::string>{"compute", "copy", "communication"})
-			return "incomplete_activity_classes";
-	}
+	const std::set<std::string_view> classes(begin.classes().begin(), begin.classes().end());
+	if (classes.empty() || classes.size() != static_cast<size_t>(begin.classes_size()) ||
+	    begin.classes_size() != end.classes_size() ||
+	    classes != std::set<std::string_view>(end.classes().begin(), end.classes().end()) ||
+	    std::ranges::any_of(classes, [](auto c) { return c != "compute" && c != "copy" && c != "communication"; }))
+		return "activity_class_conflict";
+	std::erase_if(coverage.classes, [&](auto c) { return !classes.contains(c); });
+	if (!apply_gaps(coverage, window, config.source) || !apply_gaps(coverage, window, config.attestor))
+		return "coverage_gap";
 	if (!begin.has_first_seq() || !begin.first_seq() || !end.has_event_count() || !end.has_last_seq() ||
 	    !end.has_first_seq() || !end.has_watermark() || end.digest().empty())
 		return "missing_manifest_fields";
@@ -61,49 +90,72 @@ std::string_view verify_stream(DeviceCoverage& coverage, CoverageStream& stream,
 		return "manifest_count_conflict";
 
 	const auto ttl = config.heartbeat_ttl_ns;
+	const bool legacy = !stream.open->contract_revision() && !stream.close->contract_revision() &&
+	                    !config.owner_begin_ns && ttl == DeviceSource::default_heartbeat_ttl_ns;
+	if (!ttl || (stream.pulses.empty() && (!legacy || distance(a->earliest, b->latest) > ttl))) {
+		coverage.conflict = false;
+		return "missing_heartbeat";
+	}
+	if ((stream.open->contract_revision() || stream.close->contract_revision()) && end.event_count() &&
+	    !begin.contexts_size())
+		return "missing_context_completion";
+	const auto first = begin.first_seq() - 1;
 	auto cursor = a->earliest;
-	std::ranges::sort(stream.pulses, {}, [](const auto* e) { return e->stamp().normalized_ns(); });
-	uint64_t reported = 0, persisted = 0;
-	bool counted = false;
+	uint64_t reported = first, persisted = 0;
+	const v1::ExecutionScope* owner = nullptr;
+	const v1::ClockStamp* watermark = nullptr;
 	std::string_view session;
+	// Window::events is sorted by source and sequence. Sorting by timestamp would hide clock regressions.
 	for (const auto* e : stream.pulses) {
 		const auto& pulse = e->activity().coverage_heartbeat();
 		const auto time = time_range(e->stamp());
 		if (!time || pulse.epoch() != config.epoch || pulse.last_seq() < reported ||
-		    pulse.event_count() != pulse.last_seq() || pulse.last_seq() > end.last_seq() ||
+		    pulse.event_count() != pulse.last_seq() - first || pulse.last_seq() > end.last_seq() ||
 		    (!session.empty() && session != e->id().source_instance()) || e->host_id() != config.host ||
-		    time->latest < a->earliest || time->earliest > b->latest)
+		    time->earliest < cursor || time->latest > b->latest)
 			return "heartbeat_conflict";
-		if (pulse.has_agent_received() != pulse.has_agent_persisted() ||
-		    (counted && !pulse.has_agent_received()) ||
-		    (pulse.has_agent_received() &&
-		     (pulse.agent_persisted() > pulse.agent_received() || pulse.agent_persisted() < persisted ||
-		      pulse.agent_received() != pulse.event_count())))
+		if (!pulse.has_agent_received() || !pulse.has_agent_persisted() ||
+		    pulse.agent_persisted() > pulse.agent_received() || pulse.agent_persisted() < persisted ||
+		    pulse.agent_received() != pulse.event_count())
 			return "agent_watermark_conflict";
-		counted = pulse.has_agent_received();
 		persisted = pulse.agent_persisted();
 		if (pulse.has_watermark()) {
-			auto mark = time_range(pulse.watermark());
-			if (!mark || mark->earliest > time->latest || mark->earliest > w->latest)
+			const auto& stamp = pulse.watermark();
+			auto mark = time_range(stamp);
+			if (!mark || mark->earliest < a->earliest || mark->earliest > time->latest ||
+			    mark->earliest > w->latest || stamp.domain() != end.watermark().domain() ||
+			    stamp.raw_ns() > end.watermark().raw_ns() ||
+			    (watermark && (stamp.raw_ns() < watermark->raw_ns() ||
+			                   stamp.normalized_ns() < watermark->normalized_ns() ||
+			                   stamp.calibration_epoch() != watermark->calibration_epoch())))
 				return "heartbeat_watermark_conflict";
+			watermark = &stamp;
+		} else if (watermark) {
+			return "heartbeat_watermark_conflict";
 		}
 		if (pulse.dropped() || pulse.invalidated()) {
 			coverage.conflict = false;
 			return "provider_loss";
 		}
-		if (ttl && time->latest > cursor && distance(cursor, time->latest) > ttl) {
-			coverage.conflict = false;
-			return "heartbeat_expired";
-		}
+		if ((owner && !same_process(*owner, e->execution_scope())) ||
+		    (e->has_execution_scope() && key(e->execution_scope().device()) != key(begin.scope())) ||
+		    (!e->has_execution_scope() && (!config.sharing.empty() || begin.contexts_size())))
+			return "heartbeat_process_conflict";
+		if (e->has_execution_scope())
+			owner = &e->execution_scope();
+		if (distance(cursor, time->latest) > ttl)
+			coverage.expired.emplace_back(cursor, time->latest);
 		cursor = time->earliest;
 		reported = pulse.last_seq();
 		session = e->id().source_instance();
 		coverage.proof.push_back(e);
 	}
-	if (ttl && (stream.pulses.empty() || (b->latest > cursor && distance(cursor, b->latest) > ttl))) {
+	if (!stream.pulses.empty() && (persisted != end.event_count() || (!watermark && !legacy))) {
 		coverage.conflict = false;
-		return stream.pulses.empty() ? "missing_heartbeat" : "heartbeat_expired";
+		return persisted != end.event_count() ? "agent_persistence_incomplete" : "missing_heartbeat_watermark";
 	}
+	if (distance(cursor, b->latest) > ttl)
+		coverage.expired.emplace_back(cursor, b->latest);
 	if (begin.contexts_size() != end.contexts_size() ||
 	    !std::ranges::equal(begin.contexts(), end.contexts(), [](const auto& x, const auto& y) {
 		    return x.id() == y.id() && key(x.completion()) == key(y.completion());
@@ -111,7 +163,6 @@ std::string_view verify_stream(DeviceCoverage& coverage, CoverageStream& stream,
 		return "context_set_conflict";
 	std::set<uint32_t> ids;
 	std::set<ResourceKey> contexts;
-	const v1::ExecutionScope* owner = nullptr;
 	for (const auto& ctx : end.contexts()) {
 		const auto sync = events.find(key(ctx.completion()));
 		if (sync == events.end()) {
@@ -134,15 +185,22 @@ std::string_view verify_stream(DeviceCoverage& coverage, CoverageStream& stream,
 		if (found == e.resources().end() || !contexts.insert(key(*found)).second ||
 		    !coverage.contexts.insert(key(*found)).second)
 			return "context_identity_conflict";
-		if (!config.sharing.empty() && !e.has_execution_scope())
+		if (!e.has_execution_scope())
 			return "missing_process_scope";
-		if (e.has_execution_scope()) {
-			if (owner && (key(owner->process()) != key(e.execution_scope().process()) ||
-			              owner->host_boot_id() != e.execution_scope().host_boot_id()))
-				return "context_process_conflict";
-			owner = &e.execution_scope();
-		}
+		if (!window.lifecycle_allows(e, *found))
+			return "context_lifetime_conflict";
+		if ((owner && !same_process(*owner, e.execution_scope())) ||
+		    key(e.execution_scope().context()) != key(*found) ||
+		    (e.execution_scope().has_device() && key(e.execution_scope().device()) != key(begin.scope())))
+			return "context_process_conflict";
+		owner = &e.execution_scope();
 		coverage.proof.push_back(&e);
+	}
+	if (config.owner_begin_ns && (!owner || !owner_matches(config, *owner, session)))
+		return "owner_process_conflict";
+	if (!session.empty() && !apply_gaps(coverage, window, session)) {
+		coverage.conflict = false;
+		return "coverage_gap";
 	}
 	if ((!config.sharing.empty() && config.contexts.empty()) ||
 	    (!config.contexts.empty() && (ids.size() != config.contexts.size() ||
@@ -166,17 +224,30 @@ std::string_view verify_stream(DeviceCoverage& coverage, CoverageStream& stream,
 		if (!e.has_activity() || e.provider() != "etrace-cupti" || e.host_id() != stream.open->host_id() ||
 		    !has_resource(e, begin.scope()))
 			return "activity_scope_conflict";
-		if (!config.sharing.empty() && (!owner || !e.has_execution_scope() ||
-		                                e.execution_scope().host_boot_id() != owner->host_boot_id() ||
-		                                key(e.execution_scope().process()) != key(owner->process()) ||
-		                                !contexts.contains(key(e.execution_scope().context())) ||
-		                                key(e.execution_scope().device()) != key(begin.scope())))
-			return "activity_context_conflict";
+		const auto& scope = e.execution_scope();
+		if (owner || e.has_execution_scope() || !config.sharing.empty()) {
+			if (!owner || !same_process(*owner, scope) || !contexts.contains(key(scope.context())) ||
+			    key(scope.device()) != key(begin.scope()))
+				return "activity_context_conflict";
+			if (!window.lifecycle_allows(e, scope.context()) ||
+			    (scope.has_stream() && !window.lifecycle_allows(e, scope.stream())) ||
+			    !window.lifecycle_allows(e, scope.device()))
+				return "activity_lifetime_conflict";
+			if (!config.physical_device.empty() &&
+			    (scope.physical_device().opaque_id() != config.physical_device ||
+			     scope.physical_device().generation() != config.physical_generation))
+				return "physical_device_conflict";
+		}
 		auto from = time_range(e.stamp()), to = time_range(e.activity().end());
 		if (!from || !to || !elapsed(e.stamp(), e.activity().end()) || from->earliest > to->latest ||
 		    from->earliest < a->earliest || to->latest > w->latest)
 			return "activity_clock_conflict";
 		const auto& kind = e.activity().activity_kind();
+		const auto activity_class = kind == "cuda_kernel"                            ? "compute"
+		                            : kind == "cuda_memcpy" || kind == "cuda_memset" ? "copy"
+		                                                                             : "communication";
+		if (!classes.contains(activity_class))
+			return "activity_class_conflict";
 		if (kind == "cuda_nccl_kernel")
 			coverage.opaque.emplace_back(from->earliest, to->latest);
 		else if (kind == "cuda_kernel" || kind == "cuda_memcpy" || kind == "cuda_memset" ||
@@ -186,6 +257,9 @@ std::string_view verify_stream(DeviceCoverage& coverage, CoverageStream& stream,
 			if (kind == "cuda_kernel") {
 				coverage.compute.emplace_back(from->earliest, to->latest);
 				coverage.inner_compute.emplace_back(from->latest, to->earliest);
+			} else if (kind == "cuda_memcpy" || kind == "cuda_memset") {
+				coverage.copy.emplace_back(from->earliest, to->latest);
+				coverage.inner_copy.emplace_back(from->latest, to->earliest);
 			}
 		} else {
 			coverage.conflict = false;
@@ -204,10 +278,34 @@ std::string_view verify_stream(DeviceCoverage& coverage, CoverageStream& stream,
 	coverage.conflict = false;
 	return {};
 }
+
+constexpr TimeSlices DeviceCoverage::* kCoverageSlices[] = {
+        &DeviceCoverage::work,       &DeviceCoverage::inner_work,    &DeviceCoverage::opaque,
+        &DeviceCoverage::compute,    &DeviceCoverage::inner_compute, &DeviceCoverage::copy,
+        &DeviceCoverage::inner_copy, &DeviceCoverage::unknown,       &DeviceCoverage::expired};
+
+bool merge_verified(DeviceCoverage& device, DeviceCoverage& source) {
+	// An owner's material cannot mask work or remove a class before its own digest and counters match.
+	for (const auto& context : source.contexts)
+		if (!device.contexts.insert(context).second)
+			return false;
+	std::erase_if(device.classes, [&](auto name) { return !source.classes.contains(name); });
+	device.proof.insert(device.proof.end(), source.proof.begin(), source.proof.end());
+	if (!source.partial_issue.empty())
+		device.partial_issue = source.partial_issue;
+	for (auto field : kCoverageSlices) {
+		auto& spans = source.*field;
+		auto& out = device.*field;
+		if (out.empty())
+			out.swap(spans);
+		else
+			out.insert(out.end(), spans.begin(), spans.end());
+	}
+	return true;
+}
 }  // namespace
 
-std::map<ResourceKey, DeviceCoverage> verify_device_coverage(const v1::WindowInput& input,
-                                                             const std::map<EventKey, const v1::Event*>& events,
+std::map<ResourceKey, DeviceCoverage> verify_device_coverage(const v1::WindowInput& input, const Window& window,
                                                              const SolveBudget& budget) {
 	std::map<ResourceKey, DeviceCoverage> devices;
 	for (const auto& cfg : budget.device_sources) {
@@ -217,19 +315,22 @@ std::map<ResourceKey, DeviceCoverage> verify_device_coverage(const v1::WindowInp
 			if (!d.streams.empty()) {
 				const auto& first = *d.streams.begin()->second.registration;
 				if (cfg.sharing.empty() || cfg.sharing != first.sharing ||
+				    bool(cfg.owner_begin_ns) != bool(first.owner_begin_ns) ||
 				    cfg.physical_device != first.physical_device ||
 				    cfg.physical_generation != first.physical_generation)
 					d.conflict = true;
 			}
 			auto& stream = d.streams[cfg.source];
-			if (stream.registration)
+			if (stream.registration || ((cfg.owner_begin_ns || cfg.owner_end_ns) &&
+			                            (!cfg.owner_begin_ns || cfg.owner_end_ns <= cfg.owner_begin_ns ||
+			                             cfg.owner_end_ns > INT64_MAX || cfg.sharing.empty())))
 				d.conflict = true;
 			stream.registration = &cfg;
 		}
 	}
 	if (devices.empty())
 		return devices;
-	for (const auto& [id, event] : events) {
+	for (const auto& [id, event] : window.events) {
 		if (event->has_coverage_manifest()) {
 			const auto& manifest = event->coverage_manifest();
 			auto match = devices.find(key(manifest.scope()));
@@ -248,7 +349,11 @@ std::map<ResourceKey, DeviceCoverage> verify_device_coverage(const v1::WindowInp
 				d.conflict = true;
 			marker = event;
 		} else if (event->has_activity() || event->has_lifecycle()) {
+			const bool partition = std::ranges::any_of(
+			        event->resources(), [](const auto& r) { return r.kind() == "gpu_partition"; });
 			for (const auto& r : event->resources()) {
+				if (partition && r.kind() == "gpu")
+					continue;
 				auto match = devices.find(key(r));
 				if (match == devices.end())
 					continue;
@@ -274,13 +379,49 @@ std::map<ResourceKey, DeviceCoverage> verify_device_coverage(const v1::WindowInp
 			d.issue = "device_scope_conflict";
 			continue;
 		}
+		TimeSlices demands;
 		for (auto& [source, stream] : d.streams) {
-			d.issue = verify_stream(d, stream, events, budget);
-			if (!d.issue.empty())
+			const auto& cfg = *stream.registration;
+			const auto begin = static_cast<int64_t>(cfg.owner_begin_ns);
+			const auto stop = static_cast<int64_t>(cfg.owner_end_ns);
+			if (cfg.owner_begin_ns)
+				demands.emplace_back(begin, stop);
+			DeviceCoverage staged;
+			auto issue = verify_stream(staged, stream, window, budget);
+			if (!issue.empty()) {
+				if (staged.conflict || !cfg.owner_begin_ns || budget.interrupted()) {
+					d.conflict = staged.conflict;
+					d.issue = issue;
+					break;
+				}
+				d.unknown.emplace_back(begin, stop);
+				d.partial_issue = issue;
+				continue;
+			}
+			if (!merge_verified(d, staged)) {
+				d.conflict = true;
+				d.issue = "context_identity_conflict";
 				break;
+			}
+			stream.verified = true;
+			if (cfg.owner_begin_ns) {
+				const auto opened = time_range(stream.open->stamp())->latest;
+				const auto closed = time_range(stream.close->coverage_manifest().watermark())->earliest;
+				d.unknown.emplace_back(begin, std::min(stop, opened));
+				d.unknown.emplace_back(std::max(begin, closed), stop);
+			}
 		}
-		for (auto* intervals : {&d.work, &d.inner_work, &d.opaque, &d.compute, &d.inner_compute})
-			merge_slices(*intervals);
+		if (!demands.empty()) {
+			merge_slices(demands);
+			auto cursor = input.begin_ns();
+			for (auto [first, last] : demands) {
+				d.unknown.emplace_back(cursor, first);
+				cursor = last;
+			}
+			d.unknown.emplace_back(cursor, input.end_ns());
+		}
+		for (auto field : kCoverageSlices)
+			merge_slices(d.*field);
 	}
 	return devices;
 }

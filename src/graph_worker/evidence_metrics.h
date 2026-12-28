@@ -12,6 +12,7 @@ public:
 private:
 	prometheus::Family<prometheus::Counter>& gaps;
 	prometheus::Family<prometheus::Counter>& coverage;
+	prometheus::Family<prometheus::Counter>& observed;
 	prometheus::Family<prometheus::Counter>& closure;
 };
 }  // namespace etrace::causality

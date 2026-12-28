@@ -68,3 +68,56 @@ def owner_frames(inventory):
         frames.append(dict(sequence=sequence, begin_ns=at, end_ns=watermark, complete=True,
                            owner_count=count, owners=[owners[pid] for pid in sorted(owners)]))
     return frames
+
+
+def owner_lifetimes(inventory, start, stop, job):
+    """Return each intersecting source's continuous lifetime and conservative demand interval."""
+    frames = owner_frames(inventory)
+    first = _integer(inventory["first_seq"])
+    error = _integer(inventory["clock_error_ns"], 0)
+    if (not isinstance(frames, list) or not 1 <= len(frames) <= _MAX_CHANGES
+            or _integer(inventory["last_seq"]) != first + len(frames) - 1):
+        raise ValueError("invalid inventory range")
+    lifetimes, previous, active, retired = {}, None, {}, {}
+    for index, frame in enumerate(frames, first):
+        begin = _integer(frame["begin_ns"])
+        end = _integer(frame["end_ns"], begin + 1)
+        rows = _bounded(frame["owners"])
+        if (_integer(frame["sequence"]) != index or frame["complete"] is not True or frame.get("gaps")
+                or frame.get("gap") or frame.get("sampled") or frame.get("dropped")
+                or len(rows) != _integer(frame["owner_count"], 0, _MAX_OWNERS)
+                or previous is not None and previous != begin):
+            raise ValueError("inventory sequence or membership gap")
+        previous = end
+        current = dict(_identity(row) for row in rows)
+        if len(current) != len(rows):
+            raise ValueError("ambiguous process identity")
+        for pid, generation in active.items():
+            if current.get(pid) != generation:
+                retired[pid] = generation
+        if any(generation <= retired.get(pid, 0) for pid, generation in current.items()):
+            raise ValueError("stale process generation")
+        active = current
+        if begin - error < stop and start < end + error:
+            if (sum(r["role"] == "server" for r in rows) != int(inventory["sharing"] == "mps")
+                    or not any(r["role"] == "client" and r["job_id"] == job for r in rows)):
+                raise ValueError("missing local owner or MPS server")
+        for row in rows:
+            source = row["source"]
+            if source in lifetimes:
+                old = lifetimes[source]
+                if old[2] != begin or old[0] != row:
+                    raise ValueError("changed identity or discontinuous owner source")
+                old[2] = end
+            else:
+                lifetimes[source] = [row, begin, end]
+    if (len(lifetimes) > _MAX_OWNERS or _integer(inventory["watermark_ns"]) < previous
+            or frames[0]["begin_ns"] + error > start or previous - error < stop):
+        raise ValueError("unsealed owner interval")
+    result = []
+    for row, begin, end in lifetimes.values():
+        lower, upper = max(start, begin - error), min(stop, end + error)
+        if lower < upper:
+            result.append(dict(row, owner_begin_ns=lower, owner_end_ns=upper,
+                               earliest_open=begin + error, latest_close=end - error))
+    return result

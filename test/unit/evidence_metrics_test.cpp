@@ -78,6 +78,65 @@ TEST(EvidenceMetrics, UnknownCommunicationProgressDoesNotDowngradeVerifiedActivi
 	EXPECT_EQ(coverage.Add({{"activity_class", "compute"}, {"state", "PARTIAL"}}).Value(), 1);
 }
 
+TEST(EvidenceMetrics, ClassProofAndObservedSourceWindowsRemainSeparate) {
+	telemetry::Registry registry(false);
+	EvidenceMetrics evidence(registry);
+	v1::Diagnosis report;
+	auto& assessment = *report.add_coverage_assessments();
+	assessment.mutable_scope()->set_kind("gpu");
+	assessment.add_verified_classes("copy");
+	assessment.set_state("PARTIAL");
+	v1::WindowInput input;
+	input.set_job_id("job");
+	input.set_end_ns(100);
+	auto stamp = [](v1::ClockStamp* clock, int ns) {
+		clock->set_domain("unix");
+		clock->set_raw_ns(ns);
+		clock->set_normalized_ns(ns);
+		clock->set_calibration_epoch(1);
+		clock->set_uncertainty_ns(0);
+	};
+	auto event = [&](const char* provider, int sequence, int at) -> v1::Event& {
+		auto& e = *input.add_events();
+		e.set_schema_version(1);
+		e.set_contract_revision(1);
+		e.set_job_id("job");
+		e.set_host_id("host");
+		e.set_provider(provider);
+		e.mutable_id()->set_source_instance(provider);
+		e.mutable_id()->set_sequence(sequence);
+		stamp(e.mutable_stamp(), at);
+		return e;
+	};
+	for (int i : {1, 2}) {
+		auto& e = event("etrace-linux", i, 10 * i);
+		auto* actor = e.mutable_actor();
+		actor->set_kind("thread");
+		actor->set_scope("host");
+		actor->set_opaque_id("1:1");
+		actor->set_generation(1);
+		e.mutable_execution()->set_kind(v1::CPU_EXECUTION);
+		stamp(e.mutable_execution()->mutable_end(), 10 * i + 20);
+	}
+	auto* io = event("etrace-storage", 1, 25).mutable_storage_io();
+	io->set_phase(v1::StorageIO::DEVICE_SERVICE);
+	io->set_request_id("request");
+	io->set_attempt(1);
+	stamp(io->mutable_end(), 36);
+	evidence.observe(report, input);
+	auto& coverage = registry.counter_family("etrace_coverage_windows_total");
+	EXPECT_EQ(coverage.Add({{"activity_class", "compute"}, {"state", "PARTIAL"}}).Value(), 1);
+	EXPECT_EQ(coverage.Add({{"activity_class", "copy"}, {"state", "VERIFIED"}}).Value(), 1);
+	for (const auto* kind : {"cpu_scheduler", "storage_request"})
+		EXPECT_EQ(coverage.Add({{"activity_class", kind}, {"state", "PARTIAL"}}).Value(), 1);
+	auto& seconds = registry.counter_family("etrace_coverage_observed_seconds_total");
+	EXPECT_DOUBLE_EQ(seconds.Add({{"activity_class", "cpu_scheduler"}}).Value(), 30e-9);
+	EXPECT_DOUBLE_EQ(seconds.Add({{"activity_class", "storage_request"}}).Value(), 11e-9);
+	stamp(io->mutable_end(), 20);
+	evidence.observe(report, input);
+	EXPECT_EQ(coverage.Add({{"activity_class", "storage_request"}, {"state", "CONFLICT"}}).Value(), 1);
+}
+
 TEST(EvidenceMetrics, BoundsLabelsAndRecordsEachRequiredProviderOnce) {
 	telemetry::Registry registry(false);
 	EvidenceMetrics evidence(registry);

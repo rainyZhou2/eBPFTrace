@@ -90,6 +90,28 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 	}
 	if (seeds.empty())
 		reasons.insert("resource_not_observed");
+	// A failed service can explain the launch of an observed retry, never a data acknowledgement.
+	std::set<size_t> retry_triggers;
+	bool unresolved_failure = false;
+	for (size_t i = 0; i < count; ++i) {
+		const auto& failed = *result.events[i];
+		const auto& io = failed.storage_io();
+		if (io.phase() != v1::StorageIO::DEVICE_SERVICE || io.outcome() == v1::SATISFIED)
+			continue;
+		if (children[i].empty() || !std::ranges::all_of(children[i], [&](size_t child) {
+			    return child < count && result.events[child]->storage_io().has_retry_after() &&
+			           key(result.events[child]->storage_io().retry_after()) == key(failed.id());
+		    })) {
+			unresolved_failure = true;
+			continue;
+		}
+		retry_triggers.insert(i);
+		if (!incomplete && seed(failed, filter.resource()) && window.contains_interval(failed) &&
+		    window.lifecycle_allows(failed, filter.resource()))
+			origins[i] = reachable[i] = true;
+	}
+	if (!unresolved_failure && !retry_triggers.empty())
+		reasons.erase("failed_storage_attempt");
 	while (!ready.empty()) {
 		if (budget.interrupted()) {
 			interrupt_report(out, budget);
@@ -108,18 +130,59 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 	std::set<std::string> topology;
 	size_t bytes = 0;
 	size_t work = budget.max_edges;
+	size_t assessments = budget.max_edges;
 	auto emit = [&](size_t target, bool dependency) {
 		v1::ImpactTarget match;
 		*match.mutable_target() = result.events[target]->id();
 		auto trace = [&](const std::vector<size_t>& path) {
 			v1::ImpactTarget one;
 			one.set_strongest_claim(dependency ? "L1" : "L0");
-			if (dependency && reasons.empty() && !out.truncated())
-				assess_delay(result, window, path, one);
-			else
+			if (dependency && retry_triggers.contains(path.back())) {
+				one.add_missing_evidence("failed_attempt_trigger_only");
+				*one.add_contradicting_refs() = result.events[path.back()]->id();
+			} else if (dependency && reasons.empty() && !out.truncated()) {
+				const auto& source = *result.events[path.back()];
+				const auto& controls = source.has_storage_io() ? source.storage_io().controls()
+				                                               : source.delay_controls();
+				auto charge = [&](size_t amount) {
+					if (amount > assessments)
+						return false;
+					assessments -= amount;
+					return true;
+				};
+				const auto& resource =
+				        source.has_storage_io() && filter.resource().kind() != "storage_target"
+				                ? source.storage_io().device()
+				                : filter.resource();
+				if (!controls.context_digest().empty() &&
+				    (!charge(window.events_for_resource(key(resource)).size()) ||
+				     (!controls.has_before() && !charge(window.events.size())) ||
+				     !std::ranges::all_of(path, [&](auto node) {
+					     return charge(result.graph[node].prerequisites.size());
+				     }))) {
+					mark_boundary(out, source.id(), "impact_control_budget");
+					one.add_missing_evidence("impact_control_budget");
+				} else {
+					assess_delay(result, window, path, one);
+					if (std::ranges::find(one.missing_evidence(), "control_cohort_budget") !=
+					    one.missing_evidence().end())
+						mark_boundary(out, source.id(), "impact_control_budget");
+				}
+			} else
 				one.add_missing_evidence(dependency ? "incomplete_impact_graph"
 				                                    : "verified_dependency");
 			auto& branch = *match.add_paths();
+			std::set<EventKey> competitors;
+			auto competitor = [&](const v1::EventId& id) {
+				if (competitors.contains(key(id)))
+					return;
+				if (competitors.size() >= 64) {
+					mark_boundary(out, result.events[target]->id(), "impact_competitor_budget");
+					return;
+				}
+				competitors.insert(key(id));
+				*branch.add_competing_refs() = id;
+			};
 			for (auto it = path.rbegin(); it != path.rend(); ++it) {
 				auto& ref = *branch.add_refs();
 				if (*it < count)
@@ -127,17 +190,26 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 				else
 					ref.set_aggregate_id(
 					        out.aggregate_nodes(static_cast<int>(*it - count)).aggregate_id());
-				if (it + 1 != path.rend())
-					for (auto other : result.graph[*(it + 1)].prerequisites) {
-						if (other == *it || other >= count)
-							continue;
-						if (branch.competing_refs_size() >= 64) {
-							mark_boundary(out, result.events[target]->id(),
-							              "impact_competitor_budget");
-							break;
-						}
-						*branch.add_competing_refs() = result.events[other]->id();
+				if (it + 1 == path.rend())
+					continue;
+				const auto next_node = *(it + 1);
+				for (auto other : result.graph[next_node].prerequisites) {
+					if (other == *it || other >= count)
+						continue;
+					competitor(result.events[other]->id());
+					if (out.truncated())
+						break;
+				}
+				if (next_node < count) {
+					const auto& child = *result.events[next_node];
+					const auto& gate = child.has_wait() ? child.wait().replay_gate()
+					                                    : child.storage_io().replay_gate();
+					for (const auto& candidate : gate.candidates()) {
+						auto* e = window.find_event(key(candidate));
+						if (e && (*it >= count || e != result.events[*it]))
+							competitor(e->id());
 					}
+				}
 			}
 			*branch.mutable_blockers() = one.missing_evidence();
 			*branch.mutable_control_refs() = one.control_refs();
@@ -230,6 +302,8 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 				t.clear_delay_ns();
 				t.set_strongest_claim("L1");
 				t.add_missing_evidence("incomplete_impact_graph");
+				t.clear_next_steps();
+				t.add_next_steps("complete_impact_graph");
 			}
 			for (auto& path : *t.mutable_paths())
 				path.clear_delay_ns();

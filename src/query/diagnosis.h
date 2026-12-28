@@ -27,7 +27,7 @@ private:
 	const Auth& auth_;
 	SimulationService simulations_;
 	prometheus::Family<prometheus::Counter>* decisions_;
-	prometheus::Family<prometheus::Gauge>* errors_;
+	prometheus::Family<prometheus::Histogram>* errors_;
 };
 
 }  // namespace etrace::query

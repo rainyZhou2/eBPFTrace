@@ -47,6 +47,14 @@ TEST(ReplayDeviceTime, UsesRealDeviceIdentityAndClearsUnvalidatedDeltas) {
 	gpu.set_scope("host");
 	gpu.set_generation(3);
 	gpu.set_opaque_id("gpu0");
+	auto& allocation = *e.mutable_allocation();
+	*allocation.mutable_device() = gpu;
+	allocation.set_complete(true);
+	allocation.set_allocation_id("lease");
+	allocation.set_billing_scope("tenant");
+	allocation.set_model_digest(std::string(64, 'a'));
+	allocation.set_end_ns(100);
+	allocation.set_release_on_completion(true);
 	auto record = testing::approved(input, {.source_instance = "svc", .sequence = 1, .reduction_ns = 20}, 100, 80);
 	auto run = [&]() {
 		return validated_simulation(input, record.diagnosis_id, record.changes(), &record,
@@ -55,6 +63,12 @@ TEST(ReplayDeviceTime, UsesRealDeviceIdentityAndClearsUnvalidatedDeltas) {
 	auto sim = run();
 	ASSERT_TRUE(sim.has_gpu_busy_delta_ns()) << sim.DebugString();
 	EXPECT_EQ(sim.gpu_busy_delta_ns(), 20);
+	EXPECT_EQ(sim.gpu_allocated_delta_ns(), 20);
+	allocation.set_release_on_completion(false);
+	auto fixed = causality::simulate(input, record.changes(), true);
+	ASSERT_TRUE(fixed.has_gpu_allocated_delta_ns());
+	EXPECT_EQ(fixed.gpu_allocated_delta_ns(), 0);
+	allocation.set_release_on_completion(true);
 	for (auto& row : record.validation.holdout)
 		row.scenario_ns = 110;
 	EXPECT_FALSE(run().has_gpu_busy_delta_ns());
@@ -106,6 +120,37 @@ TEST_F(SimulationValidation, V01IndependentEvidenceAndServerApprovalAreRequired)
 	policy.require_independent_holdout = true;
 	policy.max_relative_error = 0.11;
 	EXPECT_THROW(policy.validate(), Error);
+}
+
+TEST_F(SimulationValidation, IdleCapacityRequiresIndependentMatchedEvidence) {
+	EXPECT_FALSE(run().has_recoverable_idle_ns());
+	record.validation.domain["idle_model"] = std::string(64, 'c');
+	record.validation.domain["device"] = "gpu";
+	policy.domain = record.validation.domain;
+	for (auto& row : record.validation.training)
+		row.recoverable_idle_ns = 12;
+	for (auto& row : record.validation.holdout)
+		row.recoverable_idle_ns = 13;
+	auto parsed = config::parse<Calibration>(record.serialize());
+	ASSERT_EQ(parsed.serialize(), record.serialize());
+	EXPECT_EQ(run().recoverable_idle_ns(), 12);
+	for (auto& row : record.validation.holdout)
+		row.recoverable_idle_ns = 6;
+	EXPECT_FALSE(run().has_recoverable_idle_ns());
+}
+TEST_F(SimulationValidation, MonitoringOffsetUsesTrainingOnlyAndRejectsDrift) {
+	for (auto& run : record.validation.training)
+		run.unmonitored_ns = 96;
+	for (auto& run : record.validation.holdout)
+		run.unmonitored_ns = 95;
+	auto sim = run();
+	ASSERT_TRUE(sim.has_benefit_ns());
+	EXPECT_DOUBLE_EQ(sim.validation().monitoring_cost_ns(), 5);
+	EXPECT_DOUBLE_EQ(sim.validation().corrected_baseline_ns(), 96);
+	EXPECT_DOUBLE_EQ(sim.validation().holdout_monitoring_cost_ns(), 6);
+	for (auto& run : record.validation.holdout)
+		run.unmonitored_ns = 64;
+	rejected("monitoring_cost_drift");
 }
 
 TEST_F(SimulationValidation, V02DriftRevocationAndLeakedRunsBlockPublication) {

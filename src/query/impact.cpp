@@ -45,9 +45,10 @@ std::string ImpactService::submit(v1::ImpactRequest request, const AccessScope* 
                                   std::string_view principal) const {
 	const auto cutoff = unix_nano(now());
 	if (request.job_ids().empty() || request.job_ids_size() > kJobLimit || request.direction() != "downstream" ||
-	    request.input_cutoff_ns() || request.begin_ns() <= 0 || request.end_ns() <= request.begin_ns() ||
-	    request.end_ns() > cutoff || request.begin_ns() < cutoff - 24 * kMaxWindowNs ||
-	    request.end_ns() - request.begin_ns() > kMaxWindowNs || !stable(request.resource()) ||
+	    request.input_cutoff_ns() || request.has_index_status() || request.begin_ns() <= 0 ||
+	    request.end_ns() <= request.begin_ns() || request.end_ns() > cutoff ||
+	    request.begin_ns() < cutoff - 24 * kMaxWindowNs || request.end_ns() - request.begin_ns() > kMaxWindowNs ||
+	    !stable(request.resource()) ||
 	    (request.has_max_targets() && (!request.max_targets() || request.max_targets() > kPageLimit)))
 		throw ImpactError::invalid;
 	std::set<std::string> jobs;
@@ -66,6 +67,14 @@ std::string ImpactService::submit(v1::ImpactRequest request, const AccessScope* 
 			throw Error("resource index outside requested scope");
 		ordered.push_back(job);
 	}
+	auto& index = *request.mutable_index_status();
+	index.set_processed_until_ns(indexed.processed_until_ns);
+	for (auto shard : indexed.missing_shards)
+		index.add_missing_shards(shard);
+	for (const auto& boundary : indexed.boundaries)
+		index.add_boundaries(boundary);
+	index.set_used_fallback(!jobs.empty() || !index.boundaries().empty() || !index.missing_shards().empty() ||
+	                        index.processed_until_ns() < cutoff);
 	ordered.insert(ordered.end(), jobs.begin(), jobs.end());
 	const auto bytes = request.SerializeAsString(), digest = sha256_hex(bytes);
 	const auto id = receipt_id(tenant_, principal, digest);

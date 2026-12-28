@@ -46,6 +46,13 @@ message DiagnosisRequest {
   repeated ProbeTrial trials = 12;
 }
 
+message ImpactIndexStatus {
+  sint64 processed_until_ns = 1;
+  repeated uint32 missing_shards = 2;
+  repeated string boundaries = 3;
+  bool used_fallback = 4;
+}
+
 message ImpactRequest {
   Identity resource = 1;
   repeated string job_ids = 2;
@@ -55,6 +62,7 @@ message ImpactRequest {
   bool include_exposures = 6;
   optional uint32 max_targets = 7;
   sint64 input_cutoff_ns = 8;
+  ImpactIndexStatus index_status = 9;
 }
 
 message PlanRequest {

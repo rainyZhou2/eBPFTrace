@@ -33,7 +33,7 @@ bool valid_domain(const std::map<std::string, std::string>& domain) {
 
 Json runs(const std::vector<CalibrationRun>& values) {
 	auto out = Json::array();
-	for (const auto& value : values)
+	for (const auto& value : values) {
 		out.push_back({{"run_id", value.run_id},
 		               {"time_block", value.time_block},
 		               {"unmonitored_ns", value.unmonitored_ns},
@@ -41,6 +41,9 @@ Json runs(const std::vector<CalibrationRun>& values) {
 		               {"scenario_ns", value.scenario_ns},
 		               {"warmup", value.warmup},
 		               {"discard_reason", value.discard_reason}});
+		if (value.recoverable_idle_ns)
+			out.back()["recoverable_idle_ns"] = *value.recoverable_idle_ns;
+	}
 	return out;
 }
 
@@ -62,7 +65,10 @@ void SimulationPolicy::validate() const {
 }
 
 void decode_fields(config::Fields& f, CalibrationRun& run) {
-	YAML::Node scenario;
+	YAML::Node scenario, idle;
+	f("recoverable_idle_ns", idle);
+	if (!idle.IsNull())
+		config::decode(idle, run.recoverable_idle_ns.emplace(), f.path() + ".recoverable_idle_ns");
 	f("run_id", run.run_id)("time_block", run.time_block)("unmonitored_ns", run.unmonitored_ns)(
 	        "control_ns", run.control_ns)("scenario_ns", scenario)("warmup", run.warmup)("discard_reason",
 	                                                                                     run.discard_reason);
@@ -158,6 +164,10 @@ void Calibration::validate() const {
 				    run.discard_reason.size() > 128 || run.control_ns > causality::kMaxWindowNs ||
 				    run.scenario_ns > causality::kMaxWindowNs ||
 				    run.unmonitored_ns > causality::kMaxWindowNs ||
+				    (run.recoverable_idle_ns && (*run.recoverable_idle_ns > causality::kMaxWindowNs ||
+				                                 !v.domain.contains("idle_model") ||
+				                                 !is_lower_hex(v.domain.at("idle_model"), 64) ||
+				                                 v.domain.at("device") != "gpu")) ||
 				    (!run.warmup && run.discard_reason.empty() &&
 				     (!run.control_ns || !run.unmonitored_ns)))
 					throw Error("invalid paired validation run");

@@ -28,6 +28,7 @@ struct CalibrationRun {
 	uint64_t scenario_ns = 0;
 	bool warmup = false;
 	std::string discard_reason;
+	std::optional<uint64_t> recoverable_idle_ns;
 };
 
 struct CalibrationRecordV2 {

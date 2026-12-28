@@ -118,6 +118,18 @@ TEST_F(WindowStorage, HistoricalTopologyCandidatesRequireExactGenerationScopeAnd
 	auto result = store->candidates("tenant", request);
 	EXPECT_EQ(result.jobs, std::vector<std::string>{"bounded"});
 	EXPECT_EQ(result.topology_refs, std::vector<std::string>{"snapshot"});
+	EXPECT_EQ(result.processed_until_ns, job.input_cutoff);
+	EXPECT_TRUE(result.missing_shards.empty());
+	settings.worker_contract_revision = 0;
+	settings.auto_migrate = false;
+	storage::clickhouse::Store legacy(settings);
+	store->submit("tenant", job.id, job.request);
+	EXPECT_TRUE(legacy.pending("tenant", 8).empty());
+	EXPECT_EQ(store->pending("tenant", 8).size(), 1u);
+	store->execute("TRUNCATE TABLE " + storage::clickhouse::quote_ident(db) + ".causality_resource_index_v2");
+	auto lost = store->candidates("tenant", request);
+	EXPECT_FALSE(lost.missing_shards.empty());
+	EXPECT_EQ(lost.processed_until_ns, 0);
 	EXPECT_TRUE(store->candidates("another", request).jobs.empty());
 	request.set_job_ids(0, "another");
 	EXPECT_TRUE(store->candidates("tenant", request).jobs.empty());
@@ -127,6 +139,11 @@ TEST_F(WindowStorage, HistoricalTopologyCandidatesRequireExactGenerationScopeAnd
 	request.mutable_resource()->set_generation(9);
 	request.set_begin_ns(epoch + 500);
 	EXPECT_TRUE(store->candidates("tenant", request).jobs.empty());
+	store->execute("DROP TABLE " + storage::clickhouse::quote_ident(db) + ".causality_resource_index_mv_v2");
+	store->execute("DROP TABLE " + storage::clickhouse::quote_ident(db) + ".causality_resource_index_v2");
+	auto fallback = store->candidates("tenant", request);
+	EXPECT_EQ(fallback.processed_until_ns, 0);
+	EXPECT_EQ(fallback.boundaries, std::vector<std::string>{"resource_index_unavailable"});
 }
 
 TEST_F(WindowStorage, ScopedWorkerFiltersBeforeFairQueueLimit) {
@@ -161,8 +178,15 @@ TEST_F(WindowStorage, QueuedImpactsAreVisibleOnlyToAuthorizedSubmitter) {
 	r->set_opaque_id("disk");
 	EXPECT_THROW(svc.submit(req, nullptr, "operator"), query::ImpactError);
 	EXPECT_TRUE(store->pending("tenant", 8).empty());
+	auto spoofed = req;
+	spoofed.mutable_index_status()->set_processed_until_ns(req.end_ns());
+	EXPECT_THROW(svc.submit(spoofed, &scope, "principal"), query::ImpactError);
 	auto id = svc.submit(req, &scope, "principal");
 	auto page = svc.read(id, &scope, "principal", "");
+	ASSERT_TRUE(page.request.has_index_status());
+	EXPECT_EQ(page.request.index_status().processed_until_ns(), page.request.input_cutoff_ns());
+	EXPECT_TRUE(page.request.index_status().missing_shards().empty());
+	EXPECT_TRUE(page.request.index_status().used_fallback());
 	EXPECT_EQ(page.status, "RUNNING");
 	EXPECT_TRUE(page.targets.empty());
 	auto pending = store->pending("tenant", 8);

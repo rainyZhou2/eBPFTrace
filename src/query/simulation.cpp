@@ -57,16 +57,18 @@ std::string encode_prediction(v1::Simulation prediction) {
 
 struct Sample {
 	std::vector<int64_t> differences;
-	int64_t control_sum_ns = 0;
+	int64_t control_sum_ns = 0, unmonitored_sum_ns = 0;
 
 	void include(const CalibrationRun& run) {
 		if (!run.warmup && run.discard_reason.empty()) {
 			control_sum_ns += static_cast<int64_t>(run.control_ns);
+			unmonitored_sum_ns += static_cast<int64_t>(run.unmonitored_ns);
 			differences.push_back(static_cast<int64_t>(run.control_ns) -
 			                      static_cast<int64_t>(run.scenario_ns));
 		}
 	}
 	double baseline() const { return static_cast<double>(control_sum_ns) / differences.size(); }
+	double cost() const { return static_cast<double>(control_sum_ns - unmonitored_sum_ns) / differences.size(); }
 	double delta() const {
 		return std::accumulate(differences.begin(), differences.end(), 0.0) / differences.size();
 	}
@@ -110,6 +112,32 @@ void confidence(const Sample& sample, v1::SimulationValidation& stats) {
 	stats.set_ci95_upper_ns(std::ceil(means[kBootstrapSamples - tail]));
 }
 
+std::optional<int64_t> idle_capacity(const CalibrationRecordV2& record, double limit) {
+	if (!record.domain.contains("idle_model"))
+		return {};
+	auto collect = [](const std::vector<CalibrationRun>& runs) {
+		Sample data;
+		for (const auto& run : runs) {
+			if (run.warmup || !run.discard_reason.empty())
+				continue;
+			if (!run.recoverable_idle_ns)
+				return Sample{};
+			data.differences.push_back(static_cast<int64_t>(*run.recoverable_idle_ns));
+		}
+		return data;
+	};
+	const auto fit = collect(record.training), test = collect(record.holdout);
+	if (fit.differences.size() < kMinRuns || test.differences.size() < kMinRuns || test.delta() <= 0 ||
+	    std::abs(fit.delta() - test.delta()) > test.delta() * limit)
+		return {};
+	v1::SimulationValidation bounds;
+	confidence(test, bounds);
+	if (bounds.ci95_lower_ns() <=
+	    static_cast<int64_t>(std::max({record.resolution_ns, record.noise_ns, record.clock_error_ns * 2})))
+		return {};
+	return std::llround(fit.delta());
+}
+
 std::string evaluate(const Sample& training, const Sample& holdout, v1::Simulation& sim, double limit) {
 	auto& stats = *sim.mutable_validation();
 	auto error = [&](double actual) {
@@ -118,6 +146,21 @@ std::string evaluate(const Sample& training, const Sample& holdout, v1::Simulati
 	stats.set_baseline_relative_error(std::max(error(training.baseline()), error(holdout.baseline())));
 	if (stats.baseline_relative_error() > limit)
 		return "baseline_error";
+	const double intercept = training.baseline() - sim.predicted_baseline_ns() - training.cost();
+	const double corrected = sim.predicted_baseline_ns() + intercept;
+	stats.set_monitoring_cost_ns(training.cost());
+	stats.set_holdout_monitoring_cost_ns(holdout.cost());
+	stats.set_baseline_offset_ns(intercept);
+	stats.set_corrected_baseline_ns(corrected);
+	const auto reference = holdout.baseline() - holdout.cost();
+	if (std::abs(holdout.cost() - training.cost()) >
+	    std::max(static_cast<double>(stats.noise_band_ns()), reference * limit))
+		return "monitoring_cost_drift";
+	stats.set_baseline_relative_error(
+	        std::max(stats.baseline_relative_error(), std::abs(corrected - reference) / reference));
+	if (stats.baseline_relative_error() > limit)
+		return "baseline_error";
+	sim.add_assumptions("paired_additive_monitoring_cost_and_fixed_workload");
 	confidence(holdout, stats);
 	const auto measured = holdout.delta();
 	stats.set_measured_delta_ns(std::llround(measured));
@@ -147,6 +190,10 @@ causality::v1::Simulation validated_simulation(const v1::WindowInput& input, con
 		sim.add_rejection_reasons(reason);
 		sim.clear_signed_delta_ns();
 		sim.clear_gpu_busy_delta_ns();
+		sim.clear_gpu_allocated_delta_ns();
+		sim.clear_partition_allocated_delta_ns();
+		sim.clear_recoverable_idle_ns();
+		sim.clear_allocation_model_digest();
 		sim.clear_benefit_ns();
 		sim.clear_benefit_bounds();
 		sim.clear_interaction_ns();
@@ -215,6 +262,10 @@ causality::v1::Simulation validated_simulation(const v1::WindowInput& input, con
 	sim.mutable_applicability()->insert(v.domain.begin(), v.domain.end());
 	if (auto failure = evaluate(training, holdout, sim, policy.max_relative_error); !failure.empty())
 		return reject(failure);
+	if (auto idle = idle_capacity(v, policy.max_relative_error); idle && sim.signed_delta_ns() > 0) {
+		sim.set_recoverable_idle_ns(*idle);
+		sim.add_assumptions("independently_calibrated_idle_gpu_ns");
+	}
 	if (budget.interrupted())
 		return reject(budget.stop.stop_requested() ? "cancelled" : "deadline_exceeded");
 	return sim;
@@ -271,8 +322,18 @@ void SimulationService::validate_impact(const std::string& id, const std::string
 	if (!selected)
 		return;
 	const auto changes = selected->changes();
-	if (changes.size() != 1 || !changes.front().has_event() || !changes.front().reduction_ns() ||
-	    key(changes.front().event()) != key(target.witness_refs(0).event()))
+	auto proven = [&](const v1::Intervention& change) {
+		if (!change.has_event() || !change.reduction_ns())
+			return false;
+		if (key(change.event()) == key(target.witness_refs(0).event()))
+			return true;
+		return std::ranges::any_of(target.paths(), [&](const auto& p) {
+			return p.has_delay_ns() && p.delay_ns().has_upper_ns() && p.control_refs_size() == 4 &&
+			       !p.refs().empty() && p.refs(0).has_event() &&
+			       key(change.event()) == key(p.refs(0).event());
+		});
+	};
+	if (changes.empty() || !std::ranges::all_of(changes, proven))
 		return;
 	auto input = repo_.snapshot(tenant_, id, 1, budget.max_events, budget.max_input_bytes);
 	if (!input || input->tenant() != tenant_ || input->job_id() != job || input->revision() != 1 ||
@@ -293,6 +354,7 @@ void SimulationService::validate_impact(const std::string& id, const std::string
 		return;
 	auto current = repo_.diagnosis(tenant_, id);
 	if (!current || current->graph_revision() != 1 || current->status() != "COMPLETE" ||
+	    (current->snapshot_expires_at_ns() > 0 && current->snapshot_expires_at_ns() <= unix_nano(now())) ||
 	    current->snapshot_ref() != snapshot ||
 	    !std::ranges::any_of(
 	            current->impact_summary().targets(),
@@ -318,6 +380,8 @@ v1::Simulation SimulationService::run(const std::string& id, const v1::Diagnosis
 		sim.add_rejection_reasons(reason);
 		return sim;
 	};
+	if (report.snapshot_expires_at_ns() > 0 && report.snapshot_expires_at_ns() <= unix_nano(now()))
+		return reject("snapshot_expired");
 	const auto record = calibration(id, revision, scenario);
 	if (!record || record->model_version != 2)
 		return reject("missing_independent_holdout");
@@ -385,6 +449,8 @@ std::vector<HistoricalSimulation> SimulationService::history(const std::string& 
 			reason = "publication_disabled";
 		else if (!latest || latest->graph_revision() != revision)
 			reason = "revision_superseded";
+		else if (latest->snapshot_expires_at_ns() > 0 && latest->snapshot_expires_at_ns() <= unix_nano(now()))
+			reason = "snapshot_expired";
 		else if (item.validation().baseline_relative_error() > policy_.max_relative_error ||
 		         item.validation().delta_relative_error() > policy_.max_relative_error)
 			reason = "error_threshold_changed";

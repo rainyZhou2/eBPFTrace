@@ -79,8 +79,8 @@ DiagnosisRoutes::DiagnosisRoutes(causality::Repository& repo, std::string tenant
       decisions_(registry ? &registry->counter_family("etrace_simulation_decisions_total",
                                                       "Simulation publication decisions by model and reason.")
                           : nullptr),
-      errors_(registry ? &registry->gauge_family("etrace_validation_error_ratio",
-                                                 "Last measured validation error by estimate.")
+      errors_(registry ? &registry->histogram_family("etrace_validation_error_ratio",
+                                                     "Relative errors on independent validation runs.")
                        : nullptr) {}
 
 const AccessScope* DiagnosisRoutes::scope(const httplib::Request& req, std::string_view job, int denial) const {
@@ -178,6 +178,8 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		                  {"topology_refs", page.topology},
 		                  {"next_cursor", page.next_cursor},
 		                  {"targets", Json::array()}};
+		        if (page.request.has_index_status())
+			        body["index_status"] = Json::parse(encode(page.request.index_status()));
 		        SolveBudget impact_budget;
 		        impact_budget.deadline = std::chrono::steady_clock::now() + 5s;
 		        for (auto& match : page.targets) {
@@ -287,7 +289,8 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		            v1::DiagnosisRequest command;
 		            if (!google::protobuf::json::JsonStringToMessage(req.body, &command).ok() ||
 		                !command.parent_id().empty() || command.round() || command.trigger_deadline_ns() ||
-		                command.parent_revision() || command.has_impact() ||
+		                command.parent_revision() || command.has_impact() || command.has_trigger() ||
+		                !command.capture_ref().empty() || !command.trials().empty() ||
 		                !valid_query_token(command.job_id()) || !valid(command.target()) ||
 		                command.begin_ns() <= 0 || command.end_ns() <= command.begin_ns() ||
 		                command.end_ns() - command.begin_ns() > kMaxWindowNs ||
@@ -316,32 +319,35 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		                                 {"children", children}}
 		                                    .dump());
 	           }));
-	server.Get(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128}))", guarded([this, read](const auto& req, auto& res) {
-		           auto report = read(req);
-		           report.clear_edges();
-		           report.clear_nodes();
-		           report.clear_collectives();
-		           report.clear_aggregate_edges();
-		           for (auto& gate : *report.mutable_aggregate_nodes()) {
-			           gate.clear_members();
-			           gate.clear_ready_bitmap();
-		           }
-		           const bool legacy = report.metric_semantics_version() < 2;
-		           if (legacy)
-			           report.clear_amplification();
-		           auto body = Json::parse(encode(report));
-		           auto* access = scope(req, report.job_id(), 404);
-		           body["read_only"] = access && access->read_only;
-		           if (legacy && report.has_peer_gpu_impact_ns())
-			           body["legacy_candidate"] = body["peer_gpu_impact_ns"];
-		           if (legacy || !report.has_peer_gpu_impact_ns()) {
-			           body["peer_gpu_impact_ns"] = nullptr;
-		           }
-		           if (!report.has_critical_path_delay_ns()) {
-			           body["critical_path_delay_ns"] = nullptr;
-		           }
-		           http::write_json(res, 200, body.dump());
-	           }));
+	server.Get(
+	        R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128}))", guarded([this, read](const auto& req, auto& res) {
+		        auto report = read(req);
+		        if (report.snapshot_expires_at_ns() > 0 && report.snapshot_expires_at_ns() <= unix_nano(now()))
+			        report.set_snapshot_state("snapshot_expired");
+		        report.clear_edges();
+		        report.clear_nodes();
+		        report.clear_collectives();
+		        report.clear_aggregate_edges();
+		        for (auto& gate : *report.mutable_aggregate_nodes()) {
+			        gate.clear_members();
+			        gate.clear_ready_bitmap();
+		        }
+		        const bool legacy = report.metric_semantics_version() < 2;
+		        if (legacy)
+			        report.clear_amplification();
+		        auto body = Json::parse(encode(report));
+		        auto* access = scope(req, report.job_id(), 404);
+		        body["read_only"] = access && access->read_only;
+		        if (legacy && report.has_peer_gpu_impact_ns())
+			        body["legacy_candidate"] = body["peer_gpu_impact_ns"];
+		        if (legacy || !report.has_peer_gpu_impact_ns()) {
+			        body["peer_gpu_impact_ns"] = nullptr;
+		        }
+		        if (!report.has_critical_path_delay_ns()) {
+			        body["critical_path_delay_ns"] = nullptr;
+		        }
+		        http::write_json(res, 200, body.dump());
+	        }));
 	server.Get(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/(claims|coverage|plans))",
 	           guarded([this, read](const auto& req, auto& res) {
 		           const auto revision = number<uint64_t>(req, "revision", 0);
@@ -509,11 +515,20 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		        budget.deadline = std::chrono::steady_clock::now() + 5s;
 		        const auto sim = simulations_.run(id, report, changes, budget);
 		        if (errors_ && sim.has_validation()) {
-			        errors_->Add({{"estimate", "baseline"}})
-			                .Set(sim.validation().baseline_relative_error());
-			        if (sim.has_signed_delta_ns() || sim.validation().delta_relative_error() > 0)
-				        errors_->Add({{"estimate", "delta"}})
-				                .Set(sim.validation().delta_relative_error());
+			        const auto& domain = sim.applicability();
+			        const auto workload = domain.contains("workload") ? domain.at("workload") : "unknown";
+			        auto observe = [&](const char* estimate, double value) {
+				        errors_->Add({{"model", sim.model()},
+				                      {"workload_class", workload},
+				                      {"estimate", estimate}},
+				                     std::vector<double>{.001, .005, .01, .025, .05, .1, .2, .5, 1.,
+				                                         2.})
+				                .Observe(value);
+			        };
+			        if (sim.validation().has_baseline_relative_error())
+				        observe("baseline", sim.validation().baseline_relative_error());
+			        if (sim.validation().has_delta_relative_error())
+				        observe("delta", sim.validation().delta_relative_error());
 		        }
 		        if (decisions_)
 			        decisions_

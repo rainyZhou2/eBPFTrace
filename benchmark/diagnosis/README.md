@@ -45,3 +45,34 @@ Use `--isolated-runner /absolute/path` for an approved test executable on dedica
 The runner must provide a single JSON result up to 1 MiB on stdout or exit 77 when prerequisites are absent. Echo the trial identity, family, case and mode. Record monotonic `start_ns`, `completion_ns` and `restored_ns`, a nonempty `observations` object with independent reference timings, matching nonempty configuration objects `before` and `after`, and boolean `restored`. Include `injected` entries with stage, begin_ns and end_ns. Controls have no delays. Multi and tied cases have two. A timed-out runner cannot prove recovery. External resource changes require independent automatic expiry enforced by the isolated test system. Keep secrets, raw object names and model inputs out of all result records.
 
 The paired Gloo or NCCL harness accepts `--microbatches N` for 1–64 equal chunks of each fixed token batch. It accumulates scaled gradients before one optimizer step and records rank-specific operation IDs. Explicit gradient completion is a zero-duration host marker. Capture verification checks every contributing backward operation. The default remains a single batch.
+
+## Bounded dual-version replay
+
+Publish complete WindowInput files by atomic rename into a private inbox. Use the same retained binary paths throughout one observation period.
+
+```sh
+python3 benchmark/diagnosis/shadow.py --baseline /opt/old/etrace --candidate /opt/new/etrace \
+  --watch /tmp/snapshots --output /tmp/shadow-run --json --limit 100 --seconds 600 --timeout 30
+```
+
+Use `--input WINDOW` without `--output` for a single comparison. The directory reader accepts .json with `--json` and .pb otherwise. Both processes receive the same in-memory bytes, including cutoff, revision and policy. For JSON input the comparator also checks explicit cutoff, tenant, job and revision against supplied report fields. For a binary snapshot with no echoed cutoff the recorded cutoff is null. The SHA-256 still identifies the exact bytes.
+
+Each side writes under its own `baseline/` or `candidate/` namespace. Read only pairs with a completed `diff/` entry and a successful journal record. The audit groups parallel evidence by directed endpoints and relation. It reports additions, upgrades, removals including downgrades, and changed evidence on retained semantic dependencies. Consult the rule, reason, event references and linked aggregate membership. Treat truncated reports as partial observations. Neither side supplies ground truth. Limits include 10,000 directory entries, 32 MiB input, 64 MiB per solver response and 1 GiB per archive. Exit status is 0 for equivalent results, 1 for changes and 2 for failed or empty comparisons.
+
+## T0 through T5
+
+```sh
+python3 benchmark/diagnosis/fault_matrix.py /tmp/local-sweep --local --tiers T0 T1 T2 T3 T4 T5 --modes off
+python3 benchmark/diagnosis/fault_matrix.py /tmp/dedicated --builtin --observer /opt/lab/reference-reader \
+  --fixture /run/user/1000/private-lab/experiment.sock --repetitions 5 --timeout 120
+```
+
+One repetition schedules 83 cases per selected capture mode, each with one warmup and one measurement. Pair by profile, case and repetition. Seeds match across modes. Attempts receive fresh nonces. The full matrix exercises 2/4/8 GPU configurations, RDMA and Socket, DDP and FSDP, TP overlap, SGLang and vLLM, 3FS and object storage. `--local` exercises CPU timing boundaries using private threads, socket pairs, tensors and files. It always reports LOCAL_ONLY. Profile labels on those rows describe intended workloads. Use them for regression only.
+
+Use `--builtin` only in an isolated allocation. Native T0, T2 and T3 launches require PyTorch with NCCL and explicit CUDA_VISIBLE_DEVICES. The launcher sets ETRACE_TRIAL_ID, ETRACE_TRIAL_ATTEMPT and ETRACE_TRIAL_MODE for a preinstalled capture system. Site instrumentation must implement the requested capture mode. The runner never changes host quotas, drivers or production paths.
+
+T1, T4, T5 and the T2 quota and reclaim cases require a dedicated test fixture. Supply an owned Unix stream socket and parent directory with no group or other access. The [driver](isolated.py) sends one newline-delimited JSON request. Version 1 includes the trial, replay_digest and fixed transfer, token, storage quorum or private cgroup dimensions. The site owns isolated peers, engines, disposable targets, capture configuration, automatic expiry and restoration. Return a single newline-delimited result as above with matching id, attempt and profile, plus observations.operation_id and observations.replay_digest. Before any changes, an unavailable site can return matching identifiers, status UNAVAILABLE and started false. Missing resources produce a skip. An approved standalone tier runner may replace the built-in driver using `--isolated-runner` and the same trial and result fields.
+
+The controller invokes the separate observer executable with only id and attempt on stdin. Its stdout JSON must match the [independent reference contract](fault_reference.py). Bind id, attempt, profile, mode and operation_id, plus replay_digest whenever the workload includes one. Record recovered, clock_error_ns, capture_count, observed_stages (stage, begin_ns, end_ns), and confirmed_stages from the separate diagnosis. Use a common normalized time domain. Include two groups and per-rank timeline for T0, two distinct hosts, selected transport, send, delivery, consumption and any local CQE for T1, rank steps, training and membership metadata for T2/T3, matched requests and engine events for T4, or target logs, commit, quorum and consumption for T5. Collect at the actual instrumented boundaries and retain source logs independently. Restrict observers to authorized logs under separate credentials. A separate executable alone cannot prove independence.
+
+Results retain contradictory observations. A mismatch or failed recovery blocks subsequent external injections. Missing prerequisites stay in the registered denominator. Exit 77 indicates unexecuted cases and exit 1 indicates failures. REFERENCE_MATCH records agreement on an individual trial. Use independent repeated measurements for performance gates. No invocation marks a deployment eligible for release.

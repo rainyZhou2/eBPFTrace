@@ -224,20 +224,18 @@ void attach_plans(Solved& result, const Window& window, const std::set<std::stri
 			plan.set_host_role("critical_resource");
 		else
 			plan.set_host_role("candidate");
-		plan.set_comparison(comparison_key(target));
-		if (plan.comparison().empty() || host != target_host) {
-			plan.clear_comparison();
-			for (const auto& id : evidence) {
-				const auto& candidate = *window.events.at(id);
-				if (candidate.host_id() != host || candidate.provider() != "etrace-linux")
-					continue;
-				if (auto key = comparison_key(candidate); !key.empty()) {
-					plan.set_comparison(std::move(key));
-					if (candidate.has_wait() || candidate.execution().kind() == v1::CPU_RUNNABLE)
-						break;
-				}
-			}
-		}
+		const auto comparison = comparison_key(target);
+		if (!target.workload_class().empty() && !plan.workload_class().empty() &&
+		    plan.workload_class() != target.workload_class())
+			continue;
+		if (!target.workload_class().empty())
+			plan.set_workload_class(target.workload_class());
+		if (host != target_host && !comparison.empty() && std::ranges::none_of(evidence, [&](const auto& id) {
+			    const auto& candidate = *window.events.at(id);
+			    return candidate.host_id() == host && comparison_key(candidate) == comparison;
+		    }))
+			continue;
+		plan.set_comparison(comparison);
 		if (auto finish = end(target); finish && finish->has_normalized_ns())
 			plan.set_target_end_ns(finish->normalized_ns());
 		else if (target.stamp().has_normalized_ns())
@@ -249,10 +247,14 @@ void attach_plans(Solved& result, const Window& window, const std::set<std::stri
 			*out.mutable_suggested_probe_plan() = plan;
 		*out.add_probe_plans() = std::move(plan);
 	}
+	std::vector<const v1::CapabilitySnapshot*> inventories;
+	for (const auto& [scope, event] : latest)
+		if (scope.first == target_host)
+			inventories.push_back(&event->capabilities());
 	for (const auto& gap : uncovered) {
 		if (out.probe_recommendations_size() >= 64)
 			break;
-		*out.add_probe_recommendations() = probe_recommendation(gap);
+		*out.add_probe_recommendations() = probe_recommendation(gap, inventories);
 	}
 }
 
@@ -281,6 +283,10 @@ void describe(v1::GraphNode& node, const v1::Event& event) {
 	} else if (event.has_collective()) {
 		node.set_rank(event.collective().rank());
 		node.set_operation(v1::Phase_Name(event.collective().phase()));
+	} else if (event.has_workload_phase()) {
+		node.set_operation(event.workload_phase().phase());
+		if (event.workload_phase().has_rank())
+			node.set_rank(event.workload_phase().rank());
 	} else if (event.has_transition()) {
 		if (event.transition().reason().size() <= 128)
 			node.set_operation(event.transition().reason());

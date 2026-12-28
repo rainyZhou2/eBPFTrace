@@ -320,6 +320,7 @@ grpc::Status GrpcHandler::PollPlan(grpc::ServerContext* ctx, const causality::v1
 		if (resp->has_plan() &&
 		    !(resp->closed_gaps() && resp->closed_gaps() >= static_cast<uint32_t>(plan.covered_gaps_size())) &&
 		    plan.host() == req->host_id() && plan.provider() == "etrace-linux" &&
+		    (plan.planner_version().empty() || !plan.comparison().empty()) &&
 		    (req->control_version() == 2 || plan.planner_version().empty()) &&
 		    PlanQuota::schedule(*resp, eligible, count, instant) &&
 		    !repository->cancelled(tenant_, resp->diagnosis_id())) {

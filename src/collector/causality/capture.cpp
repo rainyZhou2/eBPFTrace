@@ -18,39 +18,52 @@ bool verify_quantile(causality::Repository& repo, std::string_view tenant, const
 	query.request.set_begin_ns(trigger.sample_window_begin_ns());
 	query.request.set_end_ns(trigger.sample_window_end_ns());
 	auto input = repo.load(tenant, query, 50000, 32u << 20);
-	if (input.truncated())
+	return verify_samples(input, trigger, scope);
+}
+}  // namespace
+
+bool verify_samples(const v1::WindowInput& input, const v1::CaptureTrigger& trigger, const v1::Event& scope) {
+	if (input.truncated() || trigger.samples_size() != 100)
 		return false;
-	std::map<causality::EventKey, uint64_t> samples;
-	for (const auto& id : trigger.samples())
-		if (!causality::valid(id) || !samples.emplace(causality::key(id), 0).second)
-			return false;
+	using SampleKey = std::pair<int64_t, causality::EventKey>;
+	std::map<SampleKey, uint64_t> samples;
+	std::map<causality::EventKey, const v1::Event*> distinct;
 	for (const auto& event : input.events()) {
-		auto it = samples.find(causality::key(event.id()));
-		if (it == samples.end())
-			continue;
-		const auto* finish = causality::end(event);
-		if (it->second || !finish || causality::comparison_key(event) != trigger.comparison() ||
-		    !event.stamp().has_normalized_ns() || event.host_id() != scope.host_id() ||
-		    event.job_id() != scope.job_id() ||
+		if (event.host_id() != scope.host_id() || event.job_id() != scope.job_id() ||
 		    (event.provider() != "etrace-linux" && event.provider() != "etrace.offcpu") ||
-		    (!event.has_wait() && !event.has_observation() && event.execution().kind() != v1::CPU_RUNNABLE) ||
-		    event.stamp().normalized_ns() < trigger.sample_window_begin_ns() || !finish->has_normalized_ns() ||
-		    finish->normalized_ns() > trigger.sample_window_end_ns())
-			return false;
-		it->second = causality::latency_duration_ns(event).value_or(0);
+		    (!event.has_wait() && !event.has_observation() && event.execution().kind() != v1::CPU_RUNNABLE))
+			continue;
+		const auto id = causality::key(event.id());
+		auto [entry, added] = distinct.emplace(id, &event);
+		if (!added) {
+			if (entry->second->SerializeAsString() != event.SerializeAsString())
+				return false;
+			continue;
+		}
+		const auto* finish = causality::end(event);
+		const auto duration = causality::latency_duration_ns(event).value_or(0);
+		if (!duration || !finish || !event.stamp().has_normalized_ns() || !finish->has_normalized_ns() ||
+		    event.stamp().normalized_ns() < trigger.sample_window_begin_ns() ||
+		    finish->normalized_ns() > trigger.sample_window_end_ns() ||
+		    event.workload_class() != trigger.workload_class() ||
+		    causality::comparison_key(event) != trigger.comparison())
+			continue;
+		samples.emplace(SampleKey{event.stamp().normalized_ns(), id}, duration);
+		if (samples.size() > 100)
+			samples.erase(samples.begin());
 	}
-	std::vector<uint64_t> values;
-	for (const auto& entry : samples) {
-		if (!entry.second)
-			return false;
-		values.push_back(entry.second);
-	}
-	if (values.size() != 100)
+	if (samples.size() != 100 || samples.begin()->first.first != trigger.sample_window_begin_ns())
 		return false;
+	std::vector<uint64_t> values;
+	for (const auto& [sample, duration] : samples) {
+		const auto& ref = trigger.samples(static_cast<int>(values.size()));
+		if (!causality::valid(ref) || sample.second != causality::key(ref))
+			return false;
+		values.push_back(duration);
+	}
 	std::ranges::nth_element(values, values.begin() + 98);
 	return values[98] == trigger.quantile_ns();
 }
-}  // namespace
 
 std::optional<v1::PlanAssignment> grant_for(causality::Repository& repo, std::string_view tenant, std::string_view id,
                                             uint64_t revision, uint64_t fence) {
@@ -82,7 +95,8 @@ std::optional<v1::DiagnosisRequest> capture_request(const v1::FactBatch& batch, 
 			return {};
 		target = &e;
 	}
-	if (!target || trigger.workload_class().empty() || trigger.workload_class().size() > 128 ||
+	if (!target || (!target->workload_class().empty() && target->workload_class() != trigger.workload_class()) ||
+	    trigger.workload_class().empty() || trigger.workload_class().size() > 128 ||
 	    trigger.comparison() != causality::comparison_key(*target))
 		return {};
 	auto latency = causality::latency_kind(*target);

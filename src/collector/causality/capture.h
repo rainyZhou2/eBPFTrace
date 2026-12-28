@@ -2,6 +2,8 @@
 #include "storage/causality.h"
 
 namespace etrace::collector {
+bool verify_samples(const causality::v1::WindowInput& input, const causality::v1::CaptureTrigger& trigger,
+                    const causality::v1::Event& scope);
 struct TriggerThresholds {
 	uint64_t wait_ns = 0, p99_ns = 0, step_ns = 0, ttft_ns = 0, tpot_ns = 0;
 };

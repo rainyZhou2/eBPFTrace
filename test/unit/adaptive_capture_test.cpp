@@ -33,6 +33,54 @@ v1::Event wait_event(int64_t t = base, uint64_t sequence = 1) {
 	e.mutable_wait()->mutable_end()->set_normalized_ns(t + 1000);
 	return e;
 }
+TEST(Capture, ProbeAccountingAndFeedbackExcludeBaselineAndUnrelatedEdges) {
+	agent::policy::ProbeAccounting meter;
+	v1::PlanAssignment grant;
+	grant.set_plan_id(std::string(64, 'a'));
+	grant.mutable_plan()->add_sources("block_io");
+	meter.start(grant);
+	auto target = wait_event();
+	auto proof = wait_event(base, 2);
+	proof.set_probe_source("block_io");
+	target.set_probe_source("sched_base");
+	meter.bind(target);
+	meter.bind(proof);
+	EXPECT_TRUE(target.capture_ref().empty());
+	EXPECT_EQ(proof.capture_ref(), grant.plan_id());
+	v1::FactBatch batch;
+	*batch.add_events() = target;
+	*batch.add_events() = proof;
+	meter.record(batch, agent::policy::Delivery::persisted);
+	meter.record(batch, agent::policy::Delivery::exported);
+	auto counts = meter.finish(grant.plan_id());
+	EXPECT_EQ(counts.events, 1u);
+	EXPECT_EQ(counts.bytes, proof.ByteSizeLong());
+	v1::DiagnosisRequest command;
+	command.set_capture_ref(grant.plan_id());
+	auto* trial = command.add_trials();
+	trial->set_gap("block");
+	trial->set_source("block_io");
+	v1::WindowInput input;
+	input.mutable_solver_policy()->set_feedback_available(true);
+	input.mutable_solver_policy()->add_previous_gaps("block");
+	*input.add_events() = proof;
+	v1::Diagnosis result;
+	*result.mutable_target() = target.id();
+	auto& edge = *result.add_edges();
+	edge.set_grade(v1::SEMANTIC);
+	*edge.mutable_prerequisite() = proof.id();
+	*edge.mutable_dependent() = wait_event(base, 3).id();
+	causality::resolve_probe_trials(result, input, command);
+	EXPECT_EQ(result.closed_gaps(), 0u);
+	*edge.mutable_dependent() = target.id();
+	causality::resolve_probe_trials(result, input, command);
+	EXPECT_EQ(result.closed_gaps(), 1u);
+	ASSERT_EQ(result.resolved_trials_size(), 1);
+	result.add_unknown_reasons("block");
+	causality::resolve_probe_trials(result, input, command);
+	EXPECT_EQ(result.closed_gaps(), 0u);
+}
+
 TEST(Capture, TrustedCoverageAndBackpressureOverGrpc) {
 	struct Sink : collector::Ingester, causality::FactWriter {
 		bool ingest(const model::Batch&) override { return true; }
@@ -262,6 +310,46 @@ TEST(Capture, PercentileSeparatesWaitFamiliesAndDeduplicatesFacts) {
 	for (auto& id : b.trigger().samples())
 		EXPECT_NE(id.sequence(), 100u);
 }
+TEST(Capture, PercentileUsesTheLastSampleInTheWholeBatch) {
+	agent::policy::HistoryRing history(8);
+	agent::policy::Capture session(0, 999, false);
+	v1::FactBatch batch;
+	for (size_t i = 1; i <= 101; ++i)
+		*batch.add_events() = wait_event(base + i, i);
+	ASSERT_TRUE(session.detect(batch, history, base + 2000));
+	EXPECT_EQ(batch.trigger().samples(0).sequence(), 2u);
+	EXPECT_EQ(batch.trigger().target().sequence(), 101u);
+}
+
+TEST(Capture, P99RetainsNewestByEventTimeAndBindsWorkload) {
+	agent::policy::HistoryRing history(8);
+	agent::policy::Capture session(0, 999, false, {}, "decode-short");
+	v1::FactBatch batch;
+	for (size_t i = 100; i > 1; --i)
+		*batch.add_events() = wait_event(base + i, i);
+	EXPECT_FALSE(session.detect(batch, history, base + 2000));
+	batch.Clear();
+	*batch.add_events() = wait_event(base + 101, 101);
+	ASSERT_TRUE(session.detect(batch, history, base + 2001));
+	EXPECT_EQ(batch.trigger().samples(0).sequence(), 2u);
+	EXPECT_EQ(batch.trigger().samples(99).sequence(), 101u);
+	v1::WindowInput input;
+	for (size_t i = 1; i <= 101; ++i) {
+		auto& event = *input.add_events();
+		event = wait_event(base + i, i);
+		event.set_workload_class("decode-short");
+	}
+	EXPECT_TRUE(collector::verify_samples(input, batch.trigger(), batch.events(0)));
+	auto& inserted = *input.add_events();
+	inserted = wait_event(base + 88, 200);
+	inserted.set_workload_class("decode-short");
+	EXPECT_FALSE(collector::verify_samples(input, batch.trigger(), batch.events(0)));
+	inserted.set_workload_class("decode-long");
+	EXPECT_TRUE(collector::verify_samples(input, batch.trigger(), batch.events(0)));
+	batch.mutable_trigger()->set_workload_class("decode-long");
+	EXPECT_FALSE(collector::capture_request(batch, nullptr, base + 2002));
+}
+
 TEST(Capture, PercentileCarriesReproducibleWindowAndCollectorFloor) {
 	agent::policy::HistoryRing history(8);
 	agent::policy::Capture session(0, 999, false);
@@ -385,6 +473,14 @@ TEST(Capture, OnlineProfileRequiresSameKernelGapAndVersion) {
 	EXPECT_EQ(source.attempts(), 31u);
 	EXPECT_EQ(causality::probe_recommendation("missing_device_coverage").action(), "MANUAL_NEXT_RUN");
 	EXPECT_EQ(causality::probe_recommendation("clock_unbounded").action(), "UNSUPPORTED");
+	v1::CapabilitySnapshot inventory;
+	auto& probe = *inventory.add_sources();
+	probe.set_name("messages");
+	probe.set_version("v2");
+	probe.add_resolves("missing_protocol_ack");
+	EXPECT_EQ(causality::probe_recommendation("missing_protocol_ack", {&inventory}).action(), "MANUAL_NEXT_RUN");
+	probe.set_unavailable_reason("unsupported");
+	EXPECT_EQ(causality::probe_recommendation("missing_protocol_ack", {&inventory}).action(), "UNSUPPORTED");
 	EXPECT_NE(causality::plan_identifier("id", 1, {}, 7), causality::plan_identifier("id", 1, {}, 9));
 }
 }  // namespace

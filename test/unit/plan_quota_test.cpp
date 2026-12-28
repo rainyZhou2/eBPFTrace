@@ -29,6 +29,22 @@ public:
 		return {200, data};
 	}
 };
+TEST(PlanQuota, SmallTtlRotatesAcrossRevisionsWithoutExtendingDeadlines) {
+	const std::vector<std::string> hosts{"late", "healthy", "critical", "another", "last"};
+	constexpr int64_t start = 1000000000;
+	for (uint64_t revision = 1; revision <= hosts.size(); ++revision) {
+		for (size_t i = 0; i < hosts.size(); ++i) {
+			causality::v1::PlanAssignment plan;
+			plan.set_issued_ns(start);
+			plan.set_revision(revision);
+			plan.set_expires_ns(start + 8000000000LL);
+			plan.mutable_plan()->set_host(hosts[i]);
+			EXPECT_EQ(PlanQuota::schedule(plan, hosts, hosts.size(), start), i == revision - 1);
+			EXPECT_EQ(plan.expires_ns(), start + 8000000000LL);
+		}
+	}
+}
+
 TEST(PlanQuota, IndependentCollectorsUseOneFencedBudget) {
 	Ledger ledger;
 	PlanQuota a(2, &ledger, "ns"), b(2, &ledger, "ns");

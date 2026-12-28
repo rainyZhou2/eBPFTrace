@@ -43,8 +43,7 @@ bool training_dependency(const v1::Event& parent, const v1::Event& child) {
 	const auto& w = child.workload_phase();
 	if (p.parallel_group() != w.parallel_group() || p.parallel_mode() != w.parallel_mode() ||
 	    p.world_size() != w.world_size() || p.phase() == "STEP" || p.step_contract() != w.step_contract() ||
-	    p.branch() != w.branch() ||
-	    (w.step_contract() == "ALL" && p.rank_set_digest() != w.rank_set_digest()))
+	    p.branch() != w.branch() || (w.step_contract() == "ALL" && p.rank_set_digest() != w.rank_set_digest()))
 		return false;
 	const bool local =
 	        parent.id().source_instance() == child.id().source_instance() && parent.host_id() == child.host_id();
@@ -100,7 +99,8 @@ WorkloadIndex::Step WorkloadIndex::step_key(const v1::WorkloadPhase& w) {
 }
 
 const v1::Event* WorkloadIndex::operation(const v1::WorkloadPhase& w, Text id) const {
-	auto it = operations_.find({w.workload_kind(), w.run_key(), w.engine_version(), w.engine_epoch(), w.attempt(), id});
+	auto it = operations_.find(
+	        {w.workload_kind(), w.run_key(), w.engine_version(), w.engine_epoch(), w.attempt(), id});
 	return it != operations_.end() ? it->second : nullptr;
 }
 
@@ -144,7 +144,8 @@ bool WorkloadIndex::bind_operations(const v1::Event& owner, const v1::Event& tar
 		return false;
 	if (training) {
 		if ((w.phase() == "PIPELINE_BUBBLE" || w.phase() == "MOE_EXPERT" ||
-		     w.phase() == "CHECKPOINT_CONTENTION") && count != 1)
+		     w.phase() == "CHECKPOINT_CONTENTION") &&
+		    count != 1)
 			return false;
 		if (w.phase() == "GRADIENT_ACCUMULATION" && (!count || w.microbatch() != count - 1))
 			return false;
@@ -169,8 +170,8 @@ bool WorkloadIndex::bind_operations(const v1::Event& owner, const v1::Event& tar
 			return false;
 		if (training) {
 			if (!training_dependency(parent, owner) || !unique_contribution(parent, owner) ||
-			    (p.expected_contributors() && p.expected_contributors() !=
-			                                          static_cast<uint32_t>(p.required_operations_size())) ||
+			    (p.expected_contributors() &&
+			     p.expected_contributors() != static_cast<uint32_t>(p.required_operations_size())) ||
 			    (w.phase() == "GRADIENT_ACCUMULATION" && !contributors.insert(p.microbatch()).second) ||
 			    (w.phase() == "MOE_COMBINE" && !contributors.insert(p.expert_id()).second))
 				return false;

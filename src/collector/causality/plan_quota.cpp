@@ -37,7 +37,10 @@ bool PlanQuota::schedule(causality::v1::PlanAssignment& assignment, const std::v
 	const auto span = assignment.expires_ns() - start;
 	const size_t groups = 1 + (eligible.size() - 1) / cap;
 	const auto rounds = std::min<size_t>(groups, std::max<int64_t>(1, span / 8000000000LL));
-	const auto index = static_cast<size_t>(pos - eligible.begin()) / cap;
+	const auto group = static_cast<size_t>(pos - eligible.begin()) / cap;
+	const auto revision = assignment.revision() ? assignment.revision() - 1 : 0;
+	const auto offset = ((revision % groups + assignment.round() % groups) * rounds) % groups;
+	const auto index = (group + groups - offset) % groups;
 	if (index >= rounds)
 		return false;
 	const int64_t interval = span / static_cast<int64_t>(rounds);

@@ -111,6 +111,8 @@ std::string comparison_key(const v1::Event& e) {
 		key += field;
 	};
 	append(e.provider());
+	if (!e.workload_class().empty() && e.workload_class() != "unclassified")
+		append(e.workload_class());
 	auto phase = latency_kind(e);
 	if (!phase.empty()) {
 		append(phase);
@@ -121,6 +123,8 @@ std::string comparison_key(const v1::Event& e) {
 			      &w.measurement_scope(), &w.parallel_group(), &w.step_contract()})
 				append(*field);
 			append(std::to_string(w.engine_epoch()));
+			append(w.model_id());
+			append(std::to_string(w.output_tokens()));
 			append(std::to_string(w.input_tokens()));
 			append(std::to_string(w.reused_tokens()));
 			append(std::to_string(w.rank()));
@@ -154,6 +158,49 @@ std::string profile_key(const v1::ProbeProfile& profile) {
 	return sha256_hex(key.SerializeAsString());
 }
 
+void resolve_probe_trials(v1::Diagnosis& result, const v1::WindowInput& input, const v1::DiagnosisRequest& request) {
+	const auto& prior = input.solver_policy();
+	if (!prior.feedback_available())
+		return;
+	result.clear_closed_gaps();
+	result.clear_resolved_trials();
+	std::set<std::string_view> resolved;
+	if (!result.truncated() && !request.capture_ref().empty() && request.trials_size() <= 64) {
+		std::map<EventKey, std::vector<EventKey>> parents;
+		for (const auto& edge : result.edges())
+			if (edge.grade() == v1::SEMANTIC)
+				parents[key(edge.dependent())].push_back(key(edge.prerequisite()));
+		std::vector<EventKey> queue{key(result.target())};
+		std::set<EventKey> visited;
+		for (size_t i = 0; i < queue.size(); ++i) {
+			auto it = parents.find(queue[i]);
+			if (it == parents.end())
+				continue;
+			for (auto id : it->second)
+				if (visited.insert(id).second)
+					queue.push_back(id);
+		}
+		std::set<std::string_view> witnesses;
+		for (const auto& event : input.events())
+			if (event.capture_ref() == request.capture_ref() && event.provider() == "etrace-linux" &&
+			    !event.has_gap() && visited.contains(key(event.id())))
+				witnesses.insert(event.probe_source());
+		for (const auto& trial : request.trials()) {
+			const auto& gap = trial.gap();
+			if (!witnesses.contains(trial.source()) || trial.source().empty() ||
+			    std::ranges::find(prior.previous_gaps(), gap) == prior.previous_gaps().end() ||
+			    std::ranges::find(result.unknown_reasons(), gap) != result.unknown_reasons().end())
+				continue;
+			*result.add_resolved_trials() = trial;
+			resolved.insert(gap);
+		}
+	}
+	result.set_closed_gaps(static_cast<uint32_t>(resolved.size()));
+	result.set_unproductive_rounds(!resolved.empty() || result.status() == "COMPLETE"
+	                                       ? 0
+	                                       : std::min(2u, prior.previous_unproductive_rounds() + 1));
+}
+
 void apply_probe_feedback(v1::ProbeProfile& profile, const v1::PlanAssignment& assignment) {
 	const auto key = profile_key(profile);
 	if (assignment.feedback_profile() != key || assignment.feedback_size() > 32)
@@ -172,16 +219,45 @@ void apply_probe_feedback(v1::ProbeProfile& profile, const v1::PlanAssignment& a
 	}
 }
 
-v1::ProbeRecommendation probe_recommendation(const std::string& gap) {
+v1::ProbeRecommendation probe_recommendation(const std::string& gap,
+                                             const std::vector<const v1::CapabilitySnapshot*>& inventories) {
 	v1::ProbeRecommendation result;
 	result.set_gap(gap.substr(0, 128));
-	const bool device = gap.find("device_coverage") != std::string::npos || gap.find("cupti") != std::string::npos;
-	const bool peer = gap.find("peer_phase") != std::string::npos ||
-	                  gap.find("communication_progress") != std::string::npos ||
-	                  gap.find("membership") != std::string::npos;
-	result.set_action(device || peer ? "MANUAL_NEXT_RUN" : "UNSUPPORTED");
-	result.set_reason(device ? "verify_device_manifest_and_activity_capture"
-	                         : (peer ? "enable_authorized_phase_instrumentation" : "no_eligible_live_source"));
+	result.set_action("UNSUPPORTED");
+	result.set_reason("no_eligible_live_source");
+	bool listed = false;
+	for (const auto* inventory : inventories) {
+		for (const auto& source : inventory->sources()) {
+			if (std::ranges::find(source.resolves(), gap) == source.resolves().end() ||
+			    !resolves(source, gap))
+				continue;
+			listed = true;
+			if (source.version().empty() || !source.unavailable_reason().empty()) {
+				result.set_reason("unavailable_or_unversioned_source");
+				continue;
+			}
+			if (source.active() || source.configurable()) {
+				result.set_reason(source.active() ? "active_source_insufficient"
+				                                  : "live_plan_ineligible");
+				continue;
+			}
+			result.set_action("MANUAL_NEXT_RUN");
+			result.set_reason("restart_required:" + source.name() + "@" + source.version());
+			return result;
+		}
+	}
+	if (listed)
+		return result;
+	static const std::set<std::string_view> device{"missing_device_coverage", "incomplete_device_window",
+	                                               "missing_end_manifest",    "missing_activity_source",
+	                                               "missing_heartbeat",       "missing_cupti"};
+	static const std::set<std::string_view> peer{"missing_peer_phase", "communication_progress_unknown",
+	                                             "missing_membership", "membership_incomplete"};
+	if (device.contains(gap) || peer.contains(gap)) {
+		result.set_action("MANUAL_NEXT_RUN");
+		result.set_reason(device.contains(gap) ? "verify_device_manifest_and_activity_capture"
+		                                       : "enable_authorized_phase_instrumentation");
+	}
 	return result;
 }
 

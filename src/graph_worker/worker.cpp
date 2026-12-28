@@ -197,7 +197,7 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 		auto input = [&] {
 			if (resuming)
 				return committed_input(repo, tenant, job, budget);
-			auto staged = load_collective_stages(
+			auto loaded = load_worker_window(
 			        tenant, job.request, job.revision, job.input_cutoff, budget,
 			        [&](int64_t begin, int64_t end, size_t max_events, size_t max_bytes) {
 				        auto part = job;
@@ -205,14 +205,18 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 				        part.request.set_end_ns(end);
 				        return repo.load(tenant, part, max_events, max_bytes);
 			        });
-			if (budget.interrupted())
+			if (loaded.status == WindowRead::interrupted)
 				throw Error("interrupted input load");
-			if (staged) {
-				metrics.timing("stage_load", "ok",
+			if (loaded.status != WindowRead::direct) {
+				const auto status = loaded.status == WindowRead::staged     ? "ok"
+				                    : loaded.status == WindowRead::fallback ? "fallback"
+				                                                            : "exhausted";
+				metrics.timing("stage_load", status,
 				               std::chrono::duration<double>(Clock::now() - load_start).count());
-				return std::move(*staged);
 			}
-			return repo.load(tenant, job, budget.max_events, budget.max_input_bytes);
+			if (loaded.status == WindowRead::exhausted)
+				throw PublicationError("window_too_large");
+			return std::move(loaded.input);
 		}();
 		if (recovery_expired(now()))
 			throw PublicationError("committed_recovery_timeout");

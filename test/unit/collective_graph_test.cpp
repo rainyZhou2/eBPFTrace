@@ -451,6 +451,39 @@ TEST_F(CollectiveGraphTest, JoinsOnlyProvenAdjacentStagesAtOneCutoff) {
 	EXPECT_EQ(replay_stages(previous, input).status(), "FAILED");
 }
 
+TEST_F(CollectiveGraphTest, StageFallbackDebitsReadsAndStopsAtLimit) {
+	v1::DiagnosisRequest request;
+	request.set_job_id("job");
+	request.set_end_ns(600'000'000'000LL);
+	request.mutable_target()->set_source_instance("source");
+	request.mutable_target()->set_sequence(1);
+	SolveBudget budget;
+	budget.max_events = 3;
+	int reads = 0;
+	v1::WindowInput part;
+	part.add_events()->mutable_group_membership()->add_mappings();
+	auto load = [&](int64_t begin, int64_t, size_t events, size_t bytes) {
+		++reads;
+		if (!begin) {
+			EXPECT_EQ(events, 1u);
+			EXPECT_EQ(bytes, budget.max_input_bytes - part.ByteSizeLong());
+			return v1::WindowInput{};
+		}
+		return part;
+	};
+	auto attempt = [&] { return load_worker_window("tenant", request, 1, request.end_ns(), budget, load).status; };
+	EXPECT_EQ(attempt(), WindowRead::fallback);
+	EXPECT_EQ(reads, 2);
+	budget.max_events = 2;
+	EXPECT_EQ(attempt(), WindowRead::exhausted);
+	EXPECT_EQ(reads, 3);
+	std::stop_source cancel;
+	budget.stop = cancel.get_token();
+	cancel.request_stop();
+	EXPECT_EQ(attempt(), WindowRead::interrupted);
+	EXPECT_EQ(reads, 3);
+}
+
 TEST_F(CollectiveGraphTest, WorkerStagesRetainOneReplayableSnapshotAndGlobalLimits) {
 	constexpr int64_t span = 300'000'000'000LL;
 	phase(0, v1::DEVICE_READY, 2);

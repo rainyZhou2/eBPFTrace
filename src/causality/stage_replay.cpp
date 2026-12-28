@@ -25,6 +25,13 @@ size_t count(const v1::WindowInput& input) {
 	       input.lifecycle_context_size();
 }
 
+size_t read_units(const v1::WindowInput& part) {
+	auto units = count(part);
+	for (const auto& event : part.events())
+		units += static_cast<size_t>(event.group_membership().mappings_size());
+	return units;
+}
+
 bool valid_events(const v1::WindowInput& input, std::optional<v1::Phase> phase) {
 	bool found = false;
 	for (const auto& e : input.events()) {
@@ -197,7 +204,7 @@ std::optional<v1::WindowInput> load_collective_stages(std::string_view tenant, c
 		const auto begin = std::max(request.begin_ns(), end - kStageNs);
 		auto part = load(begin, end, remaining_events, remaining_bytes);
 		const auto bytes = part.ByteSizeLong();
-		const auto events = count(part);
+		const auto events = read_units(part);
 		if (budget.interrupted() || part.truncated() || part.targeted_slice() || bytes > remaining_bytes ||
 		    events > remaining_events || part.tenant() != tenant || part.job_id() != request.job_id() ||
 		    part.begin_ns() != begin || part.end_ns() != end || part.revision() != revision ||
@@ -228,10 +235,6 @@ std::optional<v1::WindowInput> load_collective_stages(std::string_view tenant, c
 					return std::nullopt;
 				continue;
 			}
-			const auto mappings = static_cast<size_t>(event.group_membership().mappings_size());
-			if (mappings > remaining_events)
-				return std::nullopt;
-			remaining_events -= mappings;
 			anchors.record(*it, event, slices.size());
 			*merged.add_events() = event;
 		}
@@ -249,6 +252,34 @@ std::optional<v1::WindowInput> load_collective_stages(std::string_view tenant, c
 	    coverage.conflicting_ids() || coverage.sources_with_gaps() || !anchors.covers(proof, stages.size()))
 		return std::nullopt;
 	return merged;
+}
+
+LoadedWindow load_worker_window(std::string_view tenant, const v1::DiagnosisRequest& request, uint64_t revision,
+                                int64_t cutoff, const SolveBudget& budget, const StageLoader& load) {
+	auto events = budget.max_events;
+	auto bytes = budget.max_input_bytes;
+	bool attempted = false;
+	auto read = [&](int64_t begin, int64_t end, size_t event_limit, size_t byte_limit) {
+		auto part = load(begin, end, std::min(events, event_limit), std::min(bytes, byte_limit));
+		attempted = true;
+		events -= std::min(events, read_units(part));
+		bytes -= std::min(bytes, part.ByteSizeLong());
+		return part;
+	};
+	auto result = load_collective_stages(tenant, request, revision, cutoff, budget, read);
+	if (budget.interrupted())
+		return {WindowRead::interrupted, {}};
+	if (result)
+		return {WindowRead::staged, std::move(*result)};
+	if (!events || !bytes)
+		return {WindowRead::exhausted, {}};
+	auto input = load(request.begin_ns(), request.end_ns(), events, bytes);
+	if (budget.interrupted())
+		return {WindowRead::interrupted, {}};
+	if (attempted &&
+	    (input.truncated() || input.targeted_slice() || read_units(input) > events || input.ByteSizeLong() > bytes))
+		return {WindowRead::exhausted, {}};
+	return {attempted ? WindowRead::fallback : WindowRead::direct, std::move(input)};
 }
 
 v1::Diagnosis replay_stages(v1::WindowInput preceding, v1::WindowInput current, SolveBudget budget) {

@@ -96,29 +96,86 @@ class Trace:
                 "I/O outside placement lifetime")
         offset, length = extent(s)
         start, count = extent(request)
-        require(offset <= start and start + count <= offset + length, "partial or disjoint I/O")
+        left, right = max(offset, start), min(offset + length, start + count)
+        require(left < right, "disjoint I/O")
+        interval = dict(request_id=request["request_id"], attempt=str(request["attempt"]),
+                        offset=str(left), length=str(right - left))
+        if "merged" in s:
+            require(1 < len(s["merged"]) <= 64 and "physical_id" in s, "missing merge identity")
+            cursor, seen = offset, set()
+            for part in s["merged"]:
+                key = request_key(part)
+                r = self.requests[key]
+                pos, size = extent(r)
+                require(key not in seen and cursor == pos and r["operation"] == request["operation"]
+                        and r["issue_ns"] <= begin, "invalid merge")
+                cursor += size
+                seen.add(key)
+            require(cursor == offset + length and request_key(s) in seen, "incomplete merge")
         resource = identity("storage_request", b.job, request["request_id"], self.generation)
-        physical = identity("storage_io", host, digest(d["host_boot"], io_id), d["device_generation"])
+        physical = identity("storage_io", host, digest(d["host_boot"], token(s.get("physical_id", io_id))), d["device_generation"])
         role = identity("replica_role", host, token(s["role"]), d["target_generation"])
         resources = [disk, endpoint, resource, physical, role, *self.placement.resources(request, s, endpoint)]
         fields = dict(self.fields(request), actual_hit=True, device=disk, target=endpoint,
                       fragment_id=token(s["fragment"]))
         body = dict(fields, phase="DEVICE_SERVICE", outcome=outcome(s["status"]), end=b.stamp(finish))
-        if "controls" in s or "context_digest" in s:
-            body["controls"] = self.controls(s)
+        body.update(io_id=token(s.get("physical_id", io_id)), extents=[interval],
+                    buffered=s.get("buffered", False))
+        require(type(body["buffered"]) is bool, "invalid buffer state")
+        retry = {}
         if "retry_of" in s:
             previous, failed_ref = self.services[token(s["retry_of"])]
             backoff = number(s["backoff_ns"], 0)
             require(previous["status"] in ("TIMED_OUT", "ERROR", "CANCELLED")
                     and previous["request_id"] == s["request_id"] and previous["attempt"] + 1 == s["attempt"]
                     and previous["complete_ns"] + backoff <= request["issue_ns"], "invalid sequential retry")
-            body.update(retry_after=failed_ref, backoff_ns=str(backoff))
+            retry.update(retry_after=failed_ref, backoff_ns=str(backoff))
+        if "service_ns" in s:
+            dispatch = number(s["service_ns"], begin, finish)
+            queue = dict(fields, phase="DEVICE_QUEUE", outcome="SATISFIED", end=b.stamp(dispatch),
+                         io_id=body["io_id"], **retry)
+            body["accepted"] = [b.emit(host, ("queue", io_id), begin, resources=resources, storage_io=queue)]
+            begin = dispatch
+        else:
+            body.update(retry)
+        if "controls" in s or "context_digest" in s:
+            body["controls"] = self.controls(s)
         service = b.emit(host, ("service", io_id), begin, resources=resources, storage_io=body)
         self.services[io_id] = s, service
         if "ack_ns" in s:
             at = number(s["ack_ns"], finish)
             require(at + b.clock_error < b.stop, "acknowledgement outside placement")
-            ack = dict(fields, phase="REPLICA_ACK", outcome=outcome(s["ack_status"]), accepted=[service])
+            names = s.get("segments", [io_id])
+            require(isinstance(names, list) and 1 <= len(names) <= 64 and io_id in names
+                    and len(set(names)) == len(names), "invalid split")
+            spans = []
+            seen = set()
+            for name in names:
+                part, ref = self.services[token(name)]
+                physical_id = token(part.get("physical_id", name))
+                require(request_key(part) == request_key(s) and part["target"] == target
+                        and part["fragment"] == s["fragment"] and part["complete_ns"] <= at
+                        and part.get("buffered", False) == body["buffered"] and physical_id not in seen
+                        and (part["status"] == "SATISFIED" or s["ack_status"] != "SATISFIED"),
+                        "unrelated segment")
+                seen.add(physical_id)
+                pos, size = extent(part)
+                spans.append((max(start, pos), min(start + count, pos + size), ref))
+            cursor, accepted = start, []
+            for pos, stop, ref in sorted(spans, key=lambda entry: entry[0]):
+                require(cursor == pos and stop > pos, "partial or overlapping I/O")
+                accepted.append(ref)
+                cursor = stop
+            require(cursor == start + count, "partial or disjoint I/O")
+            if body["buffered"]:
+                require(request["operation"] == "WRITE" and s["durable"] is True, "missing durability")
+                start_flush = number(s["flush_start_ns"], max(self.services[n][0]["complete_ns"] for n in names), at)
+                stop_flush = number(s["flush_end_ns"], start_flush, at)
+                flush = dict(fields, phase="FLUSH_BARRIER", outcome="SATISFIED", end=b.stamp(stop_flush),
+                             accepted=accepted, durable=True, buffered=True)
+                accepted = [b.emit(host, ("flush", io_id), start_flush, resources=resources, storage_io=flush)]
+            ack = dict(fields, phase="REPLICA_ACK", outcome=outcome(s["ack_status"]), accepted=accepted,
+                       buffered=body["buffered"])
             ref = b.emit(host, ("ack", io_id), at, resources=resources + [self.shard], storage_io=ack)
             self.acks[io_id] = ref
 
@@ -161,6 +218,13 @@ class Trace:
                         for name in names), "unsuccessful replica")
             body["replay_gate"] = dict(complete=True, no_cancellation=True, equivalent=True,
                                        candidates=[self.acks[name] for name in names])
+        if "decode_start_ns" in commit:
+            require(mode == "QUORUM" and request["operation"] == "READ", "invalid decoder")
+            start = number(commit["decode_start_ns"], max(s["ack_ns"] for s in services), commit["decode_ns"])
+            decode = dict(body, phase="EC_DECODE", end=b.stamp(commit["decode_ns"]))
+            ref = b.emit(commit["host"], "decode", start, resources=[self.shard], storage_io=decode)
+            body.update(accepted=[ref], required=1, acknowledgement="ALL")
+            body.pop("replay_gate", None)
         ref = b.emit(commit["host"], "commit", at, resources=[self.shard, self.future], storage_io=body)
         if join is not None:
             self.join(commit, join, fields, ref)

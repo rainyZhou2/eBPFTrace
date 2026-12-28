@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <span>
+#include <string>
+#include <string_view>
+
+namespace etrace::storage {
+enum class Role { Client, Server, Trainer };
+enum class Operation { Read, Write };
+enum class Outcome { Satisfied, Error, Timeout, Cancelled };
+enum class Predicate { All, Any, Quorum };
+
+struct Scope {
+	std::string job, cluster, capture_id, snapshot, host, boot;
+	Role role;
+};
+
+struct Request {
+	std::string request_id;
+	uint64_t attempt;
+	Operation operation;
+	uint64_t offset, length, issue_ns;
+};
+
+struct RequestRef {
+	std::string_view request_id;
+	uint64_t attempt;
+};
+
+struct ThreeFSKey {
+	std::string file_id;
+	uint64_t file_generation;
+	std::string chunk_id, table_id, table_version, chain_id, chain_version;
+};
+
+struct ObjectKey {
+	std::string endpoint_scope, bucket_token, object_token, version_id, upload_id;
+	uint32_t part_no;
+};
+
+struct PhysicalIO {
+	std::string request_id;
+	uint64_t attempt;
+	std::string io_id, target, device;
+	uint64_t target_generation, device_generation;
+	std::string role, fragment;
+	uint64_t offset, length, issue_ns;
+	bool buffered;
+	std::string retry_of{};
+	uint64_t backoff_ns = 0;
+	std::string physical_id{};
+};
+
+struct Commit {
+	std::string request_id;
+	uint64_t attempt, at_ns;
+	Outcome status;
+	Predicate predicate;
+	uint32_t required;
+	std::span<const std::string_view> accepted;
+	uint64_t decode_start_ns = 0, decode_ns = 0;
+};
+
+struct Checkpoint {
+	std::string id;
+	uint64_t generation;
+	std::string shard, future;
+	uint64_t job_attempt, step;
+	uint32_t rank;
+};
+
+// One host, role and capture per journal. Concurrent hooks copy all borrowed data before returning.
+// The creating thread owns flush/seal. Quiesce producers before sealing or destroying the journal.
+class Journal final {
+public:
+	Journal(const std::string& directory, const std::string& name, const Scope& scope, size_t capacity = 1024);
+	~Journal();
+	Journal(const Journal&) = delete;
+	Journal& operator=(const Journal&) = delete;
+
+	[[nodiscard]] bool request(const Request&, const ThreeFSKey&) noexcept;
+	[[nodiscard]] bool request(const Request&, const ObjectKey&) noexcept;
+	[[nodiscard]] bool issue(const PhysicalIO&, const ObjectKey* observed = nullptr) noexcept;
+	[[nodiscard]] bool merge(std::string_view io, std::span<const RequestRef> requests) noexcept;
+	[[nodiscard]] bool dispatch(std::string_view io, uint64_t at_ns) noexcept;
+	[[nodiscard]] bool complete(std::string_view io, uint64_t at_ns, Outcome) noexcept;
+	[[nodiscard]] bool durable(std::string_view io, uint64_t begin_ns, uint64_t end_ns) noexcept;
+	[[nodiscard]] bool ack(std::string_view io, uint64_t at_ns, Outcome,
+	                       std::span<const std::string_view> segments = {}) noexcept;
+	[[nodiscard]] bool commit(const Commit&) noexcept;
+	[[nodiscard]] bool multipart(const Commit&, const ObjectKey&, uint64_t offset, uint64_t length,
+	                             Outcome complete_status, Outcome metadata_status) noexcept;
+	[[nodiscard]] bool checkpoint(const Checkpoint&) noexcept;
+	[[nodiscard]] bool join(std::string_view future, uint64_t generation, uint64_t begin_ns, uint64_t end_ns,
+	                        Outcome) noexcept;
+	[[nodiscard]] bool flush();
+	[[nodiscard]] bool seal();
+	[[nodiscard]] uint64_t dropped() const noexcept;
+
+private:
+	struct Impl;
+	std::unique_ptr<Impl> impl_;
+};
+}  // namespace etrace::storage

@@ -1,0 +1,108 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "storage_capture.h"
+#include <array>
+#include <thread>
+
+using namespace etrace::storage;
+
+int main(int argc, char** argv) {
+	if (argc != 3)
+		return 2;
+	const std::string mode = argv[2];
+	const bool multipart = mode == "multipart";
+	const bool object = mode == "object" || multipart;
+	Scope scope{"job", "cluster", "capture", "snap", "trainer", "trainer-boot", Role::Client};
+	ObjectKey key{"endpoint", "bucket", "object", "v1", "", 0};
+	if (multipart) {
+		key.upload_id = "upload";
+		key.part_no = 1;
+	}
+	Request request{"request", 1, mode == "object" ? Operation::Read : Operation::Write, 0, 4096, 10};
+	ThreeFSKey file{"inode", 3, "chunk", "table", "1", "chain", "1"};
+	Journal client(argv[1], "client", scope, mode == "overflow" ? 1 : 256);
+	if (mode == "invalid")
+		file.file_id = "/private/data";
+	if (mode == "merged") {
+		request.length = 2048;
+		if (!client.request({"second", 1, Operation::Write, 2048, 2048, 12}, file))
+			return 14;
+	}
+	if (mode == "concurrent") {
+		std::array<std::jthread, 4> workers;
+		for (size_t t = 0; t < workers.size(); ++t) {
+			workers[t] = std::jthread([&, t]() {
+				for (int i = 0; i < 32; ++i) {
+					auto row = request;
+					row.request_id = "request" + std::to_string(32 * t + i);
+					if (!client.request(row, file))
+						std::terminate();
+				}
+			});
+		}
+		for (auto& worker : workers)
+			worker.join();
+		return client.seal() && client.dropped() == 0 ? 0 : 1;
+	}
+	bool accepted = object ? client.request(request, key) : client.request(request, file);
+	if (mode == "invalid")
+		return !accepted && !client.seal() && client.dropped() == 1 ? 0 : 1;
+	if (mode == "overflow")
+		return accepted && !client.request(request, file) && !client.seal() && client.dropped() == 1 ? 0 : 1;
+	if (!accepted || !client.flush())
+		return 3;
+	const std::array<std::string_view, 1> ids{"io"};
+	auto second = key;
+	second.part_no = 2;
+	if (multipart) {
+		const std::array<std::string_view, 2> winners{"io", "io2"};
+		auto upload = key;
+		upload.part_no = 0;
+		if (!client.request({"second", 1, Operation::Write, 4096, 4096, 12}, second) ||
+		    !client.multipart({"complete", 1, 85, Outcome::Satisfied, Predicate::All, 2, winners}, upload, 0,
+		                      8192, Outcome::Satisfied, Outcome::Satisfied))
+			return 11;
+	} else if (!client.commit({"request", 1, 85, Outcome::Satisfied, Predicate::All, 1, ids}))
+		return 4;
+	if (!client.seal())
+		return 4;
+	scope.role = Role::Server;
+	scope.host = "server";
+	scope.boot = "boot";
+	Journal server(argv[1], "server", scope);
+	PhysicalIO io{"request", 1, "io", "t", "disk", 3, 2, "head", "a", 0, 4096, 20, !object};
+	if (mode == "split") {
+		io.length = 2048;
+		auto part = io;
+		part.io_id = "first";
+		io.offset = 2048;
+		if (!server.issue(part) || !server.complete("first", 55, Outcome::Satisfied))
+			return 12;
+	}
+	if (mode == "merged")
+		io.physical_id = "bio";
+	const std::array<RequestRef, 2> merged{{{"request", 1}, {"second", 1}}};
+	if (!server.issue(io, object ? &key : nullptr) || (mode == "merged" && !server.merge("io", merged)) ||
+	    !server.dispatch("io", 24) || !server.complete("io", 70, Outcome::Satisfied))
+		return 5;
+	if (!object && mode != "missing" && !server.durable("io", 71, 80))
+		return 6;
+	const std::array<std::string_view, 2> segments{"first", "io"};
+	auto parts = std::span<const std::string_view>(segments).first(mode == "split" ? 2 : 0);
+	if (!server.ack("io", 81, Outcome::Satisfied, parts))
+		return 7;
+	if (multipart &&
+	    (!server.issue({"second", 1, "io2", "u", "other", 3, 2, "tail", "b", 4096, 4096, 21, false}, &second) ||
+	     !server.complete("io2", 75, Outcome::Satisfied) || !server.ack("io2", 82, Outcome::Satisfied)))
+		return 13;
+	if (!server.seal())
+		return 7;
+	scope.role = Role::Trainer;
+	scope.host = "trainer";
+	scope.boot = "trainer-boot";
+	Journal trainer(argv[1], "trainer", scope);
+	if (!trainer.checkpoint({"ckpt", 3, "s", "f", 1, 0, 0}))
+		return 8;
+	if (mode != "async" && !trainer.join("f", 3, 60, 86, Outcome::Satisfied))
+		return 9;
+	return trainer.seal() ? 0 : 10;
+}

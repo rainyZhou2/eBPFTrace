@@ -64,6 +64,18 @@ def objects():
     return c
 
 
+def split_capture():
+    c = capture()
+    service = c["services"][0]
+    service.update(offset=2048, length=2048, service_ns=32, segments=["first", "io"],
+                   buffered=True, flush_start_ns=80, flush_end_ns=81, durable=True)
+    first = dict(service, io_id="first", offset=0, complete_ns=65)
+    for name in ("ack_ns", "ack_status", "segments", "flush_start_ns", "flush_end_ns", "durable"):
+        del first[name]
+    c["services"].insert(0, first)
+    return c
+
+
 class StorageExporter(unittest.TestCase):
     def run_export(self, c, host, invalid=False):
         self.assertTrue(SDK.is_file(), "missing read-only storage exporter")
@@ -142,6 +154,20 @@ class StorageExporter(unittest.TestCase):
         self.assertEqual(records[0]["storage_io"]["controls"]["before"], records[2]["id"])
         server["controls"]["local"] = "before"
         self.run_export(c, "server", invalid=True)
+
+    def test_physical_splits_buffer_barrier_and_ec(self):
+        c = split_capture()
+        service = c["services"][1]
+        facts = [e["storage_io"] for e in self.run_export(c, "server") if "storage_io" in e]
+        self.assertEqual([io["phase"] for io in facts],
+                         ["DEVICE_QUEUE", "DEVICE_SERVICE"] * 2 + ["FLUSH_BARRIER", "REPLICA_ACK"])
+        self.assertEqual(len(facts[-2]["accepted"]), 2)
+        service["length"] = 2047
+        self.run_export(c, "server", invalid=True)
+        c = objects()
+        c["commit"]["decode_start_ns"] = 82
+        facts = [e["storage_io"] for e in self.run_export(c, "trainer") if "storage_io" in e]
+        self.assertEqual([io["phase"] for io in facts], ["EC_DECODE", "COMMIT", "CONSUME"])
 
     def test_quorum_requires_versioned_independent_fragments_and_decode(self):
         c = objects()
@@ -235,11 +261,14 @@ class StorageExporter(unittest.TestCase):
                                  input=json.dumps(window), capture_output=True, text=True, timeout=10)
             self.assertEqual(run.returncode, 0, run.stderr)
             return json.loads(run.stdout)
-        for c, count in ((capture(), 3), (objects(), 5)):
+        decoded = objects()
+        decoded["commit"]["decode_start_ns"] = 82
+        for c, count in ((capture(), 3), (objects(), 5), (split_capture(), 7), (decoded, 6)):
             server = self.run_export(c, "server")
             trainer = self.run_export(c, "trainer")
-            target = trainer[1]["id"]
+            target = next(e["id"] for e in trainer if e.get("storage_io", {}).get("phase") == "CONSUME")
             complete = replay(server + trainer, target)
+            self.assertEqual(complete["status"], "COMPLETE")
             self.assertEqual(len(complete["edges"]), count)
             self.assertTrue(all(edge["grade"] == "SEMANTIC" for edge in complete["edges"]))
             unbound = replay([e for e in server if "storage_io" in e] + trainer, target)
@@ -257,6 +286,11 @@ class StorageExporter(unittest.TestCase):
         c["commit"].update(attempt=2, accepted=["retry"])
         services = [e for e in self.run_export(c, "server") if e.get("storage_io", {}).get("phase") == "DEVICE_SERVICE"]
         self.assertEqual(services[1]["storage_io"]["retry_after"], services[0]["id"])
+        c["services"][1]["service_ns"] = 45
+        queued = [e for e in self.run_export(c, "server") if "storage_io" in e]
+        self.assertEqual(queued[1]["storage_io"]["retry_after"], queued[0]["id"])
+        self.assertEqual(queued[2]["storage_io"]["accepted"], [queued[1]["id"]])
+        self.assertNotIn("retry_after", queued[2]["storage_io"])
         c["services"][1]["backoff_ns"] = 20
         self.run_export(c, "server", invalid=True)
 

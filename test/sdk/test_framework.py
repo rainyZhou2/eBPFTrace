@@ -1,10 +1,12 @@
 import base64
 import dataclasses
+import errno
 import json
 import os
 import socket
 import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 import etrace_flight_recorder as sdk
 
@@ -50,6 +52,22 @@ class FrameworkTests(unittest.TestCase):
         with sdk.EventSender(self.path, job_id="j", clock_error_ns=7) as new:
             self.assertTrue(new.emit(self.op, "HOST_ARRIVAL"))
         self.assertNotEqual(first["id"]["source_instance"], self.read()["id"]["source_instance"])
+
+    def test_latency_backpressure_is_bounded_and_keeps_wire_identity(self):
+        with patch.object(self.sender, "_socket", Mock()) as channel, patch.object(sdk.time, "sleep"):
+            blocked = BlockingIOError(errno.EAGAIN, "queue busy")
+            channel.sendto.side_effect = blocked
+            self.assertFalse(self.sender.emit_latency("TTFT", 10, 11))
+            self.assertEqual(channel.sendto.call_count, 1)
+            channel.sendto.reset_mock()
+            self.assertFalse(self.sender.emit_latency("TTFT", 12, 13, allow_yield=True))
+            self.assertEqual(channel.sendto.call_count, 26)
+            self.assertEqual(len({c.args[0] for c in channel.sendto.call_args_list}), 1)
+            self.assertEqual(self.sender.delivery_retries, 25)
+            self.assertEqual(self.sender.dropped, 2)
+            self.assertEqual(self.sender.sequence, 2)
+        self.assertTrue(self.sender.emit_latency("TTFT", 14, 15, allow_yield=True))
+        self.assertEqual(self.read()["id"]["sequence"], 3)
 
     def test_application_latency_is_an_observation_with_no_invented_dependency(self):
         for kind in ("STEP", "TTFT", "TPOT"):

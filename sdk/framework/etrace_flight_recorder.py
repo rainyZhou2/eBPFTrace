@@ -254,6 +254,7 @@ class EventSender:
         self._sources = {}
         self._pid = os.getpid()
         self.sequence = self.dropped = self.invalid = self.unsupported_contract = 0
+        self.delivery_retries = 0
         self._extended = supports(33, self.path)
         self._devices = _device_catalog(self.job, self.host)
         self._groups = load_groups(self.job) if self._extended else {}
@@ -308,6 +309,7 @@ class EventSender:
                     except OSError as exc:
                         if allow_yield and attempt + 1 < attempts and exc.errno in (
                                 errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS):
+                            self.delivery_retries += 1
                             time.sleep(0.0002)
                             continue
                         self.dropped += 1
@@ -455,7 +457,7 @@ class EventSender:
             fact["resources"].insert(1, token)
         return self._send_collective(fact)
 
-    def emit_latency(self, kind, begin_ns, end_ns):
+    def emit_latency(self, kind, begin_ns, end_ns, *, allow_yield=False):
         if kind not in ("STEP", "TTFT", "TPOT"):
             raise ValueError("unsupported latency observation")
         begin = _number(begin_ns, 63, 1)
@@ -469,7 +471,7 @@ class EventSender:
 
         return self._send(dict(schema_version=1, job_id=self.job, host_id=self.host,
                                provider="etrace-pytorch", stamp=stamp(begin),
-                               observation=dict(kind=kind, end=stamp(end))))
+                               observation=dict(kind=kind, end=stamp(end))), allow_yield=allow_yield)
 
     def emit_dump(self, dump, *, rank, membership_epoch):
         entries, config = dump.get("entries", []), dump.get("pg_config", {})

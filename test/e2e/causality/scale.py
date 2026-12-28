@@ -14,6 +14,7 @@ import uuid
 from etrace_flight_recorder import EventSender
 
 
+allow_yield = os.environ.get("SCALE_ALLOW_YIELD", "0") == "1"
 rows = int(os.environ["SCALE_ROWS"])
 trials = int(os.environ["SCALE_TRIALS"])
 windows = int(os.environ["SCALE_WINDOWS"])
@@ -105,10 +106,12 @@ def sample(index):
         for i in range(rows):
             for j, (begin, _) in enumerate(ranges):
                 stamp = begin + i * 1000 + 10
-                if not senders[j][i % 2].emit_latency("TTFT", stamp, stamp + 500):
+                if not senders[j][i % 2].emit_latency("TTFT", stamp, stamp + 500, allow_yield=allow_yield):
                     raise RuntimeError(f"socket backpressure at window {j}, input {i}")
                 if (i * batches + j + 1) % 10 == 0:
                     time.sleep(.002)
+        retries = sum(sender.delivery_retries for group in senders for sender in group)
+        assert not any(sender.dropped for group in senders for sender in group)
     size = 0
     requests = []
     for begin, end in ranges:
@@ -194,6 +197,7 @@ def sample(index):
     last = max(arrivals.values())
     assert started <= min(arrivals.values()) <= last <= submit and delta > 0
     print(json.dumps(dict(trial=index, rows=rows, windows=windows, layout=layout,
+                          allow_yield=allow_yield, delivery_retries=retries,
                           total_rows=rows*batches, input_bytes=size, payload_bytes=delta,
                           capability_rows=[snapshots[k] for k in submitted],
                           ingestion_ms=(last-started)/1e6, submission_lag_ms=(submit-last)/1e6,

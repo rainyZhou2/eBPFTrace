@@ -394,9 +394,18 @@ bool lock_release(const ResourceView&, const v1::Event& a, const v1::Event& b, c
 	       (matches_wait(b, v1::LOCK_RELEASE) && operation == b.wait().wait_id() && within_wait(a, b));
 }
 
+bool same_runtime(const v1::Event& a, const v1::Event& b) {
+	if (!a.has_execution_scope() && !b.has_execution_scope())
+		return true;
+	const auto& x = a.execution_scope();
+	const auto& y = b.execution_scope();
+	return x.has_process() && y.has_process() && key(x.process()) == key(y.process()) &&
+	       x.pid_namespace() == y.pid_namespace() && x.host_boot_id() == y.host_boot_id();
+}
+
 bool stream_order(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
-	if (r.kind() != "cuda_stream" || !a.activity().has_end() || !a.activity().has_stream_sequence() ||
-	    a.activity().activity_kind() == "cuda_api") {
+	if (!same_runtime(a, b) || r.kind() != "cuda_stream" || !a.activity().has_end() ||
+	    !a.activity().has_stream_sequence() || a.activity().activity_kind() == "cuda_api") {
 		return false;
 	}
 	if (successful(b, v1::Synchronization::CUDA_EVENT_COMPLETE)) {
@@ -409,7 +418,8 @@ bool stream_order(const ResourceView&, const v1::Event& a, const v1::Event& b, c
 }
 
 bool event_record(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
-	return r.kind() == "cuda_event_record" && successful(a, v1::Synchronization::CUDA_EVENT_COMPLETE) &&
+	return same_runtime(a, b) && r.kind() == "cuda_event_record" &&
+	       successful(a, v1::Synchronization::CUDA_EVENT_COMPLETE) &&
 	       (successful(b, v1::Synchronization::CUDA_EVENT_GATE) ||
 	        (matches_wait(b, v1::CUDA_EVENT_RECORD) && within_wait(a, b)));
 }
@@ -449,21 +459,36 @@ bool thread_order(const ResourceView&, const v1::Event& a, const v1::Event& b, c
 }
 
 bool cuda_submission(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
-	return r.kind() == "cuda_command" && a.activity().activity_kind() == "cuda_api" && b.has_activity() &&
-	       b.activity().activity_kind() != "cuda_api" &&
+	return same_runtime(a, b) && r.kind() == "cuda_command" && a.activity().activity_kind() == "cuda_api" &&
+	       b.has_activity() && b.activity().activity_kind() != "cuda_api" &&
 	       (!a.activity().correlation_id() || !b.activity().correlation_id() ||
 	        a.activity().correlation_id() == b.activity().correlation_id());
 }
 
 bool cuda_collective(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
-	return r.kind() == "cuda_external" && a.has_activity() && a.activity().activity_kind() != "cuda_api" &&
-	       b.collective().phase() == v1::DEVICE_READY && b.collective().outcome() != v1::ERROR &&
-	       b.collective().outcome() != v1::CANCELLED && b.collective().outcome() != v1::TIMED_OUT;
+	return same_runtime(a, b) && r.kind() == "cuda_external" && a.has_activity() &&
+	       a.activity().activity_kind() != "cuda_api" && b.collective().phase() == v1::DEVICE_READY &&
+	       b.collective().outcome() != v1::ERROR && b.collective().outcome() != v1::CANCELLED &&
+	       b.collective().outcome() != v1::TIMED_OUT;
 }
 
-bool execution_order(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
+bool execution_order(const ResourceView& view, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
+	if (r.kind() == "communication_progress") {
+		const auto& c = b.collective();
+		return (c.phase() == v1::DEVICE_COMPLETE || c.phase() == v1::TRANSFER) &&
+		       c.outcome() == v1::SATISFIED && valid(c.progress_service()) &&
+		       key(a.id()) == key(c.progress_service()) && a.execution().kind() == v1::RESOURCE_SERVICE &&
+		       a.execution().predecessors_complete() &&
+		       elapsed(a.stamp(), a.execution().end()).value_or(0) > 0 && a.provider() == b.provider() &&
+		       a.id().source_instance() == b.id().source_instance() && r.generation() == c.membership_epoch() &&
+		       r.scope() == a.host_id() && has_resource(a, c.device()) &&
+		       view.events_for_resource(key(r)).size() == 2;
+	}
 	return r.kind() == "execution_fence" && (a.has_execution() || a.has_activity()) &&
-	       (b.has_execution() || b.has_activity());
+	       (b.has_execution() || b.has_activity() ||
+	        (matches_wait(b, v1::EXECUTION_ORDER) && b.wait().has_replay_gate() &&
+	         std::ranges::any_of(b.wait().replay_gate().candidates(),
+	                             [&](const auto& ref) { return key(a.id()) == key(ref); })));
 }
 
 struct VectorEdgeSink final : public IEdgeSink {
@@ -653,6 +678,16 @@ v1::DependencyEdge evaluate(const Window& window, const v1::Event& dependent, co
 		VectorEdgeSink sink;
 		(void)rule->evaluate(dependent, binding, window, sink);
 		if (sink.accepted) {
+			if (sink.out.grade() == v1::SEMANTIC && binding.resource().kind() == "operation_bridge") {
+				for (const auto* endpoint : {&prerequisite, &dependent}) {
+					const auto* snapshot = window.memberships.find(endpoint->collective());
+					if (!snapshot)
+						return classify_edge(std::move(edge), v1::UNKNOWN_EVIDENCE,
+						                     "missing_membership_chunk");
+					for (const auto& [_, chunk] : snapshot->chunks)
+						*sink.out.add_evidence_refs() = chunk->id();
+				}
+			}
 			return std::move(sink.out);
 		}
 	}

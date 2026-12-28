@@ -35,6 +35,7 @@ private:
 		bool complete_identity = false;
 		EventKey waiter;
 		EventKey owner;
+		const v1::WaitCondition* condition = nullptr;
 	};
 
 	std::map<Participant, std::vector<Target>> adj_;

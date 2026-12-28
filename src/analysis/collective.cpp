@@ -138,7 +138,9 @@ std::string_view mismatch(const v1::Event& first, const v1::Event& next) {
 		return "attempt_mismatch";
 	if (a.has_quorum() != b.has_quorum() || a.quorum() != b.quorum())
 		return "quorum_mismatch";
-	if (pair) {
+	if (a.has_ordered_channel() != b.has_ordered_channel())
+		return "channel_mismatch";
+	if (pair && !a.has_ordered_channel()) {
 		if (a.has_channel() != b.has_channel() || a.channel() != b.channel())
 			return "channel_mismatch";
 		if (a.interaction_id() != b.interaction_id())
@@ -213,11 +215,24 @@ std::optional<v1::DurationBounds> skew(const Phases& phases, size_t member_count
 }  // namespace
 
 Collectives::Key Collectives::key(const v1::CollectiveActivity& c) {
-	return {c.group_uuid(), c.membership_epoch(), c.sequence_namespace(), c.sequence()};
+	const bool pair = point_to_point(c);
+	const auto channel = c.has_ordered_channel()   ? std::optional(c.ordered_channel())
+	                     : pair && c.has_channel() ? std::optional(c.channel())
+	                                               : std::nullopt;
+	const auto segment =
+	        pair && !c.has_ordered_channel() && c.has_segment() ? std::optional(c.segment()) : std::nullopt;
+	return {c.group_uuid(),
+	        c.membership_epoch(),
+	        c.sequence_namespace(),
+	        c.sequence(),
+	        c.attempt(),
+	        channel,
+	        segment,
+	        pair ? std::string_view(c.interaction_id()) : std::string_view{}};
 }
 
 const std::set<uint32_t>& Collectives::Group::members() const {
-	return snapshot ? snapshot->members : inline_members;
+	return snapshot && operation != Operation::pair ? snapshot->members : inline_members;
 }
 
 const v1::Event* Collectives::Group::ready(uint32_t rank) const {
@@ -239,7 +254,8 @@ void Collectives::add(const v1::Event& event, const MembershipIndex& memberships
 		group.incomplete |= !conflict;
 		group.invalid.push_back(&event);
 	};
-	if (c.group_uuid().empty() || !c.membership_epoch() || c.sequence_namespace().empty() ||
+	if ((c.has_ordered_channel() && (!point_to_point(c) || event.provider() != "etrace-nccl")) ||
+	    c.group_uuid().empty() || !c.membership_epoch() || c.sequence_namespace().empty() ||
 	    c.operation().name().empty() || c.operation().dtype().empty() || !v1::Phase_IsValid(c.phase()) ||
 	    c.phase() == v1::PHASE_UNSPECIFIED || !v1::Outcome_IsValid(c.outcome()) ||
 	    !v1::RankSpace_IsValid(c.rank_space()) || !v1::CollectiveActivity::Role_IsValid(c.role()))
@@ -249,6 +265,8 @@ void Collectives::add(const v1::Event& event, const MembershipIndex& memberships
 		group.operation = classify(c);
 		group.snapshot = c.membership_ref().empty() ? nullptr : memberships.find(c);
 		group.inline_members.insert(c.members().begin(), c.members().end());
+		if (group.snapshot && group.operation == Operation::pair && c.has_src_rank() && c.has_dst_rank())
+			group.inline_members = {c.src_rank(), c.dst_rank()};
 	} else if (const auto issue = mismatch(*group.descriptor, event); !issue.empty()) {
 		return reject(issue);
 	}
@@ -257,7 +275,10 @@ void Collectives::add(const v1::Event& event, const MembershipIndex& memberships
 			return reject("missing_membership_chunk", false);
 		if (!group.snapshot->issue.empty())
 			return reject(group.snapshot->issue, group.snapshot->issue != "missing_membership_chunk");
-		if (!c.members().empty() || !group.snapshot->contains(event))
+		if (!c.members().empty() || !group.snapshot->contains(event) ||
+		    (group.operation == Operation::pair &&
+		     (!c.has_src_rank() || !c.has_dst_rank() || !group.snapshot->members.contains(c.src_rank()) ||
+		      !group.snapshot->members.contains(c.dst_rank()))))
 			return reject("rank_binding_mismatch");
 	} else if (group.members().size() != static_cast<size_t>(c.members_size()) ||
 	           (!std::ranges::equal(group.members(), c.members()) &&
@@ -355,6 +376,48 @@ std::vector<const v1::Event*> Collectives::predecessors(const v1::Event& event, 
 	return result;
 }
 
+bool Collectives::bridge(const v1::Event& before, const v1::Event& after, const v1::Identity& r,
+                         const std::vector<std::string>& trusted) const {
+	const auto& a = before.collective();
+	const auto& b = after.collective();
+	if (before.provider() != "etrace-pytorch" || after.provider() != "etrace-nccl" ||
+	    a.phase() != v1::HOST_ARRIVAL || b.phase() != v1::HOST_ARRIVAL || a.rank_space() != v1::RANK_GLOBAL ||
+	    b.rank_space() != v1::RANK_LOCAL || a.bridge_id().empty() || a.bridge_id() != b.bridge_id() ||
+	    r.opaque_id() != a.bridge_id() || r.scope() != before.job_id() || r.generation() != a.membership_epoch() ||
+	    a.membership_epoch() != b.membership_epoch() || before.host_id() != after.host_id() ||
+	    !before.has_execution_scope() || !after.has_execution_scope() ||
+	    causality::key(before.execution_scope().process()) != causality::key(after.execution_scope().process()) ||
+	    a.attempt() != b.attempt() || a.operation().count() != b.operation().count() || a.bytes() != b.bytes() ||
+	    !valid_pair_size(a) || !valid_pair_size(b) || point_to_point(a) != point_to_point(b) ||
+	    (!point_to_point(a) &&
+	     canonical_collective_op(a.operation().name()) != canonical_collective_op(b.operation().name())) ||
+	    !b.operation().dtype().starts_with("nccl") ||
+	    canonical_collective_op(a.operation().dtype()) !=
+	            canonical_collective_op(b.operation().dtype()).substr(4) ||
+	    a.operation().has_root() != b.operation().has_root())
+		return false;
+	const auto* left = find(a);
+	const auto* right = find(b);
+	for (auto* g : {left, right}) {
+		if (!g || g->conflict || g->incomplete || !g->snapshot || !g->snapshot->issue.empty() ||
+		    std::ranges::find(trusted, g->snapshot->header->digest()) == trusted.end())
+			return false;
+	}
+	const auto& snapshot = *left->snapshot;
+	if (snapshot.mapping_digest.empty() || snapshot.mapping_digest != right->snapshot->mapping_digest ||
+	    !snapshot.contains(before) || !right->snapshot->contains(after))
+		return false;
+	if (point_to_point(a) &&
+	    (snapshot.bindings.at(a.src_rank())->local_rank() != b.src_rank() ||
+	     snapshot.bindings.at(a.dst_rank())->local_rank() != b.dst_rank() || a.role() != b.role()))
+		return false;
+	const auto& actor = *snapshot.bindings.at(a.rank());
+	return actor.local_rank() == b.rank() &&
+	       causality::key(actor.process()) == causality::key(before.execution_scope().process()) &&
+	       (!a.operation().has_root() ||
+	        snapshot.bindings.at(a.operation().root())->local_rank() == b.operation().root());
+}
+
 bool Collectives::binds(const v1::Event& before, const v1::Event& after, const v1::Identity& resource) const {
 	if (!before.has_collective() || !after.has_collective())
 		return false;
@@ -394,7 +457,15 @@ void Collectives::report(v1::Diagnosis& diagnosis, const std::set<const v1::Even
 		}
 		auto* report = diagnosis.add_collectives();
 		reports.emplace(index, report);
-		const auto& [group_id, epoch, sequence_namespace, sequence] = index;
+		const auto& [group_id, epoch, sequence_namespace, sequence, attempt, channel, segment, interaction] =
+		        index;
+		report->set_attempt(attempt);
+		if (channel)
+			report->set_channel(*channel);
+		if (segment)
+			report->set_segment(*segment);
+		if (!interaction.empty())
+			report->set_interaction_id(std::string(interaction));
 		report->set_group_uuid(std::string(group_id));
 		report->set_membership_epoch(epoch);
 		report->set_sequence_namespace(std::string(sequence_namespace));
@@ -424,8 +495,10 @@ void Collectives::report(v1::Diagnosis& diagnosis, const std::set<const v1::Even
 						report->add_missing_ranks(rank);
 			}
 		}
-		if (group.operation == Operation::pair && !report->missing_ranks().empty())
+		if (group.operation == Operation::pair && !report->missing_ranks().empty()) {
+			report->set_incomplete(true);
 			report->add_reason_codes("unmatched_p2p_attempt");
+		}
 		if (!group.conflict) {
 			if (auto value = skew(group.phases, group.members().size(), v1::HOST_ARRIVAL)) {
 				*report->mutable_host_arrival_skew() = *value;
@@ -447,7 +520,8 @@ void Collectives::report(v1::Diagnosis& diagnosis, const std::set<const v1::Even
 		}
 		const auto* before = events.at(causality::key(edge.prerequisite()));
 		const auto* after = events.at(causality::key(edge.dependent()));
-		if (before->collective().rank() != after->collective().rank()) {
+		if (before->provider() == after->provider() &&
+		    before->collective().rank() != after->collective().rank()) {
 			*reports.at(key(after->collective()))->add_propagation() = edge;
 		}
 	}

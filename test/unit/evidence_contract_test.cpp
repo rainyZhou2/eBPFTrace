@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include <map>
+#include "core/causality/evidence.h"
 
 #include "agent/source/fact_pipeline.h"
 #include "causality/engine.h"
@@ -28,6 +29,24 @@ v1::Event event(std::string provider, int seq, int t) {
 	e.mutable_id()->set_sequence(seq);
 	*e.mutable_stamp() = at(t);
 	return e;
+}
+
+TEST(ExtendedEvidence, ProgressServiceRequiresRegisteredLocalResources) {
+	auto e = event("etrace-pytorch", 1, 20);
+	e.mutable_execution()->set_kind(v1::RESOURCE_SERVICE);
+	e.mutable_execution()->set_predecessors_complete(true);
+	*e.mutable_execution()->mutable_end() = at(40);
+	for (auto name : {"gpu", "communication_progress"}) {
+		auto* r = e.add_resources();
+		r->set_scope("host");
+		r->set_kind(name);
+		r->set_opaque_id("progress");
+		r->set_generation(1);
+	}
+	ASSERT_TRUE(valid_progress_service(e, "host"));
+	EXPECT_FALSE(valid_progress_service(e, "other"));
+	e.mutable_resources(0)->set_partial(true);
+	EXPECT_FALSE(valid_progress_service(e, "host"));
 }
 
 TEST(ExtendedEvidence, PayloadTagsAndPhaseValidationAreStable) {

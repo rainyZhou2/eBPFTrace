@@ -126,6 +126,7 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 	}
 
 	std::set<EventKey> conflicts;
+	std::map<std::string_view, ResourceKey> process_generations;
 	std::map<std::string_view, std::pair<std::string_view, std::string_view>> sources;
 	size_t remaining = budget.max_input_bytes;
 	auto reject = [&](const v1::Event& event) {
@@ -181,6 +182,11 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 		}
 		const auto fingerprint =
 		        std::pair<std::string_view, std::string_view>(event.host_id(), event.provider());
+		if (event.has_execution_scope()) {
+			const auto proc = key(event.execution_scope().process());
+			if (process_generations.emplace(id.first, proc).first->second != proc)
+				gaps.insert(id.first);
+		}
 		auto [source, new_source] = sources.emplace(id.first, fingerprint);
 		if (!new_source && source->second != fingerprint)
 			gaps.insert(id.first);
@@ -332,6 +338,18 @@ std::span<const v1::Event* const> Window::events_for_resource(const ResourceKey&
 }
 
 bool Window::collective_binds(const v1::Event& before, const v1::Event& after, const v1::Identity& resource) const {
+	if (resource.kind() == "operation_bridge") {
+		if (events_for_resource(key(resource)).size() != 2 || incomplete_index)
+			return false;
+		for (auto* event : {&before, &after}) {
+			const auto* m = memberships.find(event->collective());
+			if (!m || std::ranges::any_of(m->chunks, [&](const auto& chunk) {
+				    return gaps.contains(chunk.second->id().source_instance());
+			    }))
+				return false;
+		}
+		return collectives.bridge(before, after, resource, budget_.trusted_memberships);
+	}
 	return collectives.binds(before, after, resource);
 }
 

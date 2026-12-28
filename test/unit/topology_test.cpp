@@ -94,6 +94,32 @@ v1::WindowInput history() {
 	return input;
 }
 
+TEST(Topology, LossIsEvaluatedAgainstTheCompleteContemporaneousSet) {
+	auto first = placement("path-one", 1, 20, 90, 25);
+	auto& b = *first.mutable_topology_binding();
+	b.set_snapshot_id("network");
+	b.set_relation("connected_to");
+	*b.mutable_resource_a() = endpoint("nic");
+	*b.mutable_resource_b() = endpoint("switch");
+	b.set_path_set("bond");
+	b.set_path_count(2);
+	b.set_minimum_paths(1);
+	b.set_available(false);
+	ASSERT_TRUE(valid(first));
+	auto second = first;
+	auto& alt = *second.mutable_topology_binding();
+	alt.mutable_resource_b()->set_opaque_id("other");
+	alt.set_available(true);
+	TopologyIndex index;
+	index.add(first, false);
+	EXPECT_EQ(index.redundancy(b, 50, 70), "unknown");
+	index.add(second, false);
+	EXPECT_EQ(index.redundancy(b, 50, 70), "degraded");
+	EXPECT_EQ(index.redundancy(b, 50, 92), "unknown");
+	alt.set_available(false);
+	EXPECT_EQ(index.redundancy(b, 50, 70), "unavailable");
+}
+
 TEST(Topology, RejectsMalformedAndOtherHostEvidence) {
 	auto e = service();
 	ASSERT_TRUE(valid(e));

@@ -15,7 +15,8 @@ namespace etrace::causality {
 
 class Collectives {
 public:
-	using Key = std::tuple<std::string_view, uint64_t, std::string_view, uint64_t>;
+	using Key = std::tuple<std::string_view, uint64_t, std::string_view, uint64_t, uint32_t,
+	                       std::optional<uint32_t>, std::optional<uint32_t>, std::string_view>;
 	enum class Operation { all, from_root, to_root, exchange, pair, any, quorum, unknown };
 	using Phases = std::multimap<std::pair<uint32_t, v1::Phase>, const v1::Event*>;
 	using Transfer = std::tuple<uint32_t, std::optional<uint32_t>, v1::CollectiveActivity::Role,
@@ -43,6 +44,8 @@ public:
 	const Group* find(const v1::CollectiveActivity& activity) const;
 	std::vector<const v1::Event*> predecessors(const v1::Event& event, bool include_peers, bool& truncated,
 	                                           size_t limit) const;
+	bool bridge(const v1::Event& before, const v1::Event& after, const v1::Identity& resource,
+	            const std::vector<std::string>& trusted_memberships) const;
 	bool binds(const v1::Event& before, const v1::Event& after, const v1::Identity& resource) const;
 	void report(v1::Diagnosis& diagnosis, const std::set<const v1::Event*>& reached,
 	            const std::map<EventKey, const v1::Event*>& events, size_t scan_budget) const;

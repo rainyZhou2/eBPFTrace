@@ -57,7 +57,9 @@ bool has_resource(const v1::Event& event, const v1::Identity& id) {
 std::string_view latency_kind(const v1::Event& e) {
 	if (e.has_workload_phase()) {
 		const auto& phase = e.workload_phase();
-		if (valid_workload(e) && phase.has_boundary_ref() && key(phase.boundary_ref()) != key(e.id()) &&
+		if (valid_workload(e) &&
+		    ((phase.has_boundary_ref() && key(phase.boundary_ref()) != key(e.id())) ||
+		     (!phase.has_boundary_ref() && phase.phase() == "TPOT" && phase.output_tokens() >= 2)) &&
 		    phase.result() == v1::SATISFIED &&
 		    ((phase.workload_kind() == "training" && phase.phase() == "STEP") ||
 		     (phase.workload_kind() != "training" && (phase.phase() == "TPOT" || phase.phase() == "TTFT"))))
@@ -77,6 +79,16 @@ std::string_view latency_kind(const v1::Event& e) {
 		default:
 			return {};
 	}
+}
+std::optional<uint64_t> latency_duration_ns(const v1::Event& event) {
+	const auto* finish = end(event);
+	if (!finish)
+		return {};
+	auto duration = elapsed(event.stamp(), *finish);
+	const auto& w = event.workload_phase();
+	if (duration && w.phase() == "TPOT" && w.output_tokens() >= 2)
+		*duration /= w.output_tokens() - 1;
+	return duration;
 }
 std::string activity_record(const v1::Event& event) {
 	std::string record;
@@ -99,7 +111,8 @@ bool valid_device_evidence(const v1::Event& event) {
 		return stable(m.scope()) && (m.scope().kind() == "gpu" || m.scope().kind() == "gpu_partition") &&
 		       m.scope().scope() == event.host_id() && bounded(m.source()) &&
 		       m.source() != event.id().source_instance() && m.epoch() && m.classes_size() <= 32 &&
-		       m.digest().size() <= 64 &&
+		       m.digest().size() <= 64 && m.contexts_size() <= 256 &&
+		       (m.sharing().empty() || m.sharing() == "mps" || m.sharing() == "shared") &&
 		       (m.close_kind() == v1::CoverageManifest::OPEN ||
 		        m.close_kind() == v1::CoverageManifest::NATURAL_COMPLETION);
 	}
@@ -125,6 +138,34 @@ bool valid(const v1::Event& event) {
 	    (!event.span_id().empty() && event.span_id().size() != 8) || (event.has_actor() && !valid(event.actor()))) {
 		return false;
 	}
+	if (event.has_execution_scope()) {
+		const auto& s = event.execution_scope();
+		if (!bounded(s.host_boot_id(), 64) || !s.host_tgid() || !s.namespace_tgid() || !s.pid_namespace() ||
+		    !stable(s.process()) || s.process().scope() != event.host_id() || s.process().kind() != "process" ||
+		    s.process().opaque_id() != s.host_boot_id() + ":" + std::to_string(s.host_tgid()) ||
+		    (s.has_owner() && (!s.host_tid() || !s.namespace_tid() || s.owner().kind() != "thread" ||
+		                       !stable(s.owner()) || key(s.owner()) != key(event.actor()))) ||
+		    (s.has_device() &&
+		     (!stable(s.device()) || s.device().scope() != event.host_id() ||
+		      (!has_resource(event, s.device()) && key(event.collective().device()) != key(s.device())))) ||
+		    (s.has_physical_device() &&
+		     (!has_resource(event, s.physical_device()) || s.physical_device().kind() != "gpu")) ||
+		    (s.has_context() && (!has_resource(event, s.context()) || s.context().kind() != "cuda_context")) ||
+		    (s.has_stream() && (!has_resource(event, s.stream()) || s.stream().kind() != "cuda_stream")))
+			return false;
+	}
+	if (event.activity().has_coverage_heartbeat()) {
+		const auto& pulse = event.activity().coverage_heartbeat();
+		if (event.provider() != "etrace-cupti" || event.activity().activity_kind() != "coverage_heartbeat" ||
+		    !bounded(pulse.source()) || !pulse.epoch() || pulse.source() == event.id().source_instance() ||
+		    event.activity().has_end() || event.resources_size() != 1 || !stable(event.resources(0)) ||
+		    (event.resources(0).kind() != "gpu" && event.resources(0).kind() != "gpu_partition") ||
+		    (pulse.has_watermark() && !valid_stamp(pulse.watermark())))
+			return false;
+	}
+	if (event.collective().bridge_id().size() > 128 || event.collective().transport_id().size() > 128 ||
+	    event.collective().interaction_id().size() > 256)
+		return false;
 	for (const auto& resource : event.resources()) {
 		if (!valid(resource)) {
 			return false;
@@ -136,6 +177,18 @@ bool valid(const v1::Event& event) {
 		    (dependency.has_resource() && !valid(dependency.resource()))) {
 			return false;
 		}
+	}
+	if (event.wait().prerequisites_size() > 64 ||
+	    (event.wait().has_replay_gate() && (event.wait().replay_gate().candidates_size() > 64 ||
+	                                        (event.wait().mode() != v1::ANY && event.wait().mode() != v1::QUORUM))))
+		return false;
+	if (event.has_delay_controls()) {
+		const auto& c = event.delay_controls();
+		if ((!event.has_execution() && !event.has_activity()) || c.context_digest().size() != 64)
+			return false;
+		for (const auto* ref : {&c.before(), &c.local(), &c.peer(), &c.healthy_device()})
+			if (ref->ByteSizeLong() && (!valid(*ref) || key(*ref) == key(event.id())))
+				return false;
 	}
 	for (const auto& id : event.wait().prerequisites()) {
 		if (!valid(id)) {

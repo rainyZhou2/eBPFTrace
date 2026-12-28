@@ -413,7 +413,8 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 			simulation.set_status("unmodeled_service");
 			return simulation;
 		}
-		if (event->has_wait() && (event->wait().mode() == v1::ANY || event->wait().mode() == v1::QUORUM)) {
+		if (event->has_wait() && !event->wait().has_replay_gate() &&
+		    (event->wait().mode() == v1::ANY || event->wait().mode() == v1::QUORUM)) {
 			simulation.set_status("unsupported_winner_change");
 			return simulation;
 		}
@@ -433,7 +434,7 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 		return simulation;
 	}
 	if (!thresholds.empty())
-		simulation.add_assumptions("non_cancelling_equivalent_replicas_equal_release");
+		simulation.add_assumptions("non_cancelling_equivalent_candidates_equal_release");
 	Model model;
 	if (auto error = model.prepare(result, input, strict, std::move(thresholds)); !error.empty()) {
 		simulation.set_status(error);
@@ -467,6 +468,7 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 		return simulation;
 	}
 	const auto before = detail::gpu_busy_time(result, model.node_durations, finishes, {});
+	const auto baseline_finishes = finishes;
 	const auto scenario = model.run(interventions.joint, budget, simulation, &finishes);
 	if (!scenario)
 		return simulation;
@@ -478,6 +480,7 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 		simulation.clear_scenario_ns();
 		return simulation;
 	}
+	detail::allocation_delta(result, baseline_finishes, finishes, simulation);
 	if (before) {
 		const auto after =
 		        detail::gpu_busy_time(result, model.node_durations, finishes, interventions.joint.reductions);

@@ -4,6 +4,7 @@
 #include <stop_token>
 
 #include "causality/engine.h"
+#include "causality/impact.h"
 #include "causality/incremental.h"
 #include "core/causality/facts.h"
 
@@ -433,12 +434,104 @@ TEST_F(LocalSolver, ActiveWaitCycleIncludesOwnersAndNeverCombinesDifferentHosts)
 	ASSERT_EQ(out.wait_cycles_size(), 1);
 	EXPECT_EQ(out.wait_cycles(0).evidence_refs_size(), 4);
 	EXPECT_TRUE(reason(out, "confirmed_wait_for_cycle"));
+	waitB.mutable_wait()->set_timeout_ns(20);
+	out = solve(input);
+	ASSERT_EQ(out.wait_cycles_size(), 1);
+	EXPECT_EQ(out.wait_cycles(0).reason(), "timeout_exit");
+	EXPECT_FALSE(reason(out, "confirmed_wait_for_cycle"));
+	waitB.mutable_wait()->clear_timeout_ns();
 	waitB.mutable_wait()->set_mode(v1::ANY);
+	*waitB.mutable_wait()->add_prerequisites() = identity("lock", "another");
+	out = solve(input);
+	ASSERT_EQ(out.wait_cycles_size(), 1);
+	EXPECT_EQ(out.wait_cycles(0).reason(), "alternative_exit");
+	waitB.mutable_wait()->mutable_prerequisites()->RemoveLast();
 	out = solve(input);
 	EXPECT_TRUE(reason(out, "candidate_wait_for_cycle"));
 	acquireA.set_host_id("different");
 	waitB.set_host_id("different");
 	EXPECT_TRUE(solve(input).wait_cycles().empty());
+}
+
+TEST_F(LocalSolver, ReplayClosedWaitReselectsWinner) {
+	auto& first = slice("first", 10, 50);
+	auto& second = slice("second", 10, 70);
+	*second.mutable_resources(0) = identity("execution_fence", "other");
+	auto& target = slice("wait", 10, 50);
+	*target.add_resources() = second.resources(0);
+	auto& wait = *target.mutable_wait();
+	wait.set_wait_id("first_usable");
+	wait.set_mode(v1::ANY);
+	wait.set_outcome(v1::SATISFIED);
+	wait.set_completion_relation(v1::EXECUTION_ORDER);
+	stamp(wait.mutable_end(), 50);
+	auto& gate = *wait.mutable_replay_gate();
+	gate.set_no_cancellation(true);
+	gate.set_equivalent(true);
+	gate.set_complete(true);
+	for (auto* e : {&first, &second}) {
+		*wait.add_prerequisites() = e->resources(0);
+		*gate.add_candidates() = e->id();
+	}
+	after(target, first);
+	v1::Intervention change;
+	*change.mutable_event() = second.id();
+	change.set_reduction_ns(40);
+	CalibrationCheck check{true, .01, 40,
+	                       CalibrationScope{"tenant", "job", "wait", 1, 4, scenario_key({change}), false, true}};
+	auto replay = simulate(input, {change}, check);
+	ASSERT_TRUE(replay.has_benefit_ns()) << replay.DebugString() << solve(input).DebugString();
+	EXPECT_EQ(replay.benefit_ns(), 20);
+	gate.set_no_cancellation(false);
+	EXPECT_EQ(simulate(input, {change}, check).status(), "unsupported_winner_change");
+	gate.set_no_cancellation(true);
+	wait.set_mode(v1::QUORUM);
+	wait.set_quorum(2);
+	stamp(wait.mutable_end(), 70);
+	after(target, second);
+	check.observed_baseline_ns = 60;
+	EXPECT_EQ(simulate(input, {change}, check).benefit_ns(), 20);
+	*gate.mutable_candidates(1) = first.id();
+	EXPECT_FALSE(simulate(input, {change}, check).has_benefit_ns());
+}
+
+TEST_F(LocalSolver, MultipathImpactPreservesSlowerCompetitorAndBoundsDelay) {
+	auto& source = slice("cpu-task", 100, 170);
+	auto cpu = identity("cpu", "0");
+	*source.add_resources() = cpu;
+	auto& controls = *source.mutable_delay_controls();
+	controls.set_context_digest(std::string(64, 'a'));
+	controls.set_independent(true);
+	int index = 0;
+	for (auto* ref : {controls.mutable_before(), controls.mutable_local(), controls.mutable_peer(),
+	                  controls.mutable_healthy_device()}) {
+		auto& control = slice("control" + std::to_string(index), index ? 110 : 15, index ? 140 : 45);
+		if (index >= 2)
+			control.set_host_id("remote" + std::to_string(index));
+		auto& r = *control.add_resources();
+		r = identity("cpu", std::to_string(index));
+		r.set_scope(control.host_id());
+		control.mutable_delay_controls()->set_context_digest(controls.context_digest());
+		*ref = control.id();
+		++index;
+	}
+	auto& earlier = slice("other", 100, 150);
+	*earlier.add_resources() = cpu;
+	auto& target = slice("boundary", 170, 170);
+	target.mutable_execution()->set_kind(v1::TARGET_BOUNDARY);
+	after(target, earlier);
+	after(target, source);
+	v1::ImpactFilter filter;
+	*filter.mutable_resource() = cpu;
+	filter.set_input_cutoff_ns(input.end_ns());
+	auto out = solve_impact(input, filter, {});
+	ASSERT_EQ(out.impact_summary().targets_size(), 1) << out.DebugString();
+	const auto& t = out.impact_summary().targets(0);
+	EXPECT_EQ(t.paths_size(), 2);
+	EXPECT_EQ(t.strongest_claim(), "L2") << t.DebugString();
+	EXPECT_EQ(t.delay_ns().upper_ns(), 20);
+	controls.set_independent(false);
+	EXPECT_EQ(solve_impact(input, filter, {}).impact_summary().targets(0).strongest_claim(), "L1");
 }
 
 TEST_F(LocalSolver, ProbePlanSelectionIncludesOnlyParticipatingHosts) {

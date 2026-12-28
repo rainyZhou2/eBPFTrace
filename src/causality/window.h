@@ -37,6 +37,9 @@ struct Window : public ResourceView {
 	bool incomplete_candidates = false;
 
 	bool contains_interval(const v1::Event& event) const;
+	std::string redundancy(const v1::TopologyBinding& b) const {
+		return topology.redundancy(b, begin_ns_, end_ns_);
+	}
 	bool unique_bio_pair(const ResourceKey& resource) const;
 	size_t candidate_limit() const noexcept { return budget_.max_edges; }
 	[[nodiscard]] bool interrupted() const noexcept { return budget_.interrupted(); }

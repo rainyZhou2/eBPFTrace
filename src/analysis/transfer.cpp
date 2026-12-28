@@ -47,6 +47,37 @@ std::vector<v1::Dependency> transfer_dependencies(const Window& window, const v1
 
 bool transfer_binding(const ResourceView& view, const v1::Event& from, const v1::Event& to, const v1::Identity& r) {
 	const auto& a = from.transfer_segment();
+	if (to.has_collective()) {
+		const auto& c = to.collective();
+		if (!proven(a) || a.stage() != Transfer::REMOTE_CONSUME || a.dst().scope() != to.host_id() ||
+		    c.transport_id() != a.transfer_id() || c.connection_epoch() != a.connection_epoch() ||
+		    !c.has_channel() || !c.has_segment() || c.channel() != a.channel() || c.segment() != a.segment() ||
+		    c.role() != v1::CollectiveActivity::RECV || c.bytes() != a.bytes() ||
+		    c.outcome() != v1::SATISFIED || (c.phase() != v1::TRANSFER && c.phase() != v1::DEVICE_COMPLETE) ||
+		    r.kind() != "rdma_transfer" || r.generation() != a.connection_epoch() ||
+		    r.opaque_id() != a.transfer_id() || r.scope() != to.job_id())
+			return false;
+		const auto* visible = view.find_event(key(a.previous()));
+		if (!visible || !visible->has_transfer_segment())
+			return false;
+		const auto* post = view.find_event(key(visible->transfer_segment().previous()));
+		if (!post || !post->has_transfer_segment() || !has_resource(*visible, r) || !has_resource(*post, r) ||
+		    !transfer_binding(view, *post, *visible, r) || !transfer_binding(view, *visible, from, r))
+			return false;
+		if (const auto* window = dynamic_cast<const Window*>(&view)) {
+			if (window->incomplete_index)
+				return false;
+			for (auto* e : {post, visible, &from})
+				if (window->gaps.contains(e->id().source_instance()) || !window->contains_interval(*e))
+					return false;
+		}
+		for (auto pair : {std::pair{post, visible}, std::pair{visible, &from}}) {
+			auto first = time_range(pair.first->stamp()), second = time_range(pair.second->stamp());
+			if (!first || !second || first->earliest > second->latest)
+				return false;
+		}
+		return true;
+	}
 	const auto& b = to.transfer_segment();
 	if (!proven(a) || !proven(b) || a.stage() + 1 != b.stage() || key(from.id()) != key(b.previous()) ||
 	    a.transfer_id() != b.transfer_id() || a.connection_epoch() != b.connection_epoch() ||

@@ -20,6 +20,9 @@ struct DeviceSource {
 	std::string attestor;
 	std::string physical_device;
 	uint64_t physical_generation = 0;
+	std::string sharing;
+	std::vector<uint32_t> contexts;
+	uint64_t heartbeat_ttl_ns = 0;
 };
 
 struct SolveBudget {
@@ -34,6 +37,7 @@ struct SolveBudget {
 	size_t max_branches = 32;
 	size_t max_ranked_causes = 64;
 	std::vector<DeviceSource> device_sources;
+	std::vector<std::string> trusted_memberships;
 
 	[[nodiscard]] bool interrupted() const noexcept {
 		return stop.stop_requested() || (deadline != std::chrono::steady_clock::time_point::max() &&

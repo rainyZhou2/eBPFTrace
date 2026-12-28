@@ -53,9 +53,9 @@ bool hit(const ResourceView& view, const v1::Event& event) {
 
 const v1::Identity* binding_resource(const v1::Event& event) {
 	const auto& io = event.storage_io();
-	if (io.phase() == IO::REPLICA_ACK)
+	if (io.phase() == IO::REPLICA_ACK || io.phase() == IO::FLUSH_BARRIER || io.phase() == IO::DEVICE_SERVICE)
 		return &io.target();
-	const bool commit = io.phase() == IO::COMMIT;
+	const bool commit = io.phase() == IO::COMMIT || io.phase() == IO::EC_DECODE;
 	for (const auto& resource : event.resources()) {
 		if (resource.kind() == (commit ? "checkpoint_shard" : "checkpoint_future") && stable(resource) &&
 		    resource.scope() == event.job_id() && resource.generation() == io.commit_generation() &&
@@ -66,8 +66,10 @@ const v1::Identity* binding_resource(const v1::Event& event) {
 }
 
 bool accepted_count(const IO& io) {
-	if (io.phase() != IO::COMMIT)
-		return io.accepted_size() == (io.phase() == IO::DEVICE_SERVICE ? 0 : 1);
+	if (io.phase() == IO::REPLICA_ACK || io.phase() == IO::FLUSH_BARRIER)
+		return io.accepted_size() > 0;
+	if (io.phase() != IO::COMMIT && io.phase() != IO::EC_DECODE)
+		return io.accepted_size() == 1;
 	if (!io.required() || static_cast<uint32_t>(io.accepted_size()) != io.required())
 		return false;
 	return io.acknowledgement() == v1::ALL || io.acknowledgement() == v1::QUORUM ||
@@ -88,8 +90,8 @@ bool retry_binding(const ResourceView& view, const v1::Event& before, const v1::
                    const v1::Identity& resource) {
 	const auto& a = before.storage_io();
 	const auto& b = after.storage_io();
-	if (a.phase() != IO::DEVICE_SERVICE || b.phase() != IO::DEVICE_SERVICE || !b.has_retry_after() ||
-	    key(before.id()) != key(b.retry_after()) || before.job_id() != after.job_id() ||
+	if (a.phase() != IO::DEVICE_SERVICE || (b.phase() != IO::DEVICE_SERVICE && b.phase() != IO::DEVICE_QUEUE) ||
+	    !b.has_retry_after() || key(before.id()) != key(b.retry_after()) || before.job_id() != after.job_id() ||
 	    (a.outcome() != v1::ERROR && a.outcome() != v1::TIMED_OUT && a.outcome() != v1::CANCELLED) ||
 	    !a.attempt() || b.attempt() - 1 != a.attempt() || !same_request(a, b, true) || !versioned(a) ||
 	    resource.kind() != "storage_request" || resource.opaque_id() != b.request_id() ||
@@ -106,8 +108,11 @@ bool retry_binding(const ResourceView& view, const v1::Event& before, const v1::
 
 v1::Relation relation(IO::Phase phase) {
 	switch (phase) {
+		case IO::FLUSH_BARRIER:
+		case IO::DEVICE_SERVICE:
 		case IO::REPLICA_ACK:
 			return v1::RELATION_STORAGE_REQUEST;
+		case IO::EC_DECODE:
 		case IO::COMMIT:
 			return v1::RELATION_COMPLETION_ACK;
 		case IO::CONSUME:
@@ -123,9 +128,9 @@ bool equivalent_ack(const Window& window, const v1::Event& ack, const v1::Event&
 	const auto& a = ack.storage_io();
 	const auto& b = commit.storage_io();
 	const auto* resource = binding_resource(commit);
-	return resource && a.phase() == IO::REPLICA_ACK && b.phase() == IO::COMMIT && a.outcome() == v1::SATISFIED &&
-	       ack.job_id() == commit.job_id() && same_request(a, b) && !multipart(b) && versioned(b) &&
-	       accepted_count(a) && hit(window, ack) && has_resource(ack, *resource) &&
+	return resource && a.phase() == IO::REPLICA_ACK && (b.phase() == IO::EC_DECODE || b.phase() == IO::COMMIT) &&
+	       a.outcome() == v1::SATISFIED && ack.job_id() == commit.job_id() && same_request(a, b) && !multipart(b) &&
+	       versioned(b) && accepted_count(a) && hit(window, ack) && has_resource(ack, *resource) &&
 	       window.lifecycle_allows(ack, *resource) && window.contains_interval(ack) &&
 	       !window.gaps.contains(ack.id().source_instance());
 }
@@ -138,19 +143,31 @@ bool storage_binding(const ResourceView& view, const v1::Event& prerequisite, co
 		return retry_binding(view, prerequisite, dependent, resource);
 	const auto* expected = binding_resource(dependent);
 	if (!expected || !stable(resource) || key(resource) != key(*expected) ||
-	    prerequisite.job_id() != dependent.job_id() || a.phase() + 1 != b.phase() || a.outcome() != v1::SATISFIED ||
+	    prerequisite.job_id() != dependent.job_id() || a.outcome() != v1::SATISFIED ||
 	    b.outcome() != v1::SATISFIED || !accepted_count(b) || !same_request(a, b) || !versioned(b) ||
 	    !ordered(prerequisite, dependent) || !has_resource(prerequisite, resource) ||
 	    !has_resource(dependent, resource) || !view.lifecycle_allows(prerequisite, resource) ||
 	    !view.lifecycle_allows(dependent, resource) ||
 	    std::ranges::none_of(b.accepted(), [&](const auto& id) { return key(id) == key(prerequisite.id()); }))
 		return false;
-	if (b.phase() == IO::REPLICA_ACK)
-		return hit(view, prerequisite) && hit(view, dependent) && key(a.device()) == key(b.device()) &&
-		       key(a.target()) == key(b.target()) && a.fragment_id() == b.fragment_id();
-	if (b.phase() == IO::COMMIT)
-		return hit(view, prerequisite);
-	return b.phase() == IO::CONSUME && b.joined();
+	if (b.phase() == IO::REPLICA_ACK || b.phase() == IO::FLUSH_BARRIER || b.phase() == IO::DEVICE_SERVICE) {
+		const bool correct_stage =
+		        b.phase() == IO::DEVICE_SERVICE
+		                ? (a.phase() == IO::DEVICE_QUEUE && a.io_id() == b.io_id() &&
+		                   a.end().normalized_ns() == dependent.stamp().normalized_ns())
+		                : (b.phase() == IO::REPLICA_ACK && b.buffered()
+		                           ? a.phase() == IO::FLUSH_BARRIER && a.durable() && b.accepted_size() == 1
+		                           : a.phase() == IO::DEVICE_SERVICE && a.buffered() == b.buffered());
+		return correct_stage && hit(view, prerequisite) && hit(view, dependent) &&
+		       key(a.device()) == key(b.device()) && key(a.target()) == key(b.target()) &&
+		       a.fragment_id() == b.fragment_id();
+	}
+	if (b.phase() == IO::COMMIT && a.phase() == IO::EC_DECODE)
+		return b.acknowledgement() == v1::ALL && b.required() == 1 &&
+		       prerequisite.host_id() == dependent.host_id();
+	if (b.phase() == IO::COMMIT || b.phase() == IO::EC_DECODE)
+		return a.phase() == IO::REPLICA_ACK && hit(view, prerequisite);
+	return a.phase() == IO::COMMIT && b.phase() == IO::CONSUME && b.joined();
 }
 
 std::vector<v1::Dependency> storage_dependencies(const Window& window, const v1::Event& event,
@@ -158,6 +175,9 @@ std::vector<v1::Dependency> storage_dependencies(const Window& window, const v1:
 	const auto& io = event.storage_io();
 	auto reject = [&](const char* reason) {
 		reasons.insert(reason);
+		if (io.has_retry_after() || !io.accepted().empty() ||
+		    (io.phase() != IO::DEVICE_QUEUE && io.phase() != IO::DEVICE_SERVICE))
+			reasons.insert("missing_prerequisite");
 		return std::vector<v1::Dependency>{};
 	};
 	if (window.incomplete_index || window.gaps.contains(event.id().source_instance()) ||
@@ -176,7 +196,7 @@ std::vector<v1::Dependency> storage_dependencies(const Window& window, const v1:
 	    io.future_id().empty() || io.shard_id().empty() || io.cluster().empty() || !io.length() ||
 	    io.snapshot_ref().empty() || io.placement_version().empty())
 		return reject("incomplete_storage_mapping");
-	if (io.phase() == IO::DEVICE_SERVICE) {
+	if (io.phase() == IO::DEVICE_QUEUE || (io.phase() == IO::DEVICE_SERVICE && io.accepted().empty())) {
 		if (!hit(window, event))
 			return reject("unverified_storage_hit");
 		if (io.outcome() != v1::SATISFIED)
@@ -205,6 +225,8 @@ std::vector<v1::Dependency> storage_dependencies(const Window& window, const v1:
 		return reject("missing_storage_resource");
 	std::vector<v1::Dependency> dependencies;
 	std::map<uint32_t, const IO*> parts;
+	std::map<uint64_t, uint64_t> ranges;
+	std::set<std::string_view> physical;
 	std::set<ResourceKey> targets;
 	std::set<std::string_view> fragments;
 	for (const auto& id : io.accepted()) {
@@ -214,7 +236,22 @@ std::vector<v1::Dependency> storage_dependencies(const Window& window, const v1:
 			return reject("missing_storage_evidence");
 		if (!storage_binding(window, *parent, event, *resource))
 			return reject("storage_binding_conflict");
-		if (io.phase() == IO::COMMIT) {
+		if ((parent->storage_io().phase() == IO::FLUSH_BARRIER ||
+		     parent->storage_io().phase() == IO::EC_DECODE) &&
+		    storage_dependencies(window, *parent, reasons).empty())
+			return reject("unverified_storage_hit");
+		if (parent->storage_io().phase() == IO::DEVICE_SERVICE) {
+			auto& service = parent->storage_io();
+			if (service.extents().empty() && io.accepted_size() != 1)
+				return reject("missing_physical_extent");
+			if (!service.extents().empty() && !physical.insert(service.io_id()).second)
+				return reject("duplicate_physical_extent");
+			for (const auto& part : service.extents())
+				if (!ranges.emplace(part.offset(), part.length()).second)
+					return reject("overlapping_physical_extent");
+		}
+		if ((io.phase() == IO::COMMIT || io.phase() == IO::EC_DECODE) &&
+		    parent->storage_io().phase() == IO::REPLICA_ACK) {
 			const auto& ack = parent->storage_io();
 			if (multipart(io)) {
 				if (!ack.part_no() || !parts.emplace(ack.part_no(), &ack).second)
@@ -225,16 +262,23 @@ std::vector<v1::Dependency> storage_dependencies(const Window& window, const v1:
 				return reject("non_independent_storage_fragments");
 			if (!accepted_count(ack))
 				return reject("unverified_storage_hit");
-			const auto* service = window.find_event(key(ack.accepted(0)));
-			if (!service || window.gaps.contains(ack.accepted(0).source_instance()) ||
-			    !window.contains_interval(*service) ||
-			    !storage_binding(window, *service, *parent, ack.target()))
+			if (storage_dependencies(window, *parent, reasons).empty())
 				return reject("unverified_storage_hit");
 		}
 		auto& dependency = dependencies.emplace_back();
 		dependency.set_relation(relation(io.phase()));
 		*dependency.mutable_prerequisite() = id;
 		*dependency.mutable_resource() = *resource;
+	}
+	if (!ranges.empty()) {
+		auto cursor = io.offset();
+		for (auto [offset, length] : ranges) {
+			if (cursor != offset)
+				return reject("incomplete_physical_extent");
+			cursor += length;
+		}
+		if (cursor != io.offset() + io.length())
+			return reject("incomplete_physical_extent");
 	}
 	if (!parts.empty()) {
 		auto next = io.offset();

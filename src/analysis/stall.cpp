@@ -154,38 +154,92 @@ void record_interval(Assessment& assessment, Assessment::Kind kind, Interval spa
 	bounds->set_end_ns(span.second);
 }
 
-std::optional<Intervals> exposed(const DeviceCoverage& coverage, const Gate& gate, const v1::Event& done,
-                                 const std::vector<const v1::Event*>& blocked, Interval inner, Interval outer,
-                                 v1::CoverageAssessment& assessment, std::set<EventKey>& evidence, size_t& scans) {
-	auto fail = [&](const char* reason, const char* state = "PARTIAL") -> std::optional<Intervals> {
+struct Exposure {
+	Intervals lower, upper;
+};
+
+bool subtract(const Intervals& waits, const Intervals& work, Intervals& result, size_t& scans, Assessment* audit) {
+	for (auto [cursor, stop] : waits) {
+		if (audit)
+			record_interval(*audit, Assessment::BLOCKED, {cursor, stop});
+		auto it = std::ranges::upper_bound(work, cursor, {}, &Interval::second);
+		for (; it != work.end() && it->first < stop; ++it) {
+			if (!scans)
+				return false;
+			--scans;
+			if (audit)
+				record_interval(*audit, Assessment::MASKED,
+				                {std::max(cursor, it->first), std::min(stop, it->second)});
+			if (cursor < it->first)
+				result.emplace_back(cursor, it->first);
+			cursor = std::max(cursor, it->second);
+		}
+		if (cursor < stop)
+			result.emplace_back(cursor, stop);
+	}
+	return true;
+}
+
+std::optional<uint64_t> overlap(const Intervals& work, Interval range, size_t& scans) {
+	uint64_t ns = 0;
+	if (range.first >= range.second)
+		return ns;
+	auto it = std::ranges::upper_bound(work, range.first, {}, &Interval::second);
+	for (; it != work.end() && it->first < range.second; ++it) {
+		if (!scans)
+			return {};
+		--scans;
+		ns += distance(std::max(range.first, it->first), std::min(range.second, it->second));
+	}
+	return ns;
+}
+
+std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate, const v1::Event& done,
+                                const std::vector<const v1::Event*>& blocked, Interval inner, Interval outer,
+                                v1::CoverageAssessment& assessment, std::set<EventKey>& evidence, size_t& scans) {
+	auto fail = [&](const char* reason, const char* state = "PARTIAL") -> std::optional<Exposure> {
 		assessment.set_state(state);
 		assessment.add_reason_codes(reason);
 		return {};
 	};
-	const auto& open = *coverage.open;
-	const auto& close = *coverage.close;
-	if (time_range(open.stamp())->latest > outer.first ||
-	    time_range(close.coverage_manifest().watermark())->earliest < outer.second)
-		return fail("incomplete_device_window");
+	for (const auto& [source, stream] : coverage.streams) {
+		if (time_range(stream.open->stamp())->latest > outer.first ||
+		    time_range(stream.close->coverage_manifest().watermark())->earliest < outer.second)
+			return fail("incomplete_device_window");
+	}
 	record_interval(assessment, Assessment::COVERED, outer);
-	if (intersects(coverage.opaque, outer))
-		return fail("communication_progress_unknown");
-	for (auto* marker : {&open, &close}) {
+
+	if (coverage.proof.size() > scans)
+		return fail("activity_budget_exhausted");
+	scans -= coverage.proof.size();
+	for (auto* marker : coverage.proof) {
 		evidence.insert(key(marker->id()));
 		*assessment.add_evidence_refs() = marker->id();
 	}
-	Intervals waits;
+	if (intersects(coverage.opaque, outer))
+		return fail("communication_progress_unknown");
+	Intervals waits, possible;
 	for (auto* event : blocked) {
 		const auto& s = event->device_stall();
 		if (s.evidence_version() != 1 || s.interval_kind() != v1::DeviceStall::PROTOCOL_BLOCKED)
 			continue;
+		if (s.coverage_refs_size() != 2)
+			return fail("invalid_blocker_binding", "CONFLICT");
+		const auto stream = std::ranges::find_if(coverage.streams, [&](const auto& entry) {
+			return entry.second.registration->attestor == event->id().source_instance();
+		});
+		if (stream == coverage.streams.end())
+			return fail("invalid_blocker_binding", "CONFLICT");
+		const auto& open = *stream->second.open;
+		const auto& close = *stream->second.close;
 		if (s.device().kind() == "gpu_partition" &&
-		    (s.physical_device().opaque_id() != coverage.registration->physical_device ||
-		     s.physical_device().generation() != coverage.registration->physical_generation))
+		    (s.physical_device().opaque_id() != stream->second.registration->physical_device ||
+		     s.physical_device().generation() != stream->second.registration->physical_generation))
 			return fail("physical_device_conflict", "CONFLICT");
 		if (!valid_device_evidence(*event) || key(s.device()) != key(done.collective().device()) ||
-		    event->id().source_instance() != coverage.registration->attestor || s.coverage_refs_size() != 2 ||
-		    key(s.coverage_refs(0)) != key(open.id()) || key(s.coverage_refs(1)) != key(close.id()))
+		    event->id().source_instance() != stream->second.registration->attestor ||
+		    s.coverage_refs_size() != 2 || key(s.coverage_refs(0)) != key(open.id()) ||
+		    key(s.coverage_refs(1)) != key(close.id()))
 			return fail("invalid_blocker_binding", "CONFLICT");
 		const auto from = time_range(event->stamp());
 		const auto to = time_range(s.end());
@@ -204,34 +258,58 @@ std::optional<Intervals> exposed(const DeviceCoverage& coverage, const Gate& gat
 		const auto peer_ready = time_range(upstream->second->stamp());
 		const auto begin = std::max(inner.first, from->latest);
 		const auto finish = std::min({inner.second, to->earliest, peer_ready->earliest});
-		if (begin >= finish)
+		const auto lo = std::max(outer.first, from->earliest);
+		const auto hi = std::min({outer.second, to->latest, peer_ready->latest});
+		if (lo >= hi)
 			return fail("unproven_blocker_interval");
-		waits.emplace_back(begin, finish);
+		possible.emplace_back(lo, hi);
+		if (begin < finish)
+			waits.emplace_back(begin, finish);
 		*assessment.add_evidence_refs() = event->id();
 		evidence.insert(key(event->id()));
 	}
-	if (waits.empty())
+	if (possible.empty())
 		return fail("missing_protocol_blocker");
 	merge_slices(waits);
-	Intervals result;
-	for (auto [cursor, stop] : waits) {
-		record_interval(assessment, Assessment::BLOCKED, {cursor, stop});
-		auto work = std::ranges::upper_bound(coverage.work, cursor, {}, &Interval::second);
-		for (; work != coverage.work.end() && work->first < stop; ++work) {
-			if (!scans)
-				return fail("activity_budget_exhausted");
-			--scans;
-			record_interval(assessment, Assessment::MASKED,
-			                {std::max(cursor, work->first), std::min(stop, work->second)});
-			if (cursor < work->first)
-				result.emplace_back(cursor, work->first);
-			cursor = std::max(cursor, work->second);
-		}
-		if (cursor < stop)
-			result.emplace_back(cursor, stop);
-	}
+	merge_slices(possible);
+	Exposure result;
+	if (!subtract(waits, coverage.work, result.lower, scans, &assessment) ||
+	    !subtract(possible, coverage.inner_work, result.upper, scans, nullptr))
+		return fail("activity_budget_exhausted");
 	assessment.set_state("VERIFIED");
 	return result;
+}
+
+void progress_service(v1::Diagnosis& out, const Events& events, std::map<ResourceKey, DeviceCoverage>& devices) {
+	std::set<EventKey> observed;
+	for (const auto& edge : out.edges()) {
+		if (edge.grade() != v1::SEMANTIC || edge.relation() != v1::EXECUTION_ORDER)
+			continue;
+		const auto& done = *events.at(key(edge.dependent()));
+		const auto& work = *events.at(key(edge.prerequisite()));
+		if (!done.has_collective() || key(done.collective().progress_service()) != key(work.id()))
+			continue;
+		auto start = time_range(work.stamp()), end = time_range(work.execution().end()),
+		     finish = time_range(done.stamp());
+		if (!start || !end || !finish || end->earliest > finish->latest ||
+		    !observed.insert(key(work.id())).second)
+			continue;
+		if (auto it = devices.find(key(done.collective().device())); it != devices.end()) {
+			auto& device = it->second;
+			device.proof.push_back(&work);
+			device.work.emplace_back(start->earliest, end->latest);
+			device.inner_work.emplace_back(start->latest, end->earliest);
+		}
+		auto& service = claim(out, done, "communication_service_ns", "L1");
+		*service.add_evidence_refs() = work.id();
+		measure(service, positive(start->latest, end->earliest), positive(start->earliest, end->latest));
+	}
+	if (!observed.empty()) {
+		for (auto& [_, device] : devices) {
+			merge_slices(device.work);
+			merge_slices(device.inner_work);
+		}
+	}
 }
 
 void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Events& events, std::set<EventKey>& evidence,
@@ -259,13 +337,17 @@ void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Events& ev
 			gate.hi.add(ready, at->latest);
 		}
 	}
-	const auto coverage = verify_device_coverage(input, events, budget);
+	auto coverage = verify_device_coverage(input, events, budget);
+	progress_service(out, events, coverage);
 	Blockers blockers;
 	for (const auto& [_, e] : events)
 		if (e->has_device_stall())
 			blockers[key(e->device_stall().blocked_phase())].push_back(e);
 
-	std::map<ResourceKey, Intervals> by_device;
+	struct Totals {
+		std::map<ResourceKey, Intervals> lower, upper;
+	};
+	Totals physical, partitions;
 	size_t scans = budget.max_edges;
 	bool complete = !out.truncated() && !out.coverage().sources_with_gaps() && !out.coverage().rejected_events() &&
 	                !out.coverage().conflicting_ids();
@@ -333,17 +415,49 @@ void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Events& ev
 		           out.coverage().conflicting_ids()) {
 			assessment.set_state("PARTIAL");
 			assessment.add_reason_codes("coverage_gap");
-		} else if (auto proved = exposed(device->second, gate, done, blockers[id], inner, outer, assessment,
-		                                 evidence, scans)) {
-			uint64_t lower = 0;
-			for (auto [a, b] : *proved) {
+		} else {
+			const auto& d = device->second;
+			auto proved = exposed(d, gate, done, blockers[id], inner, outer, assessment, evidence, scans);
+			if (assessment.evidence_refs_size() >= 2 && assessment.state() != "CONFLICT") {
+				auto lo = overlap(d.inner_compute, inner, scans);
+				auto hi = overlap(d.compute, outer, scans);
+				if (lo && hi && *lo <= *hi) {
+					auto& compute = claim(out, done, "overlapped_compute_ns", "L1");
+					compute.set_aggregate_id(edge.prerequisite().aggregate_id());
+					for (auto* e : d.proof)
+						*compute.add_evidence_refs() = e->id();
+					measure(compute, *lo, *hi);
+				}
+			}
+			if (!proved) {
+				record_interval(assessment, Assessment::UNVERIFIED, outer);
+				*loss.mutable_reason_codes() = assessment.reason_codes();
+				complete = false;
+				continue;
+			}
+			uint64_t lower = 0, upper = 0;
+			for (auto [a, b] : proved->lower) {
 				lower += distance(a, b);
 				record_interval(assessment, Assessment::EXPOSED, {a, b});
 			}
-			auto& all = by_device[device->first];
-			all.insert(all.end(), proved->begin(), proved->end());
+			for (auto [a, b] : proved->upper) {
+				upper += distance(a, b);
+				record_interval(assessment, Assessment::POSSIBLE_EXPOSURE, {a, b});
+			}
+			if (lower > upper) {
+				assessment.set_state("CONFLICT");
+				assessment.add_reason_codes("exposure_bounds_conflict");
+				*loss.mutable_reason_codes() = assessment.reason_codes();
+				complete = false;
+				continue;
+			}
+			auto& totals = c.device().kind() == "gpu_partition" ? partitions : physical;
+			auto& low = totals.lower[device->first];
+			auto& high = totals.upper[device->first];
+			low.insert(low.end(), proved->lower.begin(), proved->lower.end());
+			high.insert(high.end(), proved->upper.begin(), proved->upper.end());
 			loss.set_level("L1");
-			measure(loss, lower);
+			measure(loss, lower, upper);
 			for (auto& ref : assessment.evidence_refs())
 				*loss.add_evidence_refs() = ref;
 			continue;
@@ -352,9 +466,16 @@ void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Events& ev
 		*loss.mutable_reason_codes() = assessment.reason_codes();
 		complete = false;
 	}
-	if (complete)
-		if (auto sum = total(by_device))
+	if (complete) {
+		if (auto sum = total(physical.lower))
 			out.set_peer_gpu_impact_ns(*sum);
+		if (auto sum = total(physical.upper))
+			out.set_peer_gpu_impact_upper_ns(*sum);
+		if (auto sum = total(partitions.lower))
+			out.set_peer_partition_impact_ns(*sum);
+		if (auto sum = total(partitions.upper))
+			out.set_peer_partition_impact_upper_ns(*sum);
+	}
 }
 
 }  // namespace

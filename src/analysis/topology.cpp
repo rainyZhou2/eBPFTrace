@@ -13,9 +13,37 @@ void TopologyIndex::add(const v1::Event& event, bool gap) {
 		history.bindings.push_back(&b);
 }
 
+std::string TopologyIndex::redundancy(const v1::TopologyBinding& b, int64_t begin, int64_t finish) const {
+	if (b.path_set().empty())
+		return {};
+	auto it = history_.find({b.cluster(), key(b.resource_a())});
+	if (it == history_.end() || it->second.incomplete || begin >= finish)
+		return "unknown";
+	std::map<ResourceKey, bool> paths;
+	for (auto* row : it->second.bindings) {
+		if (row->relation() != b.relation() || row->path_set() != b.path_set() ||
+		    row->valid_until_ns() <= begin || row->valid_from_ns() >= finish)
+			continue;
+		if (!row->complete() || row->mapping_quality() != "authoritative" || !row->has_available() ||
+		    row->valid_from_ns() > begin || row->valid_until_ns() < finish ||
+		    row->snapshot_id() != b.snapshot_id() || row->generation() != b.generation() ||
+		    row->policy_hash() != b.policy_hash() || row->path_count() != b.path_count() ||
+		    row->minimum_paths() != b.minimum_paths())
+			return "unknown";
+		auto [pos, added] = paths.emplace(key(row->resource_b()), row->available());
+		if (!added && pos->second != row->available())
+			return "unknown";
+	}
+	if (paths.size() != b.path_count())
+		return "unknown";
+	const auto live = static_cast<size_t>(std::ranges::count_if(paths, [](const auto& p) { return p.second; }));
+	return live < b.minimum_paths() ? "unavailable" : live < paths.size() ? "degraded" : "healthy";
+}
+
 TopologyStatus TopologyIndex::check(const v1::Event& event) const {
 	const auto& io = event.storage_io();
-	if (io.phase() != v1::StorageIO::DEVICE_SERVICE && io.phase() != v1::StorageIO::REPLICA_ACK)
+	if (io.phase() != v1::StorageIO::DEVICE_SERVICE && io.phase() != v1::StorageIO::REPLICA_ACK &&
+	    io.phase() != v1::StorageIO::DEVICE_QUEUE && io.phase() != v1::StorageIO::FLUSH_BARRIER)
 		return TopologyStatus::verified;
 	const auto found = history_.find({io.cluster(), key(io.target())});
 	if (found == history_.end())

@@ -17,6 +17,7 @@ public:
 		std::map<uint32_t, const v1::RankBinding*> bindings;
 		std::set<uint32_t> members;
 		std::string_view issue;
+		std::string mapping_digest;
 
 		bool contains(const v1::Event& event) const;
 	};

@@ -116,6 +116,30 @@ struct StorageTrace {
 	}
 };
 
+TEST(StorageIO, SplitServicesRequireContiguousSuccessfulExtentsAndBarrier) {
+	StorageTrace trace;
+	auto& first = trace.add(IO::DEVICE_SERVICE, 50, "a");
+	auto& second = trace.add(IO::DEVICE_SERVICE, 80, "a");
+	auto& ack = trace.add(IO::REPLICA_ACK, 95, "a");
+	for (auto* e : {&first, &second}) {
+		auto& io = *e->mutable_storage_io();
+		io.set_io_id(e->id().source_instance());
+		auto& part = *io.add_extents();
+		part.set_offset(e == &first ? 0 : 2048);
+		part.set_length(2048);
+		part.set_request_id("request");
+		part.set_attempt(1);
+		*ack.mutable_storage_io()->add_accepted() = e->id();
+	}
+	trace.join(ack);
+	EXPECT_EQ(solve(trace.input).status(), "COMPLETE");
+	second.mutable_storage_io()->mutable_extents(0)->set_offset(2047);
+	EXPECT_NE(solve(trace.input).status(), "COMPLETE");
+	second.mutable_storage_io()->mutable_extents(0)->set_offset(2048);
+	ack.mutable_storage_io()->set_buffered(true);
+	EXPECT_NE(solve(trace.input).status(), "COMPLETE");
+}
+
 TEST(StorageIO, ReverseQueryTracksOnlyJoinedHitAtRequestedGeneration) {
 	StorageTrace trace;
 	auto& bypass = trace.replica("a", 100);
@@ -260,6 +284,17 @@ TEST(StorageIO, UsesIndependentControlsAndDoesNotChargeParallelSlack) {
 	EXPECT_EQ(target.delay_ns().lower_ns(), 20u);
 	EXPECT_EQ(target.delay_ns().upper_ns(), 20u);
 	EXPECT_FALSE(target.has_benefit_ns());
+	commit.set_acknowledgement(v1::QUORUM);
+	auto& gate = *commit.mutable_replay_gate();
+	gate.set_complete(true);
+	gate.set_equivalent(true);
+	gate.set_no_cancellation(true);
+	*gate.add_candidates() = winner.id();
+	EXPECT_FALSE(solve_impact(t.input, filter, {}).impact_summary().targets(0).has_delay_ns());
+	*gate.add_candidates() = parallel.id();
+	EXPECT_TRUE(solve_impact(t.input, filter, {}).impact_summary().targets(0).has_delay_ns());
+	commit.clear_replay_gate();
+	commit.set_acknowledgement(v1::ALL);
 	auto* consume = t.input.mutable_events(5)->mutable_storage_io();
 	*consume->mutable_join_begin() = t.input.events(4).stamp();
 	EXPECT_FALSE(solve_impact(t.input, filter, {}).impact_summary().targets(0).has_delay_ns());

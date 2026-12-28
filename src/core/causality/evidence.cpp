@@ -21,6 +21,15 @@ bool label(const std::string& value) {
 }
 
 }  // namespace
+bool valid_progress_service(const v1::Event& e, std::string_view host) {
+	return e.provider() == "etrace-pytorch" && e.contract_revision() == 1 && e.dependencies().empty() &&
+	       !host.empty() && (e.host_id().empty() || e.host_id() == host) &&
+	       e.execution().kind() == v1::RESOURCE_SERVICE && e.execution().predecessors_complete() &&
+	       e.resources_size() == 2 && stable(e.resources(0)) && stable(e.resources(1)) &&
+	       (e.resources(0).kind() == "gpu" || e.resources(0).kind() == "gpu_partition") &&
+	       e.resources(0).scope() == host && e.resources(1).kind() == "communication_progress" &&
+	       e.resources(1).scope() == host && elapsed(e.stamp(), e.execution().end()).value_or(0) > 0;
+}
 bool valid_topology(const v1::Event& event) {
 	const auto& b = event.topology_binding();
 	const auto& a = b.resource_a();
@@ -39,6 +48,28 @@ bool valid_topology(const v1::Event& event) {
 	for (const auto& reason : b.missing_reasons())
 		if (reason.empty() || !token(reason))
 			return false;
+	if (b.relation() == "connected_to" || b.relation() == "powered_by") {
+		const bool network = b.relation() == "connected_to";
+		return a.scope() == event.host_id() &&
+		       (network ? a.kind() == "nic" && r.kind() == "switch"
+		                : a.kind() == "host_boot" && r.kind() == "power_feed") &&
+		       token(b.path_set()) && !b.path_set().empty() && b.path_count() <= 64 && b.minimum_paths() &&
+		       b.minimum_paths() <= b.path_count() && b.has_available();
+	}
+	if (!b.path_set().empty() || b.path_count() || b.minimum_paths() || b.has_available())
+		return false;
+	if (b.relation() == "runs_on")
+		return a.kind() == "pod" && a.scope() == b.cluster() && r.kind() == "host_boot" &&
+		       r.scope() == event.host_id();
+	if (b.relation() == "part_of")
+		return a.kind() == "container" && a.scope() == event.host_id() && r.kind() == "pod" &&
+		       r.scope() == b.cluster();
+	if (b.relation() == "located_in")
+		return a.kind() == "host_boot" && a.scope() == event.host_id() && r.kind() == "rack" &&
+		       r.scope() == b.cluster();
+	if (b.relation() == "attached_to")
+		return a.kind() == "nic" && a.scope() == event.host_id() && r.kind() == "host_boot" &&
+		       r.scope() == event.host_id();
 	if (b.relation() == "stored_on")
 		return a.kind() == "storage_target" && a.scope() == event.host_id() && r.scope() == event.host_id() &&
 		       (r.kind() == "nvme" || r.kind() == "ssd" || r.kind() == "block_device");
@@ -64,8 +95,9 @@ bool valid_storage_io(const v1::Event& event) {
 	    ((io.require_topology() || !io.operation().empty()) && io.operation() != "READ" &&
 	     io.operation() != "WRITE") ||
 	    (io.backoff_ns() && !io.has_retry_after()) ||
-	    (io.has_retry_after() && (io.phase() != IO::DEVICE_SERVICE || !valid(io.retry_after()) ||
-	                              key(io.retry_after()) == key(event.id()) || io.attempt() < 2)))
+	    (io.has_retry_after() &&
+	     ((io.phase() != IO::DEVICE_SERVICE && io.phase() != IO::DEVICE_QUEUE) || !valid(io.retry_after()) ||
+	      key(io.retry_after()) == key(event.id()) || io.attempt() < 2)))
 		return false;
 	if (io.has_join_begin() &&
 	    (io.phase() != IO::CONSUME || !time_range(io.join_begin()) || !elapsed(io.join_begin(), event.stamp())))
@@ -80,7 +112,7 @@ bool valid_storage_io(const v1::Event& event) {
 	}
 	if (io.has_replay_gate()) {
 		const auto& g = io.replay_gate();
-		if (io.phase() != IO::COMMIT || g.candidates_size() > 64 ||
+		if ((io.phase() != IO::COMMIT && io.phase() != IO::EC_DECODE) || g.candidates_size() > 64 ||
 		    (io.acknowledgement() != v1::ANY && io.acknowledgement() != v1::QUORUM))
 			return false;
 		std::set<EventKey> unique;
@@ -92,8 +124,26 @@ bool valid_storage_io(const v1::Event& event) {
 	for (const auto& id : io.accepted())
 		if (!valid(id) || key(id) == key(event.id()) || !refs.insert(key(id)).second)
 			return false;
-	if (io.phase() == IO::DEVICE_SERVICE)
-		return io.accepted().empty() && io.has_end() && elapsed(start(event), io.end()).has_value();
+	if (!token(io.io_id()) || io.extents_size() > 64 ||
+	    (io.extents_size() && (io.io_id().empty() || io.phase() != IO::DEVICE_SERVICE)))
+		return false;
+	for (const auto& part : io.extents())
+		if (part.request_id() != io.request_id() || part.attempt() != io.attempt() || !part.length() ||
+		    part.offset() < io.offset() || part.offset() > io.offset() + io.length() ||
+		    part.length() > io.offset() + io.length() - part.offset())
+			return false;
+	if (io.phase() == IO::DEVICE_QUEUE && (io.io_id().empty() || !refs.empty()))
+		return false;
+	if (io.phase() == IO::DEVICE_SERVICE &&
+	    (refs.size() > 1 || (!refs.empty() && (io.io_id().empty() || io.has_retry_after()))))
+		return false;
+	if (io.phase() == IO::FLUSH_BARRIER && (!io.durable() || !io.buffered() || io.operation() != "WRITE"))
+		return false;
+	if (io.phase() == IO::EC_DECODE && (io.operation() != "READ" || io.acknowledgement() != v1::QUORUM))
+		return false;
+	if (io.phase() == IO::DEVICE_SERVICE || io.phase() == IO::DEVICE_QUEUE || io.phase() == IO::EC_DECODE ||
+	    io.phase() == IO::FLUSH_BARRIER)
+		return io.has_end() && elapsed(start(event), io.end()).has_value();
 	return !io.has_end();
 }
 
@@ -139,11 +189,42 @@ bool valid_workload(const v1::Event& e) {
 		return true;
 	}
 	const auto& w = e.workload_phase();
-	for (auto* field :
-	     {&w.transfer_id(), &w.parallel_group(), &w.model_id(), &w.block_id(), &w.reuse_token(), &w.producer(),
-	      &w.consumer(), &w.winner(), &w.parallel_mode(), &w.step_contract(), &w.rank_set_digest()})
+	for (auto* field : {&w.transfer_id(), &w.parallel_group(), &w.model_id(), &w.block_id(), &w.reuse_token(),
+	                    &w.producer(), &w.consumer(), &w.winner(), &w.parallel_mode(), &w.step_contract(),
+	                    &w.rank_set_digest(), &w.operation_id(), &w.checkpoint_id(), &w.resource_id()})
 		if (!field->empty() && !label(*field))
 			return false;
+	if (w.required_operations_size() > 64 || w.accepted_tokens() > w.output_tokens() ||
+	    (w.phase() == "TPOT" && w.output_tokens() == 1))
+		return false;
+	std::set<std::string_view> required;
+	for (const auto& name : w.required_operations())
+		if (!label(name) || name == w.operation_id() || !required.insert(name).second)
+			return false;
+	if (w.producer_epoch() &&
+	    (w.workload_kind() == "training" || w.measurement_scope() != "server" || w.producer().empty() ||
+	     w.consumer().empty() || w.producer() == w.consumer() || w.transfer_id().empty() || !w.kv_generation() ||
+	     (w.phase() == "KV_TRANSFER_START"
+	              ? w.producer() != e.host_id() || w.engine_epoch() != w.producer_epoch()
+	              : w.consumer() != e.host_id() || (w.phase() != "KV_TRANSFER_END" && w.phase() != "KV_AVAILABLE" &&
+	                                                !(w.phase() == "KV_CONSUME" && w.winner() == "TRANSFER")))))
+		return false;
+	if (w.workload_kind() == "training") {
+		if ((!w.operation_id().empty() || !required.empty()) &&
+		    (!w.has_global_step() || !w.world_size() || !w.has_rank() || w.parallel_group().empty() ||
+		     w.parallel_mode().empty() || w.measurement_scope() != "training"))
+			return false;
+		const bool expert = w.phase() == "MOE_ROUTE" || w.phase() == "MOE_EXPERT";
+		if (expert != w.has_expert_id() || expert != bool(w.routed_tokens()) ||
+		    (!w.checkpoint_id().empty() && !w.phase().starts_with("CHECKPOINT_")) ||
+		    (!w.resource_id().empty() && w.phase() != "CHECKPOINT_CONTENTION" &&
+		     w.phase() != "CHECKPOINT_WRITE") ||
+		    (w.phase() == "CHECKPOINT_CONTENTION" && (w.checkpoint_id().empty() || w.resource_id().empty())) ||
+		    (w.phase() == "CHECKPOINT_WRITE" && w.checkpoint_id().empty()))
+			return false;
+	} else if (w.has_expert_id() || w.routed_tokens() || !w.checkpoint_id().empty() || !w.resource_id().empty()) {
+		return false;
+	}
 	if (w.accepted_tokens() > w.draft_tokens() || w.world_size() > 65536 ||
 	    (w.world_size() && (!w.has_rank() || w.rank() >= w.world_size())))
 		return false;

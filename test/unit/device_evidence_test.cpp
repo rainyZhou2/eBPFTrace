@@ -153,10 +153,44 @@ device_sources:
   - {job: job, host: host, device: gpu0, generation: 1, source: activities, epoch: 3, attestor: proof, physical_device: card, physical_generation: 9}
 )");
 	auto result = solve(input, cfg.budget);
-	ASSERT_TRUE(result.has_peer_gpu_impact_ns()) << result.DebugString();
-	EXPECT_EQ(result.peer_gpu_impact_ns(), 50u);
+	ASSERT_TRUE(result.has_peer_partition_impact_ns()) << result.DebugString();
+	EXPECT_FALSE(result.has_peer_gpu_impact_ns());
+	EXPECT_EQ(result.peer_partition_impact_ns(), 50u);
+	EXPECT_EQ(result.peer_partition_impact_upper_ns(), 50u);
 	input.mutable_events(6)->mutable_device_stall()->mutable_physical_device()->set_generation(8);
 	EXPECT_FALSE(solve(input, cfg.budget).has_peer_gpu_impact_ns());
+	EXPECT_FALSE(solve(input, cfg.budget).has_peer_partition_impact_ns());
+}
+
+TEST_F(DeviceEvidence, ProgressServiceRequiresUniqueDeviceBoundParent) {
+	auto& done = *input.mutable_events(2);
+	auto& work = add("local", 3, 50, "etrace-pytorch");
+	*work.add_resources() = gpu;
+	auto* r = work.add_resources();
+	r->set_kind("communication_progress");
+	r->set_opaque_id("step");
+	r->set_scope("host");
+	r->set_generation(1);
+	*done.add_resources() = *r;
+	*done.mutable_collective()->mutable_progress_service() = work.id();
+	work.mutable_execution()->set_kind(v1::RESOURCE_SERVICE);
+	work.mutable_execution()->set_predecessors_complete(true);
+	stamp(work.mutable_execution()->mutable_end(), 60);
+	auto linked = [&]() {
+		auto report = solve(input);
+		return std::ranges::any_of(report.edges(), [&](const auto& edge) {
+			return edge.grade() == v1::SEMANTIC && key(edge.prerequisite()) == key(work.id());
+		});
+	};
+	EXPECT_TRUE(linked());
+	auto report = solve(input);
+	auto* service = lookup(report, "communication_service_ns");
+	ASSERT_NE(service, nullptr);
+	EXPECT_EQ(service->bounds().lower_ns(), 10u);
+	attest();
+	EXPECT_EQ(solve(input, budget).peer_gpu_impact_ns(), 50u);
+	work.mutable_resources(0)->set_generation(2);
+	EXPECT_FALSE(linked());
 }
 
 TEST_F(DeviceEvidence, SeparatesElapsedSkewAndLoss) {
@@ -206,6 +240,88 @@ TEST_F(DeviceEvidence, SubtractsAllWorkAndDeduplicatesReorderedEvidence) {
 	EXPECT_EQ(masked, (decltype(masked){{25, 35}, {50, 60}}));
 	EXPECT_EQ(d.metric_semantics_version(), 2u);
 }
+TEST_F(DeviceEvidence, BoundsSubtractInnerAndOuterWorkSeparately) {
+	auto& work = activity(1, 25, 35);
+	work.mutable_stamp()->set_uncertainty_ns(1);
+	work.mutable_activity()->mutable_end()->set_uncertainty_ns(2);
+	attest();
+	auto d = solve(input, budget);
+	ASSERT_TRUE(d.has_peer_gpu_impact_ns()) << d.DebugString();
+	EXPECT_EQ(d.peer_gpu_impact_ns(), 47u);
+	EXPECT_EQ(d.peer_gpu_impact_upper_ns(), 53u);
+	ASSERT_NE(lookup(d, "exposed_wait_ns"), nullptr);
+	EXPECT_EQ(lookup(d, "exposed_wait_ns")->bounds().upper_ns(), 53u);
+}
+
+TEST_F(DeviceEvidence, HeartbeatCannotReplaceIndependentSealOrHideLoss) {
+	attest();
+	auto& e = add("session", 1, 90, "etrace-cupti");
+	*e.add_resources() = gpu;
+	e.mutable_activity()->set_activity_kind("coverage_heartbeat");
+	auto* pulse = e.mutable_activity()->mutable_coverage_heartbeat();
+	pulse->set_source("activities");
+	pulse->set_epoch(3);
+	budget.device_sources.front().heartbeat_ttl_ns = 10;
+	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
+	budget.device_sources.front().heartbeat_ttl_ns = 100;
+	EXPECT_TRUE(solve(input, budget).has_peer_gpu_impact_ns());
+	pulse->set_dropped(1);
+	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
+	pulse->set_dropped(0);
+	input.mutable_events()->DeleteSubrange(4, 1);
+	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
+}
+
+TEST_F(DeviceEvidence, MpsRequiresEveryClientCompletionBeforeChargingWholeDevice) {
+	attest();
+	budget.device_sources.push_back({"job", "host", "gpu0", 1, "activities2", 3, "proof2"});
+	for (int i = 0; i < 2; ++i) {
+		auto& registration = budget.device_sources[i];
+		registration.contexts = {22};
+		registration.sharing = "mps";
+		auto& sync = add("session" + std::to_string(i), 1, 90, "etrace-cupti");
+		auto* scope = sync.mutable_execution_scope();
+		scope->set_host_boot_id("boot");
+		scope->set_host_tgid(11 + i);
+		scope->set_namespace_tgid(1);
+		scope->set_pid_namespace(101 + i);
+		auto* p = scope->mutable_process();
+		p->set_kind("process");
+		p->set_scope("host");
+		p->set_generation(1);
+		p->set_opaque_id("boot:" + std::to_string(11 + i));
+		sync.mutable_activity()->set_activity_kind("cuda_sync");
+		stamp(sync.mutable_activity()->mutable_end(), 99);
+		auto* r = sync.add_resources();
+		r->set_kind("cuda_context");
+		r->set_opaque_id(sync.id().source_instance() + ":22");
+		r->set_generation(1);
+		r->set_scope("host");
+		*scope->mutable_context() = *r;
+		for (int j : {3, 4}) {
+			auto* marker = input.mutable_events(j);
+			if (i) {
+				auto copy = *marker;
+				marker = input.add_events();
+				*marker = copy;
+				marker->mutable_id()->set_source_instance(registration.attestor);
+			}
+			auto* manifest = marker->mutable_coverage_manifest();
+			manifest->set_source(registration.source);
+			manifest->set_exclusive(false);
+			manifest->set_sharing("mps");
+			manifest->clear_contexts();
+			auto* context = manifest->add_contexts();
+			context->set_id(22);
+			*context->mutable_completion() = sync.id();
+		}
+	}
+	auto report = solve(input, budget);
+	EXPECT_EQ(report.peer_gpu_impact_ns(), 60u) << report.DebugString();
+	input.mutable_events()->DeleteSubrange(7, 1);
+	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
+}
+
 TEST_F(DeviceEvidence, DisplayBudgetDoesNotDropMeasuredIntervals) {
 	input.set_end_ns(341);
 	stamp(input.mutable_events(1)->mutable_stamp(), 330);
@@ -223,6 +339,19 @@ TEST_F(DeviceEvidence, DisplayBudgetDoesNotDropMeasuredIntervals) {
 	ASSERT_EQ(d.coverage_assessments_size(), 1);
 	EXPECT_TRUE(d.coverage_assessments(0).intervals_truncated());
 	EXPECT_EQ(d.coverage_assessments(0).intervals_size(), 256);
+}
+
+TEST_F(DeviceEvidence, ComputeIsIndependentButOpaqueCommunicationIsNotOperationService) {
+	activity(1, 25, 35);
+	activity(2, 30, 45, "communication_progress");
+	attest();
+	input.mutable_events()->RemoveLast();
+	auto result = solve(input, budget);
+	auto* compute = lookup(result, "overlapped_compute_ns");
+	ASSERT_NE(compute, nullptr);
+	EXPECT_EQ(compute->bounds().lower_ns(), 10u);
+	EXPECT_FALSE(lookup(result, "communication_service_ns"));
+	EXPECT_FALSE(result.has_peer_gpu_impact_ns());
 }
 
 TEST_F(DeviceEvidence, MaskedIsZeroMissingOrSampledSealUnknown) {

@@ -189,16 +189,70 @@ void attach_plans(Solved& result, const Window& window, const std::set<std::stri
 		     plan.estimated_events_per_second() < current.estimated_events_per_second()))
 			current = std::move(plan);
 	}
-	const auto& target_host = window.events.at(key(out.target()))->host_id();
+	const auto& target = *window.events.at(key(out.target()));
+	const auto& target_host = target.host_id();
+	std::set<std::string_view> late, critical, controls;
+	for (const auto& group : out.aggregate_nodes()) {
+		if (!group.complete())
+			continue;
+		std::set<uint32_t> ranks(group.latest_ranks().begin(), group.latest_ranks().end());
+		for (const auto& member : group.members())
+			if (auto event = window.find_event(key(member.evidence())))
+				(ranks.contains(member.rank()) ? late : controls).insert(event->host_id());
+	}
+	for (const auto& root : out.root_candidates())
+		if (auto event = window.find_event(key(root)))
+			critical.insert(event->host_id());
+	bool control_selected = false;
+	auto uncovered = reasons;
 	for (auto& [host, plan] : selected) {
 		if (out.probe_plans_size() >= 64) {
 			mark_boundary(out, plan.capability_evidence(), "probe_plan_budget_exhausted");
 			break;
 		}
+		const auto& caps = window.events.at(key(plan.capability_evidence()))->capabilities();
+		const auto& telemetry = caps.telemetry();
+		const auto healthy = caps.has_telemetry() && telemetry.policy_state() == "BASELINE" &&
+		                     telemetry.queue_saturation() < .6 && !telemetry.total_gaps() &&
+		                     !telemetry.lost_records();
+		if (late.contains(host))
+			plan.set_host_role("late_member");
+		else if (!control_selected && controls.contains(host) && healthy) {
+			plan.set_host_role("healthy_control");
+			control_selected = true;
+		} else if (critical.contains(host) || host == target_host)
+			plan.set_host_role("critical_resource");
+		else
+			plan.set_host_role("candidate");
+		plan.set_comparison(comparison_key(target));
+		if (plan.comparison().empty() || host != target_host) {
+			plan.clear_comparison();
+			for (const auto& id : evidence) {
+				const auto& candidate = *window.events.at(id);
+				if (candidate.host_id() != host || candidate.provider() != "etrace-linux")
+					continue;
+				if (auto key = comparison_key(candidate); !key.empty()) {
+					plan.set_comparison(std::move(key));
+					if (candidate.has_wait() || candidate.execution().kind() == v1::CPU_RUNNABLE)
+						break;
+				}
+			}
+		}
+		if (auto finish = end(target); finish && finish->has_normalized_ns())
+			plan.set_target_end_ns(finish->normalized_ns());
+		else if (target.stamp().has_normalized_ns())
+			plan.set_target_end_ns(target.stamp().normalized_ns());
+		for (const auto& gap : plan.covered_gaps())
+			uncovered.erase(gap);
 		evidence.insert(key(plan.capability_evidence()));
 		if (host == target_host || !out.has_suggested_probe_plan())
 			*out.mutable_suggested_probe_plan() = plan;
 		*out.add_probe_plans() = std::move(plan);
+	}
+	for (const auto& gap : uncovered) {
+		if (out.probe_recommendations_size() >= 64)
+			break;
+		*out.add_probe_recommendations() = probe_recommendation(gap);
 	}
 }
 
@@ -307,10 +361,14 @@ void interrupt_report(v1::Diagnosis& out, const SolveBudget& budget) {
 	out.clear_critical_path_delay_ns();
 	out.clear_amplification();
 	out.clear_peer_gpu_impact_ns();
+	out.clear_peer_gpu_impact_upper_ns();
+	out.clear_peer_partition_impact_ns();
+	out.clear_peer_partition_impact_upper_ns();
 	out.clear_claims();
 	out.clear_coverage_assessments();
 	out.clear_thread_blocked_ns();
 	out.clear_probe_plans();
+	out.clear_probe_recommendations();
 	out.clear_suggested_probe_plan();
 	for (auto& node : *out.mutable_nodes())
 		node.clear_slack_ns();

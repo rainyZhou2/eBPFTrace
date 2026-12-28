@@ -1,15 +1,84 @@
 #include "causality/replay_evidence.h"
 #include <algorithm>
 #include "analysis/storage_io.h"
+#include "platform/hex.h"
 
 namespace etrace::causality::detail {
 namespace {
 bool exact(const v1::ClockStamp& t) {
 	return t.has_normalized_ns() && t.has_uncertainty_ns() && !t.uncertainty_ns();
 }
+bool predicate_race(const v1::Event& e) {
+	return e.has_wait() && (e.wait().mode() == v1::ANY || e.wait().mode() == v1::QUORUM);
+}
+
+bool bind_wait(Solved& result, const Window& window, size_t i, size_t& remaining, const SolveBudget& budget,
+               std::map<size_t, size_t>& thresholds) {
+	const auto& event = *result.events[i];
+	const auto& wait = event.wait();
+	const auto& gate = wait.replay_gate();
+	const size_t k = wait.mode() == v1::ANY ? 1 : wait.quorum();
+	const auto& parents = result.graph[i].prerequisites;
+	if (!k || parents.size() != k || wait.has_timeout_ns() || !gate.complete() || !gate.no_cancellation() ||
+	    !gate.equivalent() || wait.completion_relation() != v1::EXECUTION_ORDER || !exact(wait.end()) ||
+	    !exact(event.stamp()) || gate.candidates_size() != wait.prerequisites_size() || !event.dependencies_size())
+		return false;
+	std::set<size_t> winners(parents.begin(), parents.end());
+	std::set<ResourceKey> required;
+	for (auto& r : wait.prerequisites())
+		if (!stable(r) || r.kind() != "execution_fence" || !required.insert(key(r)).second)
+			return false;
+	std::set<EventKey> seen;
+	int64_t latest = INT64_MIN, earliest = INT64_MAX;
+	for (auto& ref : gate.candidates()) {
+		const auto* e = window.find_event(key(ref));
+		if (!e || budget.interrupted() || !seen.insert(key(ref)).second || !window.contains_interval(*e) ||
+		    e->host_id() != event.host_id() || e->job_id() != event.job_id() || e->has_replay_resource() ||
+		    e->execution().kind() != v1::RESOURCE_SERVICE || !e->execution().predecessors_complete() ||
+		    e->dependencies_size() || e->has_actor() || e->replay_release_ns() || !exact(e->stamp()) ||
+		    e->stamp().normalized_ns() != event.stamp().normalized_ns() || !exact(e->execution().end()))
+			return false;
+		const auto& finish = e->execution().end();
+		auto duration = elapsed(e->stamp(), finish);
+		if (!duration || !*duration ||
+		    *duration != distance(e->stamp().normalized_ns(), finish.normalized_ns()))
+			return false;
+		const v1::Identity* fence = nullptr;
+		for (auto& r : e->resources())
+			if (r.kind() == "execution_fence") {
+				if (fence || !required.erase(key(r)) || !has_resource(event, r) ||
+				    !window.lifecycle_allows(*e, r) || !window.lifecycle_allows(event, r))
+					return false;
+				fence = &r;
+			}
+		if (!fence)
+			return false;
+		auto pos = result.positions.find(key(ref));
+		if (pos != result.positions.end() && winners.erase(pos->second)) {
+			latest = std::max(latest, finish.normalized_ns());
+			continue;
+		}
+		earliest = std::min(earliest, finish.normalized_ns());
+		if (!remaining || pos != result.positions.end() || result.events.size() >= budget.max_events)
+			return false;
+		--remaining;
+		const auto index = result.events.size();
+		result.positions.emplace(key(ref), index);
+		result.events.push_back(e);
+		result.graph.push_back({*duration, {}});
+		result.graph[i].prerequisites.push_back(index);
+	}
+	if (!winners.empty() || !required.empty() || latest > earliest || latest != wait.end().normalized_ns())
+		return false;
+	thresholds.emplace(i, k);
+	return true;
+}
+
 bool race(const v1::Event* e) {
+	if (predicate_race(*e))
+		return true;
 	const auto& io = e->storage_io();
-	return io.phase() == v1::StorageIO::COMMIT &&
+	return (io.phase() == v1::StorageIO::EC_DECODE || io.phase() == v1::StorageIO::COMMIT) &&
 	       (io.acknowledgement() == v1::ANY || io.acknowledgement() == v1::QUORUM);
 }
 const v1::Identity* device(const v1::Event& e) {
@@ -46,6 +115,11 @@ bool bind_replica_races(Solved& result, const v1::WindowInput& input, const Solv
 		const auto& commit = *result.events[i];
 		if (!race(&commit))
 			continue;
+		if (predicate_race(commit)) {
+			if (!bind_wait(result, window, i, remaining, budget, thresholds))
+				return false;
+			continue;
+		}
 		const auto& io = commit.storage_io();
 		const auto& gate = io.replay_gate();
 		if (!gate.complete() || !gate.no_cancellation() || !gate.equivalent() ||
@@ -68,9 +142,10 @@ bool bind_replica_races(Solved& result, const v1::WindowInput& input, const Solv
 				return false;
 			auto& a = ack->storage_io();
 			const auto* service = window.find_event(key(a.accepted(0)));
-			if (!service || service->storage_io().has_retry_after() ||
-			    service->storage_io().attempt() != 1 || service->has_replay_resource() ||
-			    service->replay_release_ns() || !window.contains_interval(*service) ||
+			if (!service || a.accepted_size() != 1 || service->storage_io().accepted_size() ||
+			    service->storage_io().has_retry_after() || service->storage_io().attempt() != 1 ||
+			    service->has_replay_resource() || service->replay_release_ns() ||
+			    !window.contains_interval(*service) ||
 			    !storage_binding(window, *service, *ack, a.target()) ||
 			    !targets.insert(key(a.target())).second ||
 			    (io.acknowledgement() == v1::QUORUM &&
@@ -134,6 +209,78 @@ bool progress_modeled(const Solved& result, size_t node) {
 	       (!e.has_activity() || work.stamp().normalized_ns() >= e.stamp().normalized_ns()) &&
 	       work.execution().end().normalized_ns() <=
 	               (e.has_activity() ? e.activity().end() : e.stamp()).normalized_ns();
+}
+
+void allocation_delta(const Solved& result, const std::vector<uint64_t>& baseline,
+                      const std::vector<uint64_t>& scenario, v1::Simulation& simulation) {
+	using Interval = std::pair<uint64_t, uint64_t>;
+	struct Lease {
+		const v1::DeviceAllocation* terms = nullptr;
+		uint64_t previous = 0, next = 0;
+	};
+	std::map<std::pair<ResourceKey, std::string_view>, Lease> leases;
+	std::string_view digest, scope;
+	for (size_t i = 0; i < result.events.size(); ++i) {
+		const auto& e = *result.events[i];
+		const auto* gpu = device(e);
+		if (!e.has_allocation()) {
+			if (gpu && e.has_activity())
+				return;
+			continue;
+		}
+		const auto& a = e.allocation();
+		if (!a.complete() || !gpu || key(*gpu) != key(a.device()) || a.allocation_id().empty() ||
+		    a.allocation_id().size() > 128 || a.billing_scope().empty() || a.billing_scope().size() > 128 ||
+		    !is_lower_hex(a.model_digest(), 64) || a.begin_ns() >= a.end_ns() ||
+		    (!digest.empty() && (digest != a.model_digest() || scope != a.billing_scope())) ||
+		    i >= baseline.size() || i >= scenario.size() || baseline[i] > a.end_ns() ||
+		    baseline[i] < a.begin_ns() || scenario[i] < a.begin_ns() ||
+		    (!a.release_on_completion() && scenario[i] > a.end_ns()))
+			return;
+		digest = a.model_digest();
+		scope = a.billing_scope();
+		auto& lease = leases[{key(*gpu), a.allocation_id()}];
+		if (lease.terms && (lease.terms->begin_ns() != a.begin_ns() || lease.terms->end_ns() != a.end_ns() ||
+		                    lease.terms->release_on_completion() != a.release_on_completion()))
+			return;
+		lease.terms = &a;
+		lease.previous = std::max(lease.previous, baseline[i]);
+		lease.next = std::max(lease.next, scenario[i]);
+	}
+	if (leases.empty())
+		return;
+	std::map<ResourceKey, std::pair<std::vector<Interval>, std::vector<Interval>>> spans;
+	for (auto& [id, lease] : leases) {
+		const auto& a = *lease.terms;
+		if (a.release_on_completion() && lease.previous != a.end_ns())
+			return;
+		auto& [before, after] = spans[id.first];
+		before.emplace_back(a.begin_ns(), a.end_ns());
+		after.emplace_back(a.begin_ns(), a.release_on_completion() ? lease.next : a.end_ns());
+	}
+	auto length = [](std::vector<Interval>& intervals) {
+		std::ranges::sort(intervals);
+		uint64_t last = 0, total = 0;
+		for (auto [begin, end] : intervals)
+			if (end > last) {
+				total += end - std::max(last, begin);
+				last = end;
+			}
+		return total;
+	};
+	std::map<std::string_view, __int128> deltas;
+	for (auto& [id, pair] : spans)
+		deltas[std::get<0>(id)] += static_cast<__int128>(length(pair.first)) - length(pair.second);
+	for (auto& [_, delta] : deltas)
+		if (delta < INT64_MIN || delta > INT64_MAX)
+			return;
+	simulation.set_allocation_model_digest(std::string(digest));
+	for (auto& [kind, delta] : deltas) {
+		if (kind == "gpu")
+			simulation.set_gpu_allocated_delta_ns(static_cast<int64_t>(delta));
+		else
+			simulation.set_partition_allocated_delta_ns(static_cast<int64_t>(delta));
+	}
 }
 
 std::optional<uint64_t> gpu_busy_time(const Solved& result, const std::vector<uint64_t>& durations,

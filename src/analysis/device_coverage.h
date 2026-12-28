@@ -14,11 +14,17 @@ using TimeSlices = std::vector<TimeSlice>;
 
 void merge_slices(TimeSlices& slices);
 
-struct DeviceCoverage {
+struct CoverageStream {
 	const DeviceSource* registration = nullptr;
 	const v1::Event* open = nullptr;
 	const v1::Event* close = nullptr;
-	TimeSlices work;
+	std::vector<const v1::Event*> pulses;
+};
+struct DeviceCoverage {
+	std::map<std::string_view, CoverageStream> streams;
+	std::vector<const v1::Event*> proof;
+	std::set<ResourceKey> contexts;
+	TimeSlices work, inner_work, compute, inner_compute;
 	TimeSlices opaque;
 	std::string_view issue;
 	bool conflict = false;

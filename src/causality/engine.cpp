@@ -86,7 +86,7 @@ std::optional<uint64_t> duration(const v1::Event& event, std::set<std::string>& 
 	    event.has_coverage_manifest() || event.has_group_membership() || event.has_device_stall()) {
 		return {};
 	}
-	if (event.has_storage_io() && event.storage_io().phase() != v1::StorageIO::DEVICE_SERVICE)
+	if (event.has_storage_io() && !event.storage_io().has_end())
 		return 0;
 	if (const auto* finish = end(event)) {
 		auto raw_length = elapsed(start(event), *finish);
@@ -315,19 +315,23 @@ static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budge
 		    (event.has_execution() && event.execution().kind() == v1::TARGET_BOUNDARY && i != 0)) {
 			result.replayable = false;
 		}
-		if (!length || !complete_predecessors(event) || event.has_wait() || event.has_observation() ||
-		    event.has_capabilities() || event.has_gap() || event.has_device_stall() || event.has_lifecycle() ||
+		if (!length || !complete_predecessors(event) || (event.has_wait() && !event.wait().has_replay_gate()) ||
+		    event.has_observation() || event.has_capabilities() || event.has_gap() ||
+		    event.has_device_stall() || event.has_lifecycle() ||
 		    (event.has_execution() && event.execution().kind() == v1::TARGET_BOUNDARY && i != 0)) {
 			result.calibrated_dag_replayable = false;
 		}
 		const bool gated = aggregates.discover(i);
 		const auto remaining = aggregates.remaining_edges();
-		const auto* cached = cache && !event.has_workload_phase() ? cache->lookup(event) : nullptr;
+		const auto* cached = cache && !event.has_workload_phase() && event.collective().bridge_id().empty()
+		                             ? cache->lookup(event)
+		                             : nullptr;
 		NodeBindings fresh;
 		if (!cached || cached->edges.size() > remaining) {
 			fresh = event.has_workload_phase() ? workloads.resolve(event, remaining)
 			                                   : resolve(window, index, event, remaining, out, gated);
-			if (cache && !event.has_workload_phase() && !out.truncated())
+			if (cache && !event.has_workload_phase() && event.collective().bridge_id().empty() &&
+			    !out.truncated())
 				cache->remember(event, fresh, budget.max_result_bytes);
 			cached = &fresh;
 		}
@@ -546,8 +550,12 @@ static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budge
 		assessment->add_reason_codes("clock_order_conflict");
 	}
 	if (reasons.contains("clock_order_conflict") || reasons.contains("causal_cycle") ||
-	    reasons.contains("incomplete_collective") || reasons.contains("collective_descriptor_conflict"))
+	    reasons.contains("incomplete_collective") || reasons.contains("collective_descriptor_conflict")) {
 		out.clear_peer_gpu_impact_ns();
+		out.clear_peer_gpu_impact_upper_ns();
+		out.clear_peer_partition_impact_ns();
+		out.clear_peer_partition_impact_upper_ns();
+	}
 	finish_report(result, window, path, evidence, reasons, budget);
 	return result;
 }

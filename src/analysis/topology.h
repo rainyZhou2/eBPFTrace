@@ -13,6 +13,7 @@ enum class TopologyStatus { verified, ambiguous, incomplete };
 class TopologyIndex {
 public:
 	void add(const v1::Event& event, bool gap);
+	std::string redundancy(const v1::TopologyBinding& binding, int64_t begin, int64_t end) const;
 	TopologyStatus check(const v1::Event& event) const;
 
 private:

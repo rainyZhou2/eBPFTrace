@@ -30,7 +30,98 @@ bool member_set(const v1::WorkloadPhase& w) {
 	}
 	return sha256_hex(ranks + "]") == w.rank_set_digest();
 }
+
+bool ordered(const v1::Event& a, const v1::ClockStamp& x, const v1::Event& b, const v1::ClockStamp& y) {
+	if (comparable(a, x, b, y))
+		return x.raw_ns() <= y.raw_ns();
+	const auto first = time_range(x), second = time_range(y);
+	return first && second && first->latest <= second->earliest;
+}
+
+bool training_dependency(const v1::Event& parent, const v1::Event& child) {
+	const auto& p = parent.workload_phase();
+	const auto& w = child.workload_phase();
+	if (p.parallel_group() != w.parallel_group() || p.parallel_mode() != w.parallel_mode() ||
+	    p.world_size() != w.world_size() || p.phase() == "STEP")
+		return false;
+	const bool local =
+	        parent.id().source_instance() == child.id().source_instance() && parent.host_id() == child.host_id();
+	if ((p.rank() == w.rank()) != local)
+		return false;
+	if (w.phase() == "CHECKPOINT_WAIT" || w.phase() == "CHECKPOINT_CONTENTION")
+		return p.phase() == "CHECKPOINT_WRITE" && p.global_step() <= w.global_step() &&
+		       p.checkpoint_id() == w.checkpoint_id() &&
+		       (w.phase() == "CHECKPOINT_WAIT" ||
+		        (p.resource_id() == w.resource_id() && ordered(parent, parent.stamp(), child, child.stamp()) &&
+		         ordered(child, child.stamp(), parent, p.end())));
+	if (p.global_step() != w.global_step() || p.phase() == "CHECKPOINT_WRITE")
+		return false;
+	if (w.phase() == "PIPELINE_BUBBLE" || (!local && w.parallel_mode() == "PP")) {
+		const bool forward = p.phase() == "FORWARD" && w.pipeline_stage() > 0 &&
+		                     p.pipeline_stage() == w.pipeline_stage() - 1;
+		const bool backward = p.phase() == "BACKWARD" && p.pipeline_stage() > 0 &&
+		                      w.pipeline_stage() == p.pipeline_stage() - 1;
+		return !local && w.parallel_mode() == "PP" && p.microbatch() == w.microbatch() &&
+		       ((forward && w.phase() == "FORWARD") || (backward && w.phase() == "BACKWARD") ||
+		        ((forward || backward) && w.phase() == "PIPELINE_BUBBLE" &&
+		         ordered(child, child.stamp(), parent, p.end())));
+	}
+	if (p.pipeline_stage() != w.pipeline_stage())
+		return false;
+	if (w.phase() == "MOE_EXPERT")
+		return w.parallel_mode() == "MOE" && p.phase() == "MOE_ROUTE" && p.microbatch() == w.microbatch() &&
+		       p.expert_id() == w.expert_id() && p.routed_tokens() == w.routed_tokens();
+	if (w.phase() == "MOE_COMBINE")
+		return w.parallel_mode() == "MOE" && p.phase() == "MOE_EXPERT" && p.microbatch() == w.microbatch();
+	if (!local)
+		return false;
+	if (w.phase() == "GRADIENT_ACCUMULATION")
+		return p.phase() == "BACKWARD" && p.microbatch() <= w.microbatch();
+	if (w.phase() == "CHECKPOINT_WRITE")
+		return p.phase() == "CHECKPOINT_START" && p.checkpoint_id() == w.checkpoint_id();
+	return p.microbatch() == w.microbatch() || w.phase() == "STEP" || p.microbatch() < w.microbatch();
+}
 }  // namespace
+
+bool WorkloadIndex::bind_operations(const v1::Event& owner, const v1::Event& target, NodeBindings& out) const {
+	const auto& w = owner.workload_phase();
+	const bool training = w.workload_kind() == "training";
+	const bool waits = w.phase() == "STEP" || w.phase() == "PIPELINE_BUBBLE" || w.phase() == "CHECKPOINT_WAIT" ||
+	                   w.phase() == "CHECKPOINT_CONTENTION" || w.phase() == "TPOT";
+	std::set<uint64_t> contributors;
+	for (const auto& id : w.required_operations()) {
+		auto it = operations_.find(
+		        {w.workload_kind(), w.run_key(), w.engine_version(), w.engine_epoch(), w.attempt(), id});
+		if (it == operations_.end() || !it->second)
+			return false;
+		const auto& parent = *it->second;
+		const auto& p = parent.workload_phase();
+		if (window_.gaps.contains(parent.id().source_instance()) || !window_.contains_interval(parent) ||
+		    p.result() != v1::SATISFIED || p.measurement_scope() != w.measurement_scope() ||
+		    !ordered(parent, p.end(), owner, waits ? w.end() : owner.stamp()))
+			return false;
+		if (training) {
+			if (!training_dependency(parent, owner) ||
+			    (w.phase() == "GRADIENT_ACCUMULATION" && !contributors.insert(p.microbatch()).second) ||
+			    (w.phase() == "MOE_COMBINE" && !contributors.insert(p.expert_id()).second))
+				return false;
+		} else if (parent.id().source_instance() != owner.id().source_instance() ||
+		           p.unit_key() != w.unit_key() || p.branch() != w.branch() ||
+		           (p.phase().starts_with("KV_") &&
+		            (p.phase() != "KV_CONSUME" || !cache_branch(parent).reasons.empty()))) {
+			return false;
+		}
+		auto& edge = out.edges.emplace_back();
+		edge.set_relation(v1::RELATION_WORKLOAD_CONSUME);
+		edge.set_grade(v1::SEMANTIC);
+		edge.set_rule(training ? "R-TRAINING-01/1" : "R-INFERENCE-01/1");
+		*edge.mutable_prerequisite() = parent.id();
+		*edge.mutable_dependent() = target.id();
+		*edge.add_evidence_refs() = parent.id();
+		*edge.add_evidence_refs() = owner.id();
+	}
+	return true;
+}
 
 WorkloadIndex::CacheKey WorkloadIndex::cache_key(const v1::Event& e) {
 	const auto& w = e.workload_phase();
@@ -52,6 +143,14 @@ WorkloadIndex::CacheKey WorkloadIndex::cache_key(const v1::Event& e) {
 	        w.kv_generation()};
 }
 
+WorkloadIndex::Remote WorkloadIndex::transfer_key(const v1::Event& e) {
+	auto cache = cache_key(e);
+	const auto& w = e.workload_phase();
+	std::get<0>(cache) = w.producer();
+	std::get<4>(cache) = w.producer_epoch();
+	return {cache, w.consumer(), w.transfer_id()};
+}
+
 NodeBindings WorkloadIndex::cache_branch(const v1::Event& e) const {
 	NodeBindings result;
 	auto reject = []() {
@@ -64,12 +163,18 @@ NodeBindings WorkloadIndex::cache_branch(const v1::Event& e) const {
 	    w.block_id().empty() || w.reuse_token().empty())
 		return reject();
 	const auto& events = cache_.at(cache_key(e));
-	if (events.contains("KV_EVICT"))
-		return reject();
+	if (w.phase() == "KV_TRANSFER_START" && w.producer_epoch()) {
+		auto sent = sends_.find(transfer_key(e));
+		return sent != sends_.end() && sent->second == &e ? result : reject();
+	}
 	const auto found = events.find("KV_CONSUME");
 	if (found == events.end() || !found->second)
 		return reject();
 	const auto& consumed = found->second->workload_phase();
+	const auto evicted = events.find("KV_EVICT");
+	if (evicted != events.end() &&
+	    (!evicted->second || !ordered(*found->second, consumed.end(), *evicted->second, evicted->second->stamp())))
+		return reject();
 	std::vector<Text> phases;
 	if (consumed.winner() == "TRANSFER") {
 		if (consumed.transfer_id().empty() || consumed.producer().empty() || consumed.consumer().empty() ||
@@ -85,20 +190,28 @@ NodeBindings WorkloadIndex::cache_branch(const v1::Event& e) const {
 	phases.push_back("KV_CONSUME");
 	const v1::Event* previous = nullptr;
 	for (auto phase : phases) {
-		const auto it = events.find(phase);
-		if (it == events.end() || !it->second)
+		const auto remote = consumed.producer_epoch() && phase == "KV_TRANSFER_START";
+		const v1::Event* record = nullptr;
+		if (remote) {
+			const auto sent = sends_.find(transfer_key(*found->second));
+			if (sent != sends_.end())
+				record = sent->second;
+		} else if (auto it = events.find(phase); it != events.end()) {
+			record = it->second;
+		}
+		if (!record || window_.gaps.contains(record->id().source_instance()))
 			return reject();
-		const auto& item = *it->second;
+		const auto& item = *record;
 		const auto& state = item.workload_phase();
-		if (item.host_id() != e.host_id() || state.result() != v1::SATISFIED ||
+		if (item.host_id() != (remote ? consumed.producer() : e.host_id()) ||
+		    state.producer_epoch() != consumed.producer_epoch() || state.result() != v1::SATISFIED ||
 		    !window_.contains_interval(item) || state.transfer_id() != consumed.transfer_id() ||
 		    state.producer() != consumed.producer() || state.consumer() != consumed.consumer() ||
 		    (phase == "KV_VERIFIED_HIT" && !state.reused_tokens()))
 			return reject();
 		if (previous) {
 			const auto& finish = previous->workload_phase().end();
-			if (!comparable(*previous, finish, item, item.stamp()) ||
-			    finish.raw_ns() > item.stamp().raw_ns())
+			if (!ordered(*previous, finish, item, item.stamp()))
 				return reject();
 			if (&item == &e) {
 				auto& edge = result.edges.emplace_back();
@@ -133,6 +246,19 @@ WorkloadIndex::WorkloadIndex(const Window& window) : remaining_checks_(window.ca
 				it->second = nullptr;
 		}
 		const auto& w = e->workload_phase();
+		if (!w.operation_id().empty()) {
+			auto [it, inserted] =
+			        operations_.emplace(Operation{w.workload_kind(), w.run_key(), w.engine_version(),
+			                                      w.engine_epoch(), w.attempt(), w.operation_id()},
+			                            e);
+			if (!inserted)
+				it->second = nullptr;
+		}
+		if (w.producer_epoch() && w.phase() == "KV_TRANSFER_START") {
+			auto [it, inserted] = sends_.emplace(transfer_key(*e), e);
+			if (!inserted)
+				it->second = nullptr;
+		}
 		if (w.phase().starts_with("KV_")) {
 			auto [it, inserted] = cache_[cache_key(*e)].emplace(w.phase(), e);
 			if (!inserted)
@@ -160,11 +286,17 @@ NodeBindings WorkloadIndex::resolve(const v1::Event& event, size_t remaining) {
 		return fail("unbounded_workload_clock");
 	if (w.phase().starts_with("KV_")) {
 		output = cache_branch(event);
-		if (!output.reasons.empty() || !w.has_boundary_ref())
+		if (!output.reasons.empty())
 			return output;
-		if (remaining <= output.edges.size())
+		if (remaining < output.edges.size())
 			return fail("discovery_budget_exhausted");
+		if (!w.has_boundary_ref() && w.required_operations().empty())
+			return output;
 	}
+	auto capacity = [&](const v1::WorkloadPhase& phase) {
+		const auto count = static_cast<size_t>(phase.required_operations_size()) + phase.has_boundary_ref();
+		return count <= remaining && output.edges.size() <= remaining - count;
+	};
 	std::set<EventKey> anchors;
 	auto bind = [&](const v1::Event& owner, const v1::EventId& ref, const v1::Event* batch) {
 		const auto* anchor = window_.find_event(key(ref));
@@ -206,20 +338,25 @@ NodeBindings WorkloadIndex::resolve(const v1::Event& event, size_t remaining) {
 		std::set<uint32_t> seen;
 		for (auto* member : it->second) {
 			const auto& m = member->workload_phase();
-			if (window_.interrupted())
+			if (window_.interrupted() || !capacity(m))
 				return fail("discovery_budget_exhausted");
 			if (!m.has_rank() || m.rank() >= w.world_size() || !seen.insert(m.rank()).second ||
 			    m.engine_epoch() != w.engine_epoch() || m.world_size() != w.world_size() ||
 			    m.rank_set_digest() != w.rank_set_digest() || m.parallel_mode() != w.parallel_mode() ||
 			    m.step_contract() != w.step_contract() || m.measurement_scope() != w.measurement_scope() ||
-			    m.result() != v1::SATISFIED || !m.has_boundary_ref() ||
-			    !bind(*member, m.boundary_ref(), nullptr))
+			    m.result() != v1::SATISFIED || (!m.has_boundary_ref() && m.required_operations().empty()) ||
+			    !window_.contains_interval(*member) ||
+			    window_.gaps.contains(member->id().source_instance()) ||
+			    !ordered(*member, m.end(), event, w.end()) || !bind_operations(*member, event, output) ||
+			    (m.has_boundary_ref() && !bind(*member, m.boundary_ref(), nullptr)))
 				return fail("step_membership_conflict");
 		}
 		return output;
 	}
-	if (!remaining)
+	if (!remaining || !capacity(w))
 		return fail("discovery_budget_exhausted");
+	if (!bind_operations(event, event, output))
+		return fail("unverified_workload_dependency");
 	const auto* ref = w.has_boundary_ref() ? &w.boundary_ref() : nullptr;
 	const v1::Event* batch = nullptr;
 	if (!w.batch_id().empty()) {
@@ -241,6 +378,10 @@ NodeBindings WorkloadIndex::resolve(const v1::Event& event, size_t remaining) {
 			ref = &b.boundary_ref();
 		}
 	}
+	if (!ref && !output.edges.empty() && !batch)
+		return output;
+	if (ref && remaining == output.edges.size())
+		return fail("discovery_budget_exhausted");
 	if (!ref || !bind(event, *ref, batch))
 		return fail("unbound_workload_boundary");
 	return output;

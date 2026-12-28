@@ -91,8 +91,7 @@ void ResourceGraph::build(const Window& window, size_t edge_limit, const std::se
 				if (owner != owners.end() && !owner->second.ambiguous &&
 				    owner->second.latest->synchronization().action() == v1::Synchronization::ACQUIRE) {
 					const auto& acquisition = *owner->second.latest;
-					const bool complete = ev->wait().mode() == v1::ALL && stable(ev->actor()) &&
-					                      stable(acquisition.actor()) &&
+					const bool complete = stable(ev->actor()) && stable(acquisition.actor()) &&
 					                      has_resource(acquisition, prereq) &&
 					                      window.lifecycle_allows(*ev, ev->actor()) &&
 					                      window.lifecycle_allows(*ev, prereq) &&
@@ -102,9 +101,11 @@ void ResourceGraph::build(const Window& window, size_t edge_limit, const std::se
 					adj_[waiter].push_back({{ev->host_id(), key(acquisition.actor())},
 					                        complete,
 					                        key(ev->id()),
-					                        key(acquisition.id())});
+					                        key(acquisition.id()),
+					                        &ev->wait()});
 				} else {
-					adj_[waiter].push_back({{ev->host_id(), rk}, false, key(ev->id()), {}});
+					adj_[waiter].push_back(
+					        {{ev->host_id(), rk}, false, key(ev->id()), {}, &ev->wait()});
 				}
 				if (roots)
 					enqueue(adj_.at(waiter).back().to);
@@ -155,18 +156,43 @@ std::vector<DeadlockCandidate> ResourceGraph::detect_cycles() const {
 				continue;
 			}
 			auto& candidate = out.emplace_back();
+			bool timeout = false, alternative = false, uncertain = false;
+			std::set<Participant> participants;
+			for (size_t i = first; i < stack.size(); ++i)
+				participants.insert(stack[i].node);
 			for (size_t i = first; i < stack.size(); ++i) {
 				const auto& frame = stack[i];
 				const auto& witness = adj_.at(frame.node)[frame.next - 1];
+				const auto& wait = *witness.condition;
+				timeout |= wait.has_timeout_ns();
+				if (wait.mode() != v1::ALL) {
+					const auto threshold = wait.mode() == v1::ANY ? 1U : wait.quorum();
+					uint32_t exits = 0;
+					std::set<ResourceKey> unique;
+					for (auto& r : wait.prerequisites())
+						unique.insert(key(r));
+					for (const auto& branch : adj_.at(frame.node))
+						if (branch.waiter == witness.waiter &&
+						    (!branch.complete_identity || !participants.contains(branch.to)))
+							++exits;
+					alternative |= threshold && exits >= threshold;
+					uncertain |= !wait.alternatives_complete() || !threshold ||
+					             threshold > unique.size() ||
+					             unique.size() != static_cast<size_t>(wait.prerequisites_size()) ||
+					             (wait.mode() != v1::ANY && wait.mode() != v1::QUORUM);
+				}
 				candidate.cycle.push_back(frame.node.second);
 				candidate.evidence.push_back(witness.waiter);
 				if (witness.owner.second)
 					candidate.evidence.push_back(witness.owner);
 			}
 			remaining -= candidate.cycle.size();
-			candidate.confirmed = !has_gaps_ && incomplete == stack[first].incomplete;
-			candidate.reason = candidate.confirmed ? "confirmed_wait_for_cycle"
-			                                       : "candidate_cycle_incomplete_evidence";
+			candidate.confirmed = !timeout && !alternative && !uncertain && !has_gaps_ &&
+			                      incomplete == stack[first].incomplete;
+			candidate.reason = timeout               ? "timeout_exit"
+			                   : alternative         ? "alternative_exit"
+			                   : candidate.confirmed ? "confirmed_wait_for_cycle"
+			                                         : "candidate_cycle_incomplete_evidence";
 		}
 	}
 	return out;

@@ -554,6 +554,40 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 			if (!find(r, v1::CUDA_COLLECTIVE)) {
 				reasons.insert("missing_cuda_command");
 			}
+		} else if (r.kind() == "operation_bridge" && phase == v1::HOST_ARRIVAL &&
+		           e.provider() == "etrace-nccl") {
+			auto candidates = window_.events_for_resource(key(r));
+			const auto* match = candidates.size() == 2
+			                            ? (candidates[0] == &e ? candidates[1] : candidates[0])
+			                            : nullptr;
+			if (match && window_.collective_binds(*match, e, r))
+				append(match, r, v1::COLLECTIVE_PHASE);
+			else
+				reasons.insert("unverified_collective_bridge");
+		} else if (r.kind() == "communication_progress" && e.collective().has_progress_service()) {
+			auto* work = window_.find_event(key(e.collective().progress_service()));
+			if (work)
+				append(work, r, v1::EXECUTION_ORDER);
+			else
+				reasons.insert("communication_progress_unknown");
+		} else if (r.kind() == "rdma_transfer" && e.has_collective()) {
+			auto candidates = window_.events_for_resource(key(r));
+			bool matched = false;
+			if (candidates.size() <= 256)
+				for (auto* event : candidates) {
+					const auto& t = event->transfer_segment();
+					if (t.stage() != v1::TransferSegment::REMOTE_CONSUME ||
+					    t.channel() != e.collective().channel() ||
+					    t.segment() != e.collective().segment())
+						continue;
+					if (transfer_binding(window_, *event, e, r)) {
+						append(event, r, v1::RELATION_TRANSFER_PAIR);
+						matched = true;
+					}
+					break;
+				}
+			if (!matched)
+				reasons.insert("transport_unverified");
 		} else if (r.kind() == "collective_transfer" && phase >= v1::TRANSFER) {
 			transfer_declared = true;
 			auto it = transfers_.find({Collectives::key(e.collective()), key(r)});

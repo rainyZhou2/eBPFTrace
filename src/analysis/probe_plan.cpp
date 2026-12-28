@@ -8,6 +8,7 @@
 #include <vector>
 
 #include "causality/v1/service.pb.h"
+#include "core/causality/facts.h"
 #include "platform/digest.h"
 
 namespace etrace::causality {
@@ -79,8 +80,13 @@ uint32_t weight(std::string_view gap) {
 constexpr std::string_view kMeasured = "profile-v3";
 std::string fingerprint(const Choices& sources, const v1::CapabilitySnapshot& catalog) {
 	v1::CapabilitySnapshot input;
-	if (catalog.has_profile())
+	if (catalog.has_profile()) {
 		*input.mutable_profile() = catalog.profile();
+		for (auto& estimate : *input.mutable_profile()->mutable_sources()) {
+			estimate.clear_attempts();
+			estimate.clear_resolved();
+		}
+	}
 	for (const auto& [_, source] : sources)
 		*input.add_sources() = *source;
 	return sha256_hex(input.SerializeAsString());
@@ -98,11 +104,93 @@ struct Candidate {
 
 }  // namespace
 
-std::string plan_identifier(const std::string& id, uint64_t revision, const v1::ProbePlan& plan) {
+std::string comparison_key(const v1::Event& e) {
+	std::string key;
+	auto append = [&](std::string_view field) {
+		key += std::to_string(field.size()) + ":";
+		key += field;
+	};
+	append(e.provider());
+	auto phase = latency_kind(e);
+	if (!phase.empty()) {
+		append(phase);
+		if (e.has_workload_phase()) {
+			const auto& w = e.workload_phase();
+			for (const auto* field :
+			     {&w.run_key(), &w.workload_kind(), &w.engine_version(), &w.model_version(),
+			      &w.measurement_scope(), &w.parallel_group(), &w.step_contract()})
+				append(*field);
+			append(std::to_string(w.engine_epoch()));
+			append(std::to_string(w.input_tokens()));
+			append(std::to_string(w.reused_tokens()));
+			append(std::to_string(w.rank()));
+		}
+	} else if (e.has_wait() || e.has_synchronization()) {
+		append("wait");
+		append(v1::Relation_Name(e.wait().completion_relation()));
+		append(v1::Predicate_Name(e.wait().mode()));
+		std::set<std::string_view> families;
+		for (const auto& resource : e.resources())
+			families.insert(resource.kind());
+		for (const auto& resource : e.wait().prerequisites())
+			families.insert(resource.kind());
+		for (auto kind : families)
+			append(kind);
+	} else if (e.has_observation())
+		append(v1::ObservedInterval::Kind_Name(e.observation().kind()));
+	else if (e.execution().kind() == v1::CPU_RUNNABLE)
+		append("runnable");
+	else
+		return {};
+	return sha256_hex(key);
+}
+
+std::string profile_key(const v1::ProbeProfile& profile) {
+	auto key = profile;
+	for (auto& source : *key.mutable_sources()) {
+		source.clear_attempts();
+		source.clear_resolved();
+	}
+	return sha256_hex(key.SerializeAsString());
+}
+
+void apply_probe_feedback(v1::ProbeProfile& profile, const v1::PlanAssignment& assignment) {
+	const auto key = profile_key(profile);
+	if (assignment.feedback_profile() != key || assignment.feedback_size() > 32)
+		return;
+	for (auto& source : *profile.mutable_sources()) {
+		for (const auto& trial : assignment.feedback()) {
+			if (trial.profile() != key || trial.source() != source.name() ||
+			    trial.version() != source.version() || trial.gap() != source.gap() ||
+			    trial.resolved() > trial.attempts() || trial.attempts() > 256 ||
+			    UINT32_MAX - source.attempts() < trial.attempts())
+				continue;
+			source.set_attempts(source.attempts() + trial.attempts());
+			source.set_resolved(source.resolved() + trial.resolved());
+			break;
+		}
+	}
+}
+
+v1::ProbeRecommendation probe_recommendation(const std::string& gap) {
+	v1::ProbeRecommendation result;
+	result.set_gap(gap.substr(0, 128));
+	const bool device = gap.find("device_coverage") != std::string::npos || gap.find("cupti") != std::string::npos;
+	const bool peer = gap.find("peer_phase") != std::string::npos ||
+	                  gap.find("communication_progress") != std::string::npos ||
+	                  gap.find("membership") != std::string::npos;
+	result.set_action(device || peer ? "MANUAL_NEXT_RUN" : "UNSUPPORTED");
+	result.set_reason(device ? "verify_device_manifest_and_activity_capture"
+	                         : (peer ? "enable_authorized_phase_instrumentation" : "no_eligible_live_source"));
+	return result;
+}
+
+std::string plan_identifier(const std::string& id, uint64_t revision, const v1::ProbePlan& plan,
+                            uint64_t policy_epoch) {
 	v1::PlanAssignment binding;
 	binding.set_diagnosis_id(id);
 	binding.set_revision(revision);
-	binding.set_policy_epoch(revision);
+	binding.set_policy_epoch(policy_epoch ? policy_epoch : revision);
 	*binding.mutable_plan() = plan;
 	return sha256_hex(binding.SerializeAsString());
 }
@@ -200,7 +288,25 @@ v1::ProbePlan plan_probes(const v1::Event& observation, const std::set<std::stri
 		plan.set_planner_version(std::string(budget.measured() ? kMeasured : kPlanner));
 		if (budget.measured()) {
 			*plan.mutable_incremental_cost() = budget.total();
-			plan.set_cost_version(observation.capabilities().profile().version());
+			const auto& profile = observation.capabilities().profile();
+			plan.set_cost_version(profile.version());
+			plan.set_workload_class(profile.workload());
+			const auto key = profile_key(profile);
+			for (const auto& estimate : profile.sources()) {
+				if (!covered.contains(estimate.gap()) ||
+				    std::ranges::find(plan.sources(), estimate.name()) == plan.sources().end())
+					continue;
+				const auto& actions = selected.at(estimate.name())->resolves();
+				if (std::ranges::find(actions, estimate.gap()) == actions.end())
+					continue;
+				auto& trial = *plan.add_trials();
+				trial.set_profile(key);
+				trial.set_source(estimate.name());
+				trial.set_version(estimate.version());
+				trial.set_gap(estimate.gap());
+				trial.set_attempts(estimate.attempts());
+				trial.set_resolved(estimate.resolved());
+			}
 		}
 		plan.set_remaining_events_per_second(event_budget);
 		plan.set_inputs_digest(fingerprint(selected, observation.capabilities()));

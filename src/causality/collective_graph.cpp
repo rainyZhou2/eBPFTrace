@@ -68,16 +68,120 @@ bool select_winners(const Group& group, const Window& window, v1::AggregateNode&
 	return quorum == eligible.size() || latest < std::get<0>(eligible[quorum]);
 }
 
-void record_time(v1::AggregateNode& node, const TimeRange& time) {
-	if (!node.has_maximum_ready_ns() || time.earliest > node.maximum_ready_ns()) {
+using Partition = v1::AggregateNode::Partition;
+constexpr size_t kPartitionRanks = 256;
+constexpr uint64_t kTimeCutNs = 1'000'000'000;
+
+template <class Summary>
+void record_time(Summary& node, const TimeRange& t) {
+	if (!node.has_maximum_ready_ns() || t.earliest > node.maximum_ready_ns()) {
 		if (node.has_maximum_ready_ns())
 			node.set_second_ready_ns(node.maximum_ready_ns());
-		node.set_maximum_ready_ns(time.earliest);
-	} else if (!node.has_second_ready_ns() || time.earliest > node.second_ready_ns()) {
-		node.set_second_ready_ns(time.earliest);
+		node.set_maximum_ready_ns(t.earliest);
+	} else if (!node.has_second_ready_ns() || t.earliest > node.second_ready_ns())
+		node.set_second_ready_ns(t.earliest);
+	if (!node.has_upper_ready_ns() || t.latest > node.upper_ready_ns()) {
+		if (node.has_upper_ready_ns())
+			node.set_second_upper_ns(node.upper_ready_ns());
+		node.set_upper_ready_ns(t.latest);
+	} else if (!node.has_second_upper_ns() || t.latest > node.second_upper_ns())
+		node.set_second_upper_ns(t.latest);
+}
+
+void merge_ready(Partition& merged, const Partition& child) {
+	if (child.has_maximum_ready_ns())
+		record_time(merged, {child.maximum_ready_ns(), child.upper_ready_ns()});
+	if (child.has_second_ready_ns())
+		record_time(merged, {child.second_ready_ns(), child.second_upper_ns()});
+}
+
+// Leaves describe disjoint positions in the sorted required set. The digest commits to gaps as well as ready times.
+bool reduce_partitions(v1::AggregateNode& node, const std::set<uint32_t>& required, const SolveBudget& budget) {
+	std::vector<Partition> level;
+	size_t offset = 0;
+	int index = 0;
+	auto next = required.begin();
+	while (next != required.end()) {
+		if (budget.interrupted())
+			return false;
+		size_t count = 0;
+		int64_t lo = INT64_MAX, hi = INT64_MIN;
+		auto& item = level.emplace_back();
+		item.set_offset(offset);
+		std::string bits(kPartitionRanks / 8, '\0');
+		const int first = index;
+		v1::AggregateNode proof;
+		proof.set_aggregate_id(node.aggregate_id());
+		for (; count < kPartitionRanks && next != required.end(); ++count, ++next) {
+			if (index == node.members_size() || node.members(index).rank() != *next) {
+				item.add_missing_ranks(*next);
+				continue;
+			}
+			const auto& member = node.members(index);
+			lo = std::min(lo, member.earliest_ns());
+			hi = std::max(hi, member.latest_ns());
+			if (count && distance(lo, hi) > kTimeCutNs)
+				break;
+			++index;
+			*proof.add_members() = member;
+			record_time(item, {member.earliest_ns(), member.latest_ns()});
+			bits[count / 8] |= static_cast<char>(1U << (count % 8));
+		}
+		item.set_count(count);
+		bits.resize((count + 7) / 8);
+		item.set_ready_bitmap(std::move(bits));
+		for (auto i = first; i < index; ++i)
+			if (node.members(i).latest_ns() >= item.maximum_ready_ns())
+				*item.add_latest_refs() = node.members(i).evidence();
+		*proof.add_partitions() = item;
+		item.set_input_digest(sha256_hex(proof.SerializeAsString()));
+		*node.add_partitions() = item;
+		offset += count;
 	}
-	if (!node.has_upper_ready_ns() || time.latest > node.upper_ready_ns())
-		node.set_upper_ready_ns(time.latest);
+	if (index != node.members_size() || level.empty())
+		return false;
+	while (level.size() > 1) {
+		std::vector<Partition> parents;
+		for (size_t i = 0; i < level.size(); i += 2) {
+			if (i + 1 == level.size()) {
+				parents.push_back(std::move(level[i]));
+				break;
+			}
+			const auto& left = level[i];
+			const auto& right = level[i + 1];
+			if (left.offset() + left.count() != right.offset())
+				return false;
+			auto& parent = parents.emplace_back();
+			parent.set_offset(left.offset());
+			parent.set_count(left.count() + right.count());
+			auto bits = left.ready_bitmap();
+			bits.resize((parent.count() + 7) / 8);
+			for (uint32_t bit = 0; bit < right.count(); ++bit) {
+				if (right.ready_bitmap()[bit / 8] & (1U << (bit % 8))) {
+					const auto position = left.count() + bit;
+					bits[position / 8] |= static_cast<char>(1U << (position % 8));
+				}
+			}
+			parent.set_ready_bitmap(std::move(bits));
+			parent.set_input_digest(sha256_hex(left.input_digest() + right.input_digest()));
+			merge_ready(parent, left);
+			merge_ready(parent, right);
+		}
+		level = std::move(parents);
+	}
+	const auto& root = level.front();
+	if (root.offset() || root.count() != required.size() || root.ready_bitmap() != node.ready_bitmap())
+		return false;
+	node.set_partition_digest(root.input_digest());
+	if (root.has_maximum_ready_ns()) {
+		node.set_maximum_ready_ns(root.maximum_ready_ns());
+		node.set_upper_ready_ns(root.upper_ready_ns());
+	}
+	if (root.has_second_ready_ns()) {
+		node.set_second_ready_ns(root.second_ready_ns());
+		node.set_second_upper_ns(root.second_upper_ns());
+	}
+	return true;
 }
 
 void identify(v1::AggregateNode& node, const Solved& result, const v1::CollectiveActivity& c,
@@ -192,6 +296,7 @@ bool CollectiveGraph::build(const GateKey& gate_key, Gate& gate, const Group& gr
 		}
 	}
 	std::string bitmap((required.size() + 7) / 8, '\0');
+	int64_t earliest = INT64_MAX, latest = INT64_MIN;
 	size_t position = 0;
 	for (auto rank : required) {
 		if (budget_.interrupted())
@@ -212,15 +317,26 @@ bool CollectiveGraph::build(const GateKey& gate_key, Gate& gate, const Group& gr
 		const auto time = time_range(stamp);
 		member.set_earliest_ns(time->earliest);
 		member.set_latest_ns(time->latest);
-		record_time(node, *time);
+		earliest = std::min(earliest, time->earliest);
+		latest = std::max(latest, time->latest);
+		if (required.size() <= kPartitionRanks)
+			record_time(node, *time);
 		auto& raw = gate.latest_raw[{ready->host_id(), stamp.domain(), stamp.calibration_epoch()}];
 		raw = std::max(raw, stamp.raw_ns());
 		bitmap[bit / 8] |= static_cast<char>(1U << (bit % 8));
 	}
 	node.set_ready_bitmap(std::move(bitmap));
+	if (required.size() > kPartitionRanks || (earliest < latest && distance(earliest, latest) > kTimeCutNs)) {
+		if (!scan(required.size()) || !reduce_partitions(node, required, budget_) ||
+		    !scan(2ULL * node.partitions_size())) {
+			mark_boundary(out, event.id(), "unverified_collective_partition");
+			return false;
+		}
+	}
 	node.set_complete(node.reason().empty());
 	if (!node.complete()) {
 		node.clear_upper_ready_ns();
+		node.clear_second_upper_ns();
 		reasons_.insert(node.reason());
 	} else {
 		for (const auto& member : node.members())
@@ -237,6 +353,10 @@ bool CollectiveGraph::discover(size_t output) {
 	const auto& c = event.collective();
 	if (c.phase() != v1::DEVICE_COMPLETE)
 		return false;
+	if (window_.incomplete_index) {
+		reasons_.insert("window_too_large");
+		return false;
+	}
 	const auto* group = window_.collectives.find(c);
 	if (!group || group->conflict || group->incomplete || group->operation == Op::pair)
 		return false;
@@ -310,9 +430,13 @@ void CollectiveGraph::link() {
 void CollectiveGraph::annotate() {
 	std::map<Collectives::Key, v1::CollectiveSummary*> summaries;
 	for (auto& summary : *result_.diagnosis.mutable_collectives()) {
-		summaries.emplace(Collectives::Key{summary.group_uuid(), summary.membership_epoch(),
-		                                   summary.sequence_namespace(), summary.sequence()},
-		                  &summary);
+		summaries.emplace(
+		        Collectives::Key{summary.group_uuid(), summary.membership_epoch(), summary.sequence_namespace(),
+		                         summary.sequence(), summary.attempt(),
+		                         summary.has_channel() ? std::optional(summary.channel()) : std::nullopt,
+		                         summary.has_segment() ? std::optional(summary.segment()) : std::nullopt,
+		                         summary.interaction_id()},
+		        &summary);
 	}
 	for (const auto& [key, gate] : gates_) {
 		const auto& node = result_.diagnosis.aggregate_nodes(gate.index);

@@ -41,7 +41,17 @@ bool strong_seed(const v1::Event& e, const Window& window, const v1::Identity& r
 		return e.transfer_segment().outcome() == v1::SATISFIED &&
 		       (key(e.transfer_segment().src()) == key(resource) ||
 		        key(e.transfer_segment().dst()) == key(resource));
-	return false;
+	const auto& kind = resource.kind();
+	if (!stable(resource) || resource.scope() != e.host_id())
+		return false;
+	if (e.has_execution())
+		return e.execution().predecessors_complete() && e.execution().kind() == v1::RESOURCE_SERVICE &&
+		       (kind == "cpu" || kind == "nic" || kind == "network_queue" || kind == "rdma_qp" ||
+		        kind == "gpu" || kind == "gpu_partition" || kind == "block_device");
+	return e.has_activity() && e.provider() == "etrace-cupti" && e.activity().predecessors_complete() &&
+	       (kind == "gpu" || kind == "gpu_partition") &&
+	       (e.activity().activity_kind() == "cuda_kernel" || e.activity().activity_kind() == "cuda_memcpy" ||
+	        e.activity().activity_kind() == "cuda_memset");
 }
 }  // namespace
 
@@ -62,14 +72,15 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 	const bool incomplete = out.truncated() || window.incomplete_index || !window.gaps.empty() ||
 	                        out.coverage().conflicting_ids() || out.coverage().rejected_events();
 	std::vector<std::vector<size_t>> children(n);
-	std::vector<size_t> degree(n), parent(n, n);
+	std::vector<size_t> degree(n);
+	std::vector<bool> origins(n), reachable(n);
 	std::deque<size_t> ready;
 	std::vector<size_t> seeds;
 	for (size_t i = 0; i < n; ++i) {
 		if (i < count && seed(*result.events[i], filter.resource())) {
 			seeds.push_back(i);
 			if (!incomplete && strong_seed(*result.events[i], window, filter.resource()))
-				parent[i] = i;
+				origins[i] = reachable[i] = true;
 		}
 		for (auto p : result.graph[i].prerequisites)
 			children[p].push_back(i);
@@ -87,8 +98,8 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 		auto i = ready.front();
 		ready.pop_front();
 		for (auto child : children[i]) {
-			if (parent[i] != n && parent[child] == n)
-				parent[child] = i;
+			if (reachable[i])
+				reachable[child] = true;
 			if (!--degree[child])
 				ready.push_back(child);
 		}
@@ -96,48 +107,115 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 	std::set<size_t> consumed;
 	std::set<std::string> topology;
 	size_t bytes = 0;
+	size_t work = budget.max_edges;
 	auto emit = [&](size_t target, bool dependency) {
-		std::vector<size_t> path{target};
-		while (dependency && parent[path.back()] != path.back()) {
-			if (path.size() >= kPathLimit) {
-				mark_boundary(out, result.events[target]->id(), "impact_path_budget");
-				return;
-			}
-			path.push_back(parent[path.back()]);
-		}
 		v1::ImpactTarget match;
 		*match.mutable_target() = result.events[target]->id();
-		match.set_strongest_claim(dependency ? "L1" : "L0");
-		if (dependency && reasons.empty() && !out.truncated())
-			assess_delay(result, window, path, match);
-		else
-			match.add_missing_evidence(dependency ? "incomplete_impact_graph" : "verified_dependency");
-		for (auto it = path.rbegin(); it != path.rend(); ++it) {
-			auto* ref = match.add_witness_refs();
-			if (*it < count)
-				*ref->mutable_event() = result.events[*it]->id();
+		auto trace = [&](const std::vector<size_t>& path) {
+			v1::ImpactTarget one;
+			one.set_strongest_claim(dependency ? "L1" : "L0");
+			if (dependency && reasons.empty() && !out.truncated())
+				assess_delay(result, window, path, one);
 			else
-				ref->set_aggregate_id(
-				        out.aggregate_nodes(static_cast<int>(*it - count)).aggregate_id());
+				one.add_missing_evidence(dependency ? "incomplete_impact_graph"
+				                                    : "verified_dependency");
+			auto& branch = *match.add_paths();
+			for (auto it = path.rbegin(); it != path.rend(); ++it) {
+				auto& ref = *branch.add_refs();
+				if (*it < count)
+					*ref.mutable_event() = result.events[*it]->id();
+				else
+					ref.set_aggregate_id(
+					        out.aggregate_nodes(static_cast<int>(*it - count)).aggregate_id());
+				if (it + 1 != path.rend())
+					for (auto other : result.graph[*(it + 1)].prerequisites) {
+						if (other == *it || other >= count)
+							continue;
+						if (branch.competing_refs_size() >= 64) {
+							mark_boundary(out, result.events[target]->id(),
+							              "impact_competitor_budget");
+							break;
+						}
+						*branch.add_competing_refs() = result.events[other]->id();
+					}
+			}
+			*branch.mutable_blockers() = one.missing_evidence();
+			*branch.mutable_control_refs() = one.control_refs();
+			if (one.has_delay_ns())
+				*branch.mutable_delay_ns() = one.delay_ns();
+			for (auto& ref : one.contradicting_refs())
+				*match.add_contradicting_refs() = ref;
+			if (match.strongest_claim() < one.strongest_claim()) {
+				match.set_strongest_claim(one.strongest_claim());
+				*match.mutable_witness_refs() = branch.refs();
+				*match.mutable_control_refs() = one.control_refs();
+				*match.mutable_missing_evidence() = one.missing_evidence();
+				if (one.has_delay_ns())
+					*match.mutable_delay_ns() = one.delay_ns();
+			}
+			consumed.insert(path.back());
+			const auto& source = *result.events[path.back()];
+			const auto& snapshot = source.has_topology_binding() ? source.topology_binding().snapshot_id()
+			                                                     : source.storage_io().snapshot_ref();
+			if (!snapshot.empty())
+				topology.insert(snapshot);
+		};
+		std::vector<size_t> path{target}, next{0};
+		if (!dependency) {
+			trace(path);
+			if (result.events[target]->has_topology_binding())
+				match.set_redundancy(window.redundancy(result.events[target]->topology_binding()));
 		}
+		while (dependency && !path.empty()) {
+			if (budget.interrupted()) {
+				interrupt_report(out, budget);
+				return;
+			}
+			const auto node = path.back();
+			if (!next.back() && node != target && origins[node]) {
+				if (static_cast<size_t>(match.paths_size()) >= budget.max_branches) {
+					mark_boundary(out, result.events[target]->id(), "impact_branch_budget");
+					break;
+				}
+				trace(path);
+			}
+			const auto& parents = result.graph[node].prerequisites;
+			if (next.back() == parents.size()) {
+				path.pop_back();
+				next.pop_back();
+				continue;
+			}
+			if (!work || path.size() >= kPathLimit) {
+				mark_boundary(out, result.events[target]->id(), "impact_path_budget");
+				break;
+			}
+			--work;
+			auto parent = parents[next.back()++];
+			if (reachable[parent]) {
+				path.push_back(parent);
+				next.push_back(0);
+			}
+		}
+		if (match.paths().empty())
+			return;
+		if (match.strongest_claim() == "L2")
+			match.add_next_steps("validate_independent_intervention");
+		else
+			match.add_next_steps(dependency ? "collect_matched_controls_and_alternatives"
+			                                : "verify_actual_resource_use");
 		bytes += match.ByteSizeLong() + 8;
 		if (static_cast<size_t>(summary.targets_size()) >= kTargetLimit ||
 		    bytes > budget.max_result_bytes / 2) {
 			mark_boundary(out, result.events[target]->id(), "impact_target_budget");
 			return;
 		}
-		consumed.insert(path.back());
-		const auto& source = *result.events[path.back()];
-		const auto& snapshot = source.has_topology_binding() ? source.topology_binding().snapshot_id()
-		                                                     : source.storage_io().snapshot_ref();
-		if (!snapshot.empty())
-			topology.insert(snapshot);
 		*summary.add_targets() = std::move(match);
 	};
 	for (size_t i = 0; i < count; ++i) {
 		if (degree[i])
 			reasons.insert("cyclic_dependency");
-		else if (parent[i] != n && parent[i] != i && impact_target(*result.events[i]))
+		else if (reachable[i] && impact_target(*result.events[i]) &&
+		         std::ranges::any_of(result.graph[i].prerequisites, [&](auto p) { return reachable[p]; }))
 			emit(i, true);
 	}
 	if (filter.include_exposures())
@@ -146,6 +224,16 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 				emit(i, false);
 	for (auto& ref : topology)
 		summary.add_topology_refs(ref);
+	if (out.truncated() || !reasons.empty())
+		for (auto& t : *summary.mutable_targets()) {
+			if (t.has_delay_ns()) {
+				t.clear_delay_ns();
+				t.set_strongest_claim("L1");
+				t.add_missing_evidence("incomplete_impact_graph");
+			}
+			for (auto& path : *t.mutable_paths())
+				path.clear_delay_ns();
+		}
 	out.clear_edges();
 	out.clear_aggregate_edges();
 	out.clear_aggregate_nodes();

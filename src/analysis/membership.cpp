@@ -62,6 +62,11 @@ void MembershipIndex::verify() {
 			*canonical.add_mappings() = *binding;
 		if (sha256_hex(canonical.SerializeAsString()) != header.digest())
 			snapshot.issue = "membership_digest_mismatch";
+		else {
+			canonical.clear_group_uuid();
+			canonical.clear_rank_space();
+			snapshot.mapping_digest = sha256_hex(canonical.SerializeAsString());
+		}
 	}
 }
 

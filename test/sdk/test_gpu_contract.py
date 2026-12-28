@@ -61,6 +61,66 @@ class ContractTest(unittest.TestCase):
                 sender.emit(op, True)
             self.assertEqual(sender.invalid, 1)
 
+    def test_independent_progress_and_transport_require_explicit_bindings(self):
+        self.caps.write_text('{"contract_revision":1,"payload_tags":[33]}')
+        device = "2"*32
+        inventory = self.base / "device"
+        inventory.write_text(json.dumps(dict(job_id="job", host_id="node",
+                                             devices=[dict(uuid=device,generation=3)])))
+        with patch.dict(os.environ, ETRACE_DEVICE_MAP_FILE=str(inventory)):
+            del os.environ["ETRACE_MEMBERSHIP_FILE"]
+            op = Collective("dp", 9, 0, 1, (0,1), "point_to_point", 8, "float32", 32,
+                            "torch_pg:p2p:0:1", direction="0->1", device_uuid=device, attempt=1, channel=2, segment=5)
+            with self.sender() as sender:
+                self.assertTrue(sender.emit(op,"DEVICE_COMPLETE",100,outcome="SATISFIED",
+                                            measured_service=(80,90),transport=("transfer-95",3)))
+                service, done = self.read(),self.read()
+                self.assertEqual(service["execution"]["kind"],"RESOURCE_SERVICE")
+                self.assertEqual(done["collective"]["progress_service"],service["id"])
+                self.assertEqual(done["collective"]["transport_id"],"transfer-95")
+                self.assertEqual(done["collective"]["attempt"],1)
+                self.assertEqual(service["resources"][1],done["resources"][1])
+                with self.assertRaises(ValueError):
+                    sender.emit(op,"DEVICE_COMPLETE",100,outcome="SATISFIED",measured_service=(80,110))
+                with self.assertRaises(ValueError):
+                    sender.emit(op,"HOST_ARRIVAL",100,transport=("transfer-95",3))
+
+    def test_protocol_callbacks_bind_one_exact_receiver_completion(self):
+        self.caps.write_text('{"contract_revision":1,"payload_tags":[33]}')
+        device = "3"*32
+        inventory = self.base / "device"
+        inventory.write_text(json.dumps(dict(job_id="job", host_id="node",
+                                             devices=[dict(uuid=device, generation=4)])))
+        path = self.base / "transport"
+        segment = dict(group_uuid="dp", epoch=9, sequence_namespace="torch_pg:p2p:0:1", sequence=7,
+                       rank=1, peer_rank=0, channel=2, segment=5, attempt=1, bytes=32,
+                       transfer_id="wr-12", connection_epoch=9)
+        doc = dict(job_id="job", host_id="node", segments=[segment])
+        path.write_text(json.dumps(doc))
+        with patch.dict(os.environ, ETRACE_DEVICE_MAP_FILE=str(inventory), ETRACE_TRANSPORT_MAP_FILE=str(path)):
+            del os.environ["ETRACE_MEMBERSHIP_FILE"]
+            op = Collective("dp", 9, 7, 1, (0, 1), "point_to_point", 8, "float32", 32,
+                            "torch_pg:p2p:0:1", direction="0->1", device_uuid=device, attempt=1, channel=2, segment=5)
+            with self.sender() as sender:
+                sender.record_progress(op, 81, 92)
+                self.assertTrue(sender.emit(op, "DEVICE_COMPLETE", 100, outcome="SATISFIED"))
+                service, done = self.read(), self.read()
+                self.assertEqual(done["collective"]["progress_service"], service["id"])
+                self.assertEqual(done["collective"]["transport_id"], "wr-12")
+                self.assertTrue(sender.emit(op, "DEVICE_COMPLETE", 100, outcome="SATISFIED"))
+                second = self.read()["collective"]
+                self.assertNotIn("progress_service", second)
+                self.assertNotIn("transport_id", second)
+                sender.record_progress(op, 81, 92)
+                with self.assertRaises(ValueError):
+                    sender.record_progress(op, 80, 94)
+                self.assertTrue(sender.emit(op, "DEVICE_COMPLETE", 100, outcome="SATISFIED"))
+                self.assertNotIn("progress_service", self.read()["collective"])
+            doc["segments"].append(segment)
+            path.write_text(json.dumps(doc))
+            with self.assertRaises(ValueError):
+                self.sender()
+
     def test_capabilities_fail_closed(self):
         from etrace_capabilities import supports
         self.assertFalse(supports(33))

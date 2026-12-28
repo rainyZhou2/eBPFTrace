@@ -229,7 +229,9 @@ def attest(policy, receipt, captured, blocked):
             or (device["kind"] == "gpu_partition" and device["opaque_id"] == parent["opaque_id"])
             or device != _gpu(receipt["device"], host) or parent != _gpu(receipt["physical_device"], host)
             or _integer(receipt["epoch"], minimum=1) != _integer(policy["epoch"], minimum=1)
-            or _integer(receipt["first_seq"]) != 1 or policy["exclusive"] is not True or receipt["sampled"] is not False or _integer(receipt["dropped"])
+            or _integer(receipt["first_seq"]) != 1
+            or policy.get("sharing", "") not in ("", "mps", "shared")
+            or policy["exclusive"] is not (not policy.get("sharing")) or receipt["sampled"] is not False or _integer(receipt["dropped"])
             or sorted(receipt["classes"]) != ["communication", "compute", "copy"]):
         raise ValueError("unverified device coverage")
     if (not isinstance(captured, list) or len(captured) > 50000 or not isinstance(blocked, list)
@@ -284,7 +286,14 @@ def attest(policy, receipt, captured, blocked):
     scope = {k: receipt[k] for k in ("source", "job_id", "host_id", "epoch", "first_seq", "last_seq",
                                       "event_count", "classes", "sampled", "dropped", "opened", "closed", "watermark")}
     attestor = policy["attestor"]
-    proofs = coverage_manifests(activities, **scope, device=device, attestor=attestor, exclusive=True)
+    proofs = coverage_manifests(activities, **scope, device=device, attestor=attestor, exclusive=policy["exclusive"])
+    if len(syncs) > 256:
+        raise ValueError("context proof exceeds per-source budget")
+    for proof in proofs:
+        proof["coverage_manifest"]["sharing"] = policy.get("sharing", "")
+        proof["coverage_manifest"]["contexts"] = [
+            dict(id=_integer(item["context"], 32, 1), completion=_id(dict(id=item["event"])))
+            for item in sorted(syncs, key=lambda item: int(item["context"]))]
     if device != parent:
         for proof in proofs:
             proof["resources"] = [device, parent]

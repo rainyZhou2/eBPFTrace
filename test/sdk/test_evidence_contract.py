@@ -9,6 +9,11 @@ class EvidenceContract(unittest.TestCase):
     def test_additive_contract(self):
         for filename, message, fields in (
             ("events", "Event", {"coverage_manifest": 32, "workload_phase": 35, "topology_binding": 38}),
+            ("events", "Event", {"execution_scope": 16}),
+            ("events", "DeviceActivity", {"coverage_heartbeat": 8}),
+            ("events", "CollectiveActivity", {"bridge_id": 26}),
+            ("diagnosis", "Diagnosis", {"peer_partition_impact_ns": 44, "peer_gpu_impact_upper_ns": 45}),
+            ("diagnosis", "AggregateNode", {"partitions": 17}),
             ("events", "WindowInput", {"sequence_context": 11, "input_cutoff_ns": 12, "solver_policy": 13}),
             ("events", "WorkloadPhase", {"rank": 23, "global_step": 24, "rank_set_digest": 40}),
             ("service", "PlanOutcome", {"losses": 11, "event_count": 12, "duration_ns": 13}),

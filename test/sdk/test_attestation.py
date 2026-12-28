@@ -69,6 +69,17 @@ class AttestationTest(unittest.TestCase):
         self.assertEqual(stall["device_stall"]["physical_device"], self.parent)
         self.assertFalse(stall["device_stall"]["activity_coverage_complete"])
 
+    def test_shared_context_evidence_names_completion_and_mode(self):
+        from etrace_device_coverage import attest
+        policy = self.policy | dict(exclusive=False, sharing="mps")
+        opened, closed = attest(policy, self.receipt, self.events, [])
+        for marker in (opened, closed):
+            self.assertEqual(marker["coverage_manifest"]["sharing"], "mps")
+            self.assertFalse(marker["coverage_manifest"]["exclusive"])
+        self.assertEqual(closed["coverage_manifest"]["contexts"], [dict(id=22, completion=ref("session", 1))])
+        with self.assertRaises(ValueError):
+            attest(policy | dict(sharing="unobserved"), self.receipt, self.events, [])
+
     def test_missing_or_conflicting_terminal_evidence_is_rejected(self):
         from etrace_device_coverage import attest
         for change in (dict(sync_contexts=[]), dict(sync_contexts=[dict(context=22,completed_ns=50)]),

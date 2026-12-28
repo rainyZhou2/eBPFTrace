@@ -9,11 +9,15 @@
 #include <atomic>
 #include <cstring>
 #include <format>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <random>
+#include <set>
+#include <stdexcept>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 #include "etrace_phases.h"
 #include "publisher.h"
@@ -26,10 +30,20 @@ struct PeerChannel {
 	uint8_t channel;
 };
 
+struct OperationScope {
+	uint64_t token = 0;
+	uint32_t attempt = 0;
+};
+OperationScope& current_operation() noexcept {
+	thread_local OperationScope scope;
+	return scope;
+}
 struct Record {
+	OperationScope bridge;
 	uint64_t when = 0, epoch = 0, comm = 0, sequence = 0, count = 0;
 	uint64_t cuda_external_id = 0, submitted = 0;
 	int segment = -1;
+	uint64_t segment_bytes = 0;
 	int rank = 0, size = 0, root = -1, peer = -1;
 	uint32_t tid = 0;
 	char name[32]{}, dtype[32]{}, device_uuid[33]{};
@@ -154,11 +168,57 @@ uint64_t dtype_width(std::string_view type) noexcept {
 	return 0;
 }
 
+// The transport owner supplies this mapping. A proxy step number is local to
+// its operation and cannot identify a remotely consumed WR by itself.
+using SegmentKey =
+        std::tuple<std::string, uint64_t, std::string, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t>;
+struct Transport {
+	std::string id;
+	uint64_t epoch, bytes;
+};
+
+std::map<SegmentKey, Transport> load_transports() {
+	std::map<SegmentKey, Transport> entries;
+	const auto doc = sdk_document("ETRACE_TRANSPORT_MAP_FILE", 2 << 20);
+	if (doc.is_null())
+		return entries;
+	const auto* job = std::getenv("ETRACE_JOB_ID");
+	const auto* host = std::getenv("ETRACE_HOST_ID");
+	const auto& rows = doc.at("segments");
+	if (!job || !host || doc.at("job_id") != job || doc.at("host_id") != host || !rows.is_array() ||
+	    rows.size() > 4096)
+		throw std::invalid_argument("invalid transport map");
+	std::set<std::tuple<std::string, uint64_t, uint64_t, uint64_t>> consumed;
+	for (const auto& row : rows) {
+		auto number = [&](const char* field) { return json_uint(row.at(field)); };
+		const SegmentKey key{row.at("group_uuid").get<std::string>(),
+		                     number("epoch"),
+		                     row.at("sequence_namespace").get<std::string>(),
+		                     number("sequence"),
+		                     number("rank"),
+		                     number("peer_rank"),
+		                     number("channel"),
+		                     number("segment"),
+		                     number("attempt")};
+		const Transport binding{row.at("transfer_id").get<std::string>(), number("connection_epoch"),
+		                        number("bytes")};
+		if (!binding.bytes || binding.bytes > UINT32_MAX || !binding.epoch || binding.id.empty() ||
+		    binding.id.size() > 64 ||
+		    binding.id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") !=
+		            std::string::npos ||
+		    !consumed.emplace(binding.id, binding.epoch, number("channel"), number("segment")).second ||
+		    !entries.emplace(key, binding).second)
+			throw std::invalid_argument("ambiguous transport segment");
+	}
+	return entries;
+}
+
 struct Encoder {
 	const bool extended = supports(33);
 	DeviceCatalog devices = load_device_catalog();
 	Json registration;
 	size_t published = 0;
+	std::map<SegmentKey, Transport> transports = load_transports();
 
 	bool bind_large_group(Publisher& out, const Record& r, Json& fact, Json& collective) {
 		if (registration.is_null()) {
@@ -318,6 +378,14 @@ struct Encoder {
 		if (extended) {
 			fact["contract_revision"] = 1;
 			collective["rank_space"] = "RANK_LOCAL";
+			collective["attempt"] = r.bridge.attempt;
+			if (r.bridge.token) {
+				const auto id = std::to_string(r.bridge.token);
+				collective["bridge_id"] = id;
+				if (r.phase == PhaseKind::host_arrival)
+					fact["resources"].push_back(
+					        identity("operation_bridge", id, r.epoch, out.job()));
+			}
 			collective["phase_origin"] = r.phase >= PhaseKind::device_ready ? "nccl_proxy_callback"
 			                             : r.api_fallback                   ? "nccl_api_callback"
 			                                                                : "nccl_task_callback";
@@ -327,16 +395,37 @@ struct Encoder {
 				collective["dst_rank"] = send ? r.peer : r.rank;
 				collective["peer_rank"] = r.peer;
 				collective["role"] = send ? "SEND" : "RECV";
-			} else if (r.size > 4096 && !bind_large_group(out, r, fact, collective)) {
+				collective["ordered_channel"] = 0;
+			}
+			if (((r.size > 4096 && r.peer < 0) || r.bridge.token) &&
+			    !bind_large_group(out, r, fact, collective)) {
 				out.gap(1, "membership_registration_invalid");
 				return;
 			}
-			if (r.phase == PhaseKind::transfer && r.transfer_peer_count == 1 && r.peer < 0) {
+			if (r.phase == PhaseKind::transfer && r.transfer_peer_count == 1) {
 				collective["role"] = r.transfer_outgoing ? "SEND" : "RECV";
 				collective["peer_rank"] = r.transfer_peers[0].peer;
 				collective["channel"] = r.transfer_peers[0].channel;
 				if (r.segment >= 0)
 					collective["segment"] = r.segment;
+				if (r.segment >= 0 && !r.transfer_outgoing && r.segment_bytes && !transports.empty()) {
+					const auto [peer, channel] = r.transfer_peers[0];
+					const auto found =
+					        transports.find({group, r.epoch, ns, r.sequence, r.rank, peer, channel,
+					                         r.segment, r.bridge.attempt});
+					if (found != transports.end()) {
+						const auto& t = found->second;
+						if (t.bytes != r.segment_bytes || t.bytes != width * r.count) {
+							out.gap(1, "transport_length_conflict");
+							return;
+						}
+						collective["outcome"] = "SATISFIED";
+						collective["transport_id"] = t.id;
+						collective["connection_epoch"] = t.epoch;
+						fact["resources"].push_back(
+						        identity("rdma_transfer", t.id, t.epoch, out.job()));
+					}
+				}
 			}
 		}
 		if (r.satisfied)
@@ -411,7 +500,7 @@ struct KernelChHandle {
 struct ProxyStepHandle {
 	HandleBase base{HandleKind::proxy_step};
 	TaskSlot* task = nullptr;
-	uint64_t received = 0;
+	uint64_t received = 0, bytes = 0;
 	int number = -1;
 	uint8_t peer_index = 0;
 	bool is_send = false;
@@ -423,6 +512,7 @@ struct Segment {
 	uint64_t when = 0;
 	int number = -1;
 	uint8_t peer_index = 0;
+	uint64_t bytes = 0;
 };
 
 struct ProxyOpSlot {
@@ -608,8 +698,8 @@ void try_finalize_task(TaskSlot& slot) noexcept {
 					if (p.is_send && p.steps > 0) {
 						if (ready.transfer_peer_count ==
 						    ready.transfer_peers.size() -
-						            (ready.size > 4096 && ready.peer < 0 &&
-						                             ready.cuda_external_id
+						            ((ready.size > 4096 || ready.bridge.token) &&
+						                             ready.peer < 0 && ready.cuda_external_id
 						                     ? 1
 						                     : 0)) {
 							ready.peer_slot_overflow = true;
@@ -620,25 +710,27 @@ void try_finalize_task(TaskSlot& slot) noexcept {
 				}
 				to_emit.push_back(ready);
 
-				auto transfer = [&](const PeerAggregate& peer, uint64_t when, int segment) {
+				auto transfer = [&](const PeerAggregate& peer, uint64_t when, int segment,
+				                    uint64_t bytes) {
 					Record xfer = slot.event;
 					xfer.when = when;
 					xfer.segment = segment;
+					xfer.segment_bytes = bytes;
 					xfer.phase = PhaseKind::transfer;
 					xfer.transfer_peer_count = 1;
 					xfer.transfer_peers[0] = {peer.peer, peer.channel};
 					to_emit.push_back(xfer);
 				};
-				if (owner->extended && ready.peer < 0) {
+				if (owner->extended) {
 					for (size_t i = 0; !ready.peer_slot_overflow && i < slot.segment_count; ++i) {
 						const auto& s = slot.segments[i];
-						transfer(slot.peers[s.peer_index], s.when, s.number);
+						transfer(slot.peers[s.peer_index], s.when, s.number, s.bytes);
 					}
 				} else {
 					for (uint8_t i = 0; !ready.peer_slot_overflow && i < slot.peer_count; ++i) {
 						const auto& p = slot.peers[i];
 						if (!p.is_send && p.steps > 0 && p.ready_or_recv_ns > 0)
-							transfer(p, p.ready_or_recv_ns, -1);
+							transfer(p, p.ready_or_recv_ns, -1, 0);
 					}
 				}
 
@@ -797,6 +889,7 @@ ncclResult_t start(void* ctx, void** handle, ncclProfilerEventDescr_v5_t* event)
 		r.when = r.submitted = unix_ns();
 		r.epoch = state.epoch;
 		r.comm = state.comm;
+		r.bridge = current_operation();
 		r.size = state.size;
 		r.rank = event->rank;
 		r.tid = gettid();
@@ -930,6 +1023,7 @@ ncclResult_t start(void* ctx, void** handle, ncclProfilerEventDescr_v5_t* event)
 			if (!step.active) {
 				step.task = &task;
 				step.received = 0;
+				step.bytes = 0;
 				step.number = event->proxyStep.step;
 				step.peer_index = op_slot.peer_index;
 				step.is_send = op_slot.is_send;
@@ -1076,12 +1170,12 @@ ncclResult_t stop(void* handle) noexcept {
 				const auto when = step.received ? step.received : unix_ns();
 				auto& peer = task.peers[step.peer_index];
 				peer.ready_or_recv_ns = std::max(peer.ready_or_recv_ns, when);
-				if (task.owner && task.owner->extended && task.event.peer < 0) {
+				if (task.owner && task.owner->extended) {
 					if (task.segment_count == task.segments.size() || step.number < 0)
 						task.peer_slot_overflow = true;
 					else
 						task.segments[task.segment_count++] = {when, step.number,
-						                                       step.peer_index};
+						                                       step.peer_index, step.bytes};
 				}
 			}
 			step.active = false;
@@ -1121,8 +1215,10 @@ ncclResult_t update(void* handle, ncclProfilerEventState_v5_t state, ncclProfile
 			} else {
 				if (p->steps == 0)
 					++p->steps;
-				if (args && state == ncclProfilerProxyStepRecvFlushWait)
+				if (args && state == ncclProfilerProxyStepRecvFlushWait) {
 					p->bytes += args->proxyStep.transSize;
+					step.bytes = args->proxyStep.transSize;
+				}
 				step.received = now;
 			}
 		}
@@ -1167,6 +1263,20 @@ ncclResult_t finalize(void* ctx) noexcept {
 }  // namespace
 
 extern "C" {
+__attribute__((visibility("default"))) int etrace_nccl_operation_begin(uint64_t token, uint32_t attempt) noexcept {
+	auto& scope = current_operation();
+	if (!token || scope.token)
+		return -1;
+	scope = {token, attempt};
+	return 0;
+}
+__attribute__((visibility("default"))) int etrace_nccl_operation_end(uint64_t token) noexcept {
+	auto& scope = current_operation();
+	if (!token || scope.token != token)
+		return -1;
+	scope = {};
+	return 0;
+}
 __attribute__((visibility("default"))) ncclProfiler_v5_t ncclProfiler_v5 = {"eTrace", init,   start,
                                                                             stop,     update, finalize};
 }

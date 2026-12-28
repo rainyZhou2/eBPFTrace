@@ -1,4 +1,5 @@
 #include "agent/source/sdk_socket.h"
+#include "core/causality/evidence.h"
 
 #include <fcntl.h>
 #include <google/protobuf/json/json.h>
@@ -14,9 +15,12 @@
 
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <cstring>
 #include <filesystem>
+#include <fstream>
 #include <set>
+#include <sstream>
 
 #include "platform/error.h"
 
@@ -25,7 +29,56 @@ namespace {
 [[noreturn]] void fail(const char* what) {
 	throw Error(std::string("fact socket ") + what + ": " + std::strerror(errno));
 }
+uint64_t birth_ns(const std::string& dir) {
+	std::ifstream stream(dir + "/stat");
+	std::string line;
+	if (!std::getline(stream, line))
+		return 0;
+	const auto end = line.rfind(')');
+	if (end == std::string::npos)
+		return 0;
+	std::istringstream fields(line.substr(end + 1));
+	for (int i = 3; i < 22; ++i)
+		if (!(fields >> line))
+			return 0;
+	uint64_t ticks = 0;
+	const long hz = ::sysconf(_SC_CLK_TCK);
+	if (!(fields >> ticks) || hz <= 0 || ticks / hz > UINT64_MAX / 1000000000ULL)
+		return 0;
+	return (ticks / hz) * 1000000000ULL + (ticks % hz) * 1000000000ULL / hz;
+}
+uint32_t namespace_id(const std::string& dir) {
+	std::ifstream stream(dir + "/status");
+	std::string line;
+	while (std::getline(stream, line)) {
+		if (!line.starts_with("NSpid:"))
+			continue;
+		std::istringstream fields(line.substr(6));
+		uint32_t value = 0, id = 0;
+		while (fields >> id)
+			value = id;
+		return value;
+	}
+	return 0;
+}
 }  // namespace
+
+struct SdkSocket::Peer {
+	explicit Peer(int pid) : fd(static_cast<int>(::syscall(SYS_pidfd_open, pid, 0))) {}
+	~Peer() {
+		if (fd >= 0)
+			::close(fd);
+	}
+	Peer(const Peer&) = delete;
+	Peer& operator=(const Peer&) = delete;
+	bool active() const {
+		pollfd current{fd, POLLIN, 0};
+		return fd >= 0 && ::poll(&current, 1, 0) == 0;
+	}
+	int fd;
+	causality::v1::ExecutionScope base;
+	std::map<uint32_t, uint32_t> tids;
+};
 
 SdkSocket::SdkSocket(std::string path, std::string host, causality::IEventSink& sink, telemetry::Registry& reg,
                      uint32_t coverage_pid)
@@ -35,6 +88,7 @@ SdkSocket::SdkSocket(std::string path, std::string host, causality::IEventSink& 
       rejected_(reg.counter(coverage_pid ? "etrace_agent_coverage_rejected_total" : "etrace_agent_sdk_rejected_total")),
       received_(reg.counter(coverage_pid ? "etrace_agent_coverage_received_total" : "etrace_agent_sdk_received_total")),
       coverage_pid_(coverage_pid) {
+	std::ifstream("/proc/sys/kernel/random/boot_id") >> boot_;
 	sockaddr_un addr{};
 	addr.sun_family = AF_UNIX;
 	if (path_.empty() || path_[0] != '/' || path_.size() >= sizeof(addr.sun_path) ||
@@ -135,11 +189,105 @@ SdkSocket::~SdkSocket() {
 	::close(lock_);
 }
 
-bool SdkSocket::process(std::string_view bytes) {
+bool SdkSocket::assign_scope(causality::v1::Event& e, int pid) {
+	if (boot_.empty() || pid <= 0)
+		return false;
+	const auto proc = "/proc/" + std::to_string(pid);
+	auto found = peers_.find(pid);
+	if (found == peers_.end() || !found->second->active()) {
+		if (found != peers_.end())
+			peers_.erase(found);
+		auto fresh = std::make_unique<Peer>(pid);
+		const auto generation = birth_ns(proc);
+		const auto local = namespace_id(proc);
+		struct stat info{};
+		if (!generation || !local || ::stat((proc + "/ns/pid").c_str(), &info) || !fresh->active())
+			return false;
+		auto& base = fresh->base;
+		base.set_host_boot_id(boot_);
+		base.set_host_tgid(pid);
+		base.set_namespace_tgid(local);
+		base.set_pid_namespace(info.st_ino);
+		auto* process = base.mutable_process();
+		process->set_kind("process");
+		process->set_scope(host_);
+		process->set_opaque_id(boot_ + ":" + std::to_string(pid));
+		process->set_generation(generation);
+		if (peers_.size() >= 256)
+			peers_.erase(peers_.begin());
+		found = peers_.emplace(pid, std::move(fresh)).first;
+	}
+	auto& peer = *found->second;
+	auto& scope = *e.mutable_execution_scope();
+	scope = peer.base;
+	if (e.actor().kind() == "thread") {
+		auto& actor = *e.mutable_actor();
+		const auto prefix = std::to_string(scope.namespace_tgid()) + ":";
+		std::string_view text = actor.opaque_id();
+		if (!text.starts_with(prefix))
+			return false;
+		text.remove_prefix(prefix.size());
+		uint32_t local = 0;
+		auto [p, ec] = std::from_chars(text.data(), text.data() + text.size(), local);
+		if (ec != std::errc{} || p != text.data() + text.size() || !local)
+			return false;
+		const auto tasks = proc + "/task/";
+		uint32_t host = local;
+		if (scope.host_tgid() != scope.namespace_tgid()) {
+			if (!peer.tids.contains(local)) {
+				peer.tids.clear();
+				std::error_code error;
+				std::filesystem::directory_iterator it(tasks, error);
+				for (size_t i = 0; i < 4096 && !error && it != std::filesystem::directory_iterator{};
+				     ++i, it.increment(error)) {
+					const auto name = it->path().filename().string();
+					uint32_t tid = 0;
+					if (std::from_chars(name.data(), name.data() + name.size(), tid).ec ==
+					    std::errc{})
+						peer.tids.emplace(namespace_id(it->path().string()), tid);
+				}
+			}
+			auto match = peer.tids.find(local);
+			host = match == peer.tids.end() ? 0 : match->second;
+		}
+		const auto dir = tasks + std::to_string(host);
+		if (!host || !causality::stable(actor) || namespace_id(dir) != local ||
+		    birth_ns(dir) != actor.generation()) {
+			peer.tids.erase(local);
+			actor.set_partial(true);
+		} else {
+			actor.set_opaque_id(std::to_string(pid) + ":" + std::to_string(host));
+			scope.set_namespace_tid(local);
+			scope.set_host_tid(host);
+			*scope.mutable_owner() = actor;
+		}
+	}
+	for (auto& r : e.resources()) {
+		if (!causality::stable(r) || r.scope() != host_)
+			continue;
+		if (r.kind() == "gpu_partition")
+			*scope.mutable_device() = r;
+		if (r.kind() == "gpu")
+			*scope.mutable_physical_device() = r;
+		if (r.kind() == "cuda_context")
+			*scope.mutable_context() = r;
+		if (r.kind() == "cuda_stream")
+			*scope.mutable_stream() = r;
+	}
+	if (!scope.has_device() && scope.has_physical_device())
+		*scope.mutable_device() = scope.physical_device();
+	if (causality::stable(e.collective().device()))
+		*scope.mutable_device() = e.collective().device();
+	if (e.actor().kind() == "cuda_stream" && causality::stable(e.actor()))
+		*scope.mutable_stream() = e.actor();
+	return peer.active();
+}
+
+bool SdkSocket::process(std::string_view bytes, int pid) {
 	namespace v1 = causality::v1;
 	v1::Event e;
 	if (!google::protobuf::json::JsonStringToMessage(bytes, &e).ok() || !causality::valid(e.id()) ||
-	    e.has_capabilities() || !e.dependencies().empty() ||
+	    e.has_capabilities() || e.has_execution_scope() || !e.dependencies().empty() ||
 	    (e.has_device_stall() || e.has_coverage_manifest()) != (coverage_pid_ != 0))
 		return false;
 	if (coverage_pid_) {
@@ -154,7 +302,7 @@ bool SdkSocket::process(std::string_view bytes) {
 	if (!e.has_gap() && causality::latency_kind(e).empty() &&
 	    !((e.provider() == "etrace-cupti" &&
 	       (e.has_activity() || e.has_wait() || e.has_synchronization() || e.has_lifecycle())) ||
-	      (e.provider() == "etrace-rdma" && e.has_rdma()) ||
+	      (e.provider() == "etrace-rdma" && e.has_rdma()) || causality::valid_progress_service(e, host_) ||
 	      (e.provider() == "etrace-workload" && (e.has_workload_phase() || e.has_batch_membership())) ||
 	      ((e.provider() == "etrace-pytorch" || e.provider() == "etrace-pytorch-fr" ||
 	        e.provider() == "etrace-nccl") &&
@@ -175,6 +323,15 @@ bool SdkSocket::process(std::string_view bytes) {
 			fill(&r);
 	if (e.has_lifecycle())
 		fill(e.mutable_lifecycle()->mutable_resource());
+	if ((e.has_activity() || e.has_collective() || e.has_rdma() || e.has_execution() || e.has_synchronization() ||
+	     e.has_wait()) &&
+	    !assign_scope(e, pid)) {
+		e.clear_execution_scope();
+		if (e.actor().kind() == "thread")
+			e.mutable_actor()->set_partial(true);
+		if (e.activity().has_coverage_heartbeat() || !e.collective().bridge_id().empty())
+			return false;
+	}
 	return sink_.emit(std::move(e)).ok();
 }
 
@@ -217,7 +374,7 @@ void SdkSocket::run(std::stop_token stop) {
 			if (sender.uid != ::geteuid() ||
 			    (coverage_pid_ &&
 			     (static_cast<uint32_t>(sender.pid) != coverage_pid_ || ::poll(&peer, 1, 0) != 0)) ||
-			    !process({data.data(), static_cast<size_t>(count)}))
+			    !process({data.data(), static_cast<size_t>(count)}, sender.pid))
 				rejected_.Increment();
 			else
 				received_.Increment();

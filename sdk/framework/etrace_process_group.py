@@ -116,7 +116,7 @@ class Observation:
 class ProcessGroupTrace:
     """Use one instance per NCCL process group with a shared, attempt-scoped ID."""
 
-    def __init__(self, sender, group, *, group_uuid, membership_epoch):
+    def __init__(self, sender, group, *, group_uuid, membership_epoch, nccl_profiler=None):
         import torch
         self.cuda = torch.cuda
         self.dist = torch.distributed
@@ -128,6 +128,13 @@ class ProcessGroupTrace:
         self.uuid = group_uuid
         self.epoch = membership_epoch
         self.sender = sender
+        self._profiler = None
+        if nccl_profiler is not None:
+            if not os.path.isabs(nccl_profiler):
+                raise ValueError("absolute path to the loaded NCCL profiler required")
+            self._profiler = ctypes.CDLL(nccl_profiler, mode=os.RTLD_NOLOAD)
+            self._profiler.etrace_nccl_operation_begin.argtypes = [ctypes.c_uint64, ctypes.c_uint32]
+            self._profiler.etrace_nccl_operation_end.argtypes = [ctypes.c_uint64]
 
     def _new_event(self):
         try:
@@ -135,7 +142,7 @@ class ProcessGroupTrace:
         except TypeError:
             return self.cuda.Event()
 
-    def _submit(self, tensor, sequence, name, invoke, external_id, pair=None, root=None, count_override=None):
+    def _submit(self, tensor, sequence, name, invoke, external_id, pair=None, root=None, count_override=None, attempt=0, channel=None, segment=None):
         if not tensor.is_cuda:
             raise ValueError("expected CUDA tensor")
         device = self.cuda.get_device_properties(tensor.device)
@@ -152,23 +159,34 @@ class ProcessGroupTrace:
             direction = f"{src}->{dst}"
             namespace = f"torch_pg:p2p:{src}:{dst}"
             key = f"{self.uuid}:{self.epoch}:{namespace}:{sequence}"
+            if attempt or channel is not None or segment is not None:
+                key += f":{attempt}:{channel}:{segment}"
             token = hashlib.sha256(key.encode()).hexdigest()
             if self.rank == src:
                 sends = token
             else:
                 receives = token
         count = tensor.numel() if count_override is None else count_override
+        bridge = (secrets.randbits(64) or 1) if self._profiler else None
         op = Collective(self.uuid, self.epoch, sequence, self.rank, members, name, count,
                         str(tensor.dtype).removeprefix("torch."), tensor.element_size() * count,
-                        sequence_namespace=namespace, root=root, device_uuid=uuid, direction=direction)
+                        sequence_namespace=namespace, root=root, device_uuid=uuid, direction=direction, attempt=attempt,
+                        channel=channel, segment=segment, bridge_id=str(bridge) if bridge else "")
         stream = self.cuda.current_stream(tensor.device)
         ready = self._new_event()
         complete = self._new_event()
         self.sender.emit(op, "HOST_ARRIVAL")
         ready_earliest = time.time_ns()
         ready.record(stream)
+        active = bridge and self._profiler.etrace_nccl_operation_begin(bridge, attempt) == 0
+        if bridge and not active:
+            self.sender.invalid += 1
         try:
-            invoke()
+            try:
+                invoke()
+            finally:
+                if active and self._profiler.etrace_nccl_operation_end(bridge):
+                    self.sender.invalid += 1
         except Exception:
             self.sender.emit(op, "ENQUEUED", outcome="ERROR")
             raise
@@ -206,7 +224,7 @@ class ProcessGroupTrace:
                             lambda: self.dist.reduce_scatter_tensor(output_tensor, input_tensor, group=self.group),
                             external_id)
 
-    def point_to_point(self, tensor, *, sequence, src, dst, external_id=None):
+    def point_to_point(self, tensor, *, sequence, src, dst, external_id=None, attempt=0, channel=None, segment=None):
         if src == dst or src not in self.members or dst not in self.members or self.rank not in (src, dst):
             raise ValueError("invalid point-to-point membership")
         if self.rank == src:
@@ -215,4 +233,5 @@ class ProcessGroupTrace:
         else:
             def invoke():
                 self.dist.recv(tensor, src=src, group=self.group)
-        return self._submit(tensor, sequence, "point_to_point", invoke, external_id, (src, dst))
+        return self._submit(tensor, sequence, "point_to_point", invoke, external_id, (src, dst),
+                            attempt=attempt, channel=channel, segment=segment)

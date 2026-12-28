@@ -16,6 +16,7 @@ from typing import Optional, Tuple
 from etrace_capabilities import read_document, supports
 from etrace_membership import MAX_RANKS, load_groups, rank_digest
 from etrace_phases import phase_name
+from etrace_protocol import ProtocolEvidence
 
 _TYPES = {"Float": ("float32", 4), "Double": ("float64", 8), "BFloat16": ("bfloat16", 2),
           "Half": ("float16", 2), "Int": ("int32", 4), "Long": ("int64", 8),
@@ -102,6 +103,10 @@ class Collective:
     root: Optional[int] = None
     direction: str = ""
     device_uuid: str = ""
+    attempt: int = 0
+    channel: Optional[int] = None
+    segment: Optional[int] = None
+    bridge_id: str = ""
 
     def __post_init__(self):
         for value in (self.name, self.dtype, self.sequence_namespace, self.group_uuid):
@@ -111,6 +116,15 @@ class Collective:
                 _label(value)
         _number(self.membership_epoch, minimum=1)
         _number(self.sequence)
+        _number(self.attempt, 32)
+        if self.channel is not None:
+            _number(self.channel, 32)
+        if self.segment is not None:
+            _number(self.segment, 32)
+            if self.channel is None:
+                raise ValueError("segment requires a channel")
+        if self.bridge_id:
+            _label(self.bridge_id)
         _number(self.count)
         _number(self.nbytes)
         if not isinstance(self.members, (tuple, list)) or not 1 <= len(self.members) <= MAX_RANKS:
@@ -133,6 +147,14 @@ class Collective:
             if outcome not in ("SATISFIED", "ERROR", "CANCELLED", "TIMED_OUT"):
                 raise ValueError("unknown outcome")
             result["outcome"] = outcome
+        if self.attempt:
+            result["attempt"] = self.attempt
+        if self.channel is not None:
+            result["channel"] = self.channel
+        if self.segment is not None:
+            result["segment"] = self.segment
+        if self.bridge_id:
+            result["bridge_id"] = self.bridge_id
         if self.device_uuid:
             result["device"] = _identity("gpu", self.device_uuid, 0, host)
         return result
@@ -235,6 +257,7 @@ class EventSender:
         self._extended = supports(33, self.path)
         self._devices = _device_catalog(self.job, self.host)
         self._groups = load_groups(self.job) if self._extended else {}
+        self._protocol = ProtocolEvidence(self.job, self.host) if self._extended else None
         self._membership_lock = threading.Lock()
         self._published = {}
         self._socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
@@ -312,7 +335,7 @@ class EventSender:
         if "device" in c:
             c["device"] = self._devices.get(c["device"]["opaque_id"], c["device"])
         if not self._extended:
-            if len(members) > 4096:
+            if len(members) > 4096 or any(k in c for k in ("attempt", "channel", "bridge_id", "transport_id", "progress_service")):
                 self.unsupported_contract += 1
                 return False
             return self._send(fact, key, allow_yield=allow_yield)
@@ -330,9 +353,11 @@ class EventSender:
                 return False
             send = c["rank"] == src
             c.update(src_rank=src, dst_rank=dst, role="SEND" if send else "RECV", peer_rank=dst if send else src)
-        elif len(members) > 4096:
+        if len(members) > 4096 or c.get("bridge_id"):
             group = self._groups.get((c["group_uuid"], c["membership_epoch"], c["rank_space"]))
-            if not group or group["count"] != len(members) or group["rank_digest"] != rank_digest(members):
+            pair = c["sequence_namespace"].startswith("torch_pg:p2p:")
+            if not group or (not pair and (group["count"] != len(members) or
+                                           group["rank_digest"] != rank_digest(members))):
                 self.invalid += 1
                 return False
             row = group["binding"]
@@ -351,10 +376,19 @@ class EventSender:
             del c["members"]
             c.update(device=row["device"], membership_ref=group["digest"])
             fact["resources"].append(row["process"])
+            if c.get("bridge_id") and c["phase"] == "HOST_ARRIVAL":
+                fact["resources"].append(_identity("operation_bridge", c["bridge_id"], c["membership_epoch"], self.job))
         return self._send(fact, key, allow_yield=allow_yield)
 
+    def record_progress(self, op, begin_ns, end_ns):
+        if not self._protocol or _number(begin_ns, 63, 1) >= _number(end_ns, 63, 1):
+            raise ValueError("invalid progress service")
+        if _identity("gpu", op.device_uuid, 0, self.host)["opaque_id"] not in self._devices:
+            raise ValueError("unregistered progress device")
+        self._protocol.record(op, begin_ns, end_ns)
+
     def emit(self, op, phase, timestamp_ns=None, *, outcome=None, uncertainty_ns=0, external_id=None,
-             transfer_id=None):
+             transfer_id=None, measured_service=None, transport=None):
         try:
             phase = phase_name(phase)
         except ValueError:
@@ -383,6 +417,42 @@ class EventSender:
             if phase not in ("DEVICE_READY", "TRANSFER", "DEVICE_COMPLETE") or outcome in ("CANCELLED", "ERROR", "TIMED_OUT"):
                 raise ValueError("transfer binding requires a successful protocol phase")
             fact["resources"].append(_identity("collective_transfer", _label(transfer_id), op.membership_epoch, self.job))
+        if self._protocol and phase == "DEVICE_COMPLETE":
+            service, binding = self._protocol.consume(op)
+            if outcome == "SATISFIED":
+                if ((service and measured_service is not None and service != measured_service)
+                        or (binding and transport is not None and binding != transport)):
+                    raise ValueError("conflicting protocol evidence")
+                measured_service = service or measured_service
+                transport = binding or transport
+        if transport is not None or measured_service is not None:
+            if not self._extended:
+                self.unsupported_contract += 1
+                return False
+            if outcome != "SATISFIED" or phase not in ("TRANSFER", "DEVICE_COMPLETE"):
+                raise ValueError("measured service and remote consumption require successful completion")
+        if transport is not None:
+            token, epoch = transport
+            if op.channel is None or op.segment is None:
+                raise ValueError("missing transport segment")
+            fact["collective"].update(transport_id=_label(token), connection_epoch=_number(epoch, minimum=1))
+            fact["resources"].append(_identity("rdma_transfer", token, epoch, self.job))
+        if measured_service is not None:
+            begin, end = (_number(t, 63, 1) for t in measured_service)
+            device = self._devices.get(fact["collective"].get("device", {}).get("opaque_id"))
+            if device is None or not begin < end <= stamp or end + self.error >= 1 << 63:
+                raise ValueError("unregistered device or invalid measured service")
+            token = _identity("communication_progress", uuid.uuid4().hex, op.membership_epoch, self.host)
+            def at(ns):
+                return dict(domain="unix", raw_ns=ns, normalized_ns=ns, calibration_epoch=1,
+                            uncertainty_ns=self.error)
+            service = dict(schema_version=1, contract_revision=1, provider="etrace-pytorch", job_id=self.job,
+                           host_id=self.host, resources=[device, token], stamp=at(begin),
+                           execution=dict(kind="RESOURCE_SERVICE", end=at(end), predecessors_complete=True))
+            if not self._send(service):
+                return False
+            fact["collective"]["progress_service"] = service["id"]
+            fact["resources"].insert(1, token)
         return self._send_collective(fact)
 
     def emit_latency(self, kind, begin_ns, end_ns):

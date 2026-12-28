@@ -1,5 +1,7 @@
 #pragma once
 
+#include <map>
+#include <memory>
 #include <stop_token>
 #include <string>
 
@@ -21,7 +23,11 @@ public:
 	void advertise(const causality::v1::ContractCapabilities& remote);
 
 private:
-	bool process(std::string_view bytes);
+	struct Peer;
+	std::map<int, std::unique_ptr<Peer>> peers_;
+	std::string boot_;
+	bool process(std::string_view bytes, int pid);
+	bool assign_scope(causality::v1::Event& event, int pid);
 	std::string path_;
 	std::string host_;
 	std::string advertised_;

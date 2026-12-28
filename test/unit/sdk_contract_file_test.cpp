@@ -1,7 +1,11 @@
 #include <gtest/gtest.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include <filesystem>
 #include <fstream>
 #include <nlohmann/json.hpp>
+#include <thread>
 #include "agent/source/fact_pipeline.h"
 #include "agent/source/sdk_socket.h"
 
@@ -31,6 +35,45 @@ TEST(SdkContractFile, AdvertisesOnlyLocallyAcceptedTagsAndWithdrawsOnShutdown) {
 		EXPECT_EQ(nlohmann::json::parse(std::ifstream(manifest)).at("contract_revision"), 0);
 	}
 	EXPECT_FALSE(std::filesystem::exists(manifest));
+	std::filesystem::remove_all(dir);
+}
+TEST(SdkContractFile, KernelCredentialsOwnTheBootProcessAndDeviceScope) {
+	char dir[] = "/tmp/etrace-scope-XXXXXX";
+	ASSERT_NE(::mkdtemp(dir), nullptr);
+	const auto path = std::string(dir) + "/sdk";
+	telemetry::Registry registry(false);
+	FactPipeline pipeline({.host_id = "host", .job_id = "job"});
+	{
+		SdkSocket socket(path, "host", pipeline, registry);
+		std::jthread thread([&](std::stop_token stop) { socket.run(stop); });
+		auto message =
+		        R"({"schema_version":1,"provider":"etrace-cupti","id":{"source_instance":"session","sequence":"1"},"stamp":{"domain":"unix","raw_ns":"12","normalized_ns":"12","uncertainty_ns":"0","calibration_epoch":"1"},"resources":[{"kind":"gpu","opaque_id":"Z3B1","generation":"1"}],"activity":{"activity_kind":"coverage_heartbeat","coverage_heartbeat":{"source":"device","epoch":"1"}}})";
+		sockaddr_un addr{};
+		addr.sun_family = AF_UNIX;
+		std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+		const int fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+		ASSERT_GE(fd, 0);
+		auto sent = ::sendto(fd, message, std::strlen(message), 0, reinterpret_cast<sockaddr*>(&addr),
+		                     sizeof(addr));
+		::close(fd);
+		ASSERT_GT(sent, 0);
+		std::vector<causality::v1::FactBatch> data;
+		for (unsigned i = 0; i < 100 && data.empty(); ++i) {
+			pipeline.flush({});
+			data = pipeline.drain_batches(1000000000);
+			if (data.empty())
+				std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		}
+		ASSERT_EQ(data.size(), 1u);
+		const auto& fact = data.front().events(0);
+		auto& scope = fact.execution_scope();
+		EXPECT_EQ(scope.host_tgid(), static_cast<uint32_t>(::getpid()));
+		EXPECT_EQ(scope.namespace_tgid(), scope.host_tgid());
+		EXPECT_TRUE(causality::stable(scope.process()));
+		EXPECT_FALSE(scope.host_boot_id().empty());
+		EXPECT_EQ(scope.device().opaque_id(), "gpu");
+		EXPECT_TRUE(fact.activity().has_coverage_heartbeat());
+	}
 	std::filesystem::remove_all(dir);
 }
 }  // namespace etrace::agent

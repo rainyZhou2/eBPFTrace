@@ -38,7 +38,7 @@ ETRACE_TEST_GPU=1 ETRACE_TEST_LIBRARY="$PWD/bin/sdk/libetrace-cupti.so" \
 
 ## Configure and run
 
-Use [agent.yaml](../configs/causality/agent.yaml) or [sdk-agent.yaml](../configs/causality/sdk-agent.yaml). Use an agent-owned private directory with a short absolute socket path. Agent and workload need the same effective UID. Restrict this trust domain to one job attempt. Use the host PID namespace for joining SDK thread IDs with Linux scheduling records. An optional `ETRACE_HOST_ID` must match the agent. Leaving it unset lets the agent fill host scope.
+Use [agent.yaml](../configs/causality/agent.yaml) or [sdk-agent.yaml](../configs/causality/sdk-agent.yaml). Use an agent-owned private directory with a short absolute socket path. Agent and workload need the same effective UID. Restrict this trust domain to one job attempt. Run the Agent in the host PID namespace. Workloads may run in nested PID namespaces. The Agent resolves each datagram's kernel credentials against a live pidfd and host procfs. It writes `execution_scope` with the boot ID, host and namespace TGIDs, PID namespace inode, process birth generation and available device, parent GPU, context and stream identities. A thread join also requires the host task's innermost NSpid and start time. An unresolved task remains partial. Producers may not supply their own `execution_scope`. The peer cache holds 256 processes and scans up to 4,096 threads per unmapped task. An optional `ETRACE_HOST_ID` must match the agent. Leaving it unset lets the agent fill host scope.
 
 ```sh
 export ETRACE_FACT_SOCKET=/run/etrace/attempt-17/events.sock
@@ -80,7 +80,7 @@ Use one independently registered device activity stream per exclusive device or 
 
 Set `ETRACE_HOST_ID` to the inventory host. Missing generations leave UUID-only device identities partial. The CUPTI device record must agree with both UUIDs. For identity mapping only, omit `source` and `epoch`. For collection, set `ETRACE_COVERAGE_RECEIPT` to a fresh absolute path under a private workload-owned directory. The encoder assigns contiguous per-device sequences to GPU activities, while host API events and context synchronization keep a separate sequence. The optional `etrace_activity_communication_progress` API accepts only actual measured intervals from a protocol instrument in CUPTI's Unix clock, with CUPTI device and context IDs. A proxy callback, host duration or kernel name cannot supply these intervals.
 
-During collection the writer refreshes `<ETRACE_COVERAGE_RECEIPT>.heartbeat` on a five-second cadence even when idle. Inspect `observed_ns`, source, epoch, counts, losses and the device watermark for liveness. A stale file may survive a crash. An `OPEN` heartbeat cannot certify coverage. The terminal receipt is published atomically without overwriting an existing file. Allocate a new path for every session.
+During collection the writer sends a per-device `coverage_heartbeat` on the ordinary CUPTI stream through the Agent and refreshes `<ETRACE_COVERAGE_RECEIPT>.heartbeat` on a five-second cadence even when idle. Inspect `observed_ns`, source, epoch, counts, losses and the device watermark for liveness. A stale file may survive a crash. An `OPEN` heartbeat cannot certify coverage. The terminal receipt is published atomically without overwriting an existing file. Allocate a new path for every session.
 
 Stop after all producers quiesce. The encoder writes a bounded receipt at shutdown containing the producer counter range, raw activity summaries and successful application context synchronization EventIds. Every observed context needs a successful sync. The earliest of their latest observed completions is the watermark. A forced flush cannot advance it. No extra synchronization is inserted. The receipt covers at most 50,000 activities and 4,096 contexts per process. Incomplete timestamps, unknown contexts, ambiguous cross-device copies or source loss prevent a complete proof. Keep unclassified graph or UVM records for investigation. An empty or missing receipt leaves coverage unknown. A successful device reset or context destroy ends the source generation because the CUPTI API record cannot identify every affected stream. Restart with fresh registrations. The independent host probes remain available.
 
@@ -97,6 +97,18 @@ python3 sdk/framework/etrace_device_coverage.py --socket /run/etrace/trusted.soc
 - The optional `--protocol` input contains `{"intervals":[...]}` from the trusted protocol instrument. Each interval needs `kind` equal to `PROTOCOL_BLOCKED`, a unique `evidence_id`, `device`, measured `begin` and `end` ClockStamps in calibrated Unix time, and `upstream_phase` and `blocked_phase` EventId references to the actual peer readiness and local completion. Without this input the verifier emits manifests only. Opaque NCCL kernel overlaps still prevent a verified lower bound.
 - Confirm that both manifests and all referenced events reached the same revision. Successful local socket writes only indicate enqueue. For rollback, stop the verifier, unset the receipt and inventory paths, and restart the workload with a fresh source identity.
 
+For shared GPUs, register every independently inventoried client in the Graph Worker's `device_sources` and attest each stream separately. Choose `sharing: mps` for MPS or `sharing: shared` for other shared contexts. Use the same value with `exclusive: false` in each attestor policy. A trusted inventory must include all clients and any MPS server work. A client cannot certify the whole card by itself. For instance, two clients with independently named CUPTI contexts may use
+
+```yaml
+device_sources:
+  - {job: attempt-17, host: node-0, device: "22222222222222222222222222222222", generation: 3,
+     source: client-a, epoch: 4, attestor: proof-a, sharing: mps, contexts: [22], heartbeat_ttl_ns: 15000000000}
+  - {job: attempt-17, host: node-0, device: "22222222222222222222222222222222", generation: 3,
+     source: client-b, epoch: 4, attestor: proof-b, sharing: mps, contexts: [22], heartbeat_ttl_ns: 15000000000}
+```
+
+Use at most 256 context references per attested stream and keep the encoded packet within 65,536 bytes. Every client needs a matching process and context completion, complete manifests and loss-free coverage of the candidate. A positive `heartbeat_ttl_ns` bounds all gaps from opening to closure, including clock uncertainty. Zero retains legacy operation without requiring pulses. Missing evidence leaves the full-window scalar absent. The Worker subtracts the union of all clients' possible work to obtain the guaranteed minimum and guaranteed work for the maximum. The report exposes both bounds on each claim. Device totals are de-duplicated per generation. Physical GPU·ns use `peer_gpu_impact_ns` and `peer_gpu_impact_upper_ns`. MIG partition·ns use the two corresponding `peer_partition_impact` fields separately.
+
 ### NCCL and PyTorch
 
 NCCL v5 uses the communicator hash from the NCCL initialization callback and communicator-local ranks. [NCCL increments a separate sequence per collective function](https://github.com/NVIDIA/nccl/blob/v2.29.3-1/src/plugin/profiler.cc#L432-L468). The adapter therefore assigns a function-specific namespace. P2P uses a peer-pair namespace and direction-specific counters. Task callbacks identify host arrival and enqueue. Kernel-channel and proxy observations retain discovery uncertainty bounded by the task submission and callback times. They do not provide exact GPU timestamps. With an extended contract, receive steps retain peer, channel and segment. One communicator owns 256 pending handles and a bounded 4,096-record queue. Slot exhaustion reports a gap and suppresses complete phase claims. On a two-P100 NCCL 2.29.3 run, Broadcast produced API callbacks but no collective task callbacks. Check independent workload or host probe counts before interpreting missing task records.
@@ -104,6 +116,10 @@ NCCL v5 uses the communicator hash from the NCCL initialization callback and com
 `ProcessGroupTrace` wraps explicit NCCL all-reduce and point-to-point calls. Use the same process-group UUID and global rank membership on all participants. Poll the returned observation from the submitting thread. Device readiness and completion require successful CUDA marker queries. For paired send/receive use a dedicated ordered channel with exactly one send and one receive per supplied sequence. The shared transfer identity is derived from the operation's group, epoch, endpoints and sequence. Ordinary all-reduce carries no transfer binding. A slow arrival alone cannot prove a peer dependency.
 
 `EventSender.capture(membership_epoch=...)` reads the current Flight Recorder. Set `TORCH_NCCL_TRACE_BUFFER_SIZE` before PyTorch initialization. For an existing trusted decoded dictionary, use `emit_dump(dump, rank=..., membership_epoch=...)`. The file interface accepts no pickle bytes. On older PyTorch versions the in-process fallback deserializes only freshly produced runtime bytes. Unsupported operations, multiple input tensors, absent membership, missing roots and invalid timestamps are counted in `sender.invalid`. Monitor `sender.dropped` separately. Framework, Flight Recorder and NCCL sequences have independent namespaces. One sender assigns a separate source instance and contiguous event sequence to each provider. Its public `sequence` counter still counts attempts across providers.
+
+To trace a trusted framework-to-profiler call, prepare matching global and local membership registrations even for small groups. For the process binding use the Agent's process identity with opaque ID `<boot-id>:<host-tgid>` encoded as ProtoJSON bytes and generation equal to Linux task start ticks converted to nanoseconds. Pin the two 64-character lowercase digest strings, decoded from the registration files' Base64, in the Worker's `trusted_memberships`. Supply `nccl_profiler` to `ProcessGroupTrace` as the absolute path of the already loaded profiler. The same-thread call token must appear on exactly two host arrivals. The Worker checks both mapping digests, device, process generation, operation, rank conversion, dtype, count and attempt. Dispatch onto another thread, duplicate backend calls and untrusted snapshots leave the bridge unproven. Clearing `trusted_memberships` disables new bridges.
+
+For independently ordered point-to-point streams pass `channel`, `segment` and `attempt` on both sides of `point_to_point`. The logical operation key remains distinct from the physical channels recorded by NCCL proxy callbacks. A protocol instrument with directly observed progress can pass `measured_service=(begin_ns, end_ns)` to `EventSender.emit` on a successful transfer or completion with a registered device. Use a single contiguous Unix-nanosecond interval. A private per-operation resource binds the emitted service slice to its parent. Replay requires exact timestamps and the verified dependency.
 
 ### Large groups
 
@@ -117,9 +133,23 @@ export ETRACE_MEMBERSHIP_FILE="/run/etrace/registrations-17/${LOCAL_GROUP_RANK}.
 
 Distribute only the matching file to each process. If several groups share a process, combine their entries under the same job's `groups` array. Rank zero alone publishes the ordered mappings in packets of at most 256 entries and at most 65,536 encoded bytes. Other ranks emit the same canonical digest with their own process and device binding. Configure a single owner per group, rank space and epoch across providers to avoid duplicate chunks. The SDK admission limit is 50,000 members. Snapshot and graph budgets apply separately. Missing support increments Python's `unsupported_contract` counter or emits an NCCL `unsupported_contract` gap. A missing registration or a mismatched identity cannot fall back to a truncated group.
 
+Within one bounded window, ordered required members are partitioned at 256 ranks or a one-second readiness span. Leaves retain the covered rank offsets, ready bitmap, gaps, top two lower and upper times, candidate references and input digest. The binary merge verifies contiguous offsets and the final bitmap. The window and result budgets still apply. A cut without the required phases and evidence cannot authorize a complete gate.
+
 ### Verbs
 
 Link `libetrace-verbs.so` with [etrace_verbs.h](../sdk/rdma/etrace_verbs.h). Create one `etrace_qp_open(qp, port, lifetime)` tracker per fresh QP. Use a dedicated send CQ, a single owner for posting and polling, unique outstanding WR IDs and individually signaled sends. Replace the two corresponding calls with `etrace_post_send` and `etrace_poll_send`. The wrapper preserves verbs return codes and records only accepted requests and returned completions. Inspect `etrace_qp_dropped`, drain the CQ and call `etrace_qp_close` before releasing the QP or CQ. Overlapping WR ID reuse is ambiguous and cannot be matched again in that tracker. Unsignaled sends, shared CQs, direct verbs and opaque NCCL transports are unsupported. No remote causal link follows solely from a local completion.
+
+For an instrumented receive, the transport owner can supply a private `ETRACE_TRANSPORT_MAP_FILE` at communicator creation. The map is limited to 2 MiB and 4,096 unique segments. An entry binds one measured NCCL receive step to the exact transfer token and connection epoch exchanged with the verbs adapter.
+
+```json
+{"job_id":"attempt-17","host_id":"node-0","segments":[
+  {"group_uuid":"nccl-000000000000004d","epoch":1,"sequence_namespace":"nccl_v5:AllReduce",
+   "sequence":0,"rank":0,"peer_rank":1,"channel":0,"segment":0,"attempt":0,
+   "bytes":32,"transfer_id":"rdma-segment","connection_epoch":3}
+]}
+```
+
+The current NCCL mapping requires the observed receive length to equal the operation byte count. Omit partial segments whose lengths differ. A framework receive can instead supply `transport=(transfer_id, connection_epoch)` to `EventSender.emit` with explicit channel and segment. The Worker resolves the link only when post, remote visibility, and remote consumption facts from the authorized transport export all match. Local completion, compatible timestamps or a map alone are insufficient. Unset the map and recreate the communicator to disable these bindings.
 
 ## Acceptance and rollback
 
@@ -131,5 +161,7 @@ torchrun --standalone --nproc-per-node=2 benchmark/nccl/acceptance.py --mode dev
 ```
 
 The workload verifies graph replay, stream event re-recording, two communicators, all-reduce results and P2P payloads. Run five independent repetitions with distinct attempt IDs. Preserve each rank's stdout as control data. Compare measured call intervals, rank, group and step with downstream events and diagnoses, and inspect missing ranks, clock bounds and drop counters. A successful workload alone cannot certify evidence delivery or inference accuracy. Missing hardware yields exit 77 in a worker. For RDMA, separately confirm fabric selection and run a signaled verbs workload on two real endpoints. The Socket transport cannot establish RDMA coverage.
+
+The PyTorch sender also reads the receiver-side transport map at startup. A process group observation exposes its exact operation as `observation.op`. A protocol callback with an independently timed progress slice can call `sender.record_progress(observation.op, begin_ns, end_ns)` before polling completion. Use normalized Unix nanoseconds. The sender consumes the pending measurement and matching receiver segment once. Ambiguous measurements lose their binding. The callback queue has capacity for 4096 operations per sender. Poll time, host proxy duration and the interval between CUDA markers do not establish progress service.
 
 Roll back by disabling the application wrappers and removing the profiler and injection environment variables before restarting the application. Disable the agent SDK socket if it is unused. Existing host probes remain independent.

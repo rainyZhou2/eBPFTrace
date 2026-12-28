@@ -153,6 +153,8 @@ causality::Status FactPipeline::emit(v1::Event event) {
 	};
 	normalize(event.mutable_stamp());
 	normalize(finish(event));
+	if (event.activity().coverage_heartbeat().has_watermark())
+		normalize(event.mutable_activity()->mutable_coverage_heartbeat()->mutable_watermark());
 	if (event.has_coverage_manifest() && event.coverage_manifest().has_watermark())
 		normalize(event.mutable_coverage_manifest()->mutable_watermark());
 	if (!causality::valid(event))

@@ -3,6 +3,7 @@
 
 #include <sys/socket.h>
 #include <unistd.h>
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <fstream>
@@ -58,6 +59,14 @@ int main() {
 	codec(out, *decode(&context));
 	const auto pulse = receipt + ".heartbeat";
 	codec.heartbeat(out, 0);
+	auto read = [&] {
+		char bytes[65536];
+		const auto n = recv(fd, bytes, sizeof(bytes), MSG_DONTWAIT);
+		assert(n > 0);
+		return Json::parse(bytes, bytes + n);
+	};
+	auto first = read().at("activity").at("coverage_heartbeat");
+	assert(first.at("source") == "dedicated" && first.at("last_seq") == 0);
 	{
 		std::ifstream idle(pulse);
 		auto status = Json::parse(idle);
@@ -91,6 +100,8 @@ int main() {
 			assert(e["resources"].back()["kind"] == "cuda_context");
 			continue;
 		}
+		assert(std::ranges::any_of(e["resources"],
+		                           [](const auto& r) { return r.at("kind") == "cuda_context"; }));
 		assert(e["id"]["source_instance"] == "dedicated" && e["id"]["sequence"] == seq);
 		assert(e["activity"]["activity_kind"] == (seq == 1 ? "cuda_memset" : "communication_progress"));
 		const auto& resources = e["resources"];
@@ -98,6 +109,8 @@ int main() {
 		assert(resources.back() == identity("gpu", card, 9, "node"));
 	}
 	codec.heartbeat(out, 0);
+	auto second_pulse = read().at("activity").at("coverage_heartbeat");
+	assert(second_pulse.at("event_count") == 2 && second_pulse.at("watermark").at("raw_ns") == 101);
 	{
 		std::ifstream active(pulse);
 		auto device = Json::parse(active).at("devices").at(0);

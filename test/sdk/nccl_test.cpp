@@ -7,10 +7,13 @@
 
 #include <cassert>
 #include <cstring>
+#include <fstream>
 #include <set>
 #include <thread>
 
 extern "C" ncclProfiler_v5_t ncclProfiler_v5;
+extern "C" int etrace_nccl_operation_begin(uint64_t token, uint32_t attempt);
+extern "C" int etrace_nccl_operation_end(uint64_t token);
 
 using etrace::sdk::Json;
 
@@ -54,6 +57,12 @@ void test_callbacks(int socket, bool overflow) {
 		void* child = nullptr;
 		assert(ncclProfiler_v5.startEvent(context, &child, &step) == ncclSuccess && child);
 		assert(ncclProfiler_v5.recordEventState(child, ncclProfilerProxyStepRecvWait, nullptr) == ncclSuccess);
+		if (i == 0) {
+			ncclProfilerEventStateArgs_v5_t args{};
+			args.proxyStep.transSize = 32;
+			assert(ncclProfiler_v5.recordEventState(child, ncclProfilerProxyStepRecvFlushWait, &args) ==
+			       ncclSuccess);
+		}
 		assert(ncclProfiler_v5.stopEvent(child) == ncclSuccess);
 		assert(ncclProfiler_v5.stopEvent(op) == ncclSuccess);
 	}
@@ -77,6 +86,13 @@ void test_callbacks(int socket, bool overflow) {
 			assert(row["collective"]["role"] == "RECV");
 			assert(row["collective"]["phase_origin"] == "nccl_proxy_callback");
 			assert(row["collective"]["channel"] == row["collective"]["segment"].get<int>() % 2);
+			if (row["collective"]["segment"] == 0) {
+				assert(row["collective"]["transport_id"] == "rdma-segment");
+				assert(row["collective"]["connection_epoch"] == 3);
+				assert(row["collective"]["outcome"] == "SATISFIED");
+				assert(row["resources"].back()["kind"] == "rdma_transfer");
+			} else
+				assert(!row["collective"].contains("transport_id"));
 			segments.insert(row["collective"]["segment"].get<unsigned>());
 			transfers.insert(row["resources"][1]["opaque_id"].get<std::string>());
 		} else if (row["collective"]["phase"] == "DEVICE_COMPLETE") {
@@ -144,7 +160,23 @@ int main() {
 	std::memcpy(address.sun_path, path, std::strlen(path) + 1);
 	const int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
 	assert(fd >= 0 && bind(fd, reinterpret_cast<sockaddr*>(&address), sizeof(address)) == 0);
+	assert(etrace_nccl_operation_begin(0, 1) != 0);
+	assert(etrace_nccl_operation_begin(41, 1) == 0);
+	assert(etrace_nccl_operation_begin(42, 1) != 0);
+	assert(etrace_nccl_operation_end(42) != 0);
+	assert(etrace_nccl_operation_end(41) == 0);
+	auto mapping = std::string(path) + ".rdma";
+	{
+		std::ofstream file(mapping);
+		file << R"({"job_id":"job","host_id":"node","segments":[{"group_uuid":"nccl-000000000000004d",
+		 "epoch":9,"sequence_namespace":"nccl_v5:AllReduce","sequence":0,"rank":0,"peer_rank":1,"channel":0,
+		 "segment":0,"attempt":0,"bytes":32,"transfer_id":"rdma-segment","connection_epoch":3}]})";
+		assert(file.good());
+	}
+	assert(setenv("ETRACE_TRANSPORT_MAP_FILE", mapping.c_str(), 1) == 0);
 	test_callbacks(fd, false);
+	assert(unsetenv("ETRACE_TRANSPORT_MAP_FILE") == 0);
+	assert(unlink(mapping.c_str()) == 0);
 	test_callbacks(fd, true);
 	test_large_group(fd);
 	close(fd);

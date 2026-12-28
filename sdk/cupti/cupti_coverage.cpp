@@ -9,6 +9,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <format>
 #include <stdexcept>
 #include <utility>
 
@@ -140,6 +141,9 @@ void CuptiCoverage::send(Publisher& out, uint32_t ordinal, uint32_t context, Jso
 	}
 	auto& device = it->second;
 	auto& resources = fact["resources"];
+	if (context)
+		resources.push_back(
+		        identity("cuda_context", std::format("{}:{}", out.instance(), context), 1, out.host()));
 	resources.push_back(device.scope);
 	if (device.parent != device.scope)
 		resources.push_back(device.parent);
@@ -177,6 +181,20 @@ void CuptiCoverage::heartbeat(Publisher& out, uint64_t lost, bool invalidated) c
 	for (auto& [ordinal, d] : devices_) {
 		if (!d.source)
 			continue;
+		Json pulse = {{"source", d.source->instance()},
+		              {"epoch", d.epoch},
+		              {"last_seq", d.source->sequence()},
+		              {"event_count", d.records.size()},
+		              {"invalidated", invalidated || d.invalid},
+		              {"dropped", std::max(lost, out.gaps()) + d.source->dropped()}};
+		if (watermarks[ordinal])
+			pulse["watermark"] = out.stamp(watermarks[ordinal]);
+		if (!out.send({{"contract_revision", 1},
+		               {"resources", Json::array({d.scope})},
+		               {"activity",
+		                {{"activity_kind", "coverage_heartbeat"}, {"coverage_heartbeat", std::move(pulse)}}}},
+		              unix_ns()))
+			out.gap(1, "cupti_heartbeat_delivery_failed");
 		devices.push_back({{"source", d.source->instance()},
 		                   {"epoch", d.epoch},
 		                   {"last_seq", d.source->sequence()},

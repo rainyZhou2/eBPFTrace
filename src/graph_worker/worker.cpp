@@ -6,6 +6,7 @@
 #include "causality/incremental.h"
 #include "causality/manifest.h"
 #include "causality/solver_policy.h"
+#include "causality/stage_replay.h"
 #include "graph_worker/evidence_metrics.h"
 #include "graph_worker/heartbeat.h"
 #include "platform/backoff.h"
@@ -77,22 +78,6 @@ void pin_feedback(v1::SolverPolicy& policy, const v1::Diagnosis& parent, const v
 	}
 	for (const auto& gap : gaps)
 		policy.add_previous_gaps(gap);
-}
-
-void apply_feedback(v1::Diagnosis& result, const v1::SolverPolicy& policy) {
-	if (!policy.feedback_available())
-		return;
-	bool improved = false;
-	if (!result.truncated() && verified_edges(result) > policy.previous_semantic_edges()) {
-		for (const auto& gap : policy.previous_gaps())
-			if (std::ranges::find(result.unknown_reasons(), gap) == result.unknown_reasons().end()) {
-				improved = true;
-				result.set_closed_gaps(result.closed_gaps() + 1);
-			}
-	}
-	result.set_unproductive_rounds(improved || result.status() == "COMPLETE"
-	                                       ? 0
-	                                       : std::min(2u, policy.previous_unproductive_rounds() + 1));
 }
 
 std::string partition_key(std::string_view tenant, const Job& job) {
@@ -209,15 +194,44 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 		const auto load_start = Clock::now();
 		if (recovery_expired(now()))
 			throw PublicationError("committed_recovery_timeout");
-		auto input = resuming ? committed_input(repo, tenant, job, budget)
-		                      : repo.load(tenant, job, budget.max_events, budget.max_input_bytes);
+		auto input = [&] {
+			if (resuming)
+				return committed_input(repo, tenant, job, budget);
+			auto staged = load_collective_stages(
+			        tenant, job.request, job.revision, job.input_cutoff, budget,
+			        [&](int64_t begin, int64_t end, size_t max_events, size_t max_bytes) {
+				        auto part = job;
+				        part.request.set_begin_ns(begin);
+				        part.request.set_end_ns(end);
+				        return repo.load(tenant, part, max_events, max_bytes);
+			        });
+			if (budget.interrupted())
+				throw Error("interrupted input load");
+			if (staged) {
+				metrics.timing("stage_load", "ok",
+				               std::chrono::duration<double>(Clock::now() - load_start).count());
+				return std::move(*staged);
+			}
+			return repo.load(tenant, job, budget.max_events, budget.max_input_bytes);
+		}();
 		if (recovery_expired(now()))
 			throw PublicationError("committed_recovery_timeout");
 		metrics.load.Observe(std::chrono::duration<double>(Clock::now() - load_start).count());
 		metrics.timing("load", "ok", std::chrono::duration<double>(Clock::now() - load_start).count());
 		if (resuming) {
-			if (!restore_solver_policy(input, budget))
+			if (!restore_solver_policy(input, budget)) {
+				const auto& policy = input.solver_policy();
+				if (input.has_manifest() && verify_manifest(input) && !policy.rule_version().empty() &&
+				    !policy.algorithm_version().empty() &&
+				    (policy.algorithm_version() != kSolverAlgorithm ||
+				     policy.rule_version() != kExecutionRules)) {
+					metrics.timing(
+					        "recovery", "incompatible",
+					        std::chrono::duration<double>(Clock::now() - load_start).count());
+					return false;
+				}
 				throw InvalidSnapshot();
+			}
 		} else {
 			for (const auto& ref : opts.references)
 				if (ref.diagnosis_id == job.id && ref.revision == job.revision) {
@@ -285,7 +299,7 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 			diagnosis.set_capture_ref(job.request.capture_ref());
 			diagnosis.set_parent_revision(job.request.parent_revision());
 			diagnosis.set_round(job.request.round());
-			apply_feedback(diagnosis, input.solver_policy());
+			resolve_probe_trials(diagnosis, input, job.request);
 			if (diagnosis.status() == "COMPLETE" || diagnosis.unproductive_rounds() >= 2 ||
 			    job.request.round() >= 3 ||
 			    (job.request.trigger_deadline_ns() &&
@@ -397,8 +411,11 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 				if (stop.stop_requested())
 					break;
 				auto started = Clock::now();
-				metrics.timing("queue_after_poll", "ok",
-				               std::chrono::duration<double>(started - dequeued).count());
+				const double local_queue = std::chrono::duration<double>(started - dequeued).count();
+				metrics.timing("queue_after_poll", "ok", local_queue);
+				if (job.queued_ns >= 0)
+					metrics.timing("queue", "ok",
+					               static_cast<double>(job.queued_ns) / 1e9 + local_queue);
 				const auto before = confirmed;
 				try {
 					confirmed += process_and_confirm(stop, repository, coordinator, tenant, job,

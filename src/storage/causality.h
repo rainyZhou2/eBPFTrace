@@ -25,6 +25,7 @@ struct Job {
 	std::string trace_filter;
 	int64_t oldest_pending_ns = 0;
 	int64_t previous_snapshot_cutoff = 0;
+	int64_t queued_ns = -1;
 };
 
 struct Followup {

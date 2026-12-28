@@ -4,6 +4,7 @@
 #include <map>
 #include <set>
 #include <utility>
+#include <vector>
 
 #include "causality/manifest.h"
 #include "causality/solver_policy.h"
@@ -24,10 +25,7 @@ size_t count(const v1::WindowInput& input) {
 	       input.lifecycle_context_size();
 }
 
-bool eligible(const v1::WindowInput& input, v1::Phase phase) {
-	if (!input.has_manifest() || input.begin_ns() < 0 || input.begin_ns() >= input.end_ns() ||
-	    input.end_ns() > input.manifest().cutoff_ns() || !valid(input.target()))
-		return false;
+bool valid_events(const v1::WindowInput& input, std::optional<v1::Phase> phase) {
 	bool found = false;
 	for (const auto& e : input.events()) {
 		if (!valid(e) || e.job_id() != input.job_id())
@@ -41,23 +39,32 @@ bool eligible(const v1::WindowInput& input, v1::Phase phase) {
 			return false;
 		if (key(e.id()) == key(input.target())) {
 			const auto range = time_range(t);
-			found = e.collective().phase() == phase && e.collective().outcome() == v1::SATISFIED && range &&
+			found = phase && e.collective().phase() == *phase &&
+			        e.collective().outcome() == v1::SATISFIED && range &&
 			        range->earliest >= input.begin_ns() && range->latest < input.end_ns();
 			if (!found)
 				return false;
 		}
 	}
-	return found;
+	return !phase || found;
 }
 
-bool merge_context(v1::WindowInput& input, const v1::WindowInput& preceding) {
+bool eligible(const v1::WindowInput& input, v1::Phase phase) {
+	return input.has_manifest() && input.begin_ns() >= 0 && input.begin_ns() < input.end_ns() &&
+	       input.end_ns() <= input.manifest().cutoff_ns() && valid(input.target()) && valid_events(input, phase);
+}
+
+bool merge_context(v1::WindowInput& input, const std::vector<const v1::WindowInput*>& slices) {
 	std::map<EventKey, const v1::Event*> known;
 	for (const auto& e : input.events())
 		known.emplace(key(e.id()), &e);
 	v1::WindowInput context;
-	for (const auto* slice : {&preceding, &std::as_const(input)}) {
+	for (const auto* slice : slices) {
 		for (const auto* list : {&slice->lifecycle_context(), &slice->sequence_context()}) {
 			for (const auto& event : *list) {
+				if (!valid(event) || event.job_id() != input.job_id() ||
+				    (list == &slice->lifecycle_context() && !event.has_lifecycle()))
+					return false;
 				const auto [it, fresh] = known.emplace(key(event.id()), &event);
 				if (!fresh) {
 					if (it->second->SerializeAsString() != event.SerializeAsString())
@@ -67,10 +74,10 @@ bool merge_context(v1::WindowInput& input, const v1::WindowInput& preceding) {
 				if (!event.stamp().has_normalized_ns())
 					return false;
 				const auto at = event.stamp().normalized_ns();
-				if (at >= preceding.begin_ns() && at < input.end_ns())
+				if (at >= input.begin_ns() && at < input.end_ns())
 					return false;
 				if (list == &slice->lifecycle_context() || event.has_lifecycle()) {
-					if (at >= preceding.begin_ns())
+					if (at >= input.begin_ns())
 						return false;
 					*context.add_lifecycle_context() = event;
 				} else
@@ -100,7 +107,149 @@ bool connected(const v1::Diagnosis& report, const v1::EventId& source) {
 		       outgoing.contains(gate.aggregate_id());
 	});
 }
+
+constexpr int64_t kStageNs = 300'000'000'000LL;
+constexpr int64_t kMaxStages = 12;
+
+struct Anchors {
+	std::map<EventKey, size_t> ready, completed;
+
+	void record(const v1::WindowInput& stage, const v1::Event& event, size_t ordinal) {
+		if (!event.has_collective() || event.collective().outcome() != v1::SATISFIED)
+			return;
+		const auto range = time_range(start(event));
+		if (!range || range->earliest < stage.begin_ns() || range->latest >= stage.end_ns())
+			return;
+		if (event.collective().phase() == v1::DEVICE_READY)
+			ready.emplace(key(event.id()), ordinal);
+		if (event.collective().phase() == v1::DEVICE_COMPLETE)
+			completed.emplace(key(event.id()), ordinal);
+	}
+
+	bool covers(const v1::Diagnosis& report, size_t stages) const {
+		struct Span {
+			size_t first = kMaxStages, last = 0;
+			bool targets_request = false;
+		};
+		std::map<std::string_view, Span> gates;
+		for (const auto& gate : report.aggregate_nodes())
+			if (gate.complete())
+				gates.try_emplace(gate.aggregate_id());
+		for (const auto& edge : report.aggregate_edges()) {
+			if (edge.grade() != v1::SEMANTIC || edge.relation() != v1::RELATION_COLLECTIVE_GATE)
+				continue;
+			const auto& p = edge.prerequisite();
+			const auto& d = edge.dependent();
+			if (p.has_event() && d.has_aggregate_id()) {
+				auto gate = gates.find(d.aggregate_id());
+				const auto at = ready.find(key(p.event()));
+				if (gate != gates.end() && at != ready.end())
+					gate->second.first = std::min(gate->second.first, at->second);
+			} else if (p.has_aggregate_id() && d.has_event()) {
+				auto gate = gates.find(p.aggregate_id());
+				const auto at = completed.find(key(d.event()));
+				if (gate != gates.end() && at != completed.end()) {
+					gate->second.last = std::max(gate->second.last, at->second);
+					gate->second.targets_request |= key(d.event()) == key(report.target());
+				}
+			}
+		}
+		// An input and output of the same gate can straddle several otherwise empty stages.
+		std::vector<bool> cuts(stages - 1);
+		bool target_proven = false;
+		for (const auto& [_, span] : gates) {
+			if (span.first >= span.last)
+				continue;
+			std::fill(cuts.begin() + span.first, cuts.begin() + span.last, true);
+			target_proven |= span.targets_request;
+		}
+		return target_proven && std::find(cuts.begin(), cuts.end(), false) == cuts.end();
+	}
+};
 }  // namespace
+
+std::optional<v1::WindowInput> load_collective_stages(std::string_view tenant, const v1::DiagnosisRequest& request,
+                                                      uint64_t revision, int64_t cutoff, const SolveBudget& budget,
+                                                      const StageLoader& load) {
+	if (request.has_impact() || request.begin_ns() < 0 || request.end_ns() <= request.begin_ns() ||
+	    request.end_ns() > cutoff || !valid(request.target()) || !revision || tenant.empty() ||
+	    request.job_id().empty() || !load)
+		return std::nullopt;
+	const auto duration = request.end_ns() - request.begin_ns();
+	if (duration <= kStageNs || duration > kStageNs * kMaxStages)
+		return std::nullopt;
+
+	v1::WindowInput merged;
+	merged.set_tenant(std::string(tenant));
+	merged.set_job_id(request.job_id());
+	merged.set_revision(revision);
+	merged.set_begin_ns(request.begin_ns());
+	merged.set_end_ns(request.end_ns());
+	*merged.mutable_target() = request.target();
+	pin_solver_policy(merged, budget);
+	const auto policy = merged.solver_policy().SerializeAsString();
+	std::vector<v1::WindowInput> stages;
+	size_t remaining_events = budget.max_events, remaining_bytes = budget.max_input_bytes;
+	// Probe the target first, so non-collective requests need at most one extra read.
+	for (auto end = request.end_ns(); end > request.begin_ns();) {
+		if (budget.interrupted() || !remaining_events || !remaining_bytes)
+			return std::nullopt;
+		const auto begin = std::max(request.begin_ns(), end - kStageNs);
+		auto part = load(begin, end, remaining_events, remaining_bytes);
+		const auto bytes = part.ByteSizeLong();
+		const auto events = count(part);
+		if (budget.interrupted() || part.truncated() || part.targeted_slice() || bytes > remaining_bytes ||
+		    events > remaining_events || part.tenant() != tenant || part.job_id() != request.job_id() ||
+		    part.begin_ns() != begin || part.end_ns() != end || part.revision() != revision ||
+		    part.input_cutoff_ns() < 0 || part.input_cutoff_ns() > cutoff ||
+		    part.target().SerializeAsString() != request.target().SerializeAsString() ||
+		    part.has_solver_policy() != part.has_manifest() ||
+		    (part.has_manifest() && (part.manifest().cutoff_ns() != cutoff || !verify_manifest(part) ||
+		                             part.solver_policy().SerializeAsString() != policy)) ||
+		    !valid_events(part, stages.empty() ? std::optional{v1::DEVICE_COMPLETE} : std::nullopt))
+			return std::nullopt;
+		remaining_events -= events;
+		remaining_bytes -= bytes;
+		merged.set_input_cutoff_ns(std::max(merged.input_cutoff_ns(), part.input_cutoff_ns()));
+		stages.push_back(std::move(part));
+		end = begin;
+	}
+
+	std::vector<const v1::WindowInput*> slices;
+	std::map<EventKey, const v1::Event*> facts;
+	Anchors anchors;
+	for (auto it = stages.rbegin(); it != stages.rend(); ++it) {
+		for (const auto& event : it->events()) {
+			if (budget.interrupted())
+				return std::nullopt;
+			const auto [prior, fresh] = facts.emplace(key(event.id()), &event);
+			if (!fresh) {
+				if (prior->second->SerializeAsString() != event.SerializeAsString())
+					return std::nullopt;
+				continue;
+			}
+			const auto mappings = static_cast<size_t>(event.group_membership().mappings_size());
+			if (mappings > remaining_events)
+				return std::nullopt;
+			remaining_events -= mappings;
+			anchors.record(*it, event, slices.size());
+			*merged.add_events() = event;
+		}
+		slices.push_back(&*it);
+	}
+	if (anchors.ready.empty() || !merge_context(merged, slices) || budget.interrupted())
+		return std::nullopt;
+	seal_snapshot(merged, cutoff);
+	if (merged.ByteSizeLong() > budget.max_input_bytes)
+		return std::nullopt;
+	const auto proof = solve(merged, budget);
+	const auto& coverage = proof.coverage();
+	if (budget.interrupted() || proof.truncated() || proof.ByteSizeLong() > budget.max_result_bytes ||
+	    static_cast<size_t>(proof.aggregate_nodes_size()) > remaining_events || coverage.rejected_events() ||
+	    coverage.conflicting_ids() || coverage.sources_with_gaps() || !anchors.covers(proof, stages.size()))
+		return std::nullopt;
+	return merged;
+}
 
 v1::Diagnosis replay_stages(v1::WindowInput preceding, v1::WindowInput current, SolveBudget budget) {
 	const auto events = count(preceding) + count(current);
@@ -123,9 +272,9 @@ v1::Diagnosis replay_stages(v1::WindowInput preceding, v1::WindowInput current, 
 	                               sha256_hex(current.SerializeAsString()));
 	for (auto& e : *preceding.mutable_events())
 		*current.add_events() = std::move(e);
-	if (!merge_context(current, preceding))
-		return rejected("conflicting_stage_context");
 	current.set_begin_ns(preceding.begin_ns());
+	if (!merge_context(current, {&preceding, &current}))
+		return rejected("conflicting_stage_context");
 	current.set_input_cutoff_ns(std::max(preceding.input_cutoff_ns(), current.input_cutoff_ns()));
 	current.set_revision(1);
 	seal_snapshot(current, cutoff);

@@ -451,6 +451,146 @@ TEST_F(CollectiveGraphTest, JoinsOnlyProvenAdjacentStagesAtOneCutoff) {
 	EXPECT_EQ(replay_stages(previous, input).status(), "FAILED");
 }
 
+TEST_F(CollectiveGraphTest, WorkerStagesRetainOneReplayableSnapshotAndGlobalLimits) {
+	constexpr int64_t span = 300'000'000'000LL;
+	phase(0, v1::DEVICE_READY, 2);
+	auto& next = phase(1, v1::DEVICE_READY, 2);
+	next.mutable_stamp()->set_normalized_ns(span + 1);
+	next.mutable_stamp()->set_raw_ns(span + 1);
+	auto& finish = phase(0, v1::DEVICE_COMPLETE, 2);
+	finish.mutable_stamp()->set_normalized_ns(2 * span + 1);
+	finish.mutable_stamp()->set_raw_ns(2 * span + 1);
+	input.set_end_ns(3 * span);
+	input.set_revision(4);
+	v1::DiagnosisRequest request;
+	request.set_job_id(input.job_id());
+	request.set_end_ns(input.end_ns());
+	*request.mutable_target() = input.target();
+	SolveBudget budget;
+	int reads = 0;
+	size_t raw_bytes = 0;
+	auto load = [&](int64_t begin, int64_t end, size_t events, size_t bytes) {
+		EXPECT_EQ(end, input.end_ns() - reads * span);
+		EXPECT_EQ(begin, end - span);
+		EXPECT_EQ(events, budget.max_events - reads);
+		EXPECT_EQ(bytes, budget.max_input_bytes - raw_bytes);
+		++reads;
+		auto part = input;
+		part.set_begin_ns(begin);
+		part.set_end_ns(end);
+		part.clear_events();
+		*part.add_events() = input.events(3 - reads);
+		raw_bytes += part.ByteSizeLong();
+		return part;
+	};
+	const auto merged = load_collective_stages("tenant", request, 4, input.end_ns(), budget, load);
+	ASSERT_TRUE(merged);
+	EXPECT_EQ(reads, 3);
+	EXPECT_EQ(merged->revision(), 4u);
+	EXPECT_EQ(merged->manifest().fact_count(), 3u);
+	auto canonical = input;
+	pin_solver_policy(canonical, budget);
+	seal_snapshot(canonical, input.end_ns());
+	EXPECT_EQ(merged->SerializeAsString(), canonical.SerializeAsString());
+	auto artifact = *merged;
+	artifact.clear_revision();
+	v1::WindowInput restored;
+	ASSERT_TRUE(restored.ParseFromString(artifact.SerializeAsString()));
+	ASSERT_TRUE(restore_solver_policy(restored, budget));
+	restored.set_revision(4);
+	const auto report = solve(restored, budget);
+	EXPECT_EQ(report.aggregate_edges_size(), 3);
+	EXPECT_EQ(report.SerializeAsString(), solve(canonical, budget).SerializeAsString());
+
+	auto attempt = [&] {
+		reads = 0;
+		raw_bytes = 0;
+		return load_collective_stages("tenant", request, 4, input.end_ns(), budget, load);
+	};
+	budget.max_events = 2;
+	EXPECT_FALSE(attempt());
+	EXPECT_EQ(reads, 2);
+	budget.max_events = 3;
+	EXPECT_FALSE(attempt());  // No room for the collective gate.
+	budget = {};
+	budget.max_input_bytes = 1;
+	EXPECT_FALSE(attempt());
+	EXPECT_EQ(reads, 1);
+	budget = {};
+	budget.max_edges = 2;
+	EXPECT_FALSE(attempt());
+	budget = {};
+	request.set_end_ns(span);
+	EXPECT_FALSE(attempt());
+	EXPECT_EQ(reads, 0);
+	request.set_end_ns(input.end_ns());
+	request.mutable_impact();
+	EXPECT_FALSE(attempt());
+	EXPECT_EQ(reads, 0);
+}
+
+TEST_F(CollectiveGraphTest, WorkerStagesRejectUnprovenCutsConflictsAndInterruptedLoads) {
+	constexpr int64_t span = 300'000'000'000LL;
+	phase(0, v1::DEVICE_READY, 1);
+	auto& finish = phase(0, v1::DEVICE_COMPLETE, 1);
+	finish.mutable_stamp()->set_raw_ns(span + 5);
+	finish.mutable_stamp()->set_normalized_ns(span + 5);
+	input.set_end_ns(2 * span);
+	v1::DiagnosisRequest request;
+	request.set_job_id(input.job_id());
+	request.set_end_ns(input.end_ns());
+	*request.mutable_target() = input.target();
+	SolveBudget budget;
+	int reads = 0;
+	auto attempt = [&](const auto& mutate) {
+		reads = 0;
+		return load_collective_stages("tenant", request, 1, input.end_ns(), budget,
+		                              [&](int64_t begin, int64_t end, size_t, size_t) {
+			                              ++reads;
+			                              auto part = input;
+			                              part.set_begin_ns(begin);
+			                              part.set_end_ns(end);
+			                              part.clear_events();
+			                              *part.add_events() = input.events(begin == 0 ? 0 : 1);
+			                              if (begin)
+				                              *part.add_sequence_context() = input.events(0);
+			                              mutate(part);
+			                              return part;
+		                              });
+	};
+	const auto valid = attempt([](auto&) {});
+	ASSERT_TRUE(valid);
+	EXPECT_EQ(valid->manifest().fact_count(), 2u);
+	EXPECT_TRUE(valid->sequence_context().empty());
+	EXPECT_FALSE(attempt([](auto& stage) { stage.set_targeted_slice(true); }));
+	EXPECT_EQ(reads, 1);
+	EXPECT_FALSE(attempt([](auto& stage) { stage.set_truncated(true); }));
+	EXPECT_FALSE(attempt([](auto& stage) { stage.set_revision(2); }));
+	EXPECT_FALSE(attempt([](auto& stage) { stage.set_tenant("other"); }));
+	EXPECT_FALSE(attempt([](auto& stage) { stage.set_end_ns(stage.end_ns() - 1); }));
+	EXPECT_FALSE(attempt([](auto& stage) { stage.set_input_cutoff_ns(stage.end_ns() + 1); }));
+	EXPECT_FALSE(attempt([](auto& stage) {
+		pin_solver_policy(stage, {});
+		seal_snapshot(stage, stage.end_ns() + 1);
+	}));
+	EXPECT_FALSE(attempt([](auto& stage) {
+		if (stage.begin_ns())
+			stage.mutable_sequence_context(0)->mutable_collective()->set_attempt(1);
+	}));
+	EXPECT_FALSE(attempt([](auto& stage) {
+		if (stage.begin_ns())
+			stage.mutable_events(0)->mutable_collective()->set_attempt(1);
+	}));
+	EXPECT_FALSE(attempt([](auto& stage) {
+		if (stage.begin_ns())
+			stage.mutable_events(0)->mutable_stamp()->set_uncertainty_ns(6);
+	}));
+	std::stop_source cancel;
+	budget.stop = cancel.get_token();
+	EXPECT_FALSE(attempt([&](auto&) { cancel.request_stop(); }));
+	EXPECT_EQ(reads, 1);
+}
+
 TEST_F(CollectiveGraphTest, ReplayCommandChecksStageAnchorsBeforePublishingOfflineOutput) {
 	phase(0, v1::DEVICE_READY, 2);
 	phase(1, v1::DEVICE_READY, 2);

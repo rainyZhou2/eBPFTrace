@@ -1,8 +1,10 @@
 #include <gtest/gtest.h>
 #include <atomic>
 #include <thread>
+#include "causality/manifest.h"
 #include "graph_worker/heartbeat.h"
 #include "graph_worker/worker.h"
+#include "platform/digest.h"
 #include "platform/sync.h"
 namespace etrace {
 namespace {
@@ -258,6 +260,26 @@ TEST_F(WorkerRenewal, PinsSolverInputsAcrossTakeover) {
 	EXPECT_EQ(pinned.solver_policy().max_edges(), SolveBudget{}.max_edges);
 	EXPECT_FALSE(pinned.solver_policy().rule_version().empty());
 	EXPECT_FALSE(pinned.solver_policy().algorithm_version().empty());
+}
+
+TEST_F(WorkerRenewal, IncompatiblePinnedSolverDefersWithoutFailingAnotherPool) {
+	attempt(Fault::hidden);
+	ASSERT_EQ(saved.size(), 1u);
+	auto original = saved;
+	v1::WindowInput pinned;
+	ASSERT_TRUE(pinned.ParseFromString(saved.front().data));
+	pinned.mutable_solver_policy()->set_algorithm_version("future-graph");
+	seal_snapshot(pinned, job.input_cutoff);
+	saved.front().data = pinned.SerializeAsString();
+	saved.front().digest = sha256_hex(saved.front().data);
+	attempt();
+	EXPECT_TRUE(failure.empty());
+	EXPECT_EQ(successes, 0);
+	EXPECT_EQ(writes, 1);
+	EXPECT_EQ(lease.commits, 1);
+	saved = original;
+	attempt();
+	EXPECT_EQ(successes, 1);
 }
 
 TEST_F(WorkerRenewal, CommittedSnapshotMustArriveBeforeRecovery) {

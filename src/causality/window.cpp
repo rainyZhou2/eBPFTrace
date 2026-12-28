@@ -185,16 +185,16 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 		// Linux probes multiplex tasks. A single SDK session belongs to one process and PID namespace.
 		if (event.has_execution_scope() && event.provider() != "etrace-linux") {
 			const auto& scope = event.execution_scope();
-			const auto [owner, inserted] = source_processes.emplace(id.first, &scope);
+			const auto [owner, inserted] = source_processes.try_emplace(id.first, &scope);
 			if (!inserted && !same_process(*owner->second, scope))
 				gaps.insert(id.first);
 		}
-		auto [source, new_source] = sources.emplace(id.first, fingerprint);
+		auto [source, new_source] = sources.try_emplace(id.first, fingerprint);
 		if (!new_source && source->second != fingerprint)
 			gaps.insert(id.first);
 		if (conflicts.contains(id))
 			continue;
-		auto [position, inserted] = events.emplace(id, &event);
+		auto [position, inserted] = events.try_emplace(id, &event);
 		if (!inserted) {
 			if (position->second->SerializeAsString() == event.SerializeAsString()) {
 				coverage.set_duplicate_events(coverage.duplicate_events() + 1);
@@ -203,13 +203,13 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 				events.erase(position);
 				gaps.insert(id.first);
 			}
-		} else if (event.ByteSizeLong() > remaining) {
+		} else if (const size_t bytes = event.ByteSizeLong(); bytes > remaining) {
 			events.erase(position);
 			reject(event);
 			mark_boundary(diagnosis, event.id(), "input_budget_exhausted");
 			incomplete_candidates = true;
 		} else {
-			remaining -= event.ByteSizeLong();
+			remaining -= bytes;
 		}
 	}
 
@@ -247,6 +247,7 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 		memberships.add(*event);
 	}
 	memberships.verify();
+	std::vector<const v1::Event*> bindings;
 	EventKey previous{};
 	for (const auto& [id, event] : events) {
 		if (budget.interrupted())
@@ -267,9 +268,8 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 			resource_index_[key(res)].push_back(event);
 		if (event->has_lifecycle())
 			record_lifecycle(*event);
-	}
-	// A time-bounded report cannot narrow a sequence hole, rejection or identity conflict.
-	for (const auto& [id, event] : events) {
+		if (event->has_topology_binding())
+			bindings.push_back(event);
 		if (!event->has_gap())
 			continue;
 		const auto& gap = event->gap();
@@ -282,15 +282,6 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 		if (source != id.first)
 			gaps.insert(id.first);
 	}
-	for (auto it = localized_gaps.begin(); it != localized_gaps.end();) {
-		if (!gaps.insert(it->first).second)
-			it = localized_gaps.erase(it);
-		else
-			++it;
-	}
-	for (const auto& [id, event] : events)
-		if (event->has_topology_binding())
-			topology.add(*event, gaps.contains(id.first));
 	std::set<EventKey> context_ids;
 	for (const auto& anchor : input.lifecycle_context()) {
 		if (budget.interrupted())
@@ -310,6 +301,18 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 			continue;
 		}
 		record_lifecycle(anchor);
+	}
+	// A bounded report cannot narrow a sequence hole, rejected context or identity conflict.
+	for (auto it = localized_gaps.begin(); it != localized_gaps.end();) {
+		if (!gaps.insert(it->first).second)
+			it = localized_gaps.erase(it);
+		else
+			++it;
+	}
+	for (const auto* binding : bindings) {
+		if (budget.interrupted())
+			return;
+		topology.add(*binding, gaps.contains(binding->id().source_instance()));
 	}
 	indexed_units += context_ids.size();
 	coverage.set_accepted_events(static_cast<uint32_t>(events.size()));

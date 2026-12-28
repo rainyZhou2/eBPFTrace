@@ -9,6 +9,7 @@
 #include "causality/engine.h"
 #include "causality/manifest.h"
 #include "causality/solver_policy.h"
+#include "causality/window.h"
 #include "core/causality/facts.h"
 #include "platform/digest.h"
 
@@ -547,6 +548,23 @@ TEST_F(DeviceEvidence, LocalizedGapKeepsClosedFragmentsAndRejectsMissingTimes) {
 	auto missing = solve(input, budget);
 	ASSERT_NE(lookup(missing, "exposed_wait_ns"), nullptr);
 	EXPECT_FALSE(lookup(missing, "exposed_wait_ns")->has_bounds());
+}
+
+TEST_F(DeviceEvidence, RejectedLifecycleContextInvalidatesLocalizedLossRegardlessOfOrdering) {
+	attest();
+	auto* gap = add("delivery", 1, 90, "etrace-agent").mutable_gap();
+	gap->set_reason("delivery_loss");
+	gap->set_affected_source("activities");
+	gap->set_first_time_ns(30);
+	gap->set_last_time_ns(39);
+	auto* anchor = input.add_lifecycle_context();
+	anchor->mutable_id()->set_source_instance("activities");
+	anchor->mutable_id()->set_sequence(999);
+	v1::Diagnosis report;
+	Window window(input, budget, report);
+	EXPECT_EQ(report.coverage().rejected_events(), 1u);
+	EXPECT_TRUE(window.gaps.contains("activities"));
+	EXPECT_FALSE(window.localized_gaps.contains("activities"));
 }
 
 TEST_F(DeviceEvidence, UnrelatedRejectionConflictAndGapDoNotErasePhysicalOrPartitionEvidence) {

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <string>
 
+#include "analysis/storage_io.h"
 #include "causality/engine.h"
 #include "causality/impact.h"
 #include "causality/incremental.h"
@@ -115,6 +116,42 @@ struct StorageTrace {
 		}
 	}
 };
+
+TEST(StorageIO, RetriedQueuePreservesFailureAndDispatch) {
+	StorageTrace trace;
+	auto& queued = trace.add(IO::DEVICE_QUEUE, 5, "a");
+	auto& failed = trace.add(IO::DEVICE_SERVICE, 40, "a");
+	auto& retry = trace.add(IO::DEVICE_QUEUE, 50, "a");
+	auto& service = trace.add(IO::DEVICE_SERVICE, 80, "a");
+	auto request = StorageTrace::identity("storage_request", "request", "job");
+	auto dispatch = [&](v1::Event& queue, v1::Event& io, uint64_t at, uint64_t attempt) {
+		for (auto* event : {&queue, &io}) {
+			event->mutable_storage_io()->set_io_id(queue.id().source_instance());
+			event->mutable_storage_io()->set_attempt(attempt);
+			*event->add_resources() = request;
+		}
+		io.mutable_stamp()->set_raw_ns(at);
+		io.mutable_stamp()->set_normalized_ns(at);
+		*queue.mutable_storage_io()->mutable_end() = io.stamp();
+		*io.mutable_storage_io()->add_accepted() = queue.id();
+	};
+	dispatch(queued, failed, 10, 1);
+	dispatch(retry, service, 60, 2);
+	failed.mutable_storage_io()->set_outcome(v1::TIMED_OUT);
+	*retry.mutable_storage_io()->mutable_retry_after() = failed.id();
+	retry.mutable_storage_io()->set_backoff_ns(10);
+	v1::Diagnosis diagnosis;
+	Window window(trace.input, {}, diagnosis);
+	std::set<std::string> reasons;
+	for (auto* event : {&failed, &retry, &service})
+		EXPECT_EQ(storage_dependencies(window, *event, reasons).size(), 1U);
+	EXPECT_FALSE(reasons.contains("missing_prerequisite"));
+	retry.mutable_storage_io()->set_backoff_ns(11);
+	EXPECT_TRUE(storage_dependencies(window, retry, reasons).empty());
+	retry.mutable_storage_io()->set_backoff_ns(10);
+	queued.mutable_storage_io()->set_io_id("wrong");
+	EXPECT_TRUE(storage_dependencies(window, retry, reasons).empty());
+}
 
 TEST(StorageIO, SplitServicesRequireContiguousSuccessfulExtentsAndBarrier) {
 	StorageTrace trace;

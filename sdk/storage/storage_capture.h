@@ -88,6 +88,11 @@ public:
 	[[nodiscard]] bool merge(std::string_view io, std::span<const RequestRef> requests) noexcept;
 	[[nodiscard]] bool dispatch(std::string_view io, uint64_t at_ns) noexcept;
 	[[nodiscard]] bool complete(std::string_view io, uint64_t at_ns, Outcome) noexcept;
+	[[nodiscard]] bool complete_write(std::string_view io, uint64_t at_ns, Outcome, uint64_t written) noexcept;
+	[[nodiscard]] bool writeback(std::string_view io, std::string_view id, uint64_t dirty_ns,
+	                             uint64_t writeback_ns) noexcept;
+	[[nodiscard]] bool merged_ack(std::string_view io, RequestRef member, std::string_view projection,
+	                              uint64_t at_ns, Outcome) noexcept;
 	[[nodiscard]] bool durable(std::string_view io, uint64_t begin_ns, uint64_t end_ns) noexcept;
 	[[nodiscard]] bool ack(std::string_view io, uint64_t at_ns, Outcome,
 	                       std::span<const std::string_view> segments = {}) noexcept;
@@ -102,6 +107,11 @@ public:
 	[[nodiscard]] uint64_t dropped() const noexcept;
 
 private:
+	friend class ThreeFSObserver;
+	[[nodiscard]] bool reject() noexcept;
+	[[nodiscard]] bool bind_threefs(std::string_view io, std::string_view cluster, std::string_view node,
+	                                std::string_view chunk, std::string_view chain, std::string_view version,
+	                                Operation op, uint64_t offset, uint64_t length) noexcept;
 	struct Impl;
 	std::unique_ptr<Impl> impl_;
 };

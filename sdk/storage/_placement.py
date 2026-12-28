@@ -150,7 +150,7 @@ class Placement:
         b.emit(host, ("binding", key), b.observed, topology_binding=binding)
 
     def route_key(self, record):
-        return token(record["request_id"]), number(record["attempt"]), token(record["target"])
+        return token(record.get("wire_request_id", record["request_id"])), number(record["attempt"]), token(record["target"])
 
     def object_identity(self, record):
         part = None
@@ -161,18 +161,24 @@ class Placement:
             require("part_no" not in record, "part without upload")
         value = digest(self.endpoint, token(record["bucket_token"]), token(record["object_token"]),
                        token(record["version_id"]), record.get("upload_id"), part,
-                       token(record["request_id"]), number(record["attempt"]))
+                       token(record.get("wire_request_id", record["request_id"])), number(record["attempt"]))
         return identity("storage_object", self.batch.cluster, value, self.batch.generation)
 
     def resources(self, request, service, target):
         scope = self.batch.cluster
         if self.backend == "3fs":
+            if "threefs" in service:
+                observed = service["threefs"]
+                require(all(observed[k] == request[k] for k in (
+                    "operation", "offset", "length", "chunk_id", "chain_id", "chain_version")),
+                    "3FS RPC and target disagree")
             name = token(request["chain_id"])
             require(request["table_id"] == self.table["id"] and request["table_version"] == self.table["version"]
                     and request["chain_version"] == self.chains[name]["version"]
                     and service["target"] in self.chains[name]["orderedTargetIds"], "stale chain placement")
             return [self.chain(name), identity("file", scope, request["file_id"], request["file_generation"]),
                     identity("chunk", scope, request["chunk_id"], request["file_generation"])]
+        require(service.get("operation", request["operation"]) == request["operation"], "object operation mismatch")
         for field in ("bucket_token", "object_token", "version_id", "upload_id", "part_no"):
             require(request.get(field) == service.get(field), "object route mismatch")
         obj = self.routes[self.route_key(service)]

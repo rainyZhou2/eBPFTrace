@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Optional Botocore hooks for single-attempt versioned S3 reads and writes."""
+"""Optional Botocore hooks for versioned reads, writes and multipart completion."""
 
 from contextlib import ExitStack
 import os
@@ -10,7 +10,7 @@ import threading
 import time
 import zlib
 
-from _records import number, outcome, require, token
+from _records import digest, number, outcome, require, token
 from storage_capture import MAX_BYTES, MAX_LINE
 
 
@@ -53,6 +53,7 @@ class S3Observer:
         self._context = "etrace_" + secrets.token_hex(16)
         self._rows = {}
         self._inflight = 0
+        self._attempts = 0
         self._closed = False
         self.dropped = 0
         self._stack = None
@@ -60,8 +61,9 @@ class S3Observer:
     def __enter__(self):
         require(not self._closed and not self._stack and self._owner == os.getpid(), "invalid S3 observer lifetime")
         with ExitStack() as stack:
-            for operation in ("GetObject", "PutObject"):
-                for event, handler in (("before-parameter-build", self._begin), ("after-call", self._end),
+            for operation in ("GetObject", "PutObject", "UploadPart", "CompleteMultipartUpload"):
+                for event, handler in (("before-parameter-build", self._begin), ("request-created", self._issue),
+                                       ("response-received", self._response), ("after-call", self._end),
                                        ("after-call-error", self._failure)):
                     key = f"{event}.s3.{operation}"
                     identity = self._context + key
@@ -78,24 +80,57 @@ class S3Observer:
         if os.getpid() != self._owner:
             return
         try:
-            start = time.time_ns()
-            op = "READ" if model.name == "GetObject" else "WRITE"
-            offset, length = 0, None
-            require("PartNumber" not in params, "part requires native upload evidence")
-            if op == "WRITE":
-                length = number(params["ContentLength"])
-                offset = number(params.get("WriteOffsetBytes", 0), 0)
-            elif "Range" in params:
-                match = re.fullmatch(r"bytes=([0-9]{1,19})-([0-9]{1,19})", params["Range"])
-                require(match, "unsupported object extent")
-                offset = number(int(match[1]), 0)
-                length = number(int(match[2]) - offset + 1)
-            bucket = token(self._map("bucket", params["Bucket"]))
-            obj = token(self._map("object", params["Key"]))
+            state = dict(start=time.time_ns(), operation=model.name, attempts=[], offset=0, length=None,
+                         bucket=token(self._map("bucket", params["Bucket"])),
+                         obj=token(self._map("object", params["Key"])), upload="", part=0)
+            if model.name in ("UploadPart", "CompleteMultipartUpload"):
+                state["upload"] = token(self._map("upload", params["UploadId"]))
+                if model.name == "UploadPart":
+                    state.update(part=number(params["PartNumber"], 1, 10000), length=number(params["ContentLength"]))
+                else:
+                    parts = params["MultipartUpload"]["Parts"]
+                    require(isinstance(parts, list) and 1 <= len(parts) <= 64, "multipart capacity")
+                    state["parts"] = [(number(p["PartNumber"], 1, 10000), self._tag(p["ETag"])) for p in parts]
+            elif model.name == "PutObject":
+                state.update(length=number(params["ContentLength"]), offset=number(params.get("WriteOffsetBytes", 0), 0))
+            else:
+                require("PartNumber" not in params, "unsupported read by part")
+                if "VersionId" in params:
+                    state["pinned"] = token(self._map("version", params["VersionId"]))
+                if "Range" in params:
+                    match = re.fullmatch(r"bytes=([0-9]{1,19})-([0-9]{1,19})", params["Range"])
+                    require(match, "unsupported object extent")
+                    offset = number(int(match[1]), 0)
+                    state.update(offset=offset, length=number(int(match[2]) - offset + 1))
             with self._lock:
-                require(len(self._rows) + self._inflight < self._capacity, "S3 capture capacity")
-                context[self._context] = start, op, bucket, obj, offset, length
+                require(self._attempts + self._inflight < self._capacity, "S3 capture capacity")
+                context[self._context] = state
                 self._inflight += 1
+        except Exception:
+            with self._lock:
+                self.dropped += 1
+
+    def _tag(self, raw):
+        require(isinstance(raw, str) and 0 < len(raw) <= 1024, "invalid part tag")
+        return digest(self._context, raw)
+
+    def _issue(self, request, **kwargs):
+        if self._owner != os.getpid():
+            return
+        context = request.context
+        if self._context in context:
+            context[self._context]["issue"] = time.time_ns()
+
+    def _response(self, context, parsed_response, response_dict, **kwargs):
+        if self._owner != os.getpid() or self._context not in context:
+            return
+        try:
+            state = context[self._context]
+            attempts = state["attempts"]
+            require(len(attempts) < 64 and context["retries"]["attempt"] == len(attempts) + 1,
+                    "unknown retry order")
+            wire = token(self._map("request", parsed_response["ResponseMetadata"]["RequestId"]))
+            attempts.append((wire, state.pop("issue"), number(response_dict["status_code"], 100, 599)))
         except Exception:
             with self._lock:
                 self.dropped += 1
@@ -104,25 +139,40 @@ class S3Observer:
         if self._owner != os.getpid() or self._context not in context:
             return
         try:
-            start, op, bucket, obj, offset, length = context.pop(self._context)
+            state = context.pop(self._context)
             metadata = parsed["ResponseMetadata"]
-            require(200 <= http_response.status_code < 300 and metadata.get("RetryAttempts") == 0,
-                    "failed or retried S3 call")
-            require(parsed.get("VersionId") and parsed["VersionId"] != "null", "missing S3 version")
+            code = http_response.status_code
+            require(200 <= code < 300 and "Error" not in parsed, "failed S3 call")
             request = token(self._map("request", metadata["RequestId"]))
-            version = token(self._map("version", parsed["VersionId"]))
-            if op == "READ":
+            attempts = state["attempts"]
+            if not attempts:
+                attempts.append((request, state["start"], code))
+            require(len(attempts) == number(metadata["RetryAttempts"], 0, 63) + 1
+                    and attempts[-1][0] == request and attempts[-1][2] == code
+                    and all(a[2] >= 400 and a[1] <= b[1] for a, b in zip(attempts, attempts[1:])),
+                    "inconsistent S3 attempts")
+            if state["part"]:
+                state["tag"] = self._tag(parsed["ETag"])
+            else:
+                require(parsed.get("VersionId") and parsed["VersionId"].lower() != "null", "missing S3 version")
+                version = token(self._map("version", parsed["VersionId"]))
+                require(state.get("pinned", version) == version, "S3 version mismatch")
+                state["version"] = version
+            if state["operation"] == "GetObject":
                 observed = number(parsed["ContentLength"])
-                if length is not None:
-                    require(observed == length and http_response.status_code == 206, "partial S3 range")
+                if state["length"] is not None:
+                    require(observed == state["length"] and code == 206, "partial S3 range")
                     extent = re.fullmatch(r"bytes (\d+)-(\d+)/\d+", parsed["ContentRange"])
-                    require(extent and int(extent[1]) == offset and int(extent[2]) == offset + observed - 1,
-                            "S3 range mismatch")
-                length = observed
-            encoded = _row("OBJECT", request, 1, op, offset, length, start, self._endpoint, bucket, obj, version, "", 0)
+                    require(extent and int(extent[1]) == state["offset"]
+                            and int(extent[2]) == state["offset"] + observed - 1, "S3 range mismatch")
+                else:
+                    require(code == 200, "unexpected partial response")
+                state["length"] = observed
             with self._lock:
-                require(request not in self._rows, "reused S3 request identity")
-                self._rows[request] = encoded
+                require(request not in self._rows and self._attempts + len(attempts) <= self._capacity,
+                        "duplicate request or capture capacity")
+                self._attempts += len(attempts)
+                self._rows[request] = state
         except Exception:
             with self._lock:
                 self.dropped += 1
@@ -136,6 +186,50 @@ class S3Observer:
                 self._inflight -= 1
                 self.dropped += 1
 
+    def _resolved(self):
+        parts = {}
+        resolved = {}
+        for request, row in self._rows.items():
+            if row["part"]:
+                key = row["bucket"], row["obj"], row["upload"], row["part"]
+                require(key not in parts, "ambiguous upload part")
+                parts[key] = request, row
+            elif not row["upload"]:
+                resolved[request] = row
+        for request, row in self._rows.items():
+            if "parts" not in row:
+                continue
+            cursor, previous = 0, 0
+            for part, tag in row["parts"]:
+                key = row["bucket"], row["obj"], row["upload"], part
+                require(part > previous and key in parts, "missing or unordered upload part")
+                rid, member = parts.pop(key)
+                require(member["tag"] == tag and member["attempts"][-1][1] <= row["attempts"][-1][1],
+                        "unmatched upload evidence")
+                resolved[rid] = dict(member, offset=cursor, version=row["version"])
+                cursor = number(cursor + member["length"])
+                previous = part
+            resolved[request] = dict(row, length=cursor)
+        require(not parts, "upload never completed")
+        return resolved
+
+    def _commit(self, host, commit, resolved):
+        request = token(commit["request_id"])
+        require(commit["host"] == host and request in resolved and commit["predicate"] in ("ANY", "ALL", "QUORUM")
+                and isinstance(commit["accepted"], list)
+                and len(commit["accepted"]) == number(commit["required"], 1, 64), "unbound S3 commit")
+        row = resolved[request]
+        require(not row["part"] and number(commit["attempt"]) == len(row["attempts"]), "unbound S3 attempt")
+        fields = (request, commit["attempt"], number(commit["at_ns"]), outcome(commit["status"]),
+                  commit["predicate"], commit["required"], number(commit.get("decode_start_ns", 0), 0),
+                  number(commit.get("decode_ns", 0), 0), *map(token, commit["accepted"]))
+        if "parts" in row:
+            require(commit["predicate"] == "ALL" and commit["required"] == len(row["parts"])
+                    and commit.get("metadata_status") == "SATISFIED", "unconfirmed multipart metadata")
+            return _row("MULTIPART", self._endpoint, row["bucket"], row["obj"], row["version"], row["upload"], 0,
+                        0, row["length"], "SATISFIED", "SATISFIED", *fields)
+        return _row("COMMIT", *fields)
+
     def seal(self, path, base, *, host, boot, commit=None):
         """A response proves no replica selection. Supply commit only from an independent protocol observer."""
         require(self._owner == os.getpid() and self._closed and not self._inflight and not self.dropped and self._rows,
@@ -143,15 +237,24 @@ class S3Observer:
         require(base["backend"] == "object" and base["endpoint_scope"] == self._endpoint, "endpoint mismatch")
         header = _row("ETRACE_STORAGE_1", token(base["job"]), token(base["cluster"]), token(base["capture_id"]),
                       token(base["snapshot_ref"]), token(host), token(boot), "client")
-        records = list(self._rows.values())
+        records, observed = [], set()
+        resolved = self._resolved()
+        for request, row in resolved.items():
+            for attempt, (wire, start, status) in enumerate(row["attempts"], 1):
+                require(wire not in observed, "reused S3 wire identity")
+                observed.add(wire)
+                # A later version cannot identify a previous failed, unversioned operation.
+                if status >= 400 and "pinned" not in row:
+                    records.append(_row("S3_RETRY", request, attempt, wire, start, status))
+                    continue
+                if "parts" in row:
+                    continue
+                op = "READ" if row["operation"] == "GetObject" else "WRITE"
+                records.append(_row("OBJECT", request, attempt, op, row["offset"], row["length"], start,
+                                    self._endpoint, row["bucket"], row["obj"], row["version"], row["upload"],
+                                    row["part"], *([wire] if len(row["attempts"]) > 1 else [])))
         if commit is not None:
-            require(commit["host"] == host and commit["request_id"] in self._rows and commit["attempt"] == 1
-                    and commit["predicate"] in ("ANY", "ALL", "QUORUM")
-                    and isinstance(commit["accepted"], list)
-                    and len(commit["accepted"]) == number(commit["required"], 1, 64), "unbound S3 commit")
-            records.append(_row("COMMIT", commit["request_id"], 1, number(commit["at_ns"]), outcome(commit["status"]),
-                                commit["predicate"], commit["required"], number(commit.get("decode_start_ns", 0), 0),
-                                number(commit.get("decode_ns", 0), 0), *map(token, commit["accepted"])))
+            records.append(self._commit(host, commit, resolved))
         body = header + b"".join(records)
         require(len(body) + 64 <= MAX_BYTES, "client journal capacity")
         _publish(path, body + _row("SEAL", len(records), zlib.crc32(body)))

@@ -19,6 +19,53 @@ def extent(record):
     return begin, number(record["length"], 1, (1 << 64) - 1 - begin)
 
 
+def same_content(a, b):
+    keys = ("operation", "file_id", "file_generation", "bucket_token", "object_token", "version_id",
+            "upload_id", "part_no")
+    return all(a.get(k) == b.get(k) for k in keys)
+
+
+def projections(service, requests):
+    start, length = extent(service)
+    completed = number(service.get("completed_length", length), 1, length)
+    request = requests[request_key(service)]
+    if "completed_length" in service:
+        require(request["operation"] == "WRITE", "unexpected write length")
+    if "merged" not in service:
+        offset, size = extent(request)
+        require(offset <= start and start + length <= offset + size, "unmapped physical I/O")
+        yield dict(service, length=completed)
+        return
+    members = service["merged"]
+    require(isinstance(members, list) and 2 <= len(members) <= 64 and token(service["physical_id"]),
+            "missing merge identity")
+    cursor, seen = start, set()
+    for part in members:
+        key = request_key(part)
+        member = requests[key]
+        pos, size = extent(member)
+        require(key not in seen and cursor == pos and same_content(request, member)
+                and number(member["issue_ns"]) <= service["issue_ns"], "invalid merge")
+        seen.add(key)
+        cursor += size
+        if key == request_key(service):
+            require(not (part.keys() - {"request_id", "attempt"}), "duplicate primary acknowledgement")
+            child = dict(service)
+        else:
+            require(not (part.keys() - {"request_id", "attempt", "io_id", "ack_ns", "ack_status", "retry_of",
+                                       "backoff_ns"}), "unsupported merged request evidence")
+            child = {k: v for k, v in service.items() if k not in (
+                "segments", "ack_ns", "ack_status", "retry_of", "backoff_ns", "controls", "context_digest")}
+            child.update(part, io_id=token(part.get("io_id", digest("merge", service["io_id"], key))))
+        child.pop("merged")
+        covered = min(size, start + completed - pos)
+        if covered > 0:
+            yield dict(child, offset=pos, length=covered)
+        else:
+            require("ack_ns" not in child, "acknowledged an unwritten range")
+    require(cursor == start + length and request_key(service) in seen, "incomplete merge")
+
+
 class Trace:
     def __init__(self, batch, placement, capture):
         self.batch, self.placement = batch, placement
@@ -31,9 +78,20 @@ class Trace:
             key = request_key(request)
             require(key not in self.requests, "duplicate client attempt")
             self.requests[key] = request
-        self.observations = {token(s["io_id"]): s for s in capture["services"]}
-        require(len(self.observations) == len(capture["services"]) <= 16384, "duplicate or excessive service list")
+        self.observations, physical = {}, set()
+        require(len(self.requests) <= 16384 and len(capture["services"]) <= 16384, "request budget")
         for service in capture["services"]:
+            target = placement.devices[service["target"]]
+            key = (target["host"], target["host_boot"], target["device"], target["device_generation"],
+                   token(service.get("physical_id", service["io_id"])))
+            require(key not in physical, "duplicate physical I/O")
+            physical.add(key)
+            for child in projections(service, self.requests):
+                name = token(child["io_id"])
+                require(name not in self.observations and len(self.observations) < 16384,
+                        "duplicate or excessive service list")
+                self.observations[name] = child
+        for service in self.observations.values():
             self.service(service)
         if "commit" in capture:
             self.commit(capture["commit"], capture.get("join"))
@@ -100,18 +158,6 @@ class Trace:
         require(left < right, "disjoint I/O")
         interval = dict(request_id=request["request_id"], attempt=str(request["attempt"]),
                         offset=str(left), length=str(right - left))
-        if "merged" in s:
-            require(1 < len(s["merged"]) <= 64 and "physical_id" in s, "missing merge identity")
-            cursor, seen = offset, set()
-            for part in s["merged"]:
-                key = request_key(part)
-                r = self.requests[key]
-                pos, size = extent(r)
-                require(key not in seen and cursor == pos and r["operation"] == request["operation"]
-                        and r["issue_ns"] <= begin, "invalid merge")
-                cursor += size
-                seen.add(key)
-            require(cursor == offset + length and request_key(s) in seen, "incomplete merge")
         resource = identity("storage_request", b.job, request["request_id"], self.generation)
         physical = identity("storage_io", host, digest(d["host_boot"], token(s.get("physical_id", io_id))), d["device_generation"])
         role = identity("replica_role", host, token(s["role"]), d["target_generation"])
@@ -121,19 +167,31 @@ class Trace:
         body = dict(fields, phase="DEVICE_SERVICE", outcome=outcome(s["status"]), end=b.stamp(finish))
         body.update(io_id=token(s.get("physical_id", io_id)), extents=[interval],
                     buffered=s.get("buffered", False))
-        require(type(body["buffered"]) is bool, "invalid buffer state")
+        require(type(body["buffered"]) is bool and (not body["buffered"] or request["operation"] == "WRITE"),
+                "invalid buffer state")
+        if {"writeback_id", "dirty_ns", "writeback_ns"} & s.keys():
+            require(body["buffered"] and all(k in s for k in ("writeback_id", "dirty_ns", "writeback_ns")),
+                    "incomplete writeback evidence")
+            dirty = number(s["dirty_ns"], request["issue_ns"], begin)
+            number(s["writeback_ns"], dirty, begin)
+            resources.append(identity("storage_writeback", host, digest(s["host_boot"], token(s["writeback_id"])),
+                                      d["device_generation"]))
+        require(("ack_ns" in s) == ("ack_status" in s) and ("retry_of" in s) == ("backoff_ns" in s),
+                "incomplete service evidence")
         retry = {}
         if "retry_of" in s:
             previous, failed_ref = self.services[token(s["retry_of"])]
             backoff = number(s["backoff_ns"], 0)
             require(previous["status"] in ("TIMED_OUT", "ERROR", "CANCELLED")
                     and previous["request_id"] == s["request_id"] and previous["attempt"] + 1 == s["attempt"]
+                    and same_content(self.requests[request_key(previous)], request)
+                    and extent(self.requests[request_key(previous)]) == extent(request)
                     and previous["complete_ns"] + backoff <= request["issue_ns"], "invalid sequential retry")
             retry.update(retry_after=failed_ref, backoff_ns=str(backoff))
         if "service_ns" in s:
             dispatch = number(s["service_ns"], begin, finish)
             queue = dict(fields, phase="DEVICE_QUEUE", outcome="SATISFIED", end=b.stamp(dispatch),
-                         io_id=body["io_id"], **retry)
+                         io_id=body["io_id"], buffered=body["buffered"], **retry)
             body["accepted"] = [b.emit(host, ("queue", io_id), begin, resources=resources, storage_io=queue)]
             begin = dispatch
         else:
@@ -156,6 +214,7 @@ class Trace:
                 require(request_key(part) == request_key(s) and part["target"] == target
                         and part["fragment"] == s["fragment"] and part["complete_ns"] <= at
                         and part.get("buffered", False) == body["buffered"] and physical_id not in seen
+                        and part.get("writeback_id") == s.get("writeback_id")
                         and (part["status"] == "SATISFIED" or s["ack_status"] != "SATISFIED"),
                         "unrelated segment")
                 seen.add(physical_id)
@@ -186,6 +245,7 @@ class Trace:
         mode = commit["predicate"]
         require(required == len(set(selected)) == len(selected) and mode in ("ANY", "ALL", "QUORUM")
                 and (mode != "ANY" or required == 1), "invalid confirmation set")
+        require(all(k in self.acks for k in selected), "missing delivery acknowledgement")
         services = [self.services[k][0] for k in selected]
         require(all(s["status"] == s["ack_status"] == "SATISFIED" for s in services), "failed delivery")
         at = number(commit["at_ns"], max(s["ack_ns"] for s in services))

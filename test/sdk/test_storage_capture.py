@@ -107,6 +107,28 @@ class NativeStorage(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.assemble(root, base)
 
+    def test_rpc_and_server_trace_match_independent_chunk(self):
+        root, base = self.prepare("rpc")
+        data = self.assemble(root, base)
+        self.assertEqual(data["services"][0]["threefs"]["chunk_id"], "chunk")
+        root, base = self.prepare("stale")
+        with self.assertRaises(ValueError):
+            self.assemble(root, base)
+        root, _ = self.prepare("foreign")
+        self.assertFalse((root / "server").exists())
+
+    def test_short_native_write_and_secondary_ack(self):
+        import etrace_storage
+        root, base = self.prepare("short")
+        data = self.assemble(root, base)
+        self.assertEqual(data["services"][0]["completed_length"], 2048)
+        self.assertEqual(data["services"][0]["writeback_id"], "wb")
+        root, base = self.prepare("both")
+        data = self.assemble(root, base)
+        server = etrace_storage.export(data, host="server", cluster="cluster", job="job")
+        self.assertEqual({e["storage_io"]["request_id"] for e in server["events"]
+                          if e.get("storage_io", {}).get("phase") == "REPLICA_ACK"}, {"request", "second"})
+
     def test_merge_uses_observed_physical_identity(self):
         root, base = self.prepare("merged")
         data = self.assemble(root, base)

@@ -16,8 +16,9 @@ from etrace_storage import export, unique_object
 MAX_BYTES = 32 << 20
 MAX_LINE = 16384
 ROLES = {
-    "client": {"3FS", "OBJECT", "COMMIT", "MULTIPART"},
-    "server": {"ISSUE", "MERGE", "DISPATCH", "COMPLETE", "DURABLE", "ACK"},
+    "client": {"3FS", "OBJECT", "COMMIT", "MULTIPART", "S3_RETRY"},
+    "server": {"ISSUE", "MERGE", "DISPATCH", "COMPLETE", "DURABLE", "ACK",
+               "COMPLETE_WRITE", "WRITEBACK", "MERGED_ACK", "3FS_BIND"},
     "trainer": {"CHECKPOINT", "JOIN"},
 }
 
@@ -86,6 +87,8 @@ def _request(kind, row, base):
                        chain_version=token(version))
     else:
         require(backend == "object", "object backend mismatch")
+        if len(identity) == 7:
+            request["wire_request_id"] = token(identity.pop())
         request.update(_object(identity, base["endpoint_scope"]))
     return request
 
@@ -111,6 +114,7 @@ class _ServiceLog:
     def __init__(self, base):
         self.targets = {token(t["id"]): t for t in base["targets"]}
         self.backend = base["backend"]
+        self.cluster = base["cluster"]
         self.endpoint = base.get("endpoint_scope")
         self.rows = {}
 
@@ -132,6 +136,9 @@ class _ServiceLog:
         else:
             require(backoff == "0", "unbound backoff")
         if self.backend == "object":
+            if len(obj) == 7:
+                fields["operation"] = obj.pop()
+                require(fields["operation"] in ("READ", "WRITE"), "unknown server operation")
             fields.update(_object(obj, self.endpoint))
         else:
             require(not obj, "unexpected object evidence")
@@ -143,8 +150,15 @@ class _ServiceLog:
         io, *values = row
         service = self.rows.get(io)
         require(service and service["host_boot"] == boot and self.targets[service["target"]]["host"] == host
-                and "ack_ns" not in service, "unbound or retired I/O")
-        if kind == "MERGE":
+                and ("ack_ns" not in service or kind == "MERGED_ACK"), "unbound or retired I/O")
+        if kind == "3FS_BIND":
+            cluster, node, chunk, chain, version, op, offset, length = values
+            require(self.backend == "3fs" and self.cluster == cluster and "threefs" not in service
+                    and "complete_ns" not in service and self.targets[service["target"]]["nodeId"] == node,
+                    "foreign 3FS observation")
+            service["threefs"] = dict(operation=op, offset=integer(offset, 0), length=integer(length),
+                                      chunk_id=token(chunk), chain_id=token(chain), chain_version=token(version))
+        elif kind == "MERGE":
             require("physical_id" in service and "merged" not in service and "complete_ns" not in service
                     and 4 <= len(values) <= 128 and len(values) % 2 == 0, "invalid merge mapping")
             service["merged"] = [dict(request_id=token(values[i]), attempt=integer(values[i + 1]))
@@ -153,10 +167,27 @@ class _ServiceLog:
             at, = values
             require("complete_ns" not in service and "service_ns" not in service, "conflicting dispatch")
             service["service_ns"] = integer(at, service["issue_ns"])
-        elif kind == "COMPLETE":
-            at, status = values
+        elif kind == "WRITEBACK":
+            name, dirty, issued = values
+            require(service["buffered"] and "writeback_id" not in service and "complete_ns" not in service,
+                    "invalid writeback")
+            service.update(writeback_id=token(name), dirty_ns=integer(dirty),
+                           writeback_ns=integer(issued, integer(dirty), service["issue_ns"]))
+        elif kind in ("COMPLETE", "COMPLETE_WRITE"):
+            if kind == "COMPLETE_WRITE":
+                at, status, written = values
+                service["completed_length"] = integer(written, 1, service["length"])
+            else:
+                at, status = values
             require("complete_ns" not in service, "duplicate completion")
             service.update(status=outcome(status), complete_ns=integer(at, service.get("service_ns", service["issue_ns"])))
+        elif kind == "MERGED_ACK":
+            request, attempt, alias, at, status = values
+            ref = dict(request_id=token(request), attempt=integer(attempt))
+            require("complete_ns" in service and (not service["buffered"] or service.get("durable"))
+                    and ref in service.get("merged", []), "unbound merged acknowledgement")
+            member = service["merged"][service["merged"].index(ref)]
+            member.update(io_id=token(alias), ack_ns=integer(at, service["complete_ns"]), ack_status=outcome(status))
         elif kind == "DURABLE":
             first, last = values
             require(service["buffered"] and service.get("status") == "SATISFIED" and "durable" not in service,
@@ -192,6 +223,12 @@ def assemble(base, sources):
             elif kind in ("3FS", "OBJECT"):
                 require(len(result["requests"]) < 16384, "request count exceeded")
                 result["requests"].append(_request(kind, row, base))
+            elif kind == "S3_RETRY":
+                rid, attempt, wire, start, code = row
+                retries = result.setdefault("unversioned_attempts", [])
+                require(base["backend"] == "object" and len(retries) < 16384, "invalid retry source")
+                retries.append(dict(request_id=token(rid), attempt=integer(attempt, 1, 63),
+                                    wire_request_id=token(wire), issue_ns=integer(start), http_code=integer(code, 400, 599)))
             elif kind in ("COMMIT", "MULTIPART"):
                 require("commit" not in result, "duplicate commit")
                 result["commit"] = _commit(kind, row, host, base)
@@ -208,6 +245,16 @@ def assemble(base, sources):
                                       begin_ns=integer(begin), end_ns=integer(end), status=outcome(status))
     require("checkpoint" in result and result["requests"] and service_log.rows, "missing execution source")
     require(all("complete_ns" in row for row in service_log.rows.values()), "missing terminal completion")
+    wire = {}
+    for request in result["requests"]:
+        key = request.get("wire_request_id", request["request_id"]), request["attempt"]
+        require(key not in wire, "ambiguous wire identity")
+        wire[key] = request["request_id"]
+    for row in service_log.rows.values():
+        key = row["request_id"], row["attempt"]
+        require(key in wire, "unbound wire request")
+        if wire[key] != row["request_id"]:
+            row.update(wire_request_id=row["request_id"], request_id=wire[key])
     result["services"] = sorted(service_log.rows.values(), key=lambda r: (r["attempt"], "ack_ns" in r, r["io_id"]))
     require(len(canonical(result)) <= MAX_BYTES, "capture capacity exceeded")
     host = min(host for role, host, boot in seen if role == "server")

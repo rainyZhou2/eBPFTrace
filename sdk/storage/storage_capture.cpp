@@ -217,6 +217,22 @@ bool Journal::issue(const PhysicalIO& io, const ObjectKey* observed) noexcept {
 	});
 }
 
+bool Journal::reject() noexcept {
+	++impl_->lost;
+	return false;
+}
+
+bool Journal::bind_threefs(std::string_view io, std::string_view cluster, std::string_view node, std::string_view chunk,
+                           std::string_view chain, std::string_view version, Operation op, uint64_t offset,
+                           uint64_t length) noexcept {
+	return impl_->enqueue(Role::Server, [&] {
+		return "3FS_BIND\t" + token(io) + "\t" + token(cluster) + "\t" + token(node) + "\t" + token(chunk) +
+		       "\t" + token(chain) + "\t" + token(version) +
+		       (op == Operation::Write ? "\tWRITE\t" : "\tREAD\t") + std::to_string(offset) + "\t" +
+		       std::to_string(length);
+	});
+}
+
 bool Journal::merge(std::string_view io, std::span<const RequestRef> requests) noexcept {
 	return impl_->enqueue(Role::Server, [&] {
 		check(requests.size() >= 2 && requests.size() <= 64);
@@ -234,6 +250,31 @@ bool Journal::dispatch(std::string_view io, uint64_t at) noexcept {
 bool Journal::complete(std::string_view io, uint64_t at, Outcome outcome) noexcept {
 	return impl_->enqueue(Role::Server, [&] {
 		return "COMPLETE\t" + token(io) + "\t" + std::to_string(at) + "\t" + status(outcome);
+	});
+}
+
+bool Journal::complete_write(std::string_view io, uint64_t at, Outcome outcome, uint64_t written) noexcept {
+	return impl_->enqueue(Role::Server, [&] {
+		check(written > 0);
+		return "COMPLETE_WRITE\t" + token(io) + "\t" + std::to_string(at) + "\t" + status(outcome) + "\t" +
+		       std::to_string(written);
+	});
+}
+
+bool Journal::writeback(std::string_view io, std::string_view id, uint64_t dirty, uint64_t writeback) noexcept {
+	return impl_->enqueue(Role::Server, [&] {
+		check(dirty > 0 && dirty <= writeback);
+		return "WRITEBACK\t" + token(io) + "\t" + token(id) + "\t" + std::to_string(dirty) + "\t" +
+		       std::to_string(writeback);
+	});
+}
+
+bool Journal::merged_ack(std::string_view io, RequestRef member, std::string_view projection, uint64_t at,
+                         Outcome outcome) noexcept {
+	return impl_->enqueue(Role::Server, [&] {
+		return "MERGED_ACK\t" + token(io) + "\t" + token(member.request_id) + "\t" +
+		       std::to_string(member.attempt) + "\t" + token(projection) + "\t" + std::to_string(at) + "\t" +
+		       status(outcome);
 	});
 }
 

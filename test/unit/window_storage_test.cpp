@@ -5,6 +5,8 @@
 
 #include <nlohmann/json.hpp>
 #include "causality/engine.h"
+#include "causality/manifest.h"
+#include "causality/solver_policy.h"
 #include "platform/digest.h"
 #include "query/diagnosis.h"
 #include "query/http.h"
@@ -126,6 +128,11 @@ TEST_F(WindowStorage, HistoricalTopologyCandidatesRequireExactGenerationScopeAnd
 	store->submit("tenant", job.id, job.request);
 	EXPECT_TRUE(legacy.pending("tenant", 8).empty());
 	EXPECT_EQ(store->pending("tenant", 8).size(), 1u);
+	store->execute("TRUNCATE TABLE " + storage::clickhouse::quote_ident(db) + ".causality_index_progress_v1");
+	auto lagging = store->candidates("tenant", request);
+	EXPECT_FALSE(lagging.missing_shards.empty());
+	EXPECT_EQ(lagging.processed_until_ns, 0);
+	EXPECT_NE(std::ranges::find(lagging.boundaries, "resource_index_behind"), lagging.boundaries.end());
 	store->execute("TRUNCATE TABLE " + storage::clickhouse::quote_ident(db) + ".causality_resource_index_v2");
 	auto lost = store->candidates("tenant", request);
 	EXPECT_FALSE(lost.missing_shards.empty());
@@ -158,6 +165,7 @@ TEST_F(WindowStorage, ScopedWorkerFiltersBeforeFairQueueLimit) {
 	ASSERT_EQ(pending.size(), 1u);
 	EXPECT_EQ(pending.front().request.job_id(), "c");
 	EXPECT_GT(pending.front().oldest_pending_ns, 0);
+	EXPECT_GE(pending.front().queued_ns, 0);
 	EXPECT_EQ(store->pending("tenant", 8).size(), 3u);
 }
 
@@ -573,6 +581,56 @@ TEST_F(WindowStorage, ResolvesLifecycleOutsideWindowForMatchingIdentityOnly) {
 	ASSERT_EQ(input.lifecycle_context_size(), 1);
 	EXPECT_EQ(input.lifecycle_context(0).id().source_instance(), "lifetime");
 }
+TEST_F(WindowStorage, PinnedRequirementsSurviveFactExpiryAndPublicationChecksEveryComponent) {
+	store->submit("tenant", job.id, job.request);
+	auto e = make("zz", 1);
+	e.set_contract_revision(1);
+	*batch.add_events() = e;
+	store->write_facts("tenant", batch);
+	auto input = store->load("tenant", job, 10, 8192);
+	causality::pin_solver_policy(input, {});
+	input.clear_revision();
+	causality::seal_snapshot(input, job.input_cutoff);
+	auto data = input.SerializeAsString();
+	auto hash = sha256_hex(data);
+	input.set_revision(job.revision);
+	auto out = causality::solve(input);
+	*out.mutable_manifest() = input.manifest();
+	out.set_snapshot_ref(hash);
+	EXPECT_THROW(store->publish("tenant", job, out, hash), Error);
+	store->save_artifact("tenant", job.id, job.revision, job.input_cutoff, causality::ArtifactKind::input,
+	                     {hash, data});
+	auto table = storage::clickhouse::quote_ident(db);
+	store->execute("TRUNCATE TABLE " + table + ".causality_events_v1");
+	settings.worker_contract_revision = 0;
+	settings.auto_migrate = false;
+	storage::clickhouse::Store legacy(settings);
+	EXPECT_TRUE(legacy.pending("tenant", 8).empty());
+	EXPECT_EQ(store->pending("tenant", 8).size(), 1u);
+	store->publish("tenant", job, out, hash);
+	ASSERT_EQ(store->diagnosis("tenant", job.id, 1)->graph_revision(), 1u);
+	store->execute("ALTER TABLE " + table +
+	               ".causality_coverage_v1 UPDATE accepted_events=99 WHERE revision=1 SETTINGS mutations_sync=1");
+	EXPECT_THROW(store->diagnosis("tenant", job.id, 1), Error);
+	EXPECT_THROW(store->snapshot("tenant", job.id, 1, 10, 8192), Error);
+	store->execute("ALTER TABLE " + table + ".causality_coverage_v1 UPDATE accepted_events=" +
+	               std::to_string(out.coverage().accepted_events()) +
+	               " WHERE revision=1 SETTINGS mutations_sync=1");
+	ASSERT_EQ(store->diagnosis("tenant", job.id, 1)->graph_revision(), 1u);
+	store->execute("INSERT INTO " + table +
+	               ".causality_edges_v1 (tenant, diagnosis_id, revision, rule) VALUES ('tenant', '" + job.id +
+	               "', 1, 'unexpected')");
+	EXPECT_THROW(store->diagnosis("tenant", job.id, 1), Error);
+	store->execute("TRUNCATE TABLE " + table + ".causality_edges_v1");
+	ASSERT_EQ(store->diagnosis("tenant", job.id, 1)->graph_revision(), 1u);
+	store->execute("ALTER TABLE " + table +
+	               ".causality_diagnoses_v1 UPDATE publication='' WHERE kind=2 SETTINGS mutations_sync=1");
+	EXPECT_THROW(store->diagnosis("tenant", job.id, 1), Error);
+	store->execute("ALTER TABLE " + table +
+	               ".causality_diagnoses_v1 UPDATE publication='broken' WHERE kind=2 SETTINGS mutations_sync=1");
+	EXPECT_THROW(store->diagnosis("tenant", job.id, 1), Error);
+}
+
 TEST_F(WindowStorage, SnapshotSurvivesRawRetentionAndRetryBecomesVisible) {
 	store->submit("tenant", job.id, job.request);
 	store->fail_job("tenant", job, "storage", unix_nano(now()) + 10000000000LL);

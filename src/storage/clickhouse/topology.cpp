@@ -1,3 +1,4 @@
+#include <algorithm>
 #include <memory>
 #include <set>
 
@@ -64,11 +65,32 @@ causality::TopologyCandidates Store::candidates(std::string_view tenant, const v
 	        "job,source,sequence,received_ns,valid_from_ns,valid_until_ns "
 	        "FROM {} WHERE {} AND resource_ref={} AND salt<16 AND bucket<=intDiv({},60000000000) AND "
 	        "valid_from_ns<{} AND (valid_from_ns>={} OR valid_until_ns>{})) "
-	        "ORDER BY 1 LIMIT 16{},max_bytes_to_read=67108864,max_rows_in_set=65536,set_overflow_mode='throw'",
+	        "ORDER BY 1 LIMIT "
+	        "16{},skip_unavailable_shards=0,max_bytes_to_read=67108864,max_rows_in_set=65536,set_overflow_mode='"
+	        "throw'",
 	        qualified("causality_events_v1"), scope, ref, request.end_ns(), request.begin_ns(), request.begin_ns(),
 	        qualified("causality_resource_index_v2"), scope, ref, request.end_ns(), request.end_ns(),
 	        request.begin_ns(), request.begin_ns(), query_settings());
 	std::vector<uint8_t> missing;
+	const auto strict = query_settings() + ",skip_unavailable_shards=0,max_bytes_to_read=67108864";
+	auto progress_sql = std::format(
+	        "SELECT DISTINCT salt FROM (SELECT job,salt,bucket,max(expected) AS needed,max(observed) AS reached "
+	        "FROM ("
+	        "SELECT job,salt,bucket,received_ns AS expected,toInt64(0) AS observed FROM {} "
+	        "WHERE {} AND resource_ref={} AND valid_from_ns<{} AND valid_until_ns>={} UNION ALL "
+	        "SELECT job,salt,bucket,toInt64(0) AS expected,through_ns AS observed FROM {} "
+	        "WHERE tenant={} AND job IN ({}) AND resource_ref={} AND bucket<=intDiv({},60000000000)"
+	        ") GROUP BY job,salt,bucket HAVING needed>reached) ORDER BY salt LIMIT 16{}",
+	        qualified("causality_resource_index_v2"), scope, ref, request.end_ns(), request.begin_ns(),
+	        qualified("causality_index_progress_v1"), owner, jobs, ref, request.end_ns(), strict);
+	ch::Query progress(progress_sql);
+	progress.SetParams(where.params);
+	progress.OnData([&](const ch::Block& b) {
+		for (size_t i = 0; i < b.GetRowCount(); ++i) {
+			boundaries.insert("resource_index_behind");
+			missing.push_back(detail::number_at<uint8_t>(b[0], i));
+		}
+	});
 	ch::Query audit(check);
 	audit.SetParams(where.params);
 	audit.OnData([&](const ch::Block& b) {
@@ -80,7 +102,8 @@ causality::TopologyCandidates Store::candidates(std::string_view tenant, const v
 	        "AND (job,source,sequence) GLOBAL IN (SELECT job,source,sequence FROM {} WHERE {} "
 	        "AND resource_ref={} AND valid_from_ns<{} AND (valid_from_ns>={} OR valid_until_ns>{}) "
 	        "GROUP BY job,source,sequence ORDER BY job,source,sequence LIMIT {}) "
-	        "ORDER BY job,source,sequence,data LIMIT {}{},max_block_size=128,max_bytes_to_read=67108864",
+	        "ORDER BY job,source,sequence,data LIMIT "
+	        "{}{},skip_unavailable_shards=0,max_block_size=128,max_bytes_to_read=67108864",
 	        qualified("causality_events_v1"), scope, request.end_ns(), request.begin_ns(), request.begin_ns(),
 	        qualified("causality_resource_index_v2"), scope, ref, request.end_ns(), request.begin_ns(),
 	        request.begin_ns(), kRows + 1, kRows + 1, query_settings());
@@ -113,7 +136,27 @@ causality::TopologyCandidates Store::candidates(std::string_view tenant, const v
 	});
 	auto conn = acquire();
 	try {
+		if (!opts_.cluster.empty()) {
+			const auto cluster = detail::sql_string(opts_.cluster);
+			const auto confirm = std::format(
+			        "SELECT toUInt64(uniqExact(_shard_num)), "
+			        "(SELECT toUInt64(uniqExact(shard_num)) FROM system.clusters WHERE cluster={0}) "
+			        "FROM cluster({0},system.one){1}",
+			        cluster, strict);
+			bool complete = false;
+			ch::Query receipt(confirm);
+			receipt.OnData([&](const ch::Block& b) {
+				if (b.GetRowCount() != 1)
+					return;
+				auto expected = detail::number_at<uint64_t>(b[1], 0);
+				complete = expected && detail::number_at<uint64_t>(b[0], 0) == expected;
+			});
+			conn->Select(receipt);
+			if (!complete)
+				return {{}, {}, {"resource_index_missing_physical_shards"}};
+		}
 		conn->Select(audit);
+		conn->Select(progress);
 		conn->Select(query);
 	} catch (const ch::ServerException& e) {
 		switch (e.GetCode()) {
@@ -128,6 +171,8 @@ causality::TopologyCandidates Store::candidates(std::string_view tenant, const v
 		}
 	}
 	conn.done();
+	std::ranges::sort(missing);
+	missing.erase(std::unique(missing.begin(), missing.end()), missing.end());
 	if (!missing.empty())
 		boundaries.insert("resource_index_missing_shards");
 	if (matched.size() != allowed.size())

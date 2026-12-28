@@ -112,6 +112,7 @@ public:
 
 private:
 	class Lease;
+	void verify_publication(std::string_view tenant, std::string_view id, const causality::v1::Diagnosis& report);
 	std::string qualified(std::string_view name) const;
 	std::string command_state(std::string_view tenant, std::string_view id, uint8_t kind);
 	void append_diagnosis(std::string_view tenant, std::string_view id, uint8_t kind, uint64_t revision,

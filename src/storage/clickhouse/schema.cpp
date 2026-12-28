@@ -235,6 +235,11 @@ TTL toDateTime(start_time) + INTERVAL {} DAY
 		         "PARTITION BY toDate(stored_at) ORDER BY "
 		         "(tenant,resource_ref,valid_from_ns,job,source,sequence)",
 		         "TTL stored_at + INTERVAL 1 DAY"},
+		        {"causality_index_progress_v1",
+		         "tenant String, job String, resource_ref String, salt UInt8, bucket Int64, "
+		         "through_ns Int64, stored_at DateTime",
+		         "PARTITION BY toDate(stored_at) ORDER BY (tenant,resource_ref,salt,bucket,job,through_ns)",
+		         "TTL stored_at + INTERVAL 1 DAY"},
 		        {"causality_resource_index_v2",
 		         "tenant String, resource_ref String, salt UInt8, bucket Int64, valid_from_ns Int64, "
 		         "valid_until_ns Int64, "
@@ -272,11 +277,12 @@ TTL toDateTime(start_time) + INTERVAL {} DAY
 		};
 		for (auto t : causal) {
 			const bool facts = t.name == "causality_events_v1";
-			t.extra = std::format("TTL stored_at + INTERVAL {} DAY",
-			                      (facts || t.name == "causality_resource_index_v1" ||
-			                       t.name == "causality_resource_index_v2")
-			                              ? o.fact_ttl_days
-			                              : o.diagnosis_ttl_days);
+			t.extra = std::format(
+			        "TTL stored_at + INTERVAL {} DAY",
+			        (facts || t.name == "causality_resource_index_v1" ||
+			         t.name == "causality_resource_index_v2" || t.name == "causality_index_progress_v1")
+			                ? o.fact_ttl_days
+			                : o.diagnosis_ttl_days);
 			auto local = db + "." + quote_ident(o.local_name(t.name));
 			stmts.push_back(std::format("CREATE TABLE IF NOT EXISTS {}{} ({}) ENGINE = {} {} {} {}", local,
 			                            on_cluster, t.columns, engine, t.order, t.extra, settings));
@@ -290,8 +296,16 @@ TTL toDateTime(start_time) + INTERVAL {} DAY
 			                "provider LowCardinality(String) DEFAULT '', ADD COLUMN IF NOT EXISTS "
 			                "payload_kind "
 			                "LowCardinality(String) DEFAULT ''"
-			              : (t.name == "causality_diagnoses_v1" ? " ADD COLUMN IF NOT EXISTS parent String"
-			                                                    : "");
+			        : t.name == "causality_diagnoses_v1"
+			                ? " ADD COLUMN IF NOT EXISTS parent String, ADD "
+			                  "COLUMN IF NOT EXISTS publication String, ADD COLUMN IF NOT EXISTS "
+			                  "submitted_ns Int64 DEFAULT 0, ADD COLUMN IF NOT EXISTS publication_version "
+			                  "UInt8 DEFAULT 0"
+			        : t.name == "causality_artifacts_v1"
+			                ? " ADD COLUMN IF NOT EXISTS reader_contract UInt32 DEFAULT 0, "
+			                  "ADD COLUMN IF NOT EXISTS solver_model String, ADD COLUMN IF NOT EXISTS "
+			                  "solver_rules String"
+			                : "";
 			if (*extension)
 				stmts.push_back("ALTER TABLE " + local + on_cluster + extension);
 			if (facts) {
@@ -308,7 +322,7 @@ TTL toDateTime(start_time) + INTERVAL {} DAY
 				                     : "id";
 				if (t.name == "causality_resource_index_v1")
 					shard = "resource_ref";
-				if (t.name == "causality_resource_index_v2")
+				if (t.name == "causality_resource_index_v2" || t.name == "causality_index_progress_v1")
 					shard = "resource_ref, salt, bucket";
 				if (t.name == "causality_edges_v1" || t.name == "causality_coverage_v1") {
 					shard = "diagnosis_id";
@@ -323,9 +337,15 @@ TTL toDateTime(start_time) + INTERVAL {} DAY
 					                extension);
 			}
 		}
+		auto table = [&](const std::string& name) { return db + "." + quote_ident(o.local_name(name)); };
+		stmts.push_back(std::format(
+		        "CREATE MATERIALIZED VIEW IF NOT EXISTS {}{} TO {} AS SELECT tenant, job, resource_ref, "
+		        "salt, bucket, max(received_ns) AS through_ns, max(stored_at) AS stored_at "
+		        "FROM {} GROUP BY tenant, job, resource_ref, salt, bucket",
+		        table("causality_index_progress_mv_v1"), on_cluster, table("causality_index_progress_v1"),
+		        table("causality_resource_index_v2")));
 		// Each replica indexes inserts into its local facts table. Keep identifiers only and re-read the
 		// immutable source row before returning candidates. No asynchronous population of historical rows.
-		auto table = [&](const std::string& name) { return db + "." + quote_ident(o.local_name(name)); };
 		stmts.push_back(
 		        std::format("CREATE MATERIALIZED VIEW IF NOT EXISTS {}{} TO {} AS SELECT tenant, "
 		                    "arrayJoin(splitByChar(',', links)) AS resource_ref, event_time AS valid_from_ns, "

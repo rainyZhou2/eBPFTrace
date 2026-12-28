@@ -82,6 +82,15 @@ Worker 在写入前识别已经可见的相同结果，计入 `etrace_worker_pub
 
 `storage.options.fact_ttl_days` 默认 1，`diagnosis_ttl_days` 默认 7，范围均为 1–365。修改旧表 TTL 需要显式启用 `update_causal_ttl`。缩短保留期前先备份。升级时先执行 Collector 增量迁移，再部署 Worker、Query 和 Agent。滚动回退前先停自动触发，等队列排空并将 Worker 缩至单副本。保留新增表和列。旧版不理解子任务、重试及校准状态，未处理的任务应先在新版本处置。
 
+### 分阶段求解与版本切换
+
+超过 5 分钟、最长 1 小时的普通诊断窗口可使用分阶段读取。Worker 固定租户、作业、修订和截止时间，最多依次读取 12 段。只有跨段通信证据覆盖全部边界且满足总输入预算才合并。边界缺失会退回原有受限读取路径，取消或截止后不再回退。关注 `etrace_diagnosis_seconds` 的 `stage_load` 和 `load`。前者已包含在后者中。首次任务的 `queue` 从提交到开始处理，重试从允许重试时间起算。缺少提交时间或出现负时间差时省略该值。`queue_after_poll` 仅计同批任务的本地等待。跨节点测量要求节点时钟同步。
+
+1. 先在所有本地表和分布式表执行增量迁移，再切换读取端。检查诊断表的 `submitted_ns`、`publication`、`publication_version`，工件表的 `reader_contract`、`solver_model`、`solver_rules`，以及 `causality_index_progress_v1` 表和对应物化视图。历史索引没有自动回填水位。等待受影响的事实过期或从同一来源重建后再开放完备性声明。集群账户须能读取 `system.clusters` 并向各物理分片查询 `system.one`。
+2. 保留原镜像处理已固定的 `graph-v3` 修订。用 `worker_jobs` 隔离不同版本负责的作业，确认旧版本已排空后再转交作业。新修订固定 `graph-v4` 和 `execution-v2`。切换前记录队列长度、最老任务年龄、索引滞后和发布重试。新旧版本都需要适配已启用的事件契约。
+3. 有发布清单的新修订在提交前和读取时核对覆盖行、边索引和输入工件。副本落后会增加重试，摘要不符时保留原始数据排查。压测时包含完整读回的查询量、内存和延迟。旧版无清单结果保留原有读取语义。
+4. 回滚时暂停新增追采、预测和新作业分配，保留兼容的 Worker 完成在途修订，再回退写端与读端。保留新增字段、物化视图和已固定的快照。禁止用其他算法重算已提交修订。
+
 ## 模拟与可信度
 
 Worker 的 `references` 按诊断、修订和模型提供独立基线。Query 只接受服务端配置文件中的校准。旧版 `simulation_calibrations` 单事件格式和 `model_version: 1` 可继续加载，仅用于离线复现。请求中的 `calibrated` 字段会被拒绝。

@@ -12,11 +12,12 @@ from etrace_flight_recorder import _number
 from ._publisher import WorkloadCallbacks, boundary, dependencies, label
 from ._cache import CacheBlock, CacheEvidence
 from ._native import SchedulerHooks
+from ._native_cache import CacheScope, SplitKV
 from ._scheduler import SCHEDULERS, ScheduledBatch, membership
 from ._training import DistributedTraining, TrainingCallbacks, TrainingUnit
 
-__all__ = ["CacheBlock", "DistributedTraining", "InferenceCallbacks", "Latency", "Request", "ScheduledBatch",
-           "SchedulerCallbacks", "TrainingCallbacks", "TrainingUnit"]
+__all__ = ["CacheBlock", "CacheScope", "DistributedTraining", "InferenceCallbacks", "Latency", "Request",
+           "ScheduledBatch", "SchedulerCallbacks", "SplitKV", "TrainingCallbacks", "TrainingUnit"]
 
 _MAX_TRACKED = 16384
 _STAGES = ("QUEUE", "ADMISSION", "PREEMPT", "REQUEUE", "MODEL_LOAD", "PREFILL", "DECODE")
@@ -281,9 +282,9 @@ class SchedulerCallbacks(InferenceCallbacks):
             participants = tuple(self._progress(key, begin_ns).participation for key in keys)
             return ScheduledBatch(keys, participants, phase, begin_ns, label(batch_id), _number(generation, minimum=1))
 
-    def attach(self, scheduler, *, request_identity=None):
+    def attach(self, scheduler, *, request_identity=None, cache=None, split=None):
         """Install and restore instance-local callbacks on the scheduler thread."""
-        return SchedulerHooks(self, scheduler, request_identity)
+        return SchedulerHooks(self, scheduler, request_identity, cache, split)
 
     def _current_members(self, scheduled):
         self._check_owner()

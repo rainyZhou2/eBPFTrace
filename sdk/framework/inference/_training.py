@@ -42,12 +42,17 @@ class TrainingCallbacks(WorkloadCallbacks):
         return {}
 
     def phase(self, unit, phase, begin_ns, end_ns, *, attempt=1, result="SATISFIED", boundary_ref=None,
-              operation_id=None, requires=(), checkpoint_id=None, resource_id=None, expert_id=None, routed_tokens=0):
+              operation_id=None, requires=(), checkpoint_id=None, resource_id=None, expert_id=None, routed_tokens=0,
+              expected_contributors=0):
         self._check_owner()
         if not isinstance(unit, TrainingUnit) or phase not in _TRAINING:
             raise ValueError("invalid training unit or phase")
         member = dict(unit_key=unit.token(), branch="main", attempt=str(_number(attempt, minimum=1)))
         details = dependencies(operation_id, requires)
+        if _number(expected_contributors, 32):
+            if len(requires) != expected_contributors:
+                raise ValueError("incomplete training contributors")
+            details["expected_contributors"] = expected_contributors
         if details and not isinstance(self, DistributedTraining):
             raise ValueError("operation binding requires distributed scope")
         if checkpoint_id is not None or phase in ("CHECKPOINT_WRITE", "CHECKPOINT_CONTENTION"):
@@ -101,6 +106,14 @@ class DistributedTraining(TrainingCallbacks):
             raise ValueError("training phase belongs to a different rank")
         return dict(self._distributed, global_step=str(unit.global_step), microbatch=str(unit.microbatch),
                     pipeline_stage=unit.pipeline_stage, parallel_group=unit.parallel_group)
+
+    def iteration(self, global_step, *, parallel_group, microbatches, pipeline_ranks=(), attempt=1):
+        """Bind measured work using the actual step schedule. Use one recorder per trainer thread."""
+        from ._iteration import Iteration
+
+        self._check_owner()
+        return Iteration(self, _number(global_step), label(parallel_group), microbatches, pipeline_ranks,
+                         _number(attempt, minimum=1))
 
     @contextmanager
     def span(self, unit, phase, *, attempt=1, boundary_ref=None):

@@ -195,5 +195,103 @@ TEST_F(WorkloadGraph, ExpertNeedsMatchingRouteAndCount) {
 	EXPECT_EQ(solve(input).status(), "PARTIAL");
 }
 
+TEST_F(WorkloadGraph, AccumulationCannotDropMiddleMicrobatch) {
+	train("BACKWARD", 1, 2, "a");
+	train("BACKWARD", 3, 4, "b").set_microbatch(1);
+	train("BACKWARD", 5, 6, "c").set_microbatch(2);
+	auto& g = train("GRADIENT_ACCUMULATION", 7, 8, "grad", {"a", "c"});
+	g.set_microbatch(2);
+	EXPECT_TRUE(solve(input).edges().empty());
+	g.add_required_operations("b");
+	EXPECT_EQ(solve(input).edges_size(), 3);
+	g.set_expected_contributors(4);
+	EXPECT_TRUE(solve(input).edges().empty());
+	g.set_expected_contributors(3);
+	EXPECT_EQ(solve(input).edges_size(), 3);
+}
+
+TEST_F(WorkloadGraph, CombineRequiresAllRoutesFromSameOriginAndMatchingExpertWork) {
+	auto configure = [](auto& w, int expert, int rank) {
+		w.set_parallel_mode("MOE");
+		w.set_rank(rank);
+		w.set_expert_id(expert);
+		w.set_routed_tokens(7);
+	};
+	configure(train("MOE_ROUTE", 1, 2, "r1"), 7, 0);
+	configure(train("MOE_ROUTE", 1, 2, "r2"), 42, 0);
+	configure(train("MOE_EXPERT", 3, 6, "e1", {"r1"}, "peer"), 7, 1);
+	auto& expert = train("MOE_EXPERT", 4, 7, "e2", {"r2"}, "peer");
+	configure(expert, 42, 1);
+	auto& combine = train("MOE_COMBINE", 8, 9, "combined", {"e1"});
+	combine.set_parallel_mode("MOE");
+	EXPECT_TRUE(solve(input).edges().empty());
+	combine.add_required_operations("e2");
+	EXPECT_EQ(solve(input).edges_size(), 4);
+	combine.set_expected_contributors(3);
+	EXPECT_TRUE(solve(input).edges().empty());
+	combine.set_expected_contributors(2);
+	expert.clear_required_operations();
+	EXPECT_TRUE(solve(input).edges().empty());
+	expert.add_required_operations("r1");
+	EXPECT_TRUE(solve(input).edges().empty());
+}
+
+TEST_F(WorkloadGraph, BubbleCannotSelectOneOfTwoProducersForOneStage) {
+	auto& one = train("FORWARD", 1, 6, "first", {}, "upstream");
+	one.set_rank(1);
+	auto& two = train("FORWARD", 2, 7, "another", {}, "upstream");
+	two.set_rank(1);
+	train("PIPELINE_BUBBLE", 3, 8, "wait", {"first"}).set_pipeline_stage(1);
+	EXPECT_TRUE(solve(input).edges().empty());
+	two.set_microbatch(1);
+	EXPECT_EQ(solve(input).edges_size(), 1);
+}
+
+TEST_F(WorkloadGraph, CheckpointCannotSelectAReleaseFromAnAmbiguousGeneration) {
+	auto& first = train("CHECKPOINT_WRITE", 1, 8, "write");
+	first.set_checkpoint_id("checkpoint");
+	first.set_resource_id("volume");
+	auto& duplicate = train("CHECKPOINT_WRITE", 2, 9, "duplicate");
+	duplicate.set_checkpoint_id("checkpoint");
+	duplicate.set_resource_id("volume");
+	auto& wait = train("CHECKPOINT_CONTENTION", 5, 10, "wait", {"write"});
+	wait.set_checkpoint_id("checkpoint");
+	wait.set_resource_id("volume");
+	EXPECT_TRUE(solve(input).edges().empty());
+	duplicate.set_checkpoint_id("another");
+	EXPECT_EQ(solve(input).edges_size(), 1);
+}
+
+TEST_F(WorkloadGraph, OutputRetainsVerifiedHostDependenciesWithUnanchoredBatch) {
+	phase("REQUEST", 1, 1);
+	phase("PREFILL", 2, 9).set_operation_id("work");
+	phase("PREFILL", 2, 9);
+	auto& e = *input.mutable_events(2);
+	auto& batch = *e.mutable_batch_membership();
+	batch.set_run_key("run");
+	batch.set_engine_version("v1");
+	batch.set_engine_epoch(2);
+	batch.set_batch_id("batch");
+	batch.set_batch_generation(1);
+	batch.set_phase("PREFILL");
+	batch.set_result(v1::SATISFIED);
+	*batch.mutable_end() = instant(9);
+	auto* member = batch.add_members();
+	member->set_unit_key("unit");
+	member->set_attempt(1);
+	auto& output = phase("OUTPUT", 10, 10);
+	output.set_output_tokens(1);
+	output.set_token_index(0);
+	output.set_batch_id("batch");
+	output.set_batch_generation(1);
+	output.add_required_operations("work");
+	auto report = solve(input);
+	ASSERT_EQ(report.edges_size(), 1);
+	EXPECT_EQ(report.edges(0).prerequisite().sequence(), 2);
+	EXPECT_EQ(report.status(), "PARTIAL");
+	member->set_attempt(2);
+	EXPECT_TRUE(solve(input).edges().empty());
+}
+
 }  // namespace
 }  // namespace etrace::causality

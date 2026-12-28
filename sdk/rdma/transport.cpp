@@ -78,7 +78,7 @@ bool matches(const etrace_qp& state, const etrace_segment& expected, const etrac
 enum class Stage { post, visible, consumed };
 
 int encode(etrace_qp& state, const etrace_post_receipt& receipt, Stage stage, uint64_t previous, uint64_t when,
-           etrace_transport_fact& out) {
+           etrace_transport_fact& out, const etrace_receive_tag& tag = {}) {
 	if (state.sequence == UINT64_MAX)
 		return EOVERFLOW;
 	const auto& src = stage == Stage::post ? state.local : state.peer;
@@ -128,6 +128,11 @@ int encode(etrace_qp& state, const etrace_post_receipt& receipt, Stage stage, ui
 	              {"contract_revision", 1},
 	              {"resources", Json::array({key})},
 	              {"transfer_segment", std::move(payload)}};
+	if (stage == Stage::consumed && tag.epoch) {
+		auto marker = identity("rdma_receive", tag.value, tag.epoch, state.out.job());
+		marker["generation"] = std::to_string(tag.epoch);
+		event["resources"].push_back(std::move(marker));
+	}
 	Json batch = {{"batch_id", std::format("transport-{}-{}", state.local.instance, seq)},
 	              {"events", Json::array({event})}};
 	auto bytes = batch.dump();
@@ -236,6 +241,7 @@ extern "C" int etrace_remote_visible(etrace_qp* state, const etrace_segment* exp
 	if (state->pending.size() >= etrace_qp::capacity)
 		return ENOBUFS;
 	uint64_t when = unix_ns();
+	etrace_receive_tag tag{};
 	if (proof == ETRACE_RECV_CQE || proof == ETRACE_IMMEDIATE_CQE) {
 		auto position = state->received.find(generation);
 		if (position == state->received.end())
@@ -245,12 +251,13 @@ extern "C" int etrace_remote_visible(etrace_qp* state, const etrace_segment* exp
 		    (proof == ETRACE_IMMEDIATE_CQE && cqe.immediate != htonl(expected->segment)))
 			return EINVAL;
 		when = cqe.at;
+		tag = cqe.tag;
 	} else if (generation) {
 		return EINVAL;
 	}
 	const auto seq = state->sequence + 1;
 	try {
-		state->pending.emplace(seq, etrace_qp::Visible{*receipt, generation});
+		state->pending.emplace(seq, etrace_qp::Visible{tag, *receipt, generation});
 		state->peer_posts.emplace(receipt->sequence, seq);
 		auto rc = encode(*state, *receipt, Stage::visible, receipt->sequence, when, *visible);
 		if (rc) {
@@ -284,7 +291,8 @@ extern "C" int etrace_remote_consume(etrace_qp* state, uint64_t sequence, etrace
 	const auto when = unix_ns();
 	const auto generation = position->second.generation;
 	try {
-		if (auto rc = encode(*state, position->second.post, Stage::consumed, sequence, when, *consumed))
+		if (auto rc = encode(*state, position->second.post, Stage::consumed, sequence, when, *consumed,
+		                     position->second.tag))
 			return rc;
 		state->pending.erase(position);
 	} catch (...) {

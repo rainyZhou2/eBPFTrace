@@ -1,5 +1,6 @@
 #pragma once
 #include <infiniband/verbs.h>
+#include "receive_probe.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -38,6 +39,8 @@ struct etrace_transport_fact {
 };
 int etrace_qp_endpoint(const struct etrace_qp* tracker, struct etrace_endpoint* local);
 int etrace_qp_connect(struct etrace_qp* tracker, const struct etrace_endpoint* peer, uint64_t epoch, int exclusive_cqs);
+// Register once after connect. The profiler must outlive this tracker.
+int etrace_qp_profile_device(struct etrace_qp* tracker, int device, etrace_receive_probe probe);
 // Verbs wrappers return the original provider status. Only single, signaled requests produce a receipt.
 int etrace_post_segment(struct etrace_qp* tracker, struct ibv_send_wr* wr, struct ibv_send_wr** bad,
                         const struct etrace_segment* segment, struct etrace_post_receipt* receipt,

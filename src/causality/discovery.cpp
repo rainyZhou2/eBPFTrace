@@ -570,7 +570,7 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 				append(work, r, v1::EXECUTION_ORDER);
 			else
 				reasons.insert("communication_progress_unknown");
-		} else if (r.kind() == "rdma_transfer" && e.has_collective()) {
+		} else if ((r.kind() == "rdma_transfer" || r.kind() == "rdma_receive") && e.has_collective()) {
 			auto candidates = window_.events_for_resource(key(r));
 			bool matched = false;
 			if (candidates.size() <= 256)

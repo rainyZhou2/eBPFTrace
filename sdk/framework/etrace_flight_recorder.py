@@ -415,8 +415,21 @@ class EventSender:
             raise ValueError("unregistered progress device")
         self._protocol.record(op, begin_ns, end_ns)
 
+    def progress_marker(self, op, phase, at_ns, *, generation, completed_bytes):
+        """Ingest active device service boundaries with an independently observed progress counter."""
+        if not self._protocol or _identity("gpu", op.device_uuid, 0, self.host)["opaque_id"] not in self._devices:
+            raise ValueError("unregistered progress device")
+        self._protocol.marker(op, phase, _number(at_ns, 63, 1), _number(generation, minimum=1),
+                              _number(completed_bytes))
+
+    def transport_consumed(self, op, event):
+        """Receive the local REMOTE_CONSUME fact for this protocol operation before publishing its segment."""
+        if not self._protocol:
+            raise ValueError("unsupported transport evidence")
+        self._protocol.delivered(op, event)
+
     def emit(self, op, phase, timestamp_ns=None, *, outcome=None, uncertainty_ns=0, external_id=None,
-             transfer_id=None, measured_service=None, transport=None):
+             transfer_id=None, measured_service=None, transport=None, segment_bytes=None):
         try:
             phase = phase_name(phase)
         except ValueError:
@@ -445,8 +458,12 @@ class EventSender:
             if phase not in ("DEVICE_READY", "TRANSFER", "DEVICE_COMPLETE") or outcome in ("CANCELLED", "ERROR", "TIMED_OUT"):
                 raise ValueError("transfer binding requires a successful protocol phase")
             fact["resources"].append(_identity("collective_transfer", _label(transfer_id), op.membership_epoch, self.job))
-        if self._protocol and phase == "DEVICE_COMPLETE":
-            service, binding = self._protocol.consume(op)
+        if segment_bytes is not None:
+            if (phase != "TRANSFER" or op.segment is None or _number(segment_bytes, 32, 1) > op.nbytes):
+                raise ValueError("invalid observed segment length")
+            fact["resources"].append(_identity("rdma_segment_bytes", str(segment_bytes), op.membership_epoch, self.job))
+        if self._protocol and (phase == "DEVICE_COMPLETE" or (phase == "TRANSFER" and outcome)):
+            service, binding = self._protocol.consume(op, segment_bytes)
             if outcome == "SATISFIED":
                 if ((service and measured_service is not None and service != measured_service)
                         or (binding and transport is not None and binding != transport)):

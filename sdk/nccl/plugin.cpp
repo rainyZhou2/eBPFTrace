@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cstdio>
 #include <cstring>
 #include <format>
 #include <map>
@@ -21,6 +22,7 @@
 #include <vector>
 #include "etrace_phases.h"
 #include "publisher.h"
+#include "receive_probe.h"
 
 namespace {
 using namespace etrace::sdk;
@@ -34,6 +36,24 @@ struct OperationScope {
 	uint64_t token = 0;
 	uint32_t attempt = 0;
 };
+
+struct PendingReceive {
+	int device = -1;
+	uint32_t qp = 0;
+	uint64_t wr = 0;
+	uint64_t ticket = 0;
+	etrace_receive_tag tag{};
+};
+
+PendingReceive& pending_receive() noexcept {
+	thread_local PendingReceive pending;
+	return pending;
+}
+// A post and its profiler callbacks must share a proxy thread. Keep no pointer into a task after a callback.
+uint64_t& claimed_receive(uint64_t ticket) noexcept {
+	thread_local std::array<uint64_t, 1024> slots{};
+	return slots[ticket % slots.size()];
+}
 OperationScope& current_operation() noexcept {
 	thread_local OperationScope scope;
 	return scope;
@@ -44,6 +64,7 @@ struct Record {
 	uint64_t cuda_external_id = 0, submitted = 0;
 	int segment = -1;
 	uint64_t segment_bytes = 0;
+	etrace_receive_tag receive{};
 	int rank = 0, size = 0, root = -1, peer = -1;
 	uint32_t tid = 0;
 	char name[32]{}, dtype[32]{}, device_uuid[33]{};
@@ -408,14 +429,25 @@ struct Encoder {
 				collective["channel"] = r.transfer_peers[0].channel;
 				if (r.segment >= 0)
 					collective["segment"] = r.segment;
-				if (r.segment >= 0 && !r.transfer_outgoing && r.segment_bytes && !transports.empty()) {
+				if (r.segment >= 0 && !r.transfer_outgoing && r.segment_bytes) {
 					const auto [peer, channel] = r.transfer_peers[0];
 					const auto found =
 					        transports.find({group, r.epoch, ns, r.sequence, r.rank, peer, channel,
 					                         r.segment, r.bridge.attempt});
-					if (found != transports.end()) {
+					if (r.segment_bytes > width * r.count) {
+						out.gap(1, "transport_length_conflict");
+						return;
+					}
+					fact["resources"].push_back(identity("rdma_segment_bytes",
+					                                     std::to_string(r.segment_bytes), r.epoch,
+					                                     out.job()));
+					if (r.receive.epoch && found == transports.end()) {
+						collective["outcome"] = "SATISFIED";
+						fact["resources"].push_back(
+						        identity("rdma_receive", r.receive.value, r.epoch, out.job()));
+					} else if (found != transports.end()) {
 						const auto& t = found->second;
-						if (t.bytes != r.segment_bytes || t.bytes != width * r.count) {
+						if (t.bytes != r.segment_bytes) {
 							out.gap(1, "transport_length_conflict");
 							return;
 						}
@@ -424,6 +456,7 @@ struct Encoder {
 						collective["connection_epoch"] = t.epoch;
 						fact["resources"].push_back(
 						        identity("rdma_transfer", t.id, t.epoch, out.job()));
+						transports.erase(found);
 					}
 				}
 			}
@@ -506,6 +539,9 @@ struct ProxyStepHandle {
 	bool is_send = false;
 	bool active = false;
 	bool observed = false;
+	bool network_seen = false;
+	uint64_t ticket = 0;
+	etrace_receive_tag receive{};
 };
 
 struct Segment {
@@ -513,6 +549,7 @@ struct Segment {
 	int number = -1;
 	uint8_t peer_index = 0;
 	uint64_t bytes = 0;
+	etrace_receive_tag receive{};
 };
 
 struct ProxyOpSlot {
@@ -606,6 +643,7 @@ struct TaskSlot {
 
 struct Context {
 	uint64_t comm, epoch;
+	std::atomic<uint64_t> next_ticket{(uint64_t{std::random_device{}()} << 32) | std::random_device{}()};
 	int rank, size;
 	pid_t pid;
 	std::mutex device_mu;
@@ -725,6 +763,7 @@ void try_finalize_task(TaskSlot& slot) noexcept {
 					for (size_t i = 0; !ready.peer_slot_overflow && i < slot.segment_count; ++i) {
 						const auto& s = slot.segments[i];
 						transfer(slot.peers[s.peer_index], s.when, s.number, s.bytes);
+						to_emit.back().receive = s.receive;
 					}
 				} else {
 					for (uint8_t i = 0; !ready.peer_slot_overflow && i < slot.peer_count; ++i) {
@@ -782,7 +821,7 @@ ncclResult_t init(void** context, uint64_t id, int* mask, const char*, int, int 
 		auto state = std::make_unique<Context>(id, epoch, rank, n);
 		*mask = ncclProfileGroupApi | ncclProfileCollApi | ncclProfileP2pApi | ncclProfileGroup |
 		        ncclProfileColl | ncclProfileP2p | ncclProfileProxyOp | ncclProfileProxyStep |
-		        ncclProfileKernelCh;
+		        ncclProfileKernelCh | ncclProfileNetPlugin;
 		*context = state.release();
 		return ncclSuccess;
 	} catch (...) {
@@ -1029,6 +1068,9 @@ ncclResult_t start(void* ctx, void** handle, ncclProfilerEventDescr_v5_t* event)
 				step.is_send = op_slot.is_send;
 				step.active = true;
 				step.observed = false;
+				step.receive = {};
+				step.network_seen = false;
+				step.ticket = 0;
 				++task.active_children;
 				*handle = &step;
 				return ncclSuccess;
@@ -1038,6 +1080,40 @@ ncclResult_t start(void* ctx, void** handle, ncclProfilerEventDescr_v5_t* event)
 		return ncclSuccess;
 	}
 
+	if (event->type == ncclProfileNetPlugin && event->parentObj &&
+	    static_cast<const HandleBase*>(event->parentObj)->kind == HandleKind::proxy_step &&
+	    event->netPlugin.id == (NCCL_PROFILER_NET_TYPE_IB | NCCL_PROFILER_NET_IB_VER) && event->netPlugin.data) {
+		const auto& ib = *static_cast<const ncclProfilerNetIbDescr_v1_t*>(event->netPlugin.data);
+		auto& step = *static_cast<ProxyStepHandle*>(event->parentObj);
+		if (ib.type != ncclProfileQp || ib.qp.qpNum <= 0 || ib.qp.device < 0 || !step.task)
+			return ncclSuccess;
+		auto& task = *step.task;
+		std::lock_guard lock(task.mu);
+		if (!step.active || step.is_send || step.number < 0 || task.owner != &state || !state.extended)
+			return ncclSuccess;
+		auto& pending = pending_receive();
+		// One verbs post must correspond to exactly one QP event and one proxy segment.
+		if (step.network_seen || pending.tag.epoch) {
+			step.receive = {};
+			step.network_seen = true;
+			pending = {};
+			return ncclSuccess;
+		}
+		step.network_seen = true;
+		const auto& peer = task.peers[step.peer_index];
+		const auto& record = task.event;
+		step.ticket = state.next_ticket.fetch_add(1, std::memory_order_relaxed);
+		if (!step.ticket)
+			return ncclSuccess;
+		const auto size =
+		        std::snprintf(step.receive.value, sizeof(step.receive.value), "%llu:%u:%d:%d:%u:%d",
+		                      static_cast<unsigned long long>(step.ticket), record.bridge.attempt, peer.peer,
+		                      record.rank, static_cast<unsigned>(peer.channel), step.number);
+		if (size <= 0 || static_cast<size_t>(size) >= sizeof(step.receive.value))
+			return ncclSuccess;
+		step.receive.epoch = record.epoch;
+		pending = {ib.qp.device, static_cast<uint32_t>(ib.qp.qpNum), ib.qp.wr_id, step.ticket, step.receive};
+	}
 	return ncclSuccess;
 }
 
@@ -1166,6 +1242,15 @@ ncclResult_t stop(void* handle) noexcept {
 			std::lock_guard lock(task.mu);
 			if (!step.active)
 				return ncclSuccess;
+			if (step.ticket) {
+				if (step.ticket == pending_receive().ticket)
+					pending_receive() = {};
+				auto& claim = claimed_receive(step.ticket);
+				if (claim == step.ticket)
+					claim = 0;
+				else
+					step.receive = {};
+			}
 			if (!step.is_send && step.observed) {
 				const auto when = step.received ? step.received : unix_ns();
 				auto& peer = task.peers[step.peer_index];
@@ -1174,8 +1259,8 @@ ncclResult_t stop(void* handle) noexcept {
 					if (task.segment_count == task.segments.size() || step.number < 0)
 						task.peer_slot_overflow = true;
 					else
-						task.segments[task.segment_count++] = {when, step.number,
-						                                       step.peer_index, step.bytes};
+						task.segments[task.segment_count++] = {
+						        when, step.number, step.peer_index, step.bytes, step.receive};
 				}
 			}
 			step.active = false;
@@ -1263,6 +1348,17 @@ ncclResult_t finalize(void* ctx) noexcept {
 }  // namespace
 
 extern "C" {
+__attribute__((visibility("default"))) int etrace_nccl_take_receive(int device, uint32_t qp, uint64_t wr,
+                                                                    etrace_receive_tag* out) {
+	auto pending = pending_receive();
+	pending_receive() = {};
+	if (!out || !pending.tag.epoch || pending.device != device || pending.qp != qp || pending.wr != wr ||
+	    claimed_receive(pending.ticket))
+		return -1;
+	claimed_receive(pending.ticket) = pending.ticket;
+	*out = pending.tag;
+	return 0;
+}
 __attribute__((visibility("default"))) int etrace_nccl_operation_begin(uint64_t token, uint32_t attempt) noexcept {
 	auto& scope = current_operation();
 	if (!token || scope.token)

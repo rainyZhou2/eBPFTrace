@@ -1,5 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 import base64
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -120,6 +121,60 @@ class ContractTest(unittest.TestCase):
             path.write_text(json.dumps(doc))
             with self.assertRaises(ValueError):
                 self.sender()
+
+    def test_live_progress_markers_bind_exact_segment_and_attempt(self):
+        self.caps.write_text('{"contract_revision":1,"payload_tags":[33]}')
+        inventory = self.base / "device"
+        device = "4"*32
+        inventory.write_text(json.dumps(dict(job_id="job", host_id="node", devices=[dict(uuid=device, generation=2)])))
+        with patch.dict(os.environ, ETRACE_DEVICE_MAP_FILE=str(inventory)):
+            del os.environ["ETRACE_MEMBERSHIP_FILE"]
+            op = Collective("dp", 9, 7, 1, (0, 1), "point_to_point", 8, "float32", 32,
+                            "torch_pg:p2p:0:1", direction="0->1", device_uuid=device, attempt=1, channel=2, segment=5)
+            with self.sender() as sender:
+                self.assertTrue(hasattr(sender, "progress_marker"))
+                sender.progress_marker(op, "BEGIN", 70, generation=4, completed_bytes=0)
+                with self.assertRaises(ValueError):
+                    sender.progress_marker(op, "END", 81, generation=5, completed_bytes=16)
+                sender.progress_marker(op, "END", 82, generation=4, completed_bytes=16)
+                sender.emit(op, "TRANSFER", 90, outcome="SATISFIED", segment_bytes=16)
+                service, transfer = self.read(), self.read()
+                self.assertEqual(transfer["collective"]["progress_service"], service["id"])
+                self.assertEqual(transfer["collective"]["bytes"], 32)
+                self.assertEqual(service["stamp"]["raw_ns"], 70)
+                self.assertEqual(service["execution"]["end"]["raw_ns"], 82)
+                with self.assertRaises(ValueError):
+                    sender.progress_marker(op, "BEGIN", 92, generation=4, completed_bytes=0)
+                with self.assertRaises(ValueError):
+                    sender.emit(op, "DEVICE_COMPLETE", 95, outcome="SATISFIED", segment_bytes=16)
+
+    def test_live_consumption_uses_the_receiver_fact_without_static_map(self):
+        self.caps.write_text('{"contract_revision":1,"payload_tags":[33]}')
+        del os.environ["ETRACE_MEMBERSHIP_FILE"]
+        op = Collective("dp", 9, 7, 1, (0, 1), "point_to_point", 8, "float32", 32,
+                        "torch_pg:p2p:0:1", direction="0->1", attempt=1, channel=2, segment=5)
+        delivered = dict(transfer_id="wr-12", connection_epoch="7", channel=2, segment=5, bytes="16",
+                         transport="RDMA", stage="REMOTE_CONSUME", proof="consumed", outcome="SATISFIED",
+                         signaled=True, exclusive_cq=True, wr_generation="8", wr_id="0")
+        event = dict(job_id="job", host_id="node", provider="etrace-transport", transfer_segment=delivered)
+        with self.sender() as sender:
+            self.assertTrue(hasattr(sender, "transport_consumed"))
+            with self.assertRaises(ValueError):
+                sender.transport_consumed(op, dict(event, host_id="remote"))
+            with self.assertRaises(ValueError):
+                sender.transport_consumed(op, dict(event, transfer_segment=dict(delivered, transport="SOCKET")))
+            sender.transport_consumed(op, event)
+            sender.emit(op, "TRANSFER", 95, outcome="SATISFIED", segment_bytes=16)
+            done = self.read()
+            self.assertEqual(done["collective"]["transport_id"], "wr-12")
+            self.assertEqual(done["collective"]["bytes"], 32)
+            self.assertIn("rdma_segment_bytes", [r["kind"] for r in done["resources"]])
+            with self.assertRaises(ValueError):
+                sender.transport_consumed(op, event)
+                different = dict(delivered, transfer_id="wr-13", wr_generation="9")
+                sender.transport_consumed(op, dict(event, transfer_segment=different))
+                with self.assertRaises(ValueError):
+                    sender.emit(replace(op, dtype="int32"), "TRANSFER", 99, outcome="SATISFIED", segment_bytes=16)
 
     def test_capabilities_fail_closed(self):
         from etrace_capabilities import supports

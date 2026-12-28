@@ -1,6 +1,8 @@
 #include "analysis/transfer.h"
 
 #include <algorithm>
+#include <charconv>
+#include <format>
 
 #include "core/causality/evidence.h"
 
@@ -20,6 +22,42 @@ bool proven(const Transfer& t) {
 	       (t.operation() == "WRITE_IMM" && t.proof() == "immediate_cqe") ||
 	       (t.operation() == "WRITE" && t.proof() == "remote_protocol_ack") ||
 	       (t.operation() == "READ" && t.proof() == "read_result_observed");
+}
+
+bool segment_size(const v1::Event& event, uint64_t bytes) {
+	const auto& c = event.collective();
+	bool seen = false;
+	for (const auto& r : event.resources()) {
+		if (r.kind() != "rdma_segment_bytes")
+			continue;
+		if (seen || !stable(r) || r.scope() != event.job_id() || r.generation() != c.membership_epoch() ||
+		    r.opaque_id() != std::to_string(bytes) || c.phase() != v1::TRANSFER)
+			return false;
+		seen = true;
+	}
+	return bytes && (seen ? bytes <= c.bytes() : bytes == c.bytes());
+}
+
+bool receive_tag(const ResourceView& view, const v1::Event& from, const v1::Event& to, const v1::Identity& r) {
+	const auto& c = to.collective();
+	const auto& operation = from.transfer_segment().operation();
+	const auto marker = [](const v1::Identity& value) { return value.kind() == "rdma_receive"; };
+	if (to.provider() != "etrace-nccl" || to.contract_revision() != 1 ||
+	    c.phase_origin() != "nccl_proxy_callback" || (operation != "SEND" && operation != "WRITE_IMM") ||
+	    from.transfer_segment().proof() != "consumed" || std::ranges::count_if(from.resources(), marker) != 1 ||
+	    std::ranges::count_if(to.resources(), marker) != 1 || !c.transport_id().empty() || c.connection_epoch() ||
+	    !c.has_peer_rank() || c.phase() != v1::TRANSFER || r.scope() != to.job_id() ||
+	    r.generation() != c.membership_epoch() || !has_resource(from, r) ||
+	    view.events_for_resource(key(r)).size() != 2 || !std::ranges::any_of(to.resources(), [](const auto& value) {
+		    return value.kind() == "rdma_segment_bytes";
+	    }))
+		return false;
+	uint64_t token = 0;
+	const auto& id = r.opaque_id();
+	const auto parsed = std::from_chars(id.data(), id.data() + id.size(), token);
+	return parsed.ec == std::errc{} && token &&
+	       id == std::format("{}:{}:{}:{}:{}:{}", token, c.attempt(), c.peer_rank(), c.rank(), c.channel(),
+	                         c.segment());
 }
 
 }  // namespace
@@ -49,20 +87,22 @@ bool transfer_binding(const ResourceView& view, const v1::Event& from, const v1:
 	const auto& a = from.transfer_segment();
 	if (to.has_collective()) {
 		const auto& c = to.collective();
+		const auto* wire = transfer_token(from);
 		if (!proven(a) || a.stage() != Transfer::REMOTE_CONSUME || a.dst().scope() != to.host_id() ||
-		    c.transport_id() != a.transfer_id() || c.connection_epoch() != a.connection_epoch() ||
 		    !c.has_channel() || !c.has_segment() || c.channel() != a.channel() || c.segment() != a.segment() ||
-		    c.role() != v1::CollectiveActivity::RECV || c.bytes() != a.bytes() ||
+		    c.role() != v1::CollectiveActivity::RECV || !segment_size(to, a.bytes()) || !wire ||
 		    c.outcome() != v1::SATISFIED || (c.phase() != v1::TRANSFER && c.phase() != v1::DEVICE_COMPLETE) ||
-		    r.kind() != "rdma_transfer" || r.generation() != a.connection_epoch() ||
-		    r.opaque_id() != a.transfer_id() || r.scope() != to.job_id())
+		    (r.kind() == "rdma_receive" ? !receive_tag(view, from, to, r)
+		                                : key(r) != key(*wire) || c.transport_id() != a.transfer_id() ||
+		                                          c.connection_epoch() != a.connection_epoch()))
 			return false;
 		const auto* visible = view.find_event(key(a.previous()));
 		if (!visible || !visible->has_transfer_segment())
 			return false;
 		const auto* post = view.find_event(key(visible->transfer_segment().previous()));
-		if (!post || !post->has_transfer_segment() || !has_resource(*visible, r) || !has_resource(*post, r) ||
-		    !transfer_binding(view, *post, *visible, r) || !transfer_binding(view, *visible, from, r))
+		if (!post || !post->has_transfer_segment() || !has_resource(*visible, *wire) ||
+		    !has_resource(*post, *wire) || !transfer_binding(view, *post, *visible, *wire) ||
+		    !transfer_binding(view, *visible, from, *wire))
 			return false;
 		if (const auto* window = dynamic_cast<const Window*>(&view)) {
 			if (window->incomplete_index)

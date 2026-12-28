@@ -1,4 +1,5 @@
 #include "publisher.h"
+#include "receive_probe.h"
 
 #include <nccl/err.h>
 #include <nccl/profiler.h>
@@ -27,10 +28,11 @@ void test_callbacks(int socket, bool overflow) {
 	call.type = ncclProfileColl;
 	call.rank = 0;
 	call.coll.func = "AllReduce";
-	call.coll.count = 8;
+	call.coll.count = 16;
 	call.coll.datatype = "ncclFloat32";
 	void* task = nullptr;
 	assert(ncclProfiler_v5.startEvent(context, &task, &call) == ncclSuccess && task);
+	assert(mask & ncclProfileNetPlugin);
 	ncclProfilerEventDescr_v5_t kernel{};
 	kernel.type = ncclProfileKernelCh;
 	kernel.parentObj = task;
@@ -57,7 +59,30 @@ void test_callbacks(int socket, bool overflow) {
 		void* child = nullptr;
 		assert(ncclProfiler_v5.startEvent(context, &child, &step) == ncclSuccess && child);
 		assert(ncclProfiler_v5.recordEventState(child, ncclProfilerProxyStepRecvWait, nullptr) == ncclSuccess);
-		if (i == 0) {
+		if (!overflow && i >= 1) {
+			ncclProfilerNetIbDescr_v1_t data{};
+			data.type = ncclProfileQp;
+			data.qp.qpNum = 17;
+			data.qp.wr_id = 82;
+			ncclProfilerEventDescr_v5_t net{};
+			net.type = ncclProfileNetPlugin;
+			net.parentObj = child;
+			net.netPlugin.id = NCCL_PROFILER_NET_TYPE_IB | NCCL_PROFILER_NET_IB_VER;
+			net.netPlugin.data = &data;
+			void* network = nullptr;
+			assert(ncclProfiler_v5.startEvent(context, &network, &net) == ncclSuccess);
+			etrace_receive_tag tag{};
+			if (i == 1) {
+				assert(!etrace_nccl_take_receive(0, 17, 82, &tag) && tag.epoch == 9);
+				assert(std::string(tag.value).ends_with(":0:1:0:1:1"));
+			} else if (i == 2) {
+				assert(etrace_nccl_take_receive(0, 18, 82, &tag));
+			} else {
+				assert(ncclProfiler_v5.startEvent(context, &network, &net) == ncclSuccess);
+			}
+			assert(etrace_nccl_take_receive(0, 17, 82, &tag));
+		}
+		if (!overflow || i < 2) {
 			ncclProfilerEventStateArgs_v5_t args{};
 			args.proxyStep.transSize = 32;
 			assert(ncclProfiler_v5.recordEventState(child, ncclProfilerProxyStepRecvFlushWait, &args) ==
@@ -90,9 +115,16 @@ void test_callbacks(int socket, bool overflow) {
 				assert(row["collective"]["transport_id"] == "rdma-segment");
 				assert(row["collective"]["connection_epoch"] == 3);
 				assert(row["collective"]["outcome"] == "SATISFIED");
+				assert(row["collective"]["bytes"] == 64);
+				assert(row["resources"][2]["kind"] == "rdma_segment_bytes");
 				assert(row["resources"].back()["kind"] == "rdma_transfer");
-			} else
+			} else if (row["collective"]["segment"] == 1) {
+				assert(row["resources"].back()["kind"] == "rdma_receive");
 				assert(!row["collective"].contains("transport_id"));
+			} else {
+				assert(row["resources"].back()["kind"] == "rdma_segment_bytes");
+				assert(!row["collective"].contains("transport_id"));
+			}
 			segments.insert(row["collective"]["segment"].get<unsigned>());
 			transfers.insert(row["resources"][1]["opaque_id"].get<std::string>());
 		} else if (row["collective"]["phase"] == "DEVICE_COMPLETE") {

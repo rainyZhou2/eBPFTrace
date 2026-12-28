@@ -90,6 +90,14 @@ int main() {
 	receiver.qp.recv_cq = &receiver.receive;
 	assert(!etrace_qp_connect(tx.get(), &right, 2, 1));
 	assert(!etrace_qp_connect(rx.get(), &left, 2, 1));
+	auto probe = +[](int device, uint32_t qp, uint64_t wr, etrace_receive_tag* tag) {
+		if (device != 1 || qp != 10 || wr != 0)
+			return -1;
+		*tag = {9, "123:0:0:1:0:0"};
+		return 0;
+	};
+	assert(!etrace_qp_profile_device(rx.get(), 1, probe));
+	assert(etrace_qp_profile_device(rx.get(), 1, probe));
 
 	ibv_sge scatter{};
 	scatter.length = 512;
@@ -158,6 +166,8 @@ int main() {
 		std::cout << consumed.json << '\n';
 	assert(applied["transfer_segment"]["previous"] == received["id"]);
 	assert(applied["transfer_segment"]["proof"] == "consumed");
+	assert(applied["resources"].back()["kind"] == "rdma_receive");
+	receiver.wc.wr_id = receive.wr_id = 1;
 	assert(etrace_remote_consume(rx.get(), 1, &consumed));
 	for (auto op : {IBV_WR_RDMA_WRITE, IBV_WR_RDMA_READ, IBV_WR_RDMA_WRITE_WITH_IMM}) {
 		send.opcode = op;

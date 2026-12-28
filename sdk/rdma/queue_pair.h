@@ -6,13 +6,19 @@
 #include "verbs_tracker.h"
 
 struct etrace_qp {
+	struct TaggedPost {
+		uint64_t generation;
+		etrace_receive_tag tag;
+	};
 	struct Received {
+		etrace_receive_tag tag;
 		uint32_t bytes;
 		uint32_t immediate;
 		uint64_t at;
 		etrace_visibility proof;
 	};
 	struct Visible {
+		etrace_receive_tag tag;
 		etrace_post_receipt post;
 		uint64_t generation;
 	};
@@ -22,6 +28,9 @@ struct etrace_qp {
 	etrace::sdk::VerbsTracker tracker, receiver;
 	etrace_endpoint local{}, peer{};
 	uint64_t epoch = 0, sequence = 0, unknown = 0;
+	int profile_device = -1;
+	etrace_receive_probe probe = nullptr;
+	std::unordered_map<uint64_t, TaggedPost> tags;
 	std::unordered_map<uint64_t, Received> received;
 	std::unordered_map<uint64_t, Visible> pending;
 	std::map<uint64_t, uint64_t> peer_posts, completed_sends;

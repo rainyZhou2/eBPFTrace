@@ -36,6 +36,8 @@ private:
 		EventKey waiter;
 		EventKey owner;
 		const v1::WaitCondition* condition = nullptr;
+		int64_t active_from = INT64_MAX;
+		int64_t active_until = INT64_MIN;
 	};
 
 	std::map<Participant, std::vector<Target>> adj_;

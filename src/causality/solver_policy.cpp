@@ -5,14 +5,11 @@
 #include "causality/manifest.h"
 
 namespace etrace::causality {
-namespace {
-constexpr char kAlgorithm[] = "graph-v3";
-}
 void pin_solver_policy(v1::WindowInput& input, const SolveBudget& b) {
 	auto& p = *input.mutable_solver_policy();
 	p.Clear();
 	p.set_rule_version(kExecutionRules);
-	p.set_algorithm_version(kAlgorithm);
+	p.set_algorithm_version(kSolverAlgorithm);
 	p.set_max_events(b.max_events);
 	p.set_max_edges(b.max_edges);
 	p.set_max_input_bytes(b.max_input_bytes);
@@ -53,7 +50,7 @@ bool restore_solver_policy(const v1::WindowInput& input, SolveBudget& budget) {
 	if (!input.has_solver_policy())
 		return true;
 	const auto& p = input.solver_policy();
-	if (p.rule_version() != kExecutionRules || p.algorithm_version() != kAlgorithm || !p.max_events() ||
+	if (p.rule_version() != kExecutionRules || p.algorithm_version() != kSolverAlgorithm || !p.max_events() ||
 	    p.max_events() > budget.max_events || !p.max_edges() || p.max_edges() > budget.max_edges ||
 	    !p.max_input_bytes() || p.max_input_bytes() > budget.max_input_bytes || !p.max_result_bytes() ||
 	    p.max_result_bytes() > budget.max_result_bytes || !p.max_branches() ||

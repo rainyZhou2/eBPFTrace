@@ -434,7 +434,7 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 		return simulation;
 	}
 	if (!thresholds.empty())
-		simulation.add_assumptions("non_cancelling_equivalent_candidates_equal_release");
+		simulation.add_assumptions("equivalent_candidates_equal_release_with_verified_exit_cost");
 	Model model;
 	if (auto error = model.prepare(result, input, strict, std::move(thresholds)); !error.empty()) {
 		simulation.set_status(error);

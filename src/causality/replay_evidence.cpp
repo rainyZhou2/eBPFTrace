@@ -8,21 +8,34 @@ namespace {
 bool exact(const v1::ClockStamp& t) {
 	return t.has_normalized_ns() && t.has_uncertainty_ns() && !t.uncertainty_ns();
 }
+bool measured_exit(const v1::ReplayGate& gate) {
+	return gate.complete() && gate.equivalent() &&
+	       (gate.no_cancellation()
+	                ? !gate.has_cancellation_barrier_ns()
+	                : gate.has_cancellation_barrier_ns() && gate.cancellation_barrier_ns() <= INT64_MAX);
+}
+
 bool predicate_race(const v1::Event& e) {
 	return e.has_wait() && (e.wait().mode() == v1::ANY || e.wait().mode() == v1::QUORUM);
 }
 
 bool bind_wait(Solved& result, const Window& window, size_t i, size_t& remaining, const SolveBudget& budget,
-               std::map<size_t, size_t>& thresholds) {
+               std::map<size_t, size_t>& thresholds, bool expanded) {
 	const auto& event = *result.events[i];
 	const auto& wait = event.wait();
 	const auto& gate = wait.replay_gate();
 	const size_t k = wait.mode() == v1::ANY ? 1 : wait.quorum();
 	const auto& parents = result.graph[i].prerequisites;
-	if (!k || parents.size() != k || wait.has_timeout_ns() || !gate.complete() || !gate.no_cancellation() ||
-	    !gate.equivalent() || wait.completion_relation() != v1::EXECUTION_ORDER || !exact(wait.end()) ||
-	    !exact(event.stamp()) || gate.candidates_size() != wait.prerequisites_size() || !event.dependencies_size())
+	if (!k || (!expanded && parents.size() != k) || wait.outcome() != v1::SATISFIED || !measured_exit(gate) ||
+	    wait.completion_relation() != v1::EXECUTION_ORDER || !exact(wait.end()) || !exact(event.stamp()) ||
+	    gate.candidates_size() != wait.prerequisites_size() || static_cast<size_t>(event.dependencies_size()) != k)
 		return false;
+	std::map<EventKey, ResourceKey> selected;
+	for (const auto& dependency : event.dependencies()) {
+		if (dependency.relation() != v1::EXECUTION_ORDER ||
+		    !selected.emplace(key(dependency.prerequisite()), key(dependency.resource())).second)
+			return false;
+	}
 	std::set<size_t> winners(parents.begin(), parents.end());
 	std::set<ResourceKey> required;
 	for (auto& r : wait.prerequisites())
@@ -34,18 +47,23 @@ bool bind_wait(Solved& result, const Window& window, size_t i, size_t& remaining
 		const auto* e = window.find_event(key(ref));
 		if (!e || budget.interrupted() || !seen.insert(key(ref)).second || !window.contains_interval(*e) ||
 		    e->host_id() != event.host_id() || e->job_id() != event.job_id() || e->has_replay_resource() ||
-		    e->execution().kind() != v1::RESOURCE_SERVICE || !e->execution().predecessors_complete() ||
-		    e->dependencies_size() || e->has_actor() || e->replay_release_ns() || !exact(e->stamp()) ||
-		    e->stamp().normalized_ns() != event.stamp().normalized_ns() || !exact(e->execution().end()))
+		    e->has_actor() || e->replay_release_ns() || !exact(e->stamp()) ||
+		    e->stamp().normalized_ns() != event.stamp().normalized_ns())
 			return false;
-		const auto& finish = e->execution().end();
+		const bool nested = predicate_race(*e);
+		if (!nested && (e->execution().kind() != v1::RESOURCE_SERVICE ||
+		                !e->execution().predecessors_complete() || e->dependencies_size()))
+			return false;
+		const auto& finish = nested ? e->wait().end() : e->execution().end();
+		if (!exact(finish))
+			return false;
 		auto duration = elapsed(e->stamp(), finish);
 		if (!duration || !*duration ||
 		    *duration != distance(e->stamp().normalized_ns(), finish.normalized_ns()))
 			return false;
 		const v1::Identity* fence = nullptr;
 		for (auto& r : e->resources())
-			if (r.kind() == "execution_fence") {
+			if (r.kind() == "execution_fence" && (!nested || required.contains(key(r)))) {
 				if (fence || !required.erase(key(r)) || !has_resource(event, r) ||
 				    !window.lifecycle_allows(*e, r) || !window.lifecycle_allows(event, r))
 					return false;
@@ -54,11 +72,20 @@ bool bind_wait(Solved& result, const Window& window, size_t i, size_t& remaining
 		if (!fence)
 			return false;
 		auto pos = result.positions.find(key(ref));
-		if (pos != result.positions.end() && winners.erase(pos->second)) {
+		auto chosen = selected.find(key(ref));
+		if (chosen != selected.end()) {
+			if (chosen->second != key(*fence))
+				return false;
+			selected.erase(chosen);
 			latest = std::max(latest, finish.normalized_ns());
-			continue;
+			if (!expanded) {
+				if (pos == result.positions.end() || !winners.erase(pos->second))
+					return false;
+				continue;
+			}
+		} else {
+			earliest = std::min(earliest, finish.normalized_ns());
 		}
-		earliest = std::min(earliest, finish.normalized_ns());
 		if (!remaining || pos != result.positions.end() || result.events.size() >= budget.max_events)
 			return false;
 		--remaining;
@@ -68,10 +95,76 @@ bool bind_wait(Solved& result, const Window& window, size_t i, size_t& remaining
 		result.graph.push_back({*duration, {}});
 		result.graph[i].prerequisites.push_back(index);
 	}
-	if (!winners.empty() || !required.empty() || latest > earliest || latest != wait.end().normalized_ns())
+	if (!selected.empty() || !winners.empty() || !required.empty() || latest > earliest ||
+	    latest > wait.end().normalized_ns() ||
+	    distance(latest, wait.end().normalized_ns()) != gate.cancellation_barrier_ns() ||
+	    (wait.has_timeout_ns() &&
+	     distance(event.stamp().normalized_ns(), wait.end().normalized_ns()) >= wait.timeout_ns()))
 		return false;
+	result.graph[i].duration = gate.cancellation_barrier_ns();
 	thresholds.emplace(i, k);
 	return true;
+}
+
+std::optional<int64_t> bind_storage_chain(Solved& result, const Window& window, const v1::Event& service, size_t child,
+                                          bool selected, size_t& remaining, const SolveBudget& budget) {
+	using IO = v1::StorageIO;
+	auto* work = &service;
+	while (work) {
+		const auto& io = work->storage_io();
+		if (budget.interrupted() || !window.contains_interval(*work) || work->has_replay_resource() ||
+		    work->replay_release_ns() || work->dependencies_size() || work->has_actor() ||
+		    (io.phase() != IO::DEVICE_QUEUE && io.phase() != IO::DEVICE_SERVICE) || !exact(work->stamp()) ||
+		    !exact(io.end()) || (io.has_retry_after() && !io.accepted().empty()))
+			return {};
+		const auto length = elapsed(work->stamp(), io.end());
+		uint64_t cost = 0;
+		if (!length || *length != distance(work->stamp().normalized_ns(), io.end().normalized_ns()) ||
+		    !add_duration(*length, io.backoff_ns(), cost) || (!io.has_retry_after() && io.backoff_ns()))
+			return {};
+		std::set<std::string> reasons;
+		auto parents = storage_dependencies(window, *work, reasons);
+		if (work != &service && io.phase() == IO::DEVICE_SERVICE && io.outcome() != v1::SATISFIED)
+			reasons.erase("failed_storage_attempt");
+		if (!reasons.empty() || parents.size() > 1)
+			return {};
+		auto position = result.positions.find(key(work->id()));
+		if (selected) {
+			const auto& links = result.graph[child].prerequisites;
+			if (position == result.positions.end() || links.size() != 1 ||
+			    links.front() != position->second)
+				return {};
+			child = position->second;
+			if (result.graph[child].duration != length ||
+			    result.graph[child].prerequisites.size() != parents.size())
+				return {};
+			result.graph[child].duration = cost;
+		} else {
+			if (position != result.positions.end() || result.events.size() >= budget.max_events ||
+			    !remaining)
+				return {};
+			--remaining;
+			const auto index = result.events.size();
+			result.positions.emplace(key(work->id()), index);
+			result.events.push_back(work);
+			result.graph.push_back({cost, {}});
+			result.graph[child].prerequisites.push_back(index);
+			child = index;
+		}
+		if (parents.empty()) {
+			if (io.attempt() != 1 || io.has_retry_after() || !io.accepted().empty())
+				return {};
+			return work->stamp().normalized_ns();
+		}
+		const auto* previous = window.find_event(key(parents.front().prerequisite()));
+		if (!previous || !previous->storage_io().has_end() ||
+		    previous->storage_io().end().normalized_ns() > work->stamp().normalized_ns() ||
+		    distance(previous->storage_io().end().normalized_ns(), work->stamp().normalized_ns()) !=
+		            io.backoff_ns())
+			return {};
+		work = previous;
+	}
+	return {};
 }
 
 bool race(const v1::Event* e) {
@@ -111,19 +204,18 @@ bool bind_replica_races(Solved& result, const v1::WindowInput& input, const Solv
 		remaining -= node.prerequisites.size();
 	}
 	const auto count = result.events.size();
-	for (size_t i = 0; i < count; ++i) {
+	for (size_t i = 0; i < result.events.size(); ++i) {
 		const auto& commit = *result.events[i];
 		if (!race(&commit))
 			continue;
 		if (predicate_race(commit)) {
-			if (!bind_wait(result, window, i, remaining, budget, thresholds))
+			if (!bind_wait(result, window, i, remaining, budget, thresholds, i >= count))
 				return false;
 			continue;
 		}
 		const auto& io = commit.storage_io();
 		const auto& gate = io.replay_gate();
-		if (!gate.complete() || !gate.no_cancellation() || !gate.equivalent() ||
-		    gate.candidates_size() < io.accepted_size() || !io.required() ||
+		if (!measured_exit(gate) || gate.candidates_size() < io.accepted_size() || !io.required() ||
 		    io.accepted_size() != static_cast<int>(io.required()) ||
 		    io.accepted_size() != static_cast<int>(result.graph[i].prerequisites.size()))
 			return false;
@@ -141,10 +233,10 @@ bool bind_replica_races(Solved& result, const v1::WindowInput& input, const Solv
 			    !exact(ack->stamp()) || ack->has_replay_resource() || ack->replay_release_ns())
 				return false;
 			auto& a = ack->storage_io();
+			if (a.accepted_size() != 1 || ack->dependencies_size() || ack->has_actor() || a.has_end())
+				return false;
 			const auto* service = window.find_event(key(a.accepted(0)));
-			if (!service || a.accepted_size() != 1 || service->storage_io().accepted_size() ||
-			    service->storage_io().has_retry_after() || service->storage_io().attempt() != 1 ||
-			    service->has_replay_resource() || service->replay_release_ns() ||
+			if (!service || service->has_replay_resource() || service->replay_release_ns() ||
 			    !window.contains_interval(*service) ||
 			    !storage_binding(window, *service, *ack, a.target()) ||
 			    !targets.insert(key(a.target())).second ||
@@ -159,28 +251,35 @@ bool bind_replica_races(Solved& result, const v1::WindowInput& input, const Solv
 			    end.normalized_ns() > ack->stamp().normalized_ns())
 				return false;
 			const auto overhead = distance(end.normalized_ns(), ack->stamp().normalized_ns());
-			if ((common_start && *common_start != start.normalized_ns()) ||
+			const bool selected = observed.erase(key(ref));
+			auto parent = result.positions.find(key(ref));
+			if (selected != (parent != result.positions.end()))
+				return false;
+			auto begin = bind_storage_chain(result, window, *service, selected ? parent->second : i,
+			                                selected, remaining, budget);
+			if (!begin || (common_start && *common_start != *begin) ||
 			    (ack_overhead && *ack_overhead != overhead))
 				return false;
-			common_start = start.normalized_ns();
+			common_start = begin;
 			ack_overhead = overhead;
-			if (observed.erase(key(ref))) {
+			if (selected)
 				latest_winner = std::max(latest_winner, end.normalized_ns());
-				continue;
-			}
-			earliest_loser = std::min(earliest_loser, end.normalized_ns());
-			if (result.positions.contains(key(service->id())) ||
-			    result.events.size() >= budget.max_events || !remaining)
-				return false;
-			--remaining;
-			const auto pos = result.events.size();
-			result.positions.emplace(key(service->id()), pos);
-			result.events.push_back(service);
-			result.graph.push_back({*duration, {}});
-			result.graph[i].prerequisites.push_back(pos);
+			else
+				earliest_loser = std::min(earliest_loser, end.normalized_ns());
 		}
 		if (!observed.empty() || earliest_loser < latest_winner)
 			return false;
+		if (gate.has_cancellation_barrier_ns()) {
+			if (!ack_overhead || !exact(commit.stamp()) || latest_winner > commit.stamp().normalized_ns() ||
+			    distance(latest_winner, commit.stamp().normalized_ns()) !=
+			            *ack_overhead + gate.cancellation_barrier_ns())
+				return false;
+			uint64_t duration = 0;
+			if (!result.graph[i].duration ||
+			    !add_duration(*result.graph[i].duration, gate.cancellation_barrier_ns(), duration))
+				return false;
+			result.graph[i].duration = duration;
+		}
 		thresholds.emplace(i, io.required());
 	}
 	return true;

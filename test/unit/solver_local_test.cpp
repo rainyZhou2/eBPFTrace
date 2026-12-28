@@ -434,6 +434,17 @@ TEST_F(LocalSolver, ActiveWaitCycleIncludesOwnersAndNeverCombinesDifferentHosts)
 	ASSERT_EQ(out.wait_cycles_size(), 1);
 	EXPECT_EQ(out.wait_cycles(0).evidence_refs_size(), 4);
 	EXPECT_TRUE(reason(out, "confirmed_wait_for_cycle"));
+	for (auto* e : {&acquireA, &acquireB})
+		e->mutable_resources(0)->set_kind("exclusive_lease");
+	for (auto* e : {&waitA, &waitB})
+		e->mutable_wait()->mutable_prerequisites(0)->set_kind("exclusive_lease");
+	EXPECT_TRUE(reason(solve(input), "confirmed_wait_for_cycle"));
+	auto& destroy = slice("destroy", 26, 26);
+	*destroy.mutable_lifecycle()->mutable_resource() = acquireB.resources(0);
+	destroy.mutable_lifecycle()->set_action(v1::ResourceLifecycle::DESTROY);
+	*input.mutable_target() = waitB.id();
+	EXPECT_FALSE(reason(solve(input), "confirmed_wait_for_cycle"));
+	input.mutable_events()->RemoveLast();
 	waitB.mutable_wait()->set_timeout_ns(20);
 	out = solve(input);
 	ASSERT_EQ(out.wait_cycles_size(), 1);
@@ -451,6 +462,81 @@ TEST_F(LocalSolver, ActiveWaitCycleIncludesOwnersAndNeverCombinesDifferentHosts)
 	acquireA.set_host_id("different");
 	waitB.set_host_id("different");
 	EXPECT_TRUE(solve(input).wait_cycles().empty());
+}
+
+TEST_F(LocalSolver, CrossHostCycleRequiresExplicitJobWideExclusiveOwnership) {
+	auto& slot = slice("slot", 16, 16);
+	auto& lease = slice("lease", 17, 17);
+	auto& first = slice("one", 22, 22);
+	auto& second = slice("two", 23, 23);
+	for (auto* held : {&slot, &lease}) {
+		held->set_host_id(held == &slot ? "left" : "right");
+		*held->mutable_actor() = identity("thread", "42");
+		held->mutable_actor()->set_scope(held->host_id());
+		auto* resource = held->mutable_resources(0);
+		resource->set_kind(held == &slot ? "exclusive_slot" : "exclusive_lease");
+		resource->set_scope("job");
+		auto* ownership = held->mutable_synchronization();
+		ownership->set_action(v1::Synchronization::ACQUIRE);
+		ownership->set_outcome(v1::SATISFIED);
+	}
+	for (auto* waiter : {&first, &second}) {
+		auto& owner = waiter == &first ? slot : lease;
+		waiter->set_host_id(owner.host_id());
+		*waiter->mutable_actor() = owner.actor();
+		auto& wait = *waiter->mutable_wait();
+		wait.set_mode(v1::ALL);
+		*wait.add_prerequisites() = waiter == &first ? lease.resources(0) : slot.resources(0);
+	}
+	EXPECT_TRUE(reason(solve(input), "confirmed_wait_for_cycle"));
+	lease.mutable_stamp()->set_uncertainty_ns(10);
+	EXPECT_FALSE(reason(solve(input), "confirmed_wait_for_cycle"));
+	lease.mutable_stamp()->set_uncertainty_ns(0);
+	first.mutable_wait()->mutable_prerequisites(0)->set_scope("different-job");
+	EXPECT_FALSE(reason(solve(input), "confirmed_wait_for_cycle"));
+}
+
+TEST_F(LocalSolver, NestedLosingGateRecomputesBothWinnersAndRejectsMissingProof) {
+	auto& a = slice("a", 10, 80);
+	auto& b = slice("b", 10, 100);
+	auto& c = slice("c", 10, 60);
+	*a.mutable_resources(0) = identity("execution_fence", "a");
+	*b.mutable_resources(0) = identity("execution_fence", "b");
+	*c.mutable_resources(0) = identity("execution_fence", "c");
+	auto make = [&](std::string name, uint64_t finish, const v1::Event& first,
+	                const v1::Event& second) -> v1::Event& {
+		auto& target = slice(name, 10, finish);
+		*target.mutable_resources(0) = identity("execution_fence", name);
+		auto& wait = *target.mutable_wait();
+		wait.set_wait_id(name);
+		wait.set_mode(v1::ANY);
+		wait.set_outcome(v1::SATISFIED);
+		wait.set_completion_relation(v1::EXECUTION_ORDER);
+		stamp(wait.mutable_end(), finish);
+		auto& gate = *wait.mutable_replay_gate();
+		gate.set_no_cancellation(true);
+		gate.set_equivalent(true);
+		gate.set_complete(true);
+		for (auto* e : {&first, &second}) {
+			*target.add_resources() = e->resources(0);
+			*wait.add_prerequisites() = e->resources(0);
+			*gate.add_candidates() = e->id();
+		}
+		after(target, first);
+		return target;
+	};
+	auto& inner = make("inner", 80, a, b);
+	make("outer", 60, c, inner);
+	v1::Intervention change;
+	*change.mutable_event() = b.id();
+	change.set_reduction_ns(70);
+	CalibrationCheck check{true, .01, 50,
+	                       CalibrationScope{"tenant", "job", "outer", 1, 4, scenario_key({change}), false, true}};
+	auto replay = simulate(input, {change}, check);
+	ASSERT_TRUE(replay.has_benefit_ns()) << replay.DebugString();
+	EXPECT_EQ(replay.benefit_ns(), 30u);
+	inner.mutable_wait()->mutable_replay_gate()->set_complete(false);
+	EXPECT_EQ(simulate(input, {change}, check).status(), "unsupported_winner_change");
 }
 
 TEST_F(LocalSolver, ReplayClosedWaitReselectsWinner) {
@@ -484,6 +570,17 @@ TEST_F(LocalSolver, ReplayClosedWaitReselectsWinner) {
 	EXPECT_EQ(replay.benefit_ns(), 20);
 	gate.set_no_cancellation(false);
 	EXPECT_EQ(simulate(input, {change}, check).status(), "unsupported_winner_change");
+	gate.set_cancellation_barrier_ns(5);
+	stamp(wait.mutable_end(), 55);
+	check.observed_baseline_ns = 45;
+	wait.set_timeout_ns(60);
+	auto with_cancel = simulate(input, {change}, check);
+	ASSERT_TRUE(with_cancel.has_benefit_ns()) << with_cancel.DebugString();
+	EXPECT_EQ(with_cancel.benefit_ns(), 20);
+	wait.set_timeout_ns(44);
+	EXPECT_FALSE(simulate(input, {change}, check).has_benefit_ns());
+	wait.clear_timeout_ns();
+	gate.clear_cancellation_barrier_ns();
 	gate.set_no_cancellation(true);
 	wait.set_mode(v1::QUORUM);
 	wait.set_quorum(2);

@@ -247,6 +247,92 @@ TEST(StorageIO, FollowsOnlySuccessfulAcceptedAttemptAndGeneration) {
 	}
 }
 
+TEST(StorageIO, ReplayPreservesMeasuredBackoffForEveryRetriedReplica) {
+	StorageTrace trace;
+	auto branch = [&](const std::string& fragment, int finish) -> v1::Event& {
+		auto& queue = trace.add(IO::DEVICE_QUEUE, 0, fragment);
+		auto& failed = trace.add(IO::DEVICE_SERVICE, 15, fragment);
+		auto& retry = trace.add(IO::DEVICE_QUEUE, 20, fragment);
+		auto& service = trace.add(IO::DEVICE_SERVICE, finish, fragment);
+		auto& ack = trace.add(IO::REPLICA_ACK, finish + 1, fragment);
+		for (auto* e : {&retry, &service, &ack})
+			e->mutable_storage_io()->set_attempt(2);
+		auto dispatch = [](v1::Event& q, v1::Event& work, int at) {
+			work.mutable_stamp()->set_raw_ns(at);
+			work.mutable_stamp()->set_normalized_ns(at);
+			*q.mutable_storage_io()->mutable_end() = work.stamp();
+			for (auto* e : {&q, &work})
+				e->mutable_storage_io()->set_io_id(q.id().source_instance());
+			*work.mutable_storage_io()->add_accepted() = q.id();
+		};
+		dispatch(queue, failed, 5);
+		dispatch(retry, service, 25);
+		for (auto* e : {&failed, &retry})
+			*e->add_resources() = StorageTrace::identity("storage_request", "request", "job");
+		failed.mutable_storage_io()->set_outcome(v1::TIMED_OUT);
+		*retry.mutable_storage_io()->mutable_retry_after() = failed.id();
+		retry.mutable_storage_io()->set_backoff_ns(5);
+		*ack.mutable_storage_io()->add_accepted() = service.id();
+		return ack;
+	};
+	auto& other = branch("other", 100);
+	auto& first = branch("first", 60);
+	trace.join(first);
+	auto& commit = *trace.input.mutable_events(10)->mutable_storage_io();
+	commit.set_attempt(2);
+	trace.input.mutable_events(11)->mutable_storage_io()->set_attempt(2);
+	commit.set_acknowledgement(v1::ANY);
+	auto& gate = *commit.mutable_replay_gate();
+	gate.set_complete(true);
+	gate.set_no_cancellation(true);
+	gate.set_equivalent(true);
+	*gate.add_candidates() = first.id();
+	*gate.add_candidates() = other.id();
+	v1::Intervention change;
+	*change.mutable_event() = trace.input.events(3).id();
+	change.set_reduction_ns(70);
+	CalibrationCheck check{true, .01, 60,
+	                       CalibrationScope{"tenant", "job", "io12", 1, 1, scenario_key({change}), false, true}};
+	auto replay = simulate(trace.input, {change}, check);
+	ASSERT_TRUE(replay.has_signed_delta_ns()) << replay.DebugString() << solve(trace.input).DebugString();
+	EXPECT_EQ(replay.signed_delta_ns(), 30);
+	trace.input.mutable_events(2)->mutable_storage_io()->set_backoff_ns(4);
+	EXPECT_FALSE(simulate(trace.input, {change}, check).has_signed_delta_ns());
+}
+
+TEST(StorageIO, ReplaysVerifiedQueuedReplicaBeforeSelectingTheWinner) {
+	StorageTrace trace;
+	auto& queue = trace.add(IO::DEVICE_QUEUE, 0, "other");
+	auto& other = trace.replica("other", 100);
+	auto& service = *trace.input.mutable_events(1);
+	service.mutable_stamp()->set_raw_ns(10);
+	service.mutable_stamp()->set_normalized_ns(10);
+	*queue.mutable_storage_io()->mutable_end() = service.stamp();
+	service.mutable_storage_io()->set_io_id("submitted");
+	queue.mutable_storage_io()->set_io_id("submitted");
+	*service.mutable_storage_io()->add_accepted() = queue.id();
+	const auto& first = trace.replica("first", 60);
+	trace.join(first);
+	auto& commit = *trace.input.mutable_events(5)->mutable_storage_io();
+	commit.set_acknowledgement(v1::ANY);
+	auto& gate = *commit.mutable_replay_gate();
+	gate.set_complete(true);
+	gate.set_no_cancellation(true);
+	gate.set_equivalent(true);
+	*gate.add_candidates() = first.id();
+	*gate.add_candidates() = other.id();
+	v1::Intervention change;
+	*change.mutable_event() = service.id();
+	change.set_reduction_ns(70);
+	CalibrationCheck check{true, .01, 60,
+	                       CalibrationScope{"tenant", "job", "io7", 1, 1, scenario_key({change}), false, true}};
+	auto replay = simulate(trace.input, {change}, check);
+	ASSERT_TRUE(replay.has_signed_delta_ns()) << replay.DebugString();
+	EXPECT_EQ(replay.signed_delta_ns(), 30);
+	queue.mutable_storage_io()->set_io_id("different");
+	EXPECT_FALSE(simulate(trace.input, {change}, check).has_signed_delta_ns());
+}
+
 TEST(StorageIO, ReplayReevaluatesOnlyCompleteNonCancellingReplicaRaces) {
 	StorageTrace trace;
 	const auto& other = trace.replica("other", 100);

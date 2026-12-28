@@ -374,6 +374,14 @@ TEST_F(WindowStorage, ImpactBenefitRequiresMatchingValidationAndLivePinnedPublic
 	ASSERT_EQ(validated.strongest_claim(), "L3") << validated.DebugString();
 	EXPECT_EQ(validated.benefit_ns().lower_ns(), 2);
 	EXPECT_FALSE(validated.validation_ref().empty());
+	auto single = record;
+	record = query::testing::approved(input, {.match_operation = "RESOURCE_SERVICE", .speedup_percent = 40}, 5, 3);
+	auto by_class = validate(hash);
+	ASSERT_EQ(by_class.strongest_claim(), "L3") << by_class.DebugString();
+	EXPECT_EQ(by_class.benefit_ns().lower_ns(), 2);
+	record.validation.expanded_targets_digest = std::string(64, 'f');
+	EXPECT_FALSE(validate(hash).has_benefit_ns());
+	record = std::move(single);
 	record.validation.revoked = true;
 	EXPECT_FALSE(validate(hash).has_benefit_ns());
 	record.validation.revoked = false;
@@ -581,6 +589,25 @@ TEST_F(WindowStorage, ResolvesLifecycleOutsideWindowForMatchingIdentityOnly) {
 	ASSERT_EQ(input.lifecycle_context_size(), 1);
 	EXPECT_EQ(input.lifecycle_context(0).id().source_instance(), "lifetime");
 }
+TEST_F(WindowStorage, RoutesOnlyTheCapabilitiesOfTheRequestedInterval) {
+	store->submit("tenant", job.id, job.request);
+	auto other = make("other", 1, 30000000);
+	other.set_contract_revision(1);
+	*batch.add_events() = other;
+	*batch.add_events() = make("zz", 1);
+	store->write_facts("tenant", batch);
+	settings.worker_contract_revision = 0;
+	settings.auto_migrate = false;
+	settings.worker_payloads = {"execution"};
+	storage::clickhouse::Store compatible(settings);
+	EXPECT_EQ(compatible.pending("tenant", 4).size(), 1u);
+	settings.worker_payloads = {"wait"};
+	storage::clickhouse::Store restricted(settings);
+	EXPECT_TRUE(restricted.pending("tenant", 4).empty());
+	settings.worker_payloads = {"nonexistent"};
+	EXPECT_THROW(settings.validate(), Error);
+}
+
 TEST_F(WindowStorage, PinnedRequirementsSurviveFactExpiryAndPublicationChecksEveryComponent) {
 	store->submit("tenant", job.id, job.request);
 	auto e = make("zz", 1);
@@ -597,6 +624,13 @@ TEST_F(WindowStorage, PinnedRequirementsSurviveFactExpiryAndPublicationChecksEve
 	auto out = causality::solve(input);
 	*out.mutable_manifest() = input.manifest();
 	out.set_snapshot_ref(hash);
+	auto& plan = *out.add_probe_plans();
+	plan.set_host("node");
+	plan.add_sources("sched");
+	plan.set_ttl_seconds(30);
+	v1::PlanRequest poll;
+	poll.set_host_id("node");
+	poll.set_job_id(job.request.job_id());
 	EXPECT_THROW(store->publish("tenant", job, out, hash), Error);
 	store->save_artifact("tenant", job.id, job.revision, job.input_cutoff, causality::ArtifactKind::input,
 	                     {hash, data});
@@ -607,12 +641,18 @@ TEST_F(WindowStorage, PinnedRequirementsSurviveFactExpiryAndPublicationChecksEve
 	storage::clickhouse::Store legacy(settings);
 	EXPECT_TRUE(legacy.pending("tenant", 8).empty());
 	EXPECT_EQ(store->pending("tenant", 8).size(), 1u);
+	settings.worker_contract_revision = 1;
+	settings.worker_payloads = {"wait"};
+	storage::clickhouse::Store restricted(settings);
+	EXPECT_TRUE(restricted.pending("tenant", 8).empty());
 	store->publish("tenant", job, out, hash);
+	ASSERT_TRUE(store->probe_plan("tenant", poll).has_plan());
 	ASSERT_EQ(store->diagnosis("tenant", job.id, 1)->graph_revision(), 1u);
 	store->execute("ALTER TABLE " + table +
 	               ".causality_coverage_v1 UPDATE accepted_events=99 WHERE revision=1 SETTINGS mutations_sync=1");
 	EXPECT_THROW(store->diagnosis("tenant", job.id, 1), Error);
 	EXPECT_THROW(store->snapshot("tenant", job.id, 1, 10, 8192), Error);
+	EXPECT_THROW(store->probe_plan("tenant", poll), Error);
 	store->execute("ALTER TABLE " + table + ".causality_coverage_v1 UPDATE accepted_events=" +
 	               std::to_string(out.coverage().accepted_events()) +
 	               " WHERE revision=1 SETTINGS mutations_sync=1");

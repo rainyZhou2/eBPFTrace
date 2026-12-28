@@ -43,6 +43,7 @@ struct Options {
 	bool auto_migrate = true;
 	bool causality_enabled = false;
 	std::vector<std::string> worker_jobs;
+	std::vector<std::string> worker_payloads;
 	uint32_t worker_contract_revision = 1;
 
 	void validate() const;

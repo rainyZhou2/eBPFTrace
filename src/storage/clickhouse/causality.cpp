@@ -231,6 +231,7 @@ causality::v1::PlanAssignment Store::probe_plan(std::string_view tenant, const c
 	        table, owner, job, query_settings()));
 	query.SetParams(w.params);
 	causality::v1::PlanAssignment out;
+	std::string selected_bytes;
 	query.OnData([&](const ch::Block& b) {
 		for (size_t i = 0; i < b.GetRowCount() && !out.has_plan(); ++i) {
 			const auto report = decode_message<causality::v1::Diagnosis>(string_at(b[1], i));
@@ -249,6 +250,7 @@ causality::v1::PlanAssignment Store::probe_plan(std::string_view tenant, const c
 			const auto expiry = (number_at<int64_t>(b[3], i) + plan.ttl_seconds()) * 1000000000LL;
 			if (expiry <= unix_nano(now()))
 				continue;
+			selected_bytes = string_at(b[1], i);
 			out.set_diagnosis_id(string_at(b[0], i));
 			out.set_revision(number_at<uint64_t>(b[2], i));
 			out.set_round(report.round());
@@ -276,6 +278,9 @@ causality::v1::PlanAssignment Store::probe_plan(std::string_view tenant, const c
 		c.done();
 	}
 	if (out.has_plan()) {
+		const auto published = diagnosis(tenant, out.diagnosis_id(), out.revision());
+		if (!published || published->SerializeAsString() != selected_bytes)
+			throw causality::InvalidSnapshot();
 		auto raw = command_state(tenant, out.diagnosis_id(), kRequest);
 		if (raw.empty())
 			return {};
@@ -288,16 +293,24 @@ causality::v1::PlanAssignment Store::probe_plan(std::string_view tenant, const c
 	if (!request.feedback_profile().empty() || !request.active_capture_ref().empty()) {
 		// One result per immutable child ID. Skipping oversized results never creates a success.
 		ch::Query history(std::format(
-		        "SELECT minIf(data,kind=1),argMaxIf(if(length(data)<=131072,data,''),revision,kind=2) "
+		        "SELECT minIf(data,kind=1),argMaxIf(if(length(data)<=131072,data,''),revision,kind=2), id, "
+		        "maxIf(revision,kind=2) "
 		        "FROM {0} WHERE tenant={1} AND stored_at >= now() - INTERVAL 1 DAY "
 		        "AND id GLOBAL IN (SELECT id FROM {0} WHERE tenant={1} AND job={2} AND kind=1 "
 		        "AND parent!='' AND stored_at >= now() - INTERVAL 1 DAY ORDER BY stored_at DESC,id LIMIT 256) "
 		        "GROUP BY id HAVING countIf(kind=3)=0 AND countIf(kind=1)>0 AND countIf(kind=2)>0 "
-		        "ORDER BY id LIMIT 256{3}",
+		        "ORDER BY max(stored_at) DESC,id LIMIT 256{3}",
 		        table, owner, job, query_settings()));
 		history.SetParams(w.params);
 		std::map<std::tuple<std::string, std::string, std::string>, causality::v1::ProbeTrial> trials;
 		const auto current = unix_nano(now());
+		struct Candidate {
+			std::string id;
+			uint64_t revision;
+			causality::v1::DiagnosisRequest cmd;
+			std::string bytes;
+		};
+		std::vector<Candidate> candidates;
 		history.OnData([&](const ch::Block& block) {
 			for (size_t i = 0; i < block.GetRowCount(); ++i) {
 				auto raw = string_at(block[1], i);
@@ -312,34 +325,53 @@ causality::v1::PlanAssignment Store::probe_plan(std::string_view tenant, const c
 				    !cmd.trigger_deadline_ns() || result.truncated() ||
 				    (result.status() != "COMPLETE" && result.status() != "PARTIAL"))
 					continue;
-				if (cmd.capture_ref() == request.active_capture_ref())
-					out.set_closed_gaps(result.closed_gaps());
-				if (request.feedback_profile().empty() || current < cmd.trigger_deadline_ns())
+				const bool active = !request.active_capture_ref().empty() &&
+				                    cmd.capture_ref() == request.active_capture_ref();
+				if (!active && (candidates.size() >= 8 || current < cmd.trigger_deadline_ns() ||
+				                request.feedback_profile().empty() ||
+				                std::ranges::none_of(
+				                        cmd.trials(),
+				                        [&](const auto& trial) {
+					                        return trial.profile() == request.feedback_profile();
+				                        })))
 					continue;
-				for (const auto& trial : cmd.trials()) {
-					if (trial.profile() != request.feedback_profile() || trial.gap().empty())
-						continue;
-					auto [it, inserted] = trials.try_emplace(
-					        std::tuple{trial.source(), trial.version(), trial.gap()}, trial);
-					auto& total = it->second;
-					if (inserted) {
-						total.clear_attempts();
-						total.clear_resolved();
-					}
-					total.set_attempts(total.attempts() + 1);
-					if (std::ranges::any_of(result.resolved_trials(), [&](const auto& witness) {
-						    return witness.version() == trial.version() &&
-						           witness.source() == trial.source() &&
-						           witness.gap() == trial.gap() &&
-						           witness.profile() == trial.profile();
-					    }))
-						total.set_resolved(total.resolved() + 1);
-				}
+				candidates.push_back({string_at(block[2], i), number_at<uint64_t>(block[3], i),
+				                      std::move(cmd), std::move(raw)});
 			}
 		});
-		auto c = acquire();
-		c->Select(history);
-		c.done();
+		{
+			auto c = acquire();
+			c->Select(history);
+			c.done();
+		}
+		for (const auto& [id, rev, cmd, data] : candidates) {
+			auto verified = diagnosis(tenant, id, rev);
+			if (!verified || verified->SerializeAsString() != data)
+				throw causality::InvalidSnapshot();
+			const auto& result = *verified;
+			if (cmd.capture_ref() == request.active_capture_ref())
+				out.set_closed_gaps(result.closed_gaps());
+			if (request.feedback_profile().empty() || current < cmd.trigger_deadline_ns())
+				continue;
+			for (const auto& trial : cmd.trials()) {
+				if (trial.profile() != request.feedback_profile() || trial.gap().empty())
+					continue;
+				auto [it, inserted] = trials.try_emplace(
+				        std::tuple{trial.source(), trial.version(), trial.gap()}, trial);
+				auto& total = it->second;
+				if (inserted) {
+					total.clear_attempts();
+					total.clear_resolved();
+				}
+				total.set_attempts(total.attempts() + 1);
+				if (std::ranges::any_of(result.resolved_trials(), [&](const auto& witness) {
+					    return witness.version() == trial.version() &&
+					           witness.source() == trial.source() && witness.gap() == trial.gap() &&
+					           witness.profile() == trial.profile();
+				    }))
+					total.set_resolved(total.resolved() + 1);
+			}
+		}
 		out.set_feedback_profile(request.feedback_profile());
 		for (auto& entry : trials)
 			*out.add_feedback() = std::move(entry.second);
@@ -583,6 +615,18 @@ std::vector<causality::Job> Store::pending(std::string_view tenant, size_t limit
 		scope += ")";
 	const auto diagnostics = qualified(kDiagnosesTable);
 	const auto facts = qualified(kFactsTable);
+	std::string live_filter, pinned_filter;
+	if (!opts_.worker_payloads.empty()) {
+		std::string supported;
+		for (const auto& name : opts_.worker_payloads) {
+			if (!supported.empty())
+				supported += ",";
+			supported += sql_string(name);
+		}
+		live_filter = " OR payload_kind NOT IN (" + supported + ")";
+		pinned_filter = " OR reader_payloads='' OR arrayExists(x -> x NOT IN (" + supported +
+		                "),splitByChar(',',reader_payloads))";
+	}
 	const auto sql = std::format(
 	        "WITH toUnixTimestamp64Nano(now64(9)) AS watermark "
 	        "SELECT id, request, last_revision + 1, if(fixed_cutoff>0,fixed_cutoff,watermark), previous_hash, "
@@ -590,7 +634,8 @@ std::vector<causality::Job> Store::pending(std::string_view tenant, size_t limit
 	        "min(if(last_revision=0,toInt64(toUnixTimestamp(submitted_at))*1000000000,previous_cutoff)) OVER "
 	        "(),previous_snapshot_cutoff, "
 	        "if(retried_revision>last_revision,watermark-retry_at,"
-	        "if(last_revision=0 AND submitted>0,watermark-submitted,toInt64(-1))) "
+	        "if(last_revision=0,if(submitted>0,watermark-submitted,toInt64(-1)),greatest(toInt64(0),watermark-if("
+	        "changed>previous_cutoff,least(changed,previous_cutoff+60000000000),previous_cutoff+60000000000)))) "
 	        "FROM ("
 	        " SELECT id, minIf(data, kind = 1) AS request, minIf(job, kind = 1) AS job_id,"
 	        " maxIf(cutoff,kind=1) AS fixed_cutoff, minIf(begin_ns, kind = 1) AS window_start, minIf(end_ns, kind "
@@ -604,17 +649,27 @@ std::vector<causality::Job> Store::pending(std::string_view tenant, size_t limit
 	        " GROUP BY id HAVING uniqExactIf(data, kind = 1) = 1 AND countIf(kind=3) = 0"
 	        " AND maxIf(revision,kind=6)<=last_revision{6}"
 	        ") AS tasks GLOBAL LEFT JOIN ("
-	        " SELECT job, max(contract_revision) AS required_contract,max(received_ns) AS changed FROM {2} WHERE "
+	        " SELECT job, max(received_ns) AS changed FROM {2} WHERE "
 	        "tenant = {1} AND stored_at >= now() - "
 	        "INTERVAL 1 DAY"
 	        " GROUP BY job"
 	        ") AS changes ON tasks.job_id = changes.job GLOBAL LEFT JOIN ("
 	        "SELECT id AS pinned_id, revision AS pinned_revision, max(reader_contract) AS reader, "
-	        "countIf((solver_model!='' AND solver_model!={9}) OR (solver_rules!='' AND solver_rules!={10})) AS "
+	        "countIf((solver_model!='' AND solver_model!={9}) OR (solver_rules!='' AND solver_rules!={10}){12}) AS "
 	        "incompatible "
 	        "FROM {8} WHERE tenant={1} AND kind=1 GROUP BY id, revision"
 	        ") AS pinned ON tasks.id=pinned.pinned_id AND (tasks.last_revision+1)=pinned.pinned_revision "
-	        " WHERE required_contract<={7} AND reader<={7} AND incompatible=0 "
+	        " WHERE reader<={7} AND incompatible=0 AND (pinned_revision>0 OR tasks.id GLOBAL NOT IN ("
+	        "SELECT DISTINCT req.id FROM (SELECT id,job,begin_ns,end_ns,cutoff FROM {0} WHERE tenant={1} AND "
+	        "kind=1) AS req "
+	        "GLOBAL INNER JOIN (SELECT "
+	        "job,received_ns,event_time,event_end,normalized,context_kind,gap_start,gap_end "
+	        "FROM {2} WHERE tenant={1} AND (contract_revision>{7}{11})) AS f ON req.job=f.job "
+	        "WHERE f.received_ns<=if(req.cutoff>0,req.cutoff,watermark) AND ("
+	        "(f.normalized=1 AND f.event_time<req.end_ns AND (f.event_time>=req.begin_ns OR "
+	        "f.event_end>req.begin_ns)) "
+	        "OR (f.normalized=0 AND f.received_ns>=req.begin_ns AND f.received_ns-req.end_ns<=60000000000) "
+	        "OR (f.context_kind=2 AND f.gap_start>0 AND f.gap_start<req.end_ns AND f.gap_end>=req.begin_ns)))) "
 	        "AND (retried_revision<=last_revision OR retry_at<=watermark) AND "
 	        "(last_revision = 0 OR "
 	        "(fixed_cutoff=0 AND window_end "
@@ -623,7 +678,8 @@ std::vector<causality::Job> Store::pending(std::string_view tenant, size_t limit
 	        " ORDER BY (last_revision != 0), previous_cutoff, submitted_at, id LIMIT {5} BY job_id LIMIT {3}{4}",
 	        diagnostics, tenant_arg, facts, limit, query_settings(), std::max<size_t>(1, limit / 2), scope,
 	        opts_.worker_contract_revision, qualified("causality_artifacts_v1"),
-	        sql_string(causality::kSolverAlgorithm), sql_string(causality::kExecutionRules));
+	        sql_string(causality::kSolverAlgorithm), sql_string(causality::kExecutionRules), live_filter,
+	        pinned_filter);
 	ch::Query query(sql);
 	query.SetParams(w.params);
 	std::vector<causality::Job> out;
@@ -790,20 +846,32 @@ void Store::save_artifact(std::string_view tenant, std::string_view id, uint64_t
 	append_scalar<ch::ColumnString>(b, "digest", artifact.digest);
 	append_scalar<ch::ColumnString>(b, "data", artifact.data);
 	uint32_t contract = 0;
-	std::string model, rules;
+	std::string model, rules, payloads;
+	std::set<std::string> names;
 	if (kind == causality::ArtifactKind::input) {
 		const auto input = decode_message<causality::v1::WindowInput>(artifact.data);
 		for (const auto* list : {&input.events(), &input.lifecycle_context(), &input.sequence_context()})
-			for (const auto& event : *list)
+			for (const auto& event : *list) {
 				contract = std::max(contract, event.contract_revision());
+				const auto* field = event.GetDescriptor()->FindFieldByNumber(event.payload_case());
+				if (field)
+					names.emplace(field->name());
+			}
+		for (const auto& name : names) {
+			if (!payloads.empty())
+				payloads += ",";
+			payloads += name;
+		}
 		model = input.solver_policy().algorithm_version();
 		rules = input.solver_policy().rule_version();
 	}
 	append_scalar<ch::ColumnUInt32>(b, "reader_contract", contract);
 	append_scalar<ch::ColumnString>(b, "solver_model", model);
 	append_scalar<ch::ColumnString>(b, "solver_rules", rules);
+	append_scalar<ch::ColumnString>(b, "reader_payloads", payloads);
 	auto sql = "INSERT INTO " + qualified("causality_artifacts_v1") +
-	           " (tenant,id,revision,cutoff,kind,digest,data,reader_contract,solver_model,solver_rules)";
+	           " (tenant,id,revision,cutoff,kind,digest,data,reader_contract,solver_model,solver_rules,reader_"
+	           "payloads)";
 	if (!opts_.cluster.empty())
 		sql += " SETTINGS insert_distributed_sync=1";
 	auto c = acquire();

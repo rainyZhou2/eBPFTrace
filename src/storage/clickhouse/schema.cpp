@@ -104,6 +104,13 @@ std::string quote_ident(const std::string& s) {
 void Options::validate() const {
 	if (worker_contract_revision > 1)
 		throw Error("unsupported worker contract revision");
+	if (worker_payloads.size() > 64)
+		throw Error("too many worker payloads");
+	for (const auto& name : worker_payloads) {
+		const auto* field = causality::v1::Event::descriptor()->FindFieldByName(name);
+		if (!field || !field->containing_oneof() || field->containing_oneof()->name() != "payload")
+			throw Error("unknown worker payload");
+	}
 	if (worker_jobs.size() > 256)
 		throw Error("too many worker job scopes");
 	for (const auto& job : worker_jobs)
@@ -153,8 +160,9 @@ void decode_fields(config::Fields& f, Options& o) {
 	        "max_execution_time", o.max_execution_time)("max_memory_usage", o.max_memory_usage)(
 	        "max_rows_to_group_by", o.max_rows_to_group_by)("max_open_conns", o.max_open_conns)(
 	        "auto_migrate", o.auto_migrate)("causality_enabled", o.causality_enabled)("worker_jobs", o.worker_jobs)(
-	        "worker_contract_revision", o.worker_contract_revision)("fact_ttl_days", o.fact_ttl_days)(
-	        "diagnosis_ttl_days", o.diagnosis_ttl_days)("update_causal_ttl", o.update_causal_ttl);
+	        "worker_contract_revision", o.worker_contract_revision)("worker_payloads", o.worker_payloads)(
+	        "fact_ttl_days", o.fact_ttl_days)("diagnosis_ttl_days", o.diagnosis_ttl_days)("update_causal_ttl",
+	                                                                                      o.update_causal_ttl);
 }
 
 std::vector<std::string> schema_statements(const Options& o) {
@@ -304,7 +312,7 @@ TTL toDateTime(start_time) + INTERVAL {} DAY
 			        : t.name == "causality_artifacts_v1"
 			                ? " ADD COLUMN IF NOT EXISTS reader_contract UInt32 DEFAULT 0, "
 			                  "ADD COLUMN IF NOT EXISTS solver_model String, ADD COLUMN IF NOT EXISTS "
-			                  "solver_rules String"
+			                  "solver_rules String, ADD COLUMN IF NOT EXISTS reader_payloads String"
 			                : "";
 			if (*extension)
 				stmts.push_back("ALTER TABLE " + local + on_cluster + extension);

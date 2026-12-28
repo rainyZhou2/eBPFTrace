@@ -31,3 +31,18 @@ The initial 11-sample pilot produced three predictions in five runs. Twice the c
 | 5 | 25.944 | 25 | 3.64% |
 
 This experiment covers a single timed service. It supplies no calibration for another diagnosis, resource policy, distributed job or GPU. See the [runbook](../../docs/causality.md) for the independent measurement requirements and the [GPU guide](../../docs/gpu-adapters.md) for hardware acceptance.
+
+## Solver window processing
+
+The [solver benchmark](solver_scale.cpp) ran in one Linux arm64 container with GCC 14.2, C++20 and `-O3 -DNDEBUG`. Each page contains 10,000 events with a single dependency. The timer covers `solve` after warmup. It excludes capture, storage, transport and query latency.
+
+Each of eight rounds ran the baseline, candidate, candidate and baseline in that order. Each invocation ran `etrace_solver_benchmark 10000 100` and `etrace_solver_benchmark 100000 10 10000`. The table pools raw timings per build and workload. P95 and P99 use nearest rank. RSS is the highest process peak across runs.
+
+| Commit | Pages per sample | Samples | Median (µs) | P95 (µs) | P99 (µs) | Peak RSS (KiB) |
+|---|---:|---:|---:|---:|---:|---:|
+| `364ee3d` | 1 | 1600 | 1858 | 2290 | 3116 | 14032 |
+| `216b06c` | 1 | 1600 | 1804 | 2148 | 2605 | 14160 |
+| `364ee3d` | 10 | 160 | 18826.5 | 23193 | 34966 | 14032 |
+| `216b06c` | 10 | 160 | 18422.5 | 21327 | 24695 | 14160 |
+
+Each page is solved separately. A single 100,000-event window exceeded the default 50,000-event limit and returned `PARTIAL` with two locally selected events. The boundary matrix checked event, edge and byte limits. These measurements apply to the sparse fixture on a shared host. Tail latency varies across runs.

@@ -214,6 +214,10 @@ bool valid_workload(const v1::Event& e) {
 		    (!w.has_global_step() || !w.world_size() || !w.has_rank() || w.parallel_group().empty() ||
 		     w.parallel_mode().empty() || w.measurement_scope() != "training"))
 			return false;
+		if ((w.phase() == "TRAINING_SCHEDULE" || w.phase() == "MOE_DISPATCH") &&
+		    (w.operation_id().empty() || !w.expected_contributors() || !required.empty() ||
+		     (w.phase() == "TRAINING_SCHEDULE" ? w.microbatch() != 0 : w.parallel_mode() != "MOE")))
+			return false;
 		const bool expert = w.phase() == "MOE_ROUTE" || w.phase() == "MOE_EXPERT";
 		if (expert != w.has_expert_id() || expert != bool(w.routed_tokens()) ||
 		    (!w.checkpoint_id().empty() && !w.phase().starts_with("CHECKPOINT_")) ||

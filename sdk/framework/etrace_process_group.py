@@ -7,7 +7,7 @@ import secrets
 import time
 from contextlib import contextmanager
 
-from etrace_flight_recorder import Collective
+from etrace_flight_recorder import Collective, _number, invocation_fields, invocation_namespace
 
 
 class ActivitySession:
@@ -116,7 +116,7 @@ class Observation:
 class ProcessGroupTrace:
     """Use one instance per NCCL process group with a shared, attempt-scoped ID."""
 
-    def __init__(self, sender, group, *, group_uuid, membership_epoch, nccl_profiler=None):
+    def __init__(self, sender, group, *, group_uuid, membership_epoch, nccl_profiler=None, invocation_metadata=None):
         import torch
         self.cuda = torch.cuda
         self.dist = torch.distributed
@@ -128,6 +128,9 @@ class ProcessGroupTrace:
         self.uuid = group_uuid
         self.epoch = membership_epoch
         self.sender = sender
+        if invocation_metadata is not None and not callable(invocation_metadata):
+            raise ValueError("expected a collective invocation metadata reader")
+        self._metadata = invocation_metadata
         self._profiler = None
         if nccl_profiler is not None:
             if not os.path.isabs(nccl_profiler):
@@ -142,15 +145,26 @@ class ProcessGroupTrace:
         except TypeError:
             return self.cuda.Event()
 
-    def _submit(self, tensor, sequence, name, invoke, external_id, pair=None, root=None, count_override=None, attempt=0, channel=None, segment=None):
+    def _submit(self, tensor, sequence, name, invoke, external_id, pair=None, root=None, count_override=None, attempt=None, channel=None, segment=None):
         if not tensor.is_cuda:
             raise ValueError("expected CUDA tensor")
         device = self.cuda.get_device_properties(tensor.device)
         uuid = str(getattr(device, "uuid", "") or "").lower().removeprefix("gpu-").removeprefix("mig-").replace("-", "")
         if len(uuid) != 32 or any(c not in "0123456789abcdef" for c in uuid):
             uuid = ""
+        supplied = self._metadata(name, sequence) if self._metadata else {}
+        if not isinstance(supplied, dict):
+            raise ValueError("invalid collective invocation metadata")
+        metadata = {key: _number(supplied[key], 32) for key in ("attempt", "retry_generation", "channel", "segment")
+                    if key in supplied}
+        for field, value in (("attempt", attempt), ("channel", channel), ("segment", segment)):
+            if value is not None:
+                if field in metadata and metadata[field] != value:
+                    raise ValueError("conflicting collective invocation identity")
+                metadata[field] = value
+        attempt, channel, segment = invocation_fields(metadata)
         members = self.members
-        namespace = f"torch_pg:{name}"
+        namespace = invocation_namespace(f"torch_pg:{name}", channel, segment)
         direction = ""
         sends = receives = None
         if pair:
@@ -196,35 +210,41 @@ class ProcessGroupTrace:
         return Observation(self.sender, op, ready, complete, ready_earliest, complete_earliest,
                            external_id, sends, receives)
 
-    def all_reduce(self, tensor, *, sequence, external_id=None):
+    def all_reduce(self, tensor, *, sequence, external_id=None,
+                   attempt=None, channel=None, segment=None):
         return self._submit(tensor, sequence, "all_reduce",
-                            lambda: self.dist.all_reduce(tensor, group=self.group), external_id)
+                            lambda: self.dist.all_reduce(tensor, group=self.group), external_id,
+                            attempt=attempt, channel=channel, segment=segment)
 
-    def broadcast(self, tensor, *, src, sequence, external_id=None):
+    def broadcast(self, tensor, *, src, sequence, external_id=None,
+                  attempt=None, channel=None, segment=None):
         if src not in self.members:
             raise ValueError("broadcast root outside group")
         return self._submit(tensor, sequence, "broadcast",
                             lambda: self.dist.broadcast(tensor, src=src, group=self.group),
-                            external_id, root=src)
+                            external_id, root=src, attempt=attempt, channel=channel, segment=segment)
 
-    def reduce(self, tensor, *, dst, sequence, external_id=None):
+    def reduce(self, tensor, *, dst, sequence, external_id=None,
+               attempt=None, channel=None, segment=None):
         if dst not in self.members:
             raise ValueError("reduce root outside group")
         return self._submit(tensor, sequence, "reduce",
                             lambda: self.dist.reduce(tensor, dst=dst, group=self.group),
-                            external_id, root=dst)
+                            external_id, root=dst, attempt=attempt, channel=channel, segment=segment)
 
-    def all_gather_into_tensor(self, output_tensor, input_tensor, *, sequence, external_id=None):
+    def all_gather_into_tensor(self, output_tensor, input_tensor, *, sequence, external_id=None,
+                               attempt=None, channel=None, segment=None):
         return self._submit(input_tensor, sequence, "all_gather",
                             lambda: self.dist.all_gather_into_tensor(output_tensor, input_tensor, group=self.group),
-                            external_id)
+                            external_id, attempt=attempt, channel=channel, segment=segment)
 
-    def reduce_scatter_tensor(self, output_tensor, input_tensor, *, sequence, external_id=None):
+    def reduce_scatter_tensor(self, output_tensor, input_tensor, *, sequence, external_id=None,
+                              attempt=None, channel=None, segment=None):
         return self._submit(output_tensor, sequence, "reduce_scatter",
                             lambda: self.dist.reduce_scatter_tensor(output_tensor, input_tensor, group=self.group),
-                            external_id)
+                            external_id, attempt=attempt, channel=channel, segment=segment)
 
-    def point_to_point(self, tensor, *, sequence, src, dst, external_id=None, attempt=0, channel=None, segment=None):
+    def point_to_point(self, tensor, *, sequence, src, dst, external_id=None, attempt=None, channel=None, segment=None):
         if src == dst or src not in self.members or dst not in self.members or self.rank not in (src, dst):
             raise ValueError("invalid point-to-point membership")
         if self.rank == src:

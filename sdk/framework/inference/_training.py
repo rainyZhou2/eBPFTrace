@@ -10,7 +10,7 @@ import time
 from etrace_flight_recorder import _number
 from ._publisher import WorkloadCallbacks, boundary, dependencies, label
 
-_TRAINING = ("STEP", "DATALOADER", "H2D", "FORWARD", "BACKWARD", "OPTIMIZER", "COLLECTIVE",
+_TRAINING = ("STEP", "TRAINING_SCHEDULE", "MOE_DISPATCH", "DATALOADER", "H2D", "FORWARD", "BACKWARD", "OPTIMIZER", "COLLECTIVE",
              "CHECKPOINT_START", "CHECKPOINT_WAIT", "CHECKPOINT_WRITE", "CHECKPOINT_CONTENTION",
              "PIPELINE_BUBBLE", "GRADIENT_ACCUMULATION", "MOE_ROUTE", "MOE_EXPERT", "MOE_COMBINE")
 
@@ -49,8 +49,14 @@ class TrainingCallbacks(WorkloadCallbacks):
             raise ValueError("invalid training unit or phase")
         member = dict(unit_key=unit.token(), branch="main", attempt=str(_number(attempt, minimum=1)))
         details = dependencies(operation_id, requires)
+        declaration = phase in ("TRAINING_SCHEDULE", "MOE_DISPATCH")
+        if declaration and (not operation_id or not expected_contributors or
+                            (phase == "TRAINING_SCHEDULE" and unit.microbatch) or
+                            (phase == "MOE_DISPATCH" and self._fields(unit).get("parallel_mode") != "MOE")):
+            raise ValueError("invalid training declaration")
         if _number(expected_contributors, 32):
-            if len(requires) != expected_contributors:
+            if (expected_contributors > 64 or (declaration and requires)
+                    or (not declaration and len(requires) != expected_contributors)):
                 raise ValueError("incomplete training contributors")
             details["expected_contributors"] = expected_contributors
         if details and not isinstance(self, DistributedTraining):

@@ -21,6 +21,22 @@ bool valid_anchor(const v1::Event& e) {
 	return e.has_wait() && e.wait().outcome() == v1::SATISFIED;
 }
 
+bool compatible_boundary(const v1::Event& workload, const v1::Event& anchor) {
+	const auto& bound = workload.execution_scope();
+	const auto& actual = anchor.execution_scope();
+	if (!bound.has_stream() && !bound.has_context() && !actual.has_stream() && !actual.has_context()) {
+		if (bound.has_device() || actual.has_device())
+			return same_process(bound, actual) && key(bound.device()) == key(actual.device());
+		if (anchor.provider() == "etrace-cupti" &&
+		    (workload.has_execution_scope() || anchor.has_execution_scope()))
+			return same_process(bound, actual);
+		return true;
+	}
+	return same_process(bound, actual) && bound.has_device() && bound.has_context() && bound.has_stream() &&
+	       key(bound.device()) == key(actual.device()) && key(bound.context()) == key(actual.context()) &&
+	       key(bound.stream()) == key(actual.stream());
+}
+
 bool member_set(const v1::WorkloadPhase& w) {
 	std::string ranks = "[";
 	for (uint32_t rank = 0; rank < w.world_size(); ++rank) {
@@ -81,6 +97,10 @@ bool training_dependency(const v1::Event& parent, const v1::Event& child) {
 		return false;
 	if (w.phase() == "GRADIENT_ACCUMULATION")
 		return p.phase() == "BACKWARD" && p.microbatch() <= w.microbatch();
+	if (w.phase() == "OPTIMIZER")
+		return p.phase() == "BACKWARD" ? p.microbatch() <= w.microbatch()
+		                               : (p.phase() == "COLLECTIVE" || p.phase() == "GRADIENT_ACCUMULATION") &&
+		                                         p.microbatch() == w.microbatch();
 	if (w.phase() == "CHECKPOINT_WRITE")
 		return p.phase() == "CHECKPOINT_START" && p.checkpoint_id() == w.checkpoint_id() &&
 		       p.microbatch() == w.microbatch();
@@ -136,6 +156,26 @@ bool WorkloadIndex::unique_contribution(const v1::Event& parent, const v1::Event
 	return true;
 }
 
+bool WorkloadIndex::verified_schedule(const v1::Event& owner) const {
+	const auto& w = owner.workload_phase();
+	auto it = schedules_.find({training_run(w), w.global_step(), w.rank()});
+	if (it == schedules_.end())
+		return true;
+	const auto* event = it->second;
+	if (!event || event->id().source_instance() != owner.id().source_instance() ||
+	    event->host_id() != owner.host_id() || !window_.contains_interval(*event))
+		return false;
+	const auto& plan = event->workload_phase();
+	const auto count = plan.expected_contributors();
+	const bool terminal = w.phase() == "GRADIENT_ACCUMULATION" || w.phase() == "OPTIMIZER" || w.phase() == "STEP";
+	return plan.result() == v1::SATISFIED && count && count <= 64 && !plan.microbatch() &&
+	       plan.required_operations().empty() && w.microbatch() < count &&
+	       (!terminal || w.microbatch() == count - 1) && plan.pipeline_stage() == w.pipeline_stage() &&
+	       plan.parallel_mode() == w.parallel_mode() && plan.world_size() == w.world_size() &&
+	       plan.step_contract() == w.step_contract() && plan.rank_set_digest() == w.rank_set_digest() &&
+	       plan.branch() == w.branch() && ordered(*event, plan.end(), owner, owner.stamp());
+}
+
 bool WorkloadIndex::bind_operations(const v1::Event& owner, const v1::Event& target, NodeBindings& out) const {
 	const auto& w = owner.workload_phase();
 	const bool training = w.workload_kind() == "training";
@@ -143,6 +183,8 @@ bool WorkloadIndex::bind_operations(const v1::Event& owner, const v1::Event& tar
 	if (w.expected_contributors() && (!training || count != w.expected_contributors()))
 		return false;
 	if (training) {
+		if (!verified_schedule(owner))
+			return false;
 		if ((w.phase() == "PIPELINE_BUBBLE" || w.phase() == "MOE_EXPERT" ||
 		     w.phase() == "CHECKPOINT_CONTENTION") &&
 		    count != 1)
@@ -150,14 +192,31 @@ bool WorkloadIndex::bind_operations(const v1::Event& owner, const v1::Event& tar
 		if (w.phase() == "GRADIENT_ACCUMULATION" && (!count || w.microbatch() != count - 1))
 			return false;
 		if (w.phase() == "MOE_COMBINE") {
-			auto it = routes_.find({step_key(w), w.pipeline_stage(), w.rank()});
+			const auto identity = std::tuple{step_key(w), w.pipeline_stage(), w.rank()};
+			auto it = routes_.find(identity);
 			if (it == routes_.end() || it->second != count)
 				return false;
+			const auto dispatch = dispatches_.find(identity);
+			if (w.expected_contributors() || dispatch != dispatches_.end()) {
+				if (dispatch == dispatches_.end() || !dispatch->second)
+					return false;
+				const auto& event = *dispatch->second;
+				const auto& plan = event.workload_phase();
+				if (event.id().source_instance() != owner.id().source_instance() ||
+				    event.host_id() != owner.host_id() || !window_.contains_interval(event) ||
+				    plan.expected_contributors() != count || !plan.required_operations().empty() ||
+				    plan.result() != v1::SATISFIED || plan.parallel_mode() != "MOE" ||
+				    plan.world_size() != w.world_size() || plan.step_contract() != w.step_contract() ||
+				    plan.rank_set_digest() != w.rank_set_digest() || plan.branch() != w.branch() ||
+				    !ordered(event, plan.end(), owner, owner.stamp()))
+					return false;
+			}
 		}
 	}
 	const bool waits = w.phase() == "STEP" || w.phase() == "PIPELINE_BUBBLE" || w.phase() == "CHECKPOINT_WAIT" ||
 	                   w.phase() == "CHECKPOINT_CONTENTION" || w.phase() == "TPOT";
 	std::set<uint64_t> contributors;
+	size_t joined = 0;
 	for (const auto& id : w.required_operations()) {
 		const auto* record = operation(w, id);
 		if (!record)
@@ -170,11 +229,16 @@ bool WorkloadIndex::bind_operations(const v1::Event& owner, const v1::Event& tar
 			return false;
 		if (training) {
 			if (!training_dependency(parent, owner) || !unique_contribution(parent, owner) ||
+			    !verified_schedule(parent) ||
 			    (p.expected_contributors() &&
 			     p.expected_contributors() != static_cast<uint32_t>(p.required_operations_size())) ||
-			    (w.phase() == "GRADIENT_ACCUMULATION" && !contributors.insert(p.microbatch()).second) ||
+			    ((w.phase() == "GRADIENT_ACCUMULATION" ||
+			      (w.phase() == "OPTIMIZER" && p.phase() == "BACKWARD")) &&
+			     !contributors.insert(p.microbatch()).second) ||
 			    (w.phase() == "MOE_COMBINE" && !contributors.insert(p.expert_id()).second))
 				return false;
+			if (p.phase() == "CHECKPOINT_WAIT" || p.phase() == "CHECKPOINT_CONTENTION")
+				++joined;
 		} else if (parent.id().source_instance() != owner.id().source_instance() ||
 		           p.unit_key() != w.unit_key() || p.branch() != w.branch() ||
 		           (p.phase().starts_with("KV_") &&
@@ -189,6 +253,15 @@ bool WorkloadIndex::bind_operations(const v1::Event& owner, const v1::Event& tar
 		*edge.mutable_dependent() = target.id();
 		*edge.add_evidence_refs() = parent.id();
 		*edge.add_evidence_refs() = owner.id();
+	}
+	if (training && w.phase() == "OPTIMIZER" && count &&
+	    (contributors.empty() ? count != 1 : count != contributors.size() || w.microbatch() != count - 1))
+		return false;
+	if (training && w.phase() == "STEP") {
+		const Participant id{training_run(w), w.global_step(), w.rank()};
+		const auto expected = joins_.find(id);
+		if (schedules_.contains(id) && joined != (expected == joins_.end() ? 0 : expected->second))
+			return false;
 	}
 	return true;
 }
@@ -335,7 +408,20 @@ WorkloadIndex::WorkloadIndex(const Window& window) : remaining_checks_(window.ca
 				it->second = nullptr;
 		}
 		if (w.has_global_step() && w.workload_kind() == "training") {
-			if (w.phase() == "STEP")
+			const Participant participant{training_run(w), w.global_step(), w.rank()};
+			if (w.phase() == "TRAINING_SCHEDULE") {
+				auto [it, inserted] = schedules_.emplace(participant, e);
+				if (!inserted)
+					it->second = nullptr;
+			} else if (w.phase() == "MOE_DISPATCH") {
+				auto [it, inserted] =
+				        dispatches_.emplace(std::tuple{step_key(w), w.pipeline_stage(), w.rank()}, e);
+				if (!inserted)
+					it->second = nullptr;
+			} else if ((w.phase() == "CHECKPOINT_WAIT" || w.phase() == "CHECKPOINT_CONTENTION") &&
+			           w.result() == v1::SATISFIED)
+				++joins_[participant];
+			else if (w.phase() == "STEP")
 				steps_[step_key(w)].push_back(e);
 			else if (w.phase() == "MOE_ROUTE")
 				++routes_[{step_key(w), w.pipeline_stage(), w.rank()}];
@@ -380,6 +466,13 @@ NodeBindings WorkloadIndex::resolve(const v1::Event& event, size_t remaining) {
 		    !window_.contains_interval(*anchor) || window_.gaps.contains(ref.source_instance()) ||
 		    window_.gaps.contains(owner.id().source_instance()) || !anchors.insert(key(ref)).second)
 			return false;
+		if (!compatible_boundary(batch ? *batch : owner, *anchor) ||
+		    (batch && owner.execution_scope().has_device() && !compatible_boundary(owner, *anchor)))
+			return false;
+		for (const auto* id : {&anchor->execution_scope().device(), &anchor->execution_scope().context(),
+		                       &anchor->execution_scope().stream()})
+			if (stable(*id) && !window_.lifecycle_allows(*anchor, *id))
+				return false;
 		const auto& observed = dependency_time(*anchor, true);
 		const auto& boundary = *end(batch ? *batch : owner);
 		auto a = time_range(observed), b = time_range(boundary);

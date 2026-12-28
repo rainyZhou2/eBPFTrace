@@ -218,6 +218,18 @@ class InferenceCallbacks(WorkloadCallbacks):
                         shard=_number(shard, 32), input_tokens=input_tokens, reused_tokens=reused_tokens,
                         result=result)
 
+    def _observed_eviction(self, key, block, begin_ns, end_ns):
+        self._check_owner()
+        with self._ready:
+            current = self._active.get((key.unit_key, key.branch))
+            if current and current[0] is key:
+                self.cache(key, block, "KV_EVICT", begin_ns, end_ns)
+                return
+            self._phase(key.member(), "KV_EVICT", begin_ns, end_ns, model_id=block.model_id,
+                        model_version=block.model_version, cache_namespace=block.cache_namespace,
+                        kv_generation=str(block.generation), shard=block.shard, block_id=block.block_id,
+                        reuse_token=block.reuse_token)
+
     def cache(self, key, block, phase, begin_ns, end_ns, *, transfer_id=None, producer=None, consumer=None,
               winner=None, input_tokens=0, reused_tokens=0, result="SATISFIED", boundary_ref=None,
               producer_epoch=None, operation_id=None, requires=()):
@@ -282,9 +294,10 @@ class SchedulerCallbacks(InferenceCallbacks):
             participants = tuple(self._progress(key, begin_ns).participation for key in keys)
             return ScheduledBatch(keys, participants, phase, begin_ns, label(batch_id), _number(generation, minimum=1))
 
-    def attach(self, scheduler, *, request_identity=None, cache=None, split=None):
+    def attach(self, scheduler, *, request_identity=None, cache=None, split=None, model_loader=None,
+               load_requests=None):
         """Install and restore instance-local callbacks on the scheduler thread."""
-        return SchedulerHooks(self, scheduler, request_identity, cache, split)
+        return SchedulerHooks(self, scheduler, request_identity, cache, split, model_loader, load_requests)
 
     def _current_members(self, scheduled):
         self._check_owner()

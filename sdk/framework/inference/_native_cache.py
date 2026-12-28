@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Bounded host-side cache observations for the pinned schedulers."""
 
+from collections import OrderedDict
 from dataclasses import dataclass
 import hashlib
 import json
@@ -51,6 +52,15 @@ def _block_ids(values):
     return ids
 
 
+def _block_groups(groups):
+    if not isinstance(groups, (list, tuple)) or not 1 <= len(groups) <= 64:
+        raise ValueError("invalid KV group count")
+    if any(not isinstance(ids, (list, tuple)) for ids in groups) or sum(map(len, groups)) > 4096:
+        raise ValueError("invalid KV block groups")
+    # Preserve empty groups and positions. A pool eviction addresses the physical ID across all groups.
+    return tuple(_block_ids(ids) if ids else () for ids in groups)
+
+
 @dataclass(frozen=True)
 class _Hit:
     block: CacheBlock
@@ -62,24 +72,39 @@ class NativeCache:
     def __init__(self, cb, scope, split):
         if not isinstance(scope, CacheScope):
             raise ValueError("invalid cache scope")
-        if split is not None:
-            if (not isinstance(split, SplitKV) or cb._sender.host not in (split.producer, split.consumer)
-                    or (cb._sender.host == split.producer and str(split.producer_epoch) != cb._run["engine_epoch"])):
-                raise ValueError("invalid split prefill/decode endpoint")
         self.cb, self.scope, self.split = cb, scope, split
+        if split is not None and not callable(split):
+            self._validate_pair(split)
         self._matched = {}
-        self._hits = {}
+        self._blocks = OrderedDict()
+        self._generation = scope.generation
         self._by_id = {}
         self._links = 0
         self._received = {}
         self._available = {}
         self._allocated_remote = set()
 
-    def _block(self, key, native, origin):
+    def _validate_pair(self, pair):
+        if (not isinstance(pair, SplitKV) or self.cb._sender.host not in (pair.producer, pair.consumer)
+                or (self.cb._sender.host == pair.producer
+                    and str(pair.producer_epoch) != self.cb._run["engine_epoch"])):
+            raise ValueError("invalid split prefill/decode endpoint")
+        return pair
+
+    def _block(self, key, native, origin, *, generation=None):
+        generation = self.scope.generation if generation is None else generation
         identity = _digest(self.cb._kind, native, origin)
-        token = _digest(identity, key.member(), self.cb._run["run_key"], self.scope.generation)
+        token = _digest(identity, key.member(), self.cb._run["run_key"], generation)
         return CacheBlock(self.scope.model_id, self.scope.model_version, self.scope.cache_namespace,
-                          self.scope.shard, identity, self.scope.generation, token)
+                          self.scope.shard, identity, generation, token)
+
+    def _local(self, key, groups, tokens):
+        ids = tuple(dict.fromkeys(i for group in groups for i in group))
+        if not ids:
+            raise ValueError("missing physical KV block identity")
+        block = self._block(key, groups[0] if len(groups) == 1 else groups, self.cb._run["engine_epoch"],
+                            generation=self._generation)
+        return _Hit(block, tokens, ids)
 
     def partial(self, key, phase, begin, end, **counts):
         self.cb.kv(key, phase, begin, end, model_version=self.scope.model_version,
@@ -88,24 +113,32 @@ class NativeCache:
 
     def lookup(self, key, result, begin, end):
         blocks, matched = result
-        self._matched.pop(key, None)
+        self._clear_lookup(key)
         self.partial(key, "KV_LOOKUP", begin, end)
         if _number(matched, 32):
-            groups = blocks.get_block_ids()
-            if len(groups) != 1:
-                raise ValueError("unsupported multi-group KV cache")
-            ids = _block_ids(groups[0])
-            block = self._block(key, ids, self.cb._run["engine_epoch"])
-            self._matched[key] = _Hit(block, matched, ids)
+            hit = self._local(key, _block_groups(blocks.get_block_ids()), matched)
+            self._track(key, hit)
+            self._matched[key] = hit
 
-    def allocated(self, key, result, matched, begin, end):
-        hit = self._matched.pop(key, None)
+    def _clear_lookup(self, key):
+        hit = self._matched.get(key)
+        if hit:
+            self._forget((key, hit.block))
+        return hit
+
+    def allocated(self, key, result, matched, begin, end, computed=None):
+        hit = self._clear_lookup(key)
         if result is None:
             return
-        if any(result.get_block_ids()):
-            self.partial(key, "KV_ALLOCATE", begin, end)
+        groups = _block_groups(result.get_block_ids())
+        if any(groups):
+            allocation = self._local(key, groups, 0)
+            self._track(key, allocation)
+            self.cb.cache(key, allocation.block, "KV_ALLOCATE", begin, end)
         if matched:
-            if not hit or hit.tokens != matched:
+            if (not hit or hit.tokens != _number(matched, 32) or computed is None or
+                    self._local(key, _block_groups(computed.get_block_ids()), matched).block.block_id
+                    != hit.block.block_id):
                 raise ValueError("unverified allocated prefix")
             self._verified(key, hit, end)
 
@@ -114,53 +147,70 @@ class NativeCache:
         node = getattr(getattr(req, "last_node", None), "id", None)
         if reused and node is not None:
             ids = (_number(node),)
-            block = self._block(key, ids, self.cb._run["engine_epoch"])
-            self._verified(key, _Hit(block, reused, ids), begin)
+            self._verified(key, self._local(key, (ids,), reused), begin)
         elif reused:
             self.partial(key, "KV_VERIFIED_HIT", begin, begin, input_tokens=reused, reused_tokens=reused)
 
     def _verified(self, key, hit, at):
-        if self._links + len(hit.ids) > 16384:
-            raise BufferError("active cache membership capacity")
+        self._track(key, hit)
         self.cb.cache(key, hit.block, "KV_VERIFIED_HIT", at, at, input_tokens=hit.tokens,
                       reused_tokens=hit.tokens)
-        self._forget(key)
-        self._hits[key] = hit
-        for block in hit.ids:
-            self._by_id.setdefault(block, set()).add(key)
-        self._links += len(hit.ids)
         self._available[key] = hit.block, {}, hit.tokens, at
 
-    def _forget(self, key):
-        hit = self._hits.pop(key, None)
-        if hit:
-            for block in hit.ids:
-                keys = self._by_id[block]
-                keys.discard(key)
-                if not keys:
-                    del self._by_id[block]
-            self._links -= len(hit.ids)
+    def _track(self, key, hit):
+        ref = key, hit.block
+        if ref in self._blocks:
+            return
+        while self._links + len(hit.ids) > 16384:
+            self._forget(next(iter(self._blocks)))
+            self.cb._drop("kv_lifecycle_capacity")
+        self._blocks[ref] = hit.ids
+        for block in hit.ids:
+            self._by_id.setdefault(block, set()).add(ref)
+        self._links += len(hit.ids)
+
+    def _forget(self, ref):
+        ids = self._blocks.pop(ref)
+        for block in ids:
+            keys = self._by_id[block]
+            keys.discard(ref)
+            if not keys:
+                del self._by_id[block]
+        self._links -= len(ids)
+        key, block = ref
+        if key in self._matched and self._matched[key].block == block:
+            self._matched.pop(key)
+            return False
+        ready = self._available.get(key)
+        if ready and ready[0] == block:
+            self._available.pop(key)
+        return True
 
     def evict(self, block_id, begin, end):
-        for key in tuple(self._by_id.get(block_id, ())):
-            block = self._hits[key].block
-            self._forget(key)
-            ready = self._available.get(key)
-            if ready and ready[0] == block:
-                self._available.pop(key)
-            self.cb.cache(key, block, "KV_EVICT", begin, end)
+        _number(block_id)
+        self._generation += 1
+        for key, block in tuple(self._by_id.get(block_id, ())):
+            if self._forget((key, block)):
+                self.cb._observed_eviction(key, block, begin, end)
 
     def _transfer(self, key, native):
+        pair = self._validate_pair(self.split(key, native) if callable(self.split) else self.split)
         if self.cb._kind == "vllm":
             engine = native["remote_engine_id"]
             if not isinstance(engine, str) or not 1 <= len(engine) <= 256:
                 raise ValueError("invalid remote engine")
-            protocol = (engine, _block_ids(native["remote_block_ids"]))
+            ids = native["remote_block_ids"]
+            if not isinstance(ids, (list, tuple)) or not ids:
+                raise ValueError("empty remote KV groups")
+            groups = _block_groups(ids if isinstance(ids[0], (tuple, list)) else (ids,))
+            if not any(groups):
+                raise ValueError("missing remote blocks")
+            protocol = (engine, groups[0] if len(groups) == 1 else groups)
         else:
             protocol = _number(native.bootstrap_room)
-        block = self._block(key, protocol, str(self.split.producer_epoch))
-        return block, dict(transfer_id=_digest("transfer", block.reuse_token), producer=self.split.producer,
-                           consumer=self.split.consumer, producer_epoch=self.split.producer_epoch)
+        block = self._block(key, protocol, str(pair.producer_epoch))
+        return block, dict(transfer_id=_digest("transfer", block.reuse_token),
+                           producer=pair.producer, consumer=pair.consumer, producer_epoch=pair.producer_epoch)
 
     def send(self, key, native, at, requires=()):
         block, details = self._transfer(key, native)
@@ -168,6 +218,8 @@ class NativeCache:
 
     def allocate_remote(self, key, request, count):
         if _number(count, 32) and request.kv_transfer_params:
+            if key in self._received:
+                raise ValueError("ambiguous remote allocation")
             block, details = self._transfer(key, request.kv_transfer_params)
             self._received[key] = block, details, count
             self._allocated_remote.add(key)
@@ -207,8 +259,8 @@ class NativeCache:
         return tokens or 0, (op,)
 
     def retire(self, key):
-        self._forget(key)
-        self._matched.pop(key, None)
+        # A physical block may outlive the request that allocated or used it.
+        self._clear_lookup(key)
         self._received.pop(key, None)
         self._available.pop(key, None)
         self._allocated_remote.discard(key)

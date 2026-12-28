@@ -45,7 +45,8 @@ def _sglang_outcome(req):
 class SchedulerHooks:
     """Attach on a quiescent, single-threaded scheduler. No model or token objects are retained."""
 
-    def __init__(self, callbacks, scheduler, request_identity, cache=None, split=None):
+    def __init__(self, callbacks, scheduler, request_identity, cache=None, split=None, model_loader=None,
+                 load_requests=None):
         if split is not None and (cache is None or not callable(request_identity)):
             raise ValueError("split execution requires cache scope and a shared request identity")
         self._cb = callbacks
@@ -53,6 +54,11 @@ class SchedulerHooks:
         self._split = split
         self._scheduler = scheduler
         self._identity = request_identity
+        if (model_loader is not None and not callable(load_requests)) or (model_loader is None and load_requests is not None):
+            raise ValueError("a model loader requires a request membership reader")
+        self._loader = model_loader
+        self._load_requests = load_requests
+        self._loaded = {}
         self._owner = threading.get_ident()
         self._handles = {}
         self._queued = {}
@@ -77,6 +83,8 @@ class SchedulerHooks:
                  if engine == "sglang" else ("add_request", "schedule", "update_from_output", "finish_requests"))
         with ExitStack() as stack:
             targets = [(self._scheduler, name) for name in names]
+            if self._loader is not None:
+                targets.append((self._loader, "load_model"))
             for obj, name in self._optional_targets():
                 if obj is not None and hasattr(obj, name):
                     targets.append((obj, name))
@@ -146,9 +154,14 @@ class SchedulerHooks:
         def wrapped(*args, **kwargs):
             begin = time.time_ns()
             prior = None
-            if name in ("update_from_output", "send_kv_chunk"):
+            if name in ("update_from_output", "send_kv_chunk", "load_model"):
                 prior = self._observe(self._before, name, args, kwargs)
-            result = original(*args, **kwargs)
+            try:
+                result = original(*args, **kwargs)
+            except BaseException:
+                if name == "load_model" and prior:
+                    self._observe(self._model_load, prior, begin, time.time_ns(), "ERROR")
+                raise
             self._observe(self._after, name, args, kwargs, result, begin, time.time_ns(), prior)
             return result
 
@@ -156,6 +169,12 @@ class SchedulerHooks:
         return wrapped
 
     def _before(self, name, args, kwargs):
+        if name == "load_model":
+            requests = self._load_requests(*args, **kwargs)
+            if (not isinstance(requests, (list, tuple)) or len(requests) > 256
+                    or len(set(requests)) != len(requests)):
+                raise ValueError("invalid model load membership")
+            return tuple((rid, self._handles[rid]) for rid in requests)
         if name == "send_kv_chunk":
             return _arg(args, kwargs, "req").start_send_idx
         scheduled = _arg(args, kwargs, "scheduler_output")
@@ -168,7 +187,21 @@ class SchedulerHooks:
         runner = _arg(args, kwargs, "model_runner_output", 1)
         return {rid: len(runner.sampled_token_ids[runner.req_id_to_index[rid]]) - 1 for rid in drafts}
 
+    def _model_load(self, requests, begin, end, outcome):
+        for rid, key in requests:
+            if self._handles.get(rid) is not key:
+                raise ValueError("retired model load participant")
+            operation = secrets.token_hex(16)
+            self._cb.stage(key, "MODEL_LOAD", begin, end, operation_id=operation, result=outcome)
+            self._loaded.pop(key, None)
+            if outcome == "SATISFIED":
+                self._loaded[key] = end, operation
+
     def _after(self, name, args, kwargs, result, begin, end, prior):
+        if name == "load_model":
+            if prior:
+                self._model_load(prior, begin, end, "SATISFIED")
+            return
         if name in ("_add_request_to_queue", "add_request"):
             sgl = name == "_add_request_to_queue"
             request = _arg(args, kwargs, "req" if sgl else "request")
@@ -273,7 +306,8 @@ class SchedulerHooks:
                 self._cache.lookup(key, result, begin, end)
             elif name == "allocate_slots":
                 matched = args[2] if len(args) > 2 else kwargs.get("num_new_computed_tokens", 0)
-                self._cache.allocated(key, result, matched, begin, end)
+                computed = args[3] if len(args) > 3 else kwargs.get("new_computed_blocks")
+                self._cache.allocated(key, result, matched, begin, end, computed)
             elif name == "update_state_after_alloc":
                 self._cache.allocate_remote(key, req, _arg(args, kwargs, "num_external_tokens", 2))
             elif name == "_update_waiting_for_remote_kv" and result:
@@ -360,6 +394,9 @@ class SchedulerHooks:
                 tokens, parents = observed
                 reused = max(reused, tokens)
         counts = {}
+        load = self._loaded.get(key)
+        if load and load[0] <= begin:
+            parents += (self._loaded.pop(key)[1],)
         if stage.phase == "PREFILL":
             counts = dict(input_tokens=stage.computed + reused, reused_tokens=reused)
             high = self._computed.get(rid, 0)
@@ -429,6 +466,7 @@ class SchedulerHooks:
                 self._retire(rid, end, outcome)
 
     def _retire(self, rid, end, result):
+        self._loaded.pop(self._handles[rid], None)
         self._cb.finish(self._handles[rid], end, result=result)
         if self._cache:
             self._cache.retire(self._handles[rid])

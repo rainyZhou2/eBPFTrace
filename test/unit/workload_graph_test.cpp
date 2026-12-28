@@ -165,6 +165,41 @@ TEST_F(WorkloadGraph, BubbleRequiresReadinessFromAdjacentStage) {
 	EXPECT_TRUE(solve(input).edges().empty());
 }
 
+TEST_F(WorkloadGraph, DeclaredScheduleRejectsTruncatedTailEvenWithSelfConsistentParents) {
+	auto& plan = train("TRAINING_SCHEDULE", 1, 1, "plan");
+	plan.set_expected_contributors(3);
+	train("BACKWARD", 2, 5, "first");
+	train("BACKWARD", 6, 9, "second").set_microbatch(1);
+	auto& opt = train("OPTIMIZER", 10, 12, "opt", {"first", "second"});
+	opt.set_microbatch(1);
+	opt.set_expected_contributors(2);
+	EXPECT_TRUE(solve(input).edges().empty());
+	plan.set_expected_contributors(2);
+	EXPECT_EQ(solve(input).edges_size(), 2);
+	input.mutable_events(2)->mutable_workload_phase()->set_microbatch(0);
+	EXPECT_TRUE(solve(input).edges().empty());
+}
+
+TEST_F(WorkloadGraph, MissingExpertAndRouteCannotShrinkTheObservedDispatch) {
+	auto& plan = train("MOE_DISPATCH", 1, 2, "plan");
+	plan.set_parallel_mode("MOE");
+	plan.set_expected_contributors(2);
+	auto& route = train("MOE_ROUTE", 1, 2, "route");
+	auto& worker = train("MOE_EXPERT", 3, 5, "worker", {"route"}, "other");
+	worker.set_rank(1);
+	for (auto* w : {&worker, &route}) {
+		w->set_expert_id(4);
+		w->set_parallel_mode("MOE");
+		w->set_routed_tokens(12);
+	}
+	auto& combined = train("MOE_COMBINE", 7, 8, "combined", {"worker"});
+	combined.set_parallel_mode("MOE");
+	combined.set_expected_contributors(1);
+	EXPECT_TRUE(solve(input).edges().empty());
+	plan.set_expected_contributors(1);
+	EXPECT_EQ(solve(input).edges_size(), 2);
+}
+
 TEST_F(WorkloadGraph, ContentionRequiresExplicitReleaseOfMatchingResource) {
 	auto& write = train("CHECKPOINT_WRITE", 1, 15, "write");
 	write.set_checkpoint_id("id");

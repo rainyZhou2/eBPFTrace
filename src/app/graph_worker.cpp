@@ -2,12 +2,12 @@
 
 #include <algorithm>
 #include <cstdlib>
-#include <map>
 #include <memory>
 #include <set>
-#include <tuple>
 
+#include "causality/solver_policy.h"
 #include "graph_worker/k8s_lease.h"
+#include "graph_worker/shadow.h"
 #include "graph_worker/worker.h"
 #include "platform/hex.h"
 #include "platform/lifecycle.h"
@@ -19,7 +19,8 @@ void decode_fields(config::Fields& f, DeviceSource& d) {
 	f("job", d.job)("host", d.host)("device", d.device)("generation", d.generation)("source", d.source)(
 	        "epoch", d.epoch)("attestor", d.attestor)("physical_device", d.physical_device)(
 	        "physical_generation", d.physical_generation)("sharing", d.sharing)("contexts", d.contexts)(
-	        "heartbeat_ttl_ns", d.heartbeat_ttl_ns);
+	        "heartbeat_ttl_ns", d.heartbeat_ttl_ns)("owner_begin_ns", d.owner_begin_ns)("owner_end_ns",
+	                                                                                    d.owner_end_ns);
 }
 
 void decode_fields(config::Fields& f, Reference& r) {
@@ -48,8 +49,8 @@ void LeaseConfig::validate() const {
 
 void decode_fields(config::Fields& f, Config& c) {
 	decode_common(f, c.common);
-	f("storage", c.storage)("tenant", c.tenant)("worker_pool", c.worker_pool)("poll_interval", c.poll_interval)(
-	        "max_events", c.budget.max_events)("max_edges", c.budget.max_edges)(
+	f("storage", c.storage)("tenant", c.tenant)("worker_pool", c.worker_pool)("shadow_inbox", c.shadow_inbox)(
+	        "poll_interval", c.poll_interval)("max_events", c.budget.max_events)("max_edges", c.budget.max_edges)(
 	        "max_input_bytes", c.budget.max_input_bytes)("lease", c.lease)("task_timeout", c.task_timeout)(
 	        "max_attempts", c.max_attempts)("batch_limit", c.batch_limit)("references", c.references)(
 	        "device_sources", c.budget.device_sources)("trusted_memberships", c.budget.trusted_memberships)(
@@ -78,32 +79,12 @@ void Config::validate() const {
 		if (!is_lower_hex(ref.diagnosis_id, 64) || !ref.revision || !ref.baseline_ns || ref.model.empty() ||
 		    ref.model.size() > 128 || !ids.emplace(ref.diagnosis_id, ref.revision).second)
 			throw Error("invalid or duplicate worker reference");
-	std::set<std::pair<std::string, std::string>> sources;
-	std::map<std::tuple<std::string, std::string, std::string>, const causality::DeviceSource*> devices;
 	if (budget.trusted_memberships.size() > 256 ||
 	    std::ranges::any_of(budget.trusted_memberships,
 	                        [](const auto& digest) { return !is_lower_hex(digest, 64); }))
 		throw Error("invalid trusted membership digest");
-	if (budget.device_sources.size() > 256)
-		throw Error("too many device coverage sources");
-	for (const auto& d : budget.device_sources) {
-		for (const auto* field : {&d.job, &d.host, &d.device, &d.source, &d.attestor})
-			if (field->empty() || field->size() > 256)
-				throw Error("invalid device coverage binding");
-		if (!d.epoch || !d.generation || d.source == d.attestor || d.physical_device.size() > 256 ||
-		    d.physical_device.empty() != (d.physical_generation == 0) || d.device == d.physical_device ||
-		    !sources.emplace(d.job, d.source).second || !sources.emplace(d.job, d.attestor).second ||
-		    (!d.sharing.empty() && (d.contexts.empty() || (d.sharing != "mps" && d.sharing != "shared"))) ||
-		    d.contexts.size() > 256 || std::ranges::find(d.contexts, 0u) != d.contexts.end() ||
-		    std::set<uint32_t>(d.contexts.begin(), d.contexts.end()).size() != d.contexts.size())
-			throw Error("invalid or duplicate device coverage source");
-		auto [it, added] = devices.emplace(std::make_tuple(d.job, d.host, d.device), &d);
-		const auto& prev = *it->second;
-		if (!added &&
-		    (d.sharing.empty() || prev.sharing != d.sharing || prev.generation != d.generation ||
-		     prev.physical_generation != d.physical_generation || prev.physical_device != d.physical_device))
-			throw Error("incompatible device coverage sources");
-	}
+	if (auto error = causality::device_source_error(budget.device_sources); !error.empty())
+		throw Error(std::string(error));
 	lease.validate();
 }
 
@@ -145,6 +126,11 @@ void run(std::stop_token stop, const Config& c) {
 
 	telemetry::Registry registry;
 	worker_opts.registry = &registry;
+	std::unique_ptr<causality::ShadowInbox> shadow;
+	if (!c.shadow_inbox.empty()) {
+		shadow = std::make_unique<causality::ShadowInbox>(c.shadow_inbox, registry);
+		worker_opts.shadow = shadow.get();
+	}
 	telemetry::Admin admin(c.common.admin, registry, log);
 	admin.add_readiness_check("storage", [&](Duration timeout) { storage->ping(timeout); });
 	lifecycle::FuncComponent worker("graph-worker", [&](std::stop_token st) {

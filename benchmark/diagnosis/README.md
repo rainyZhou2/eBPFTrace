@@ -88,3 +88,17 @@ Three independent feeds write `<id>.<attempt>.<role>.json` for roles `monitor`, 
 * The diagnosis feed records the independently obtained `claim` rows with `stage` and `level`. Only L2 and L3 count toward confirmed stages. A sealed empty set is required when no causes were confirmed.
 
 The reader calculates deltas, checks transport endpoints and pairs observed intervals. The controller compares these measurements to its preregistered trial and injection receipt. The reader cannot provision isolated hardware, collect engine telemetry or authorize a release.
+
+### Live shadow comparison
+
+Set the graph worker `shadow_inbox` to a dedicated absolute local path owned by the worker with mode 0700. Each replica needs its own volume and a single reader under the same UID. Limit access to the worker tenant. Use encrypted storage with the same retention controls as the input snapshot. Only confirmed publications enter the inbox. Each file is named by the SHA-256 of its replay bytes including revision. The worker admits one queued snapshot up to 32 MiB, up to 128 files and 512 MiB on disk. Monitor `etrace_shadow_dropped_total` and `etrace_shadow_written_total`. Dropped snapshots reduce shadow coverage.
+
+Run a bounded watch with separate solver executables and a new archive directory per run.
+
+```sh
+python3 benchmark/diagnosis/shadow.py --watch /var/lib/etrace/inbox --consume \
+  --baseline /opt/release/etrace --candidate /opt/candidate/etrace \
+  --output /var/lib/etrace/archive/run-001 --seconds 600 --limit 100
+```
+
+A successful comparison syncs both results, the difference and journal before removing its input. Errors leave inputs available for the next run. Deduplicate across runs by snapshot digest. A crash before admission may leave no sample. Disable the setting and restart workers to stop publication. Drain and expire local archives separately.

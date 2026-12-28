@@ -158,10 +158,23 @@ def _read(path):
         return data
 
 
-def watch(inbox, output, baseline, candidate, *, as_json=False, limit=100, seconds=60, timeout=30):
+def _sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def watch(inbox, output, baseline, candidate, *, as_json=False, limit=100, seconds=60, timeout=30, consume=False):
     if (not inbox.is_dir() or not 1 <= limit <= 10000 or not 1 <= seconds <= 86400
             or not 1 <= timeout <= 300):
         raise ValueError("invalid watch settings")
+    if consume:
+        attrs = inbox.lstat()
+        if (not stat.S_ISDIR(attrs.st_mode) or attrs.st_uid != os.geteuid() or
+                stat.S_IMODE(attrs.st_mode) != 0o700 or as_json):
+            raise ValueError("consumption requires a private binary inbox")
     versions = [executable(path) for path in (baseline, candidate)]
     initial = [p.stat() for p in versions]
     output.mkdir(mode=0o700)
@@ -188,8 +201,11 @@ def watch(inbox, output, baseline, candidate, *, as_json=False, limit=100, secon
                 seen.add(path.name)
                 entry = dict(input_name_digest=digest(os.fsencode(path.name)))
                 try:
+                    original = path.lstat()
                     data = _read(path)
                     snapshot = digest(data)
+                    if consume and path.name != snapshot + ".pb":
+                        raise ValueError("content address mismatch")
                     entry["snapshot"] = snapshot
                     if snapshot in snapshots:
                         report["duplicates"] += 1
@@ -206,6 +222,11 @@ def watch(inbox, output, baseline, candidate, *, as_json=False, limit=100, secon
                         for side, raw in rows.items():
                             with (output / side / (snapshot + ".json")).open("xb") as stream:
                                 stream.write(raw)
+                                if consume:
+                                    stream.flush()
+                                    os.fsync(stream.fileno())
+                            if consume:
+                                _sync_dir(output / side)
                         snapshots.add(snapshot)
                         report["compared"] += 1
                         report["changed"] += int(bool(diff["changes"]))
@@ -214,6 +235,13 @@ def watch(inbox, output, baseline, candidate, *, as_json=False, limit=100, secon
                     report["failed"] += 1
                     entry.update(status="failed", reason=type(error).__name__)
                 print(canonical(entry), file=log, flush=True)
+                if consume and entry["status"] != "failed":
+                    os.fsync(log.fileno())
+                    _sync_dir(output)
+                    _sync_dir(output.parent)
+                    if os.path.samestat(original, path.lstat()):
+                        path.unlink()
+                        _sync_dir(inbox)
                 if remaining < 0:
                     break
             if remaining < 0:
@@ -230,17 +258,21 @@ def main():
     source.add_argument("--input", type=Path)
     source.add_argument("--watch", type=Path)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--consume", action="store_true",
+                        help="acknowledge content-addressed worker inputs after durable comparison")
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--limit", type=int, default=100)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--timeout", type=int, default=30)
     args = parser.parse_args()
+    if args.consume and (not args.watch or args.json):
+        parser.error("--consume requires binary --watch")
     if bool(args.watch) != bool(args.output):
         parser.error("--watch and --output must be used together")
     try:
         if args.watch:
             report = watch(args.watch, args.output, args.baseline, args.candidate, as_json=args.json,
-                           timeout=args.timeout, limit=args.limit, seconds=args.seconds)
+                           timeout=args.timeout, limit=args.limit, seconds=args.seconds, consume=args.consume)
             print(canonical(report))
             return 2 if report["failed"] or not report["compared"] else int(bool(report["changed"]))
         result = shadow(_read(args.input), args.baseline, args.candidate, args.json, args.timeout)

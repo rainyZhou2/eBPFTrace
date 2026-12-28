@@ -3,9 +3,11 @@
 #include <thread>
 #include "causality/manifest.h"
 #include "graph_worker/heartbeat.h"
+#include "graph_worker/shadow.h"
 #include "graph_worker/worker.h"
 #include "platform/digest.h"
 #include "platform/sync.h"
+#include "testutil.h"
 namespace etrace {
 namespace {
 namespace v1 = causality::v1;
@@ -68,14 +70,15 @@ protected:
 		input.set_end_ns(100);
 		*input.mutable_target() = job.request.target();
 	}
-	void attempt(Fault mode = Fault::none, size_t batch_limit = 8) {
+	void attempt(Fault mode = Fault::none, size_t batch_limit = 8, ShadowInbox* shadow = nullptr) {
 		fault = mode;
 		stop = {};
 		polled = false;
 		failure.clear();
 		retry_at = -1;
 		telemetry::Registry metrics(false);
-		WorkerOptions options{.batch_limit = batch_limit, .max_attempts = 2, .registry = &metrics};
+		WorkerOptions options{
+		        .batch_limit = batch_limit, .max_attempts = 2, .registry = &metrics, .shadow = shadow};
 		run_worker(stop.get_token(), *this, lease, "tenant", 1ms, {}, options, log::Logger::discard());
 		successes = metrics.counter("etrace_worker_publications_total").Value();
 		backlog_polls = metrics.counter("etrace_worker_backlog_polls_total").Value();
@@ -171,6 +174,40 @@ TEST(WorkerLease, LocalRetryPinsInputAndRejectsExpiredHolder) {
 	EXPECT_FALSE(coord.commit(*retry, {1, 123, std::string(64, 'b')}));
 	EXPECT_TRUE(coord.commit(*retry, record));
 	coord.release(*retry);
+}
+
+TEST_F(WorkerRenewal, ShadowOnlyReceivesConfirmedSealedRevisions) {
+	testing::TempDir inbox;
+	telemetry::Registry registry(false);
+	{
+		ShadowInbox shadow(inbox.path(), registry);
+		attempt(Fault::none, 8, &shadow);
+	}
+	ASSERT_EQ(successes, 1);
+	size_t count = 0;
+	for (auto& entry : std::filesystem::directory_iterator(inbox.path())) {
+		auto bytes = testing::read_file(entry.path().string());
+		ASSERT_EQ(entry.path().filename(), sha256_hex(bytes) + ".pb");
+		v1::WindowInput restored;
+		ASSERT_TRUE(restored.ParseFromString(bytes));
+		EXPECT_EQ(restored.revision(), job.revision);
+		EXPECT_TRUE(verify_manifest(restored));
+		++count;
+	}
+	EXPECT_EQ(count, 1u);
+}
+
+TEST_F(WorkerRenewal, ShadowRejectsSharedDirectoryAndUnconfirmedReports) {
+	testing::TempDir inbox;
+	telemetry::Registry registry(false);
+	{
+		ShadowInbox shadow(inbox.path(), registry);
+		attempt(Fault::cancel, 8, &shadow);
+	}
+	EXPECT_TRUE(std::filesystem::is_empty(inbox.path()));
+	std::filesystem::permissions(inbox.path(), std::filesystem::perms::group_read,
+	                             std::filesystem::perm_options::add);
+	EXPECT_THROW(ShadowInbox(inbox.path(), registry), Error);
 }
 
 TEST_F(WorkerRenewal, BoundedPollingOnlyDrainsConfirmedBacklogs) {

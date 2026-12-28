@@ -12,6 +12,7 @@
 
 namespace etrace::causality {
 
+class ShadowInbox;
 struct Reference {
 	std::string diagnosis_id;
 	uint64_t revision = 0;
@@ -27,6 +28,7 @@ struct WorkerOptions {
 	telemetry::Registry* registry = nullptr;
 	std::vector<Reference> references;
 	std::string pool = "default";
+	ShadowInbox* shadow = nullptr;
 };
 
 void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& coordinator, std::string_view tenant,

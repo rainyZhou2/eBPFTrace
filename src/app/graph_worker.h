@@ -30,6 +30,7 @@ struct Config {
 	config::Plugin storage;
 	std::string tenant;
 	std::string worker_pool = "default";
+	std::string shadow_inbox;
 	Duration poll_interval = 2s;
 	causality::SolveBudget budget;
 	LeaseConfig lease;

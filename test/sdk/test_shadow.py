@@ -74,6 +74,27 @@ class Shadow(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 shadow.watch(inbox, out, left, right, limit=1, seconds=1, timeout=1)
 
+    def test_acknowledges_only_durable_content_addressed_inputs(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            inbox = root / "inbox"
+            inbox.mkdir(mode=0o700)
+            data = b"{}"
+            content = inbox / (shadow.digest(data) + ".pb")
+            content.write_bytes(data)
+            wrong = inbox / ("a" * 64 + ".pb")
+            wrong.write_bytes(data)
+            version = solver(root / "version", report())
+            stats = shadow.watch(inbox, root / "archive", version, version, consume=True, limit=2, seconds=5)
+            self.assertEqual(stats["compared"], 1)
+            self.assertEqual(stats["failed"], 1)
+            self.assertFalse(content.exists())
+            self.assertTrue(wrong.exists())
+            self.assertTrue((root / "archive" / "diff" / (content.stem + ".json")).exists())
+            inbox.chmod(0o755)
+            with self.assertRaises(ValueError):
+                shadow.watch(inbox, root / "retry", version, version, consume=True)
+
     def test_mismatched_cutoff_failed_comparison_and_timeout(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

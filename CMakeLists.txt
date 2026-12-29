@@ -38,7 +38,7 @@ find_library(LZ4_LIB lz4 REQUIRED)
 find_library(ZSTD_LIB zstd REQUIRED)
 add_library(etrace_clickhouse_cpp INTERFACE)
 target_include_directories(etrace_clickhouse_cpp INTERFACE ${CLICKHOUSE_INCLUDE_DIR})
-target_link_libraries(etrace_clickhouse_cpp INTERFACE ${CLICKHOUSE_LIB} ${CITYHASH_LIB} ${LZ4_LIB} ${ZSTD_LIB} absl::int128)
+target_link_libraries(etrace_clickhouse_cpp INTERFACE ${CLICKHOUSE_LIB} ${CITYHASH_LIB} ${LZ4_LIB} ${ZSTD_LIB} absl::int128 OpenSSL::SSL OpenSSL::Crypto)
 
 add_library(etrace_libbpf INTERFACE)
 target_include_directories(etrace_libbpf INTERFACE ${LIBBPF_STATIC_INCLUDE_DIRS})
@@ -256,7 +256,7 @@ etrace_library(etrace_graph_worker
   SOURCES src/graph_worker/device_inventory.cpp src/graph_worker/worker.cpp src/graph_worker/shadow.cpp src/graph_worker/evidence_metrics.cpp src/graph_worker/lease.cpp src/graph_worker/heartbeat.cpp src/graph_worker/k8s_lease.cpp
   DEPS etrace_causality etrace_platform)
 etrace_library(etrace_app
-  SOURCES src/app/common.cpp src/app/agent.cpp src/app/collector.cpp src/app/query.cpp src/app/doctor.cpp src/app/graph_worker.cpp src/app/causality.cpp
+  SOURCES src/app/common.cpp src/app/agent.cpp src/app/collector.cpp src/app/migrate.cpp src/app/query.cpp src/app/doctor.cpp src/app/graph_worker.cpp src/app/causality.cpp
   DEPS etrace_agent etrace_collector etrace_query etrace_doctor etrace_storage_drivers etrace_graph_worker)
 target_compile_definitions(etrace_app PRIVATE ETRACE_VERSION="${ETRACE_VERSION}")
 

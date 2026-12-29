@@ -1,6 +1,7 @@
 #include "storage/clickhouse/clickhouse.h"
 
 #include <clickhouse/client.h>
+#include <openssl/ssl.h>
 
 #include <algorithm>
 #include <chrono>
@@ -257,6 +258,11 @@ std::unique_ptr<ch::Client> Store::connect(Duration dial, Duration io) {
 	        .SetConnectionSendTimeout(ms(io))
 	        .SetSendRetries(1);
 	try {
+		if (!opts_.tls_ca_file.empty()) {
+			ch::ClientOptions::SSLOptions ssl;
+			ssl.SetPathToCAFiles({opts_.tls_ca_file}).SetMinProtocolVersion(TLS1_2_VERSION);
+			co.SetSSLOptions(ssl);
+		}
 		return std::make_unique<ch::Client>(co);
 	} catch (const std::exception& e) {
 		throw Error(std::format("open clickhouse: {}", e.what()));

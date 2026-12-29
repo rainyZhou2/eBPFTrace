@@ -9,8 +9,10 @@
 #include "app/common.h"
 #include "app/doctor.h"
 #include "app/graph_worker.h"
+#include "app/migrate.h"
 #include "app/query.h"
 #include "platform/config.h"
+#include "platform/digest.h"
 #include "platform/flags.h"
 #include "platform/lifecycle.h"
 
@@ -21,6 +23,7 @@ using namespace etrace;
 void usage() {
 	std::cerr << "usage: etrace <command> [-config path]\n"
 	          << "  agent      run the node agent\n"
+	          << "  migrate    apply ClickHouse schema changes once\n"
 	          << "  collector  run the ingest collector\n"
 	          << "  query      run the query API\n"
 	          << "  graph-worker      process durable causality diagnoses\n"
@@ -35,6 +38,9 @@ int serve(const std::string& name, const std::vector<std::string>& args, Run run
 	std::string path = "/etc/etrace/" + name + ".yaml";
 	flags::FlagSet fs(name, std::cerr);
 	fs.string("config", path, "config file path");
+	std::string expected;
+	if (name == "migrate")
+		fs.string("config-sha256", expected, "expected SHA-256 of the mounted configuration");
 	try {
 		fs.parse(args);
 	} catch (const flags::HelpRequested&) {
@@ -43,7 +49,10 @@ int serve(const std::string& name, const std::vector<std::string>& args, Run run
 		return 2;
 	}
 	try {
-		auto cfg = config::load<Config>(path);
+		const auto data = config::read_file(path);
+		if (!expected.empty() && sha256_hex(data) != expected)
+			throw Error("migration configuration changed");
+		auto cfg = config::parse<Config>(data);
 		lifecycle::SignalWatcher signals;
 		run(signals.token(), cfg);
 	} catch (const std::exception& e) {
@@ -91,6 +100,9 @@ int main(int argc, char** argv) {
 	}
 	if (name == "agent") {
 		return serve<app::agent::Config>(name, args, app::agent::run);
+	}
+	if (name == "migrate") {
+		return serve<app::migrate::Config>(name, args, app::migrate::run);
 	}
 	if (name == "collector") {
 		return serve<app::collector::Config>(name, args, app::collector::run);

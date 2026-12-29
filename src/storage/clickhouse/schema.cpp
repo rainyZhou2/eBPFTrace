@@ -118,6 +118,8 @@ void Options::validate() const {
 		    job.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") !=
 		            std::string::npos)
 			throw Error("invalid worker job scope");
+	if (!tls_ca_file.empty() && (tls_ca_file.front() != '/' || tls_ca_file.find('\0') != std::string::npos))
+		throw Error("tls_ca_file must be an absolute path");
 	if (addrs.empty()) {
 		throw Error("addrs is required");
 	}
@@ -156,10 +158,11 @@ void Options::validate() const {
 void decode_fields(config::Fields& f, Options& o) {
 	f("addrs", o.addrs)("database", o.database)("samples_table", o.samples_table)("events_table", o.events_table)(
 	        "spans_table", o.spans_table)("cluster", o.cluster)("username", o.username)("password", o.password)(
-	        "ttl_days", o.ttl_days)("dial_timeout", o.dial_timeout)("query_timeout", o.query_timeout)(
-	        "max_execution_time", o.max_execution_time)("max_memory_usage", o.max_memory_usage)(
-	        "max_rows_to_group_by", o.max_rows_to_group_by)("max_open_conns", o.max_open_conns)(
-	        "auto_migrate", o.auto_migrate)("causality_enabled", o.causality_enabled)("worker_jobs", o.worker_jobs)(
+	        "tls_ca_file", o.tls_ca_file)("ttl_days", o.ttl_days)("dial_timeout", o.dial_timeout)(
+	        "query_timeout", o.query_timeout)("max_execution_time", o.max_execution_time)(
+	        "max_memory_usage", o.max_memory_usage)("max_rows_to_group_by", o.max_rows_to_group_by)(
+	        "max_open_conns", o.max_open_conns)("auto_migrate", o.auto_migrate)(
+	        "causality_enabled", o.causality_enabled)("worker_jobs", o.worker_jobs)(
 	        "worker_contract_revision", o.worker_contract_revision)("worker_payloads", o.worker_payloads)(
 	        "fact_ttl_days", o.fact_ttl_days)("diagnosis_ttl_days", o.diagnosis_ttl_days)("update_causal_ttl",
 	                                                                                      o.update_causal_ttl);

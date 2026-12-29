@@ -6,7 +6,7 @@
     "libbpf",
     "grpc",
     "protobuf",
-    "clickhouse-cpp",
+    {"name": "clickhouse-cpp", "features": ["openssl"]},
     {
       "name": "prometheus-cpp",
       "default-features": false

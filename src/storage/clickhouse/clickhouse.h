@@ -25,6 +25,7 @@ struct Options {
 	std::string cluster;
 	std::string username;
 	std::string password;
+	std::string tls_ca_file;
 	int ttl_days = 7;
 	int fact_ttl_days = 1;
 	int diagnosis_ttl_days = 7;

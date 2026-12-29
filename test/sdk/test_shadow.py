@@ -74,6 +74,64 @@ class Shadow(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 shadow.watch(inbox, out, left, right, limit=1, seconds=1, timeout=1)
 
+    def test_resume_repairs_partial_archive_and_guards_versions(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            inbox = root / "inbox"
+            inbox.mkdir(mode=0o700)
+            out = root / "out"
+            version = solver(root / "version", report())
+            data = b"{}"
+            content = inbox / (shadow.digest(data) + ".pb")
+            content.write_bytes(data)
+            settings = dict(consume=True, limit=1, seconds=5, resume=True)
+            shadow.watch(inbox, out, version, version, **settings)
+            content.write_bytes(data)
+            (out / "diff" / (content.stem + ".json")).unlink()
+            with (out / "journal.jsonl").open("ab") as log:
+                log.write(b'{"partial":')
+            self.assertEqual(shadow.watch(inbox, out, version, version, **settings)["compared"], 1)
+            self.assertFalse(content.exists())
+            for line in (out / "journal.jsonl").read_text().splitlines():
+                json.loads(line)
+            with self.assertRaises(ValueError):
+                shadow.watch(inbox, out, version, solver(root / "new", report(), "x = 2"), **settings)
+
+    def test_retry_transient_failure_before_acknowledging(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            inbox = root / "inbox"
+            inbox.mkdir(mode=0o700)
+            data = b"{}"
+            content = inbox / (shadow.digest(data) + ".pb")
+            content.write_bytes(data)
+            marker = str(root / "marker")
+            check = f"import os\nif not os.path.exists({marker!r}): open({marker!r}, 'w').close(); sys.exit(1)"
+            binary = solver(root / "version", report(), check)
+            report_out = shadow.watch(inbox, root / "output", binary, binary,
+                                      consume=True, attempts=2, limit=1, seconds=5)
+            self.assertEqual(report_out["compared"], 1)
+            self.assertFalse(content.exists())
+
+    def test_paused_failures_survive_restart_and_do_not_starve_other_work(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            inbox = root / "inbox"
+            inbox.mkdir(mode=0o700)
+            bad = inbox / ("0" * 64 + ".pb")
+            bad.write_bytes(b"{}")
+            version = solver(root / "version", report())
+            settings = dict(consume=True, limit=1, seconds=2, resume=True, continuous=True)
+            for _ in range(3):
+                self.assertEqual(shadow.watch(inbox, root / "out", version, version, **settings)["failed"], 1)
+            good = inbox / (shadow.digest(b"{}") + ".pb")
+            good.write_bytes(b"{}")
+            stats = shadow.watch(inbox, root / "out", version, version, **settings)
+            self.assertEqual(stats["paused"], 1)
+            self.assertEqual(stats["compared"], 1)
+            self.assertFalse(good.exists())
+            self.assertTrue(bad.exists())
+
     def test_preserves_impact_scope_before_acknowledgement(self):
         with tempfile.TemporaryDirectory() as folder:
             root = Path(folder)

@@ -2,7 +2,12 @@
 """Run two local solver versions against exactly the same immutable input."""
 
 import argparse
+import fcntl
 import hashlib
+import random
+import signal
+import tempfile
+from contextlib import ExitStack, contextmanager
 import json
 import os
 from pathlib import Path
@@ -178,7 +183,93 @@ def _sync_dir(path):
         os.close(fd)
 
 
-def watch(inbox, output, baseline, candidate, *, as_json=False, limit=100, seconds=60, timeout=30, consume=False):
+@contextmanager
+def _lock(path):
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600), "wb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
+                or stat.S_IMODE(info.st_mode) != 0o600):
+            raise ValueError("unsafe consumer lock")
+        fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+
+
+def _write(path, payload, replace=False):
+    if not replace and path.exists():
+        if path.is_symlink() or path.stat().st_size != len(payload) or path.read_bytes() != payload:
+            raise ValueError("archive identity conflict")
+        return 0
+    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".pending-", delete=False) as stream:
+        temp = Path(stream.name)
+        try:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(temp, path)
+            _sync_dir(path.parent)
+        finally:
+            temp.unlink(missing_ok=True)
+    return len(payload)
+
+
+def _version(binary):
+    state = hashlib.sha256()
+    with binary.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            state.update(chunk)
+    return state.hexdigest()
+
+
+def _restore(output, versions, as_json):
+    metadata = canonical(dict(solvers=[_version(b) for b in versions], as_json=as_json, schema=1)).encode()
+    _write(output / "versions.json", metadata)
+    remaining = MAX_ARCHIVE
+    for name in ("baseline", "candidate", "diff"):
+        folder = output / name
+        folder.mkdir(mode=0o700, exist_ok=True)
+        if folder.is_symlink() or not folder.is_dir():
+            raise ValueError("invalid archive directory")
+        for i, item in enumerate(folder.iterdir()):
+            if i >= 100000 or not stat.S_ISREG(item.lstat().st_mode):
+                raise ValueError("invalid archive entry")
+            if item.name.startswith(".pending-"):
+                item.unlink()
+            else:
+                remaining -= item.stat().st_size
+    failures = {}
+    journal = output / "journal.jsonl"
+    if journal.exists():
+        if journal.is_symlink() or not journal.is_file() or journal.stat().st_size > 64 << 20:
+            raise ValueError("invalid journal")
+        with journal.open("rb+") as stream:
+            while True:
+                start = stream.tell()
+                line = stream.readline(4096)
+                if not line:
+                    break
+                if len(line) >= 4096:
+                    raise ValueError("oversized journal entry")
+                if not line.endswith(b"\n"):
+                    stream.truncate(start)
+                    os.fsync(stream.fileno())
+                    break
+                row = json.loads(line)
+                key = row["input_name_digest"]
+                if row["status"] == "failed":
+                    failures[key] = failures.get(key, 0) + 1
+                else:
+                    failures.pop(key, None)
+                if len(failures) > 100000:
+                    raise ValueError("excessive unresolved failures")
+    if remaining < 0:
+        raise ValueError("archive capacity exceeded")
+    return remaining, {name for name, count in failures.items() if count >= 3}
+
+
+def watch(inbox, output, baseline, candidate, *, as_json=False, limit=100, seconds=60, timeout=30,
+          consume=False, resume=False, attempts=1, continuous=False, stopped=lambda: False):
+    if not 1 <= attempts <= 8:
+        raise ValueError("invalid attempts")
     if (not inbox.is_dir() or not 1 <= limit <= 10000 or not 1 <= seconds <= 86400
             or not 1 <= timeout <= 300):
         raise ValueError("invalid watch settings")
@@ -189,26 +280,40 @@ def watch(inbox, output, baseline, candidate, *, as_json=False, limit=100, secon
             raise ValueError("consumption requires a private binary inbox")
     versions = [executable(path) for path in (baseline, candidate)]
     initial = [p.stat() for p in versions]
-    output.mkdir(mode=0o700)
-    for name in ("baseline", "candidate", "diff"):
-        (output / name).mkdir(mode=0o700)
+    output.mkdir(mode=0o700, exist_ok=resume)
+    attrs = output.lstat()
+    if not stat.S_ISDIR(attrs.st_mode) or attrs.st_uid != os.geteuid() or stat.S_IMODE(attrs.st_mode) != 0o700:
+        raise ValueError("invalid archive permissions")
+    with ExitStack() as stack:
+        if consume:
+            stack.enter_context(_lock(inbox / ".shadow-consumer"))
+        stack.enter_context(_lock(output / ".writer"))
+        remaining, paused = _restore(output, versions, as_json)
+        return _batch(inbox, output, versions, initial, as_json, limit, seconds, timeout,
+                      consume, attempts, remaining, stopped, paused if continuous else set())
+
+
+def _batch(inbox, output, versions, initial, as_json, limit, seconds, timeout, consume, attempts, remaining, stopped, paused):
     seen, snapshots = set(), set()
     report = dict(compared=0, changed=0, failed=0, duplicates=0)
+    if paused:
+        report["paused"] = len(paused)
     deadline = time.monotonic() + seconds
-    remaining = MAX_ARCHIVE
-    with (output / "journal.jsonl").open("x") as log:
-        while len(seen) < limit and time.monotonic() < deadline:
+    fd = os.open(output / "journal.jsonl", os.O_WRONLY | os.O_APPEND | os.O_NOFOLLOW | os.O_CREAT, 0o600)
+    with os.fdopen(fd, "a") as log:
+        while not stopped() and len(seen) < limit and time.monotonic() < deadline:
             paths = []
             for index, path in enumerate(inbox.iterdir()):
                 if index >= 10000:
                     raise ValueError("inbox exceeds scan limit")
                 if path.suffix == (".json" if as_json else ".pb") and path.name not in seen:
-                    paths.append(path)
+                    if not paused or digest(os.fsencode(path.name)) not in paused:
+                        paths.append(path)
             if not paths:
                 time.sleep(max(0, min(.25, deadline - time.monotonic())))
                 continue
             for path in sorted(paths):
-                if len(seen) >= limit or time.monotonic() >= deadline:
+                if stopped() or len(seen) >= limit or time.monotonic() >= deadline:
                     break
                 seen.add(path.name)
                 entry = dict(input_name_digest=digest(os.fsencode(path.name)))
@@ -227,19 +332,25 @@ def watch(inbox, output, baseline, candidate, *, as_json=False, limit=100, secon
                         if any((p.stat().st_ino, p.stat().st_mtime_ns) != (v.st_ino, v.st_mtime_ns)
                                for p, v in zip(versions, initial)):
                             raise ValueError("solver version changed")
-                        diff, rows = _pair(data, *versions, as_json, timeout, deadline, impact)
+                        for attempt in range(attempts):
+                            entry["attempt"] = attempt + 1
+                            try:
+                                diff, rows = _pair(data, *versions, as_json, timeout, deadline, impact)
+                                break
+                            except ERRORS:
+                                delay = min(5, .1 * 2**attempt) * random.uniform(.5, 1)
+                                if attempt + 1 >= attempts or stopped() or time.monotonic() + delay >= deadline:
+                                    raise
+                                time.sleep(delay)
+                        if any((p.stat().st_ino, p.stat().st_mtime_ns) != (v.st_ino, v.st_mtime_ns)
+                               for p, v in zip(versions, initial)):
+                            raise ValueError("solver version changed")
                         rows["diff"] = canonical(diff).encode()
-                        remaining -= sum(map(len, rows.values()))
-                        if remaining < 0:
+                        name = snapshot + (".impact.json" if impact else ".json")
+                        if sum(len(raw) for side, raw in rows.items() if not (output / side / name).exists()) > remaining:
                             raise ValueError("archive budget exhausted")
                         for side, raw in rows.items():
-                            with (output / side / (snapshot + ".json")).open("xb") as stream:
-                                stream.write(raw)
-                                if consume:
-                                    stream.flush()
-                                    os.fsync(stream.fileno())
-                            if consume:
-                                _sync_dir(output / side)
+                            remaining -= _write(output / side / name, raw)
                         snapshots.add((snapshot, impact))
                         report["compared"] += 1
                         report["changed"] += int(bool(diff["changes"]))
@@ -248,18 +359,19 @@ def watch(inbox, output, baseline, candidate, *, as_json=False, limit=100, secon
                     report["failed"] += 1
                     entry.update(status="failed", reason=type(error).__name__)
                 print(canonical(entry), file=log, flush=True)
-                if consume and entry["status"] != "failed":
+                if consume:
                     os.fsync(log.fileno())
+                if consume and entry["status"] != "failed":
                     _sync_dir(output)
                     _sync_dir(output.parent)
-                    if os.path.samestat(original, path.lstat()):
+                    if os.path.samestat(original, path.lstat()) and digest(_read(path)) == snapshot:
                         path.unlink()
                         _sync_dir(inbox)
                 if remaining < 0:
                     break
             if remaining < 0:
                 break
-    (output / "summary.json").write_text(canonical(report) + "\n")
+    _write(output / "summary.json", (canonical(report) + "\n").encode(), replace=True)
     return report
 
 
@@ -273,21 +385,52 @@ def main():
     parser.add_argument("--output", type=Path)
     parser.add_argument("--consume", action="store_true",
                         help="acknowledge content-addressed worker inputs after durable comparison")
+    parser.add_argument("--resume", action="store_true")
+    parser.add_argument("--serve", action="store_true")
+    parser.add_argument("--attempts", type=int, default=3)
     parser.add_argument("--seconds", type=int, default=60)
     parser.add_argument("--limit", type=int, default=100)
     parser.add_argument("--json", action="store_true")
     parser.add_argument("--timeout", type=int, default=30)
     args = parser.parse_args()
+    if args.serve and not args.consume:
+        parser.error("--serve requires --watch --consume")
     if args.consume and (not args.watch or args.json):
         parser.error("--consume requires binary --watch")
     if bool(args.watch) != bool(args.output):
         parser.error("--watch and --output must be used together")
     try:
         if args.watch:
-            report = watch(args.watch, args.output, args.baseline, args.candidate, as_json=args.json,
-                           timeout=args.timeout, limit=args.limit, seconds=args.seconds, consume=args.consume)
-            print(canonical(report))
-            return 2 if report["failed"] or not report["compared"] else int(bool(report["changed"]))
+            stopping = False
+            failures = 0
+
+            def stop(*_):
+                nonlocal stopping
+                stopping = True
+
+            if args.serve:
+                signal.signal(signal.SIGTERM, stop)
+                signal.signal(signal.SIGINT, stop)
+            while not stopping:
+                try:
+                    report = watch(args.watch, args.output, args.baseline, args.candidate, as_json=args.json,
+                                   timeout=args.timeout, limit=args.limit, seconds=args.seconds, consume=args.consume,
+                                   resume=args.resume or args.serve, attempts=args.attempts,
+                                   continuous=args.serve, stopped=lambda: stopping)
+                except BlockingIOError:
+                    if not args.serve:
+                        raise
+                    time.sleep(random.uniform(.25, .75))
+                    continue
+                print(canonical(report), flush=True)
+                if not args.serve:
+                    return 2 if report["failed"] or not report["compared"] else int(bool(report["changed"]))
+                failures = min(6, failures + 1) if report["failed"] else 0
+                if failures:
+                    until = time.monotonic() + random.uniform(.5, 1) * 2**failures
+                    while not stopping and time.monotonic() < until:
+                        time.sleep(.25)
+            return 0
         result = shadow(_read(args.input), args.baseline, args.candidate, args.json, args.timeout,
                         args.input.name.endswith((".impact.pb", ".impact.json")))
     except ERRORS as exc:

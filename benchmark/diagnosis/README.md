@@ -91,7 +91,7 @@ The reader calculates deltas, checks transport endpoints and pairs observed inte
 
 ### Live shadow comparison
 
-Set the graph worker `shadow_inbox` to a dedicated absolute local path owned by the worker with mode 0700. Each replica needs its own volume and a single reader under the same UID. Limit access to the worker tenant. Use encrypted storage with the same retention controls as the input snapshot. Only confirmed publications enter the inbox. Each file is named by the SHA-256 of its replay bytes including revision. The worker admits one queued snapshot up to 32 MiB, up to 128 files and 512 MiB on disk. Monitor `etrace_shadow_dropped_total` and `etrace_shadow_written_total`. Dropped snapshots reduce shadow coverage.
+Set the graph worker `shadow_inbox` to a dedicated absolute local path owned by the worker with mode 0700. Replicas can share a tenant volume when the filesystem supports atomic rename, directory fsync and advisory file locks across hosts. Run readers with the same UID and the same archive path. Limit access to the worker tenant. Use encrypted storage with the same retention controls as the input snapshot. Only confirmed publications enter the inbox. Each file is named by the SHA-256 of its replay bytes including revision. The worker admits one queued snapshot up to 32 MiB, up to 128 files and 512 MiB on disk. Monitor `etrace_shadow_dropped_total` and `etrace_shadow_written_total`. Dropped snapshots reduce shadow coverage.
 
 Impact snapshots use the suffix `.impact.pb` and include the sealed window and its resource filter. The watcher passes `--impact` to both replay binaries. An unsupported binary or mismatched filter leaves the snapshot in the inbox for retry.
 
@@ -102,5 +102,7 @@ python3 benchmark/diagnosis/shadow.py --watch /var/lib/etrace/inbox --consume \
   --baseline /opt/release/etrace --candidate /opt/candidate/etrace \
   --output /var/lib/etrace/archive/run-001 --seconds 600 --limit 100
 ```
+
+Add `--resume` to reopen an archive for the same executable hashes and encoding. Use `--serve --consume --attempts 3` for repeated bounded batches. The active reader holds an advisory lock on the inbox and another on the archive. A standby retries acquisition with jitter. Attempts share a batch deadline. After three failed batches the service pauses that input in place and counts it under `paused` across restarts. Repair the cause, stop the service and run a bounded `--resume` pass to retry paused files. Rotate archives at 1 GiB of reports or 64 MiB of journal data. Keep immutable executables for the whole run. Switch to a new archive when either binary changes.
 
 A successful comparison syncs both results, the difference and journal before removing its input. Errors leave inputs available for the next run. Deduplicate across runs by snapshot digest. A crash before admission may leave no sample. Disable the setting and restart workers to stop publication. Drain and expire local archives separately.

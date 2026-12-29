@@ -1,3 +1,5 @@
+import { profileLink, traceLinks } from "./links.js";
+
 export const diag = name => document.getElementById("diag-" + name);
 const value = name => diag(name).value.trim();
 const unknown = "Unknown";
@@ -788,13 +790,28 @@ export function installCausality({ refresh, saveState }) {
     const details = element("details");
     details.append(element("summary", "Clock stamps & resources"), element("pre", JSON.stringify(node, null, 2)));
     box.append(controls, details, resourceLookup(node));
+    const back = { diagnosis: state.id, revision: state.report.graph_revision,
+      source: node.event.source_instance, sequence: node.event.sequence };
+    const permitted = state.report.trace_access === true;
+    if (node.trace_id) {
+      box.append(facts([["Trace", node.trace_id], ["Span", node.span_id]]));
+      if (permitted) traceLinks(controls, node, back);
+      else controls.append(button("Find in job", () => {
+        diag("job").value = state.report.job_id;
+        diag("trace").value = node.trace_id;
+        diag("find").click();
+        diag("target").focus();
+      }));
+    }
     if (node.provider === "etrace.offcpu" && node.evidence_ref) {
       const output = element("div");
       const ref = node.evidence_ref, revision = state.report.graph_revision;
+      profileLink(controls, state.base + "/evidence", { revision, ref });
       controls.append(button("Original wait", () => task("detail", async signal => {
         const data = pinned(await request(signal, state.base + "/evidence", { revision, ref }), revision);
         if (data.evidence_ref !== ref) throw new Error("Evidence reference mismatch.");
         if (data.status === "AVAILABLE" && data.event) {
+          if (!node.trace_id && permitted) traceLinks(output, data.event, back);
           output.append(element("h3", "Original wait"), element("pre", JSON.stringify(data.event, null, 2)));
           return;
         }
@@ -1330,6 +1347,19 @@ export function installCausality({ refresh, saveState }) {
       for (const name of ["baseline", "baseline-rev", "reduction", "min", "max", "capacity"]) diag(name).value = "";
       await page(signal, [{ nodes: 0, edges: 0, aggregate_edges: state.gates.size ? 0 : null }]);
       signal.throwIfAborted();
+      const route = new URLSearchParams(location.hash.slice(1));
+      if (route.get("diagnosis") === id && route.get("revision") === rev) {
+        const ref = route.get("ref");
+        if (/^[a-f0-9]{64}$/.test(ref)) {
+          const matches = n => n.evidence_ref === ref;
+          const node = state.nodes.find(matches) || (await readGraph(signal, state, "nodes")).find(matches);
+          signal.throwIfAborted();
+          if (!node) throw new Error("Wait reference unavailable in this revision.");
+          select(node.event);
+        } else if (route.get("source") && /^\d{1,20}$/.test(route.get("sequence"))) {
+          select({ source_instance: route.get("source"), sequence: route.get("sequence") });
+        }
+      }
       renderOverview();
       renderPlans();
       matrix();

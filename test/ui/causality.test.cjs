@@ -763,3 +763,48 @@ test("raw wait evidence is requested only on demand and pinned to the graph revi
   await inspector.getByText(/expired/i).waitFor();
   assert.doesNotMatch(await inspector.innerText(), /wake_here/);
 });
+
+const trace = { trace_id: "4bf92f3577b34da6a3ce929d0e0e4736", span_id: "00f067aa0ba902b7" };
+const wait = { ...trace, node: "node + A", tid: 2, pid: 1, start_ns: String(start), stack: ["blocked"],
+  start: "2024-08-07T03:06:40Z", end: "2024-08-07T03:06:40.010Z", comm: "infer", reason: "blocked" };
+const ref = "b".repeat(64);
+function connectedGraph(r) {
+  if (r.endpoint === "graph" && r.params.type === "nodes")
+    return { json: { graph_revision: revision, nodes: nodes.map(n => n.event === event ?
+      { ...n, ...trace, provider: "etrace.offcpu", evidence_ref: ref } : n) } };
+}
+
+test("timeline and event links preserve the exact span, wait and return revision", async t => {
+  const { page, click, requests } = await inspect(t, { report: { trace_access: true }, respond(r) {
+    if (r.endpoint === "offcpu") return { json: { trace_status: "PARTIAL", profile_status: "AVAILABLE",
+      correlation_status: "LINKED", offcpu_total_ns: 1e7, spans: [{ ...trace, name: "inference", events: [wait] }] } };
+    if (r.endpoint === "profile") return { json: { events: [wait] } };
+    return connectedGraph(r);
+  } });
+  await click("Timeline");
+  await page.locator("#diag-timeline button").filter({ hasText: "CPU_RUNNABLE" }).click();
+  const inspector = page.locator("#diag-inspector");
+  const profile = inspector.getByRole("link", { name: "Wait profile" });
+  assert.equal(await profile.getAttribute("href"), "/api/v1/diagnoses/a/evidence?" + new URLSearchParams({ revision, ref, format: "pprof" }));
+  await inspector.getByRole("link", { name: "Open span" }).click();
+  await page.locator("#trace tbody").getByText(/inference/).click();
+  assert.match(page.url(), /span_id=00f067aa0ba902b7/);
+  await page.getByRole("link", { name: "Open event" }).click();
+  await page.locator("#events tbody").getByText(/infer/).click();
+  assert.deepEqual(requests.find(r => r.endpoint === "profile").params,
+    { node: wait.node, pid: "1", tid: "2", at_ns: String(start), format: "json" });
+  await page.locator("#detail").getByRole("link", { name: "Open trace" }).click();
+  await page.getByRole("link", { name: "Back to graph" }).click();
+  await inspector.getByText(/node-A#9007199254740992/).first().waitFor();
+  assert.match(page.url(), new RegExp("revision=" + revision));
+});
+
+test("scoped trace references stay inside the authorized graph", async t => {
+  const { page, click, requests } = await inspect(t, { report: { trace_access: false }, respond: connectedGraph });
+  await click("Timeline");
+  await page.locator("#diag-timeline button").filter({ hasText: "CPU_RUNNABLE" }).click();
+  const inspector = page.locator("#diag-inspector");
+  assert.equal(await inspector.getByRole("link", { name: "Open trace" }).count(), 0);
+  assert.match(await inspector.innerText(), /00f067aa0ba902b7/);
+  assert.equal(requests.some(r => r.endpoint === "offcpu"), false);
+});

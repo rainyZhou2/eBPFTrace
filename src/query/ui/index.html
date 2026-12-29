@@ -66,6 +66,7 @@
 
   <section id="trace" class="tab">
     <div class="toolbar"><input id="trace-id" placeholder="trace id (32 hex)" size="36"> <button id="trace-go">Show</button> <span id="trace-note" class="meta"></span></div>
+    <div class="toolbar" id="trace-links"></div>
     <table><thead><tr><th>span</th><th>service</th><th class="num">duration</th><th class="num">off-CPU</th><th class="num">self off-CPU</th></tr></thead><tbody></tbody></table>
   </section>
 
@@ -217,7 +218,7 @@
   </section>
 
   <div id="error" hidden></div>
-  <dialog id="detail"><button class="close" type="button">close</button><pre></pre></dialog>
+  <dialog id="detail"><button class="close" type="button">close</button><div class="toolbar"></div><pre></pre></dialog>
 </main>
 <script type="module" src="/ui/app.js"></script>
 </body>

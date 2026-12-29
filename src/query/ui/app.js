@@ -1,3 +1,4 @@
+import { link, origin, profileLink, traceLinks, traceSummary, waitKey } from "./links.js";
 import { diag, installCausality } from "./causality.js";
 
 // All data from the API is untrusted (symbol and process names come from
@@ -7,6 +8,8 @@ import { diag, installCausality } from "./causality.js";
   var errBox = document.getElementById("error");
   var tab = "flame";
   var flameRoot = null;
+  let route = new URLSearchParams();
+  let activeRequest;
 
   function el(tag, text, cls) {
     var e = document.createElement(tag);
@@ -52,11 +55,18 @@ import { diag, installCausality } from "./causality.js";
     if (tid) q.set("trace_id", tid);
     if (tab === "causality" && diag("id").value) q.set("diagnosis", diag("id").value);
     if (tab === "causality" && diag("revision").value) q.set("revision", diag("revision").value);
+    if (tab === route.get("tab")) {
+      const keep = tab === "causality" && (q.get("diagnosis") !== route.get("diagnosis") ||
+        q.get("revision") !== route.get("revision")) ? {} : origin(route);
+      for (const [k, v] of Object.entries(keep)) q.set(k, v);
+      for (const k of ["span_id", "tid", "at_ns"]) if (route.has(k)) q.set(k, route.get(k));
+    }
+    route = q;
     history.replaceState(null, "", "#" + q.toString());
   }
 
   function loadState() {
-    var q = new URLSearchParams(location.hash.slice(1));
+    var q = route = new URLSearchParams(location.hash.slice(1));
     q.forEach(function (v, k) {
       if (k === "tab") tab = v;
       else if (k === "diagnosis") diag("id").value = v;
@@ -148,7 +158,9 @@ import { diag, installCausality } from "./causality.js";
   function showDetail(text) {
     var d = document.getElementById("detail");
     d.querySelector("pre").textContent = text;
-    d.showModal();
+    d.querySelector(".toolbar").replaceChildren();
+    if (!d.open) d.showModal();
+    return d.querySelector(".toolbar");
   }
 
   function eventDetail(e) {
@@ -167,12 +179,21 @@ import { diag, installCausality } from "./causality.js";
       }
     });
     if (e.trace_id) lines.push("", "trace " + e.trace_id + " span " + e.span_id);
-    showDetail(lines.join("\n"));
+    const box = showDetail(lines.join("\n"));
+    const key = waitKey(e);
+    if (key && e.stack.length) profileLink(box, "/api/v1/offcpu/profile", key);
+    if (tab === "trace" && key) link(box, "Open event", { tab: "events", ...key, ...origin(route) });
+    traceLinks(box, e, { ...key, ...origin(route) });
   }
 
-  function loadEvents() {
+  function loadEvents(signal) {
     var md = (form.elements.min_duration.value || "").trim();
-    return getJSON("/api/v1/offcpu/events", params({ min_duration: md, limit: "500" })).then(function (body) {
+    const exact = route.has("at_ns");
+    const q = exact ? new URLSearchParams({ node: route.get("node"), pid: route.get("pid"),
+      tid: route.get("tid"), at_ns: route.get("at_ns"), format: "json" }) : params({ min_duration: md, limit: "500" });
+    document.querySelector("#events tbody").replaceChildren();
+    return getJSON(exact ? "/api/v1/offcpu/profile" : "/api/v1/offcpu/events", q, { signal }).then(function (body) {
+      signal.throwIfAborted();
       var evs = (body.events || []).slice().sort(function (a, b) { return Date.parse(b.start) - Date.parse(a.start); });
       fill("events", evs, function (e) {
         return [{ text: new Date(e.start).toLocaleTimeString() }, { text: ms((Date.parse(e.end) - Date.parse(e.start)) * 1e6), num: true },
@@ -183,22 +204,44 @@ import { diag, installCausality } from "./causality.js";
     });
   }
 
-  function loadTrace() {
-    var id = document.getElementById("trace-id").value.trim().toLowerCase(), note = document.getElementById("trace-note");
+  async function loadTrace(signal) {
+    const id = document.getElementById("trace-id").value.trim().toLowerCase();
+    const note = document.getElementById("trace-note"), box = document.getElementById("trace-links");
+    const focus = route.get("span_id"), back = origin(route);
     note.textContent = "";
-    if (!id) { fill("trace", [], function () { return []; }); return Promise.resolve(); }
-    var q = params();
+    box.replaceChildren();
+    document.querySelector("#trace tbody").replaceChildren();
+    if (back.diagnosis) link(box, "Back to graph", { tab: "causality", ...back });
+    if (route.has("at_ns")) link(box, "Back to event", { tab: "events", ...back, node: route.get("node"),
+      pid: route.get("pid"), tid: route.get("tid"), at_ns: route.get("at_ns") });
+    if (!id) return;
+    if (!/^[0-9a-f]{32}$/.test(id)) throw new Error("Enter a 32-character trace ID.");
+    const q = params();
     q.delete("from"); q.delete("to");
-    return getJSON("/api/v1/traces/" + encodeURIComponent(id) + "/offcpu", q).then(function (rep) {
-      note.textContent = "off-CPU total " + ms(rep.offcpu_total_ns) + (rep.partial ? " · " + rep.partial : "");
-      var spans = rep.spans || [];
-      if (!spans.length && rep.unattributed_events) {
-        spans = [{ operation: "(unattributed)", service: "", duration_ns: 0, offcpu_ns: rep.offcpu_total_ns, self_offcpu_ns: rep.offcpu_total_ns, events: rep.unattributed_events }];
+    const rep = await getJSON("/api/v1/traces/" + id + "/offcpu", q, { signal });
+    signal.throwIfAborted();
+    note.textContent = traceSummary(rep, ms);
+    let spans = rep.spans || [];
+    if (focus) {
+      link(box, "All spans", { tab: "trace", trace_id: id, ...back });
+      spans = spans.filter(s => s.span_id === focus);
+      if (!spans.length) note.append(" · Span unavailable");
+    }
+    const unmatched = (rep.unattributed_events || []).filter(e => !focus || e.span_id === focus);
+    if (unmatched.length) spans.push({ name: "Unattributed waits", events: unmatched });
+    const duration = ns => ns == null ? "—" : ms(ns);
+    fill("trace", spans, s => [
+      { text: [s.name || s.operation, s.span_id].filter(Boolean).join(" · "), code: true },
+      { text: s.service || "" }, { text: duration(s.duration_ns), num: true },
+      { text: duration(s.offcpu_ns), num: true }, { text: duration(s.self_offcpu_ns), num: true }
+    ], s => {
+      if (s.events?.length === 1) return eventDetail(s.events[0]);
+      const actions = showDetail(JSON.stringify(s, null, 2));
+      for (const e of s.events || []) {
+        const button = el("button", [e.comm, e.tid, e.start].join(" · "));
+        button.onclick = () => eventDetail(e);
+        actions.append(button);
       }
-      fill("trace", spans, function (s) {
-        return [{ text: s.operation || s.span_id, code: true }, { text: s.service || "" }, { text: s.duration_ns ? ms(s.duration_ns) : "", num: true },
-          { text: ms(s.offcpu_ns), num: true }, { text: ms(s.self_offcpu_ns), num: true }];
-      }, function (s) { if (s.events && s.events.length) eventDetail(s.events[0]); });
     });
   }
 
@@ -210,7 +253,11 @@ import { diag, installCausality } from "./causality.js";
     showError("");
     saveState();
     const active = tab;
-    loaders[tab]().catch(function (e) { if (active === tab) showError(e.message); });
+    activeRequest?.abort();
+    activeRequest = new AbortController();
+    const { signal } = activeRequest;
+    loaders[tab](tab === "trace" || tab === "events" ? signal : undefined)
+      .catch(e => { if (!signal.aborted && active === tab) showError(e.message); });
   }
 
   function selectTab(name) {
@@ -221,13 +268,22 @@ import { diag, installCausality } from "./causality.js";
     document.body.className = (form.elements.range.value === "custom" ? "custom-range " : "") + "tab-" + tab;
   }
 
+  window.addEventListener("hashchange", () => {
+    document.getElementById("detail").close();
+    diagnosis.leave();
+    form.reset();
+    diag("id").value = diag("revision").value = document.getElementById("trace-id").value = "";
+    loadState();
+    selectTab(tab);
+    refresh();
+  });
   document.getElementById("tabs").addEventListener("click", function (e) {
     if (e.target.dataset.tab) { selectTab(e.target.dataset.tab); refresh(); }
   });
-  form.addEventListener("submit", function (e) { e.preventDefault(); refresh(); });
+  form.addEventListener("submit", function (e) { e.preventDefault(); route = new URLSearchParams(); refresh(); });
   form.elements.range.addEventListener("change", function () { selectTab(tab); });
   document.getElementById("flame-search").addEventListener("input", function () { if (flameRoot) drawFlame(flameRoot); });
-  document.getElementById("trace-go").addEventListener("click", refresh);
+  document.getElementById("trace-go").addEventListener("click", () => { route = new URLSearchParams(); refresh(); });
   document.getElementById("diag-go").addEventListener("click", refresh);
   document.querySelector("#detail .close").addEventListener("click", function () { document.getElementById("detail").close(); });
   window.addEventListener("resize", function () { if (tab === "flame" && flameRoot) drawFlame(flameRoot); });

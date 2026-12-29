@@ -69,6 +69,8 @@ std::string ImpactService::submit(v1::ImpactRequest request, const AccessScope* 
 	}
 	auto& index = *request.mutable_index_status();
 	index.set_processed_until_ns(indexed.processed_until_ns);
+	for (const auto& receipt : indexed.physical_shards)
+		*index.add_physical_shards() = receipt;
 	for (auto shard : indexed.missing_shards)
 		index.add_missing_shards(shard);
 	for (const auto& boundary : indexed.boundaries)

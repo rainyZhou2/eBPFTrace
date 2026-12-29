@@ -90,6 +90,8 @@ public:
 	                   causality::ArtifactKind kind, const causality::Artifact& artifact) override;
 	std::vector<causality::Artifact> artifacts(std::string_view tenant, std::string_view id, uint64_t revision,
 	                                           int64_t cutoff, causality::ArtifactKind kind, size_t limit) override;
+	std::vector<causality::Artifact> active_calibrations(std::string_view tenant, uint64_t revision,
+	                                                     const std::vector<std::string>& digests) override;
 	void fail_job(std::string_view tenant, const causality::Job& job, std::string_view reason,
 	              int64_t retry_ns) override;
 	std::vector<causality::Followup> followups(std::string_view tenant, std::string_view parent,
@@ -113,7 +115,8 @@ public:
 
 private:
 	class Lease;
-	void verify_publication(std::string_view tenant, std::string_view id, const causality::v1::Diagnosis& report);
+	void verify_publication(std::string_view tenant, std::string_view id, const causality::v1::Diagnosis& report,
+	                        bool historical = false);
 	std::string qualified(std::string_view name) const;
 	std::string command_state(std::string_view tenant, std::string_view id, uint8_t kind);
 	void append_diagnosis(std::string_view tenant, std::string_view id, uint8_t kind, uint64_t revision,

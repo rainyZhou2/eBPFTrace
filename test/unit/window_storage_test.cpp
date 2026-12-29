@@ -122,6 +122,10 @@ TEST_F(WindowStorage, HistoricalTopologyCandidatesRequireExactGenerationScopeAnd
 	EXPECT_EQ(result.topology_refs, std::vector<std::string>{"snapshot"});
 	EXPECT_EQ(result.processed_until_ns, job.input_cutoff);
 	EXPECT_TRUE(result.missing_shards.empty());
+	ASSERT_EQ(result.physical_shards.size(), 1u);
+	EXPECT_EQ(result.physical_shards.front().id(), 1u);
+	EXPECT_TRUE(result.physical_shards.front().responded());
+	EXPECT_EQ(result.physical_shards.front().processed_until_ns(), job.input_cutoff);
 	settings.worker_contract_revision = 0;
 	settings.auto_migrate = false;
 	storage::clickhouse::Store legacy(settings);
@@ -131,6 +135,9 @@ TEST_F(WindowStorage, HistoricalTopologyCandidatesRequireExactGenerationScopeAnd
 	store->execute("TRUNCATE TABLE " + storage::clickhouse::quote_ident(db) + ".causality_index_progress_v1");
 	auto lagging = store->candidates("tenant", request);
 	EXPECT_FALSE(lagging.missing_shards.empty());
+	ASSERT_EQ(lagging.physical_shards.size(), 1u);
+	EXPECT_GT(lagging.physical_shards.front().missing_salts_size(), 0);
+	EXPECT_EQ(lagging.physical_shards.front().processed_until_ns(), 0);
 	EXPECT_EQ(lagging.processed_until_ns, 0);
 	EXPECT_NE(std::ranges::find(lagging.boundaries, "resource_index_behind"), lagging.boundaries.end());
 	store->execute("TRUNCATE TABLE " + storage::clickhouse::quote_ident(db) + ".causality_resource_index_v2");
@@ -377,6 +384,18 @@ TEST_F(WindowStorage, ImpactBenefitRequiresMatchingValidationAndLivePinnedPublic
 	auto single = record;
 	record = query::testing::approved(input, {.match_operation = "RESOURCE_SERVICE", .speedup_percent = 40}, 5, 3);
 	auto by_class = validate(hash);
+	{
+		auto policy = query::testing::publication();
+		policy.active_digests = {sha256_hex(record.serialize()), sha256_hex(single.serialize())};
+		query::SimulationService many(*store, "tenant", {record, single}, true, policy);
+		auto result = target;
+		many.validate_impact(job.id, "bounded", hash, result, {});
+		ASSERT_EQ(result.strongest_claim(), "L3") << result.DebugString();
+		query::SimulationService restarted(*store, "tenant", {}, true, policy);
+		auto replay = target;
+		restarted.validate_impact(job.id, "bounded", hash, replay, {});
+		EXPECT_EQ(replay.SerializeAsString(), result.SerializeAsString());
+	}
 	ASSERT_EQ(by_class.strongest_claim(), "L3") << by_class.DebugString();
 	EXPECT_EQ(by_class.benefit_ns().lower_ns(), 2);
 	record.validation.expanded_targets_digest = std::string(64, 'f');
@@ -606,6 +625,58 @@ TEST_F(WindowStorage, RoutesOnlyTheCapabilitiesOfTheRequestedInterval) {
 	EXPECT_TRUE(restricted.pending("tenant", 4).empty());
 	settings.worker_payloads = {"nonexistent"};
 	EXPECT_THROW(settings.validate(), Error);
+}
+
+TEST_F(WindowStorage, WorkerRoutingIncludesOutOfWindowSequenceAndLifecycle) {
+	store->submit("tenant", job.id, job.request);
+	auto target = make("zz", 1);
+	auto& gpu = *target.add_resources();
+	gpu.set_kind("gpu");
+	gpu.set_opaque_id("registered");
+	gpu.set_generation(1);
+	gpu.set_scope("node");
+	auto prior = make("owner", 1, -10);
+	*prior.mutable_lifecycle()->mutable_resource() = gpu;
+	prior.mutable_lifecycle()->set_action(v1::ResourceLifecycle::CREATE);
+	auto hole = make("zz", 2, 30000000);
+	hole.set_contract_revision(1);
+	for (const auto& row : {target, prior, hole, make("zz", 3)})
+		*batch.add_events() = row;
+	store->write_facts("tenant", batch);
+	settings.auto_migrate = false;
+	settings.worker_payloads = {"execution"};
+	storage::clickhouse::Store no_lifecycle(settings);
+	EXPECT_TRUE(no_lifecycle.pending("tenant", 4).empty());
+	settings.worker_payloads.clear();
+	settings.worker_contract_revision = 0;
+	storage::clickhouse::Store no_sequence(settings);
+	EXPECT_TRUE(no_sequence.pending("tenant", 4).empty());
+	EXPECT_EQ(store->pending("tenant", 4).size(), 1u);
+}
+
+TEST_F(WindowStorage, HistoricalConclusionSurvivesOnlyExpiredInput) {
+	store->submit("tenant", job.id, job.request);
+	*batch.add_events() = make("zz", 1);
+	store->write_facts("tenant", batch);
+	auto input = store->load("tenant", job, 10, 8192);
+	causality::pin_solver_policy(input, {});
+	input.clear_revision();
+	causality::seal_snapshot(input, job.input_cutoff);
+	auto data = input.SerializeAsString(), hash = sha256_hex(data);
+	input.set_revision(job.revision);
+	auto out = causality::solve(input);
+	*out.mutable_manifest() = input.manifest();
+	out.set_snapshot_ref(hash);
+	out.set_snapshot_expires_at_ns(unix_nano(now()) - 1);
+	EXPECT_THROW(store->publish("tenant", job, out, hash), Error);
+	store->save_artifact("tenant", job.id, job.revision, job.input_cutoff, causality::ArtifactKind::input,
+	                     {hash, data});
+	store->publish("tenant", job, out, hash);
+	store->execute("TRUNCATE TABLE " + storage::clickhouse::quote_ident(db) + ".causality_artifacts_v1");
+	auto report = store->diagnosis("tenant", job.id, 1);
+	ASSERT_TRUE(report);
+	EXPECT_EQ(report->snapshot_ref(), hash);
+	EXPECT_FALSE(store->snapshot("tenant", job.id, 1, 10, 8192));
 }
 
 TEST_F(WindowStorage, PinnedRequirementsSurviveFactExpiryAndPublicationChecksEveryComponent) {

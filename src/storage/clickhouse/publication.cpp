@@ -1,11 +1,13 @@
 #include <set>
 #include <tuple>
+#include "platform/time.h"
 #include "storage/clickhouse/detail.h"
 
 namespace etrace::storage::clickhouse {
 using namespace detail;
 
-void Store::verify_publication(std::string_view tenant, std::string_view id, const causality::v1::Diagnosis& report) {
+void Store::verify_publication(std::string_view tenant, std::string_view id, const causality::v1::Diagnosis& report,
+                               bool historical) {
 	using Edge = std::tuple<std::string, uint64_t, std::string, uint64_t, std::string, std::string, std::string,
 	                        std::string>;
 	std::set<Edge> pending;
@@ -71,7 +73,9 @@ void Store::verify_publication(std::string_view tenant, std::string_view id, con
 	conn->Select(edges);
 	conn->Select(artifact);
 	conn.done();
-	if (proofs != 1 || !pending.empty() || snapshots != 1)
+	const bool expired = historical && report.snapshot_expires_at_ns() > 0 &&
+	                     report.snapshot_expires_at_ns() <= unix_nano(now());
+	if (proofs != 1 || !pending.empty() || (snapshots != 1 && !expired))
 		throw Error("publication components not yet visible");
 }
 }  // namespace etrace::storage::clickhouse

@@ -332,7 +332,8 @@ causality::v1::PlanAssignment Store::probe_plan(std::string_view tenant, const c
 				                std::ranges::none_of(
 				                        cmd.trials(),
 				                        [&](const auto& trial) {
-					                        return trial.profile() == request.feedback_profile();
+					                        return trial.profile() == request.feedback_profile() &&
+					                               trial.host() == request.host_id();
 				                        })))
 					continue;
 				candidates.push_back({string_at(block[2], i), number_at<uint64_t>(block[3], i),
@@ -354,7 +355,8 @@ causality::v1::PlanAssignment Store::probe_plan(std::string_view tenant, const c
 			if (request.feedback_profile().empty() || current < cmd.trigger_deadline_ns())
 				continue;
 			for (const auto& trial : cmd.trials()) {
-				if (trial.profile() != request.feedback_profile() || trial.gap().empty())
+				if (trial.profile() != request.feedback_profile() ||
+				    trial.host() != request.host_id() || trial.gap().empty())
 					continue;
 				auto [it, inserted] = trials.try_emplace(
 				        std::tuple{trial.source(), trial.version(), trial.gap()}, trial);
@@ -365,7 +367,8 @@ causality::v1::PlanAssignment Store::probe_plan(std::string_view tenant, const c
 				}
 				total.set_attempts(total.attempts() + 1);
 				if (std::ranges::any_of(result.resolved_trials(), [&](const auto& witness) {
-					    return witness.version() == trial.version() &&
+					    return witness.host() == trial.host() && witness.has_evidence() &&
+					           witness.has_dependent() && witness.version() == trial.version() &&
 					           witness.source() == trial.source() && witness.gap() == trial.gap() &&
 					           witness.profile() == trial.profile();
 				    }))
@@ -478,7 +481,7 @@ std::optional<causality::v1::Diagnosis> Store::diagnosis(std::string_view tenant
 		c.done();
 	}
 	if (sealed)
-		verify_publication(tenant, id, result);
+		verify_publication(tenant, id, result, true);
 	if (!found) {
 		result.set_status("QUEUED");
 		Where state;
@@ -628,7 +631,19 @@ std::vector<causality::Job> Store::pending(std::string_view tenant, size_t limit
 		                "),splitByChar(',',reader_payloads))";
 	}
 	const auto sql = std::format(
-	        "WITH toUnixTimestamp64Nano(now64(9)) AS watermark "
+	        "WITH toUnixTimestamp64Nano(now64(9)) AS watermark, "
+	        "selected AS (SELECT req.id AS task_id,req.job AS task_job,req.begin_ns AS start_ns,"
+	        "if(req.cutoff>0,req.cutoff,watermark) AS until_ns, ev.source AS stream,ev.sequence AS seq,"
+	        "ev.links AS refs,ev.payload_kind AS payload,ev.contract_revision AS contract "
+	        "FROM (SELECT id,job,begin_ns,end_ns,cutoff FROM {0} WHERE tenant={1} AND kind=1) AS req "
+	        "GLOBAL INNER JOIN (SELECT job,received_ns,event_time,event_end,normalized,context_kind,gap_start,"
+	        "gap_end,source,sequence,links,payload_kind,contract_revision FROM {2} WHERE tenant={1}) AS ev "
+	        "ON req.job=ev.job WHERE ev.received_ns<=if(req.cutoff>0,req.cutoff,watermark) AND ("
+	        "(ev.normalized=1 AND ev.event_time<req.end_ns AND (ev.event_time>=req.begin_ns OR "
+	        "ev.event_end>req.begin_ns)) "
+	        "OR (ev.normalized=0 AND ev.received_ns>=req.begin_ns AND ev.received_ns-req.end_ns<=60000000000) "
+	        "OR (ev.context_kind=2 AND ev.gap_start>0 AND ev.gap_start<req.end_ns AND ev.gap_end>=req.begin_ns))) "
+
 	        "SELECT id, request, last_revision + 1, if(fixed_cutoff>0,fixed_cutoff,watermark), previous_hash, "
 	        "if(retried_revision>last_revision,attempts,toUInt32(0)),"
 	        "min(if(last_revision=0,toInt64(toUnixTimestamp(submitted_at))*1000000000,previous_cutoff)) OVER "
@@ -660,16 +675,19 @@ std::vector<causality::Job> Store::pending(std::string_view tenant, size_t limit
 	        "FROM {8} WHERE tenant={1} AND kind=1 GROUP BY id, revision"
 	        ") AS pinned ON tasks.id=pinned.pinned_id AND (tasks.last_revision+1)=pinned.pinned_revision "
 	        " WHERE reader<={7} AND incompatible=0 AND (pinned_revision>0 OR tasks.id GLOBAL NOT IN ("
-	        "SELECT DISTINCT req.id FROM (SELECT id,job,begin_ns,end_ns,cutoff FROM {0} WHERE tenant={1} AND "
-	        "kind=1) AS req "
-	        "GLOBAL INNER JOIN (SELECT "
-	        "job,received_ns,event_time,event_end,normalized,context_kind,gap_start,gap_end "
-	        "FROM {2} WHERE tenant={1} AND (contract_revision>{7}{11})) AS f ON req.job=f.job "
-	        "WHERE f.received_ns<=if(req.cutoff>0,req.cutoff,watermark) AND ("
-	        "(f.normalized=1 AND f.event_time<req.end_ns AND (f.event_time>=req.begin_ns OR "
-	        "f.event_end>req.begin_ns)) "
-	        "OR (f.normalized=0 AND f.received_ns>=req.begin_ns AND f.received_ns-req.end_ns<=60000000000) "
-	        "OR (f.context_kind=2 AND f.gap_start>0 AND f.gap_start<req.end_ns AND f.gap_end>=req.begin_ns)))) "
+	        "SELECT DISTINCT task_id FROM (SELECT task_id,payload AS payload_kind,contract AS contract_revision "
+	        "FROM selected) WHERE contract_revision>{7}{11} UNION DISTINCT "
+	        "SELECT s.task_id FROM selected AS s GLOBAL INNER JOIN "
+	        "(SELECT job,received_ns,event_time,normalized,context_kind,payload_kind,source,sequence,links "
+	        "FROM {2} WHERE tenant={1} AND (contract_revision>{7}{11})) AS f ON s.task_job=f.job "
+	        "WHERE f.received_ns<=s.until_ns GROUP BY s.task_id,f.source,f.sequence,f.links,f.context_kind,"
+	        "f.event_time,f.normalized,f.payload_kind,s.start_ns HAVING "
+	        "((f.payload_kind='group_membership' OR (f.context_kind=1 AND f.normalized=1 AND "
+	        "f.event_time>=greatest(toInt64(0),s.start_ns-86400000000000) AND f.event_time<s.start_ns)) AND "
+	        "max(toUInt8(f.links!='' AND s.refs!='' AND "
+	        "hasAny(splitByChar(',',f.links),splitByChar(',',s.refs))))=1) "
+	        "OR (f.normalized=1 AND countIf(s.stream=f.source AND s.seq<f.sequence)>0 AND "
+	        "countIf(s.stream=f.source AND s.seq>f.sequence)>0))) "
 	        "AND (retried_revision<=last_revision OR retry_at<=watermark) AND "
 	        "(last_revision = 0 OR "
 	        "(fixed_cutoff=0 AND window_end "
@@ -880,6 +898,42 @@ void Store::save_artifact(std::string_view tenant, std::string_view id, uint64_t
 	c->EndInsert();
 	c.done();
 }
+std::vector<causality::Artifact> Store::active_calibrations(std::string_view tenant, uint64_t revision,
+                                                            const std::vector<std::string>& digests) {
+	if (digests.empty())
+		return {};
+	if (digests.size() > 256)
+		throw Error("calibration selection limit");
+	Where w;
+	std::string active;
+	for (const auto& digest : digests) {
+		if (!is_lower_hex(digest, 64))
+			throw Error("invalid calibration digest");
+		if (!active.empty())
+			active += ",";
+		active += w.param("String", digest);
+	}
+	ch::Query q(
+	        std::format("SELECT DISTINCT digest,data FROM {} WHERE tenant={} AND revision={} AND cutoff=0 AND "
+	                    "kind={} AND digest IN ({}) ORDER BY digest LIMIT 257{}",
+	                    qualified("causality_artifacts_v1"), w.param("String", std::string(tenant)), revision,
+	                    static_cast<uint8_t>(causality::ArtifactKind::calibration), active, query_settings()));
+	q.SetParams(w.params);
+	std::vector<causality::Artifact> rows;
+	q.OnData([&](const ch::Block& b) {
+		for (size_t i = 0; i < b.GetRowCount(); ++i) {
+			auto digest = string_at(b[0], i), data = string_at(b[1], i);
+			if (rows.size() >= 256 || data.size() > 65536 || sha256_hex(data) != digest)
+				throw Error("corrupt calibration artifact");
+			rows.push_back({std::move(digest), std::move(data)});
+		}
+	});
+	auto c = acquire();
+	c->Select(q);
+	c.done();
+	return rows;
+}
+
 std::vector<causality::Artifact> Store::artifacts(std::string_view tenant, std::string_view id, uint64_t revision,
                                                   int64_t cutoff, causality::ArtifactKind kind, size_t limit) {
 	Where w;

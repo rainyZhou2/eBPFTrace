@@ -1,5 +1,6 @@
 #include "query/simulation.h"
 #include "causality/replay.h"
+#include "causality/replay_evidence.h"
 #include "causality/solver_policy.h"
 
 #include <google/protobuf/io/coded_stream.h>
@@ -436,21 +437,28 @@ void SimulationService::validate_impact(const std::string& id, const std::string
 	    !target.has_delay_ns() || !target.delay_ns().has_upper_ns() || target.control_refs_size() < 4 ||
 	    target.witness_refs().empty() || !target.witness_refs(0).has_event())
 		return;
-	const Calibration* selected = nullptr;
-	for (const auto& record : calibrations_) {
+	std::set<std::string> scenarios;
+	auto include = [&](const Calibration& record) {
 		const auto& v = record.validation;
-		if (record.model_version != 2 || record.diagnosis_id != id || record.revision != 1 ||
-		    v.tenant != tenant_ || v.job_id != job || v.target_source != target.target().source_instance() ||
-		    v.target_sequence != target.target().sequence())
-			continue;
-		if (selected)
-			return;
-		selected = &record;
+		if (record.model_version == 2 && record.diagnosis_id == id && record.revision == 1 &&
+		    v.tenant == tenant_ && v.job_id == job && v.target_source == target.target().source_instance() &&
+		    v.target_sequence == target.target().sequence())
+			scenarios.insert(sha256_hex(record.scenario_key()));
+	};
+	for (const auto& record : calibrations_)
+		include(record);
+	if (persist_calibrations_ && !policy_.active_digests.empty()) {
+		for (const auto& row : repo_.active_calibrations(tenant_, 1, policy_.active_digests)) {
+			if (budget.interrupted())
+				return;
+			Calibration record;
+			config::decode(YAML::Load(row.data), record, "calibration");
+			if (sha256_hex(record.serialize()) != row.digest)
+				throw Error("calibration digest mismatch");
+			include(record);
+		}
 	}
-	if (!selected)
-		return;
-	const auto changes = selected->changes();
-	if (changes.empty())
+	if (scenarios.empty() || scenarios.size() > std::min<size_t>(budget.max_branches, 64))
 		return;
 	auto input = repo_.snapshot(tenant_, id, 1, budget.max_events, budget.max_input_bytes);
 	if (!input || input->tenant() != tenant_ || input->job_id() != job || input->revision() != 1 ||
@@ -471,43 +479,67 @@ void SimulationService::validate_impact(const std::string& id, const std::string
 	for (const auto& path : target.paths())
 		if (path.has_delay_ns() && path.delay_ns().has_upper_ns() && path.control_refs_size() >= 4)
 			remember(path.refs());
-	for (const auto& change : changes) {
-		if (!valid_intervention(change) || budget.interrupted())
-			return;
-		if (change.has_event() && !proven.contains(key(change.event())))
-			return;
-		if (change.has_speedup_percent()) {
-			bool matched = false;
-			for (const auto& e : input->events()) {
-				if (!matches_class(e, change))
-					continue;
-				if (!proven.contains(key(e.id())))
-					return;
-				matched = true;
+	std::set<ResourceKey> pools;
+	for (const auto& e : input->events())
+		if (proven.contains(key(e.id())) && detail::verified_pool_member(e))
+			pools.insert(key(e.replay_resource().pool()));
+	for (const auto& e : input->events())
+		if (detail::verified_pool_member(e) && pools.contains(key(e.replay_resource().pool())))
+			proven.insert(key(e.id()));
+	auto supported = [&](const auto& changes) {
+		if (changes.empty())
+			return false;
+		for (const auto& change : changes) {
+			if (!valid_intervention(change) || budget.interrupted() ||
+			    (change.has_event() && !proven.contains(key(change.event()))))
+				return false;
+			if (change.has_speedup_percent()) {
+				bool matched = false;
+				for (const auto& e : input->events()) {
+					if (!matches_class(e, change))
+						continue;
+					if (!proven.contains(key(e.id())))
+						return false;
+					matched = true;
+				}
+				if (!matched)
+					return false;
 			}
-			if (!matched)
-				return;
 		}
-		if (change.has_capacity()) {
-			const auto member = std::ranges::find_if(
-			        input->events(), [&](const auto& e) { return key(e.id()) == key(change.event()); });
-			if (member == input->events().end() || !member->has_replay_resource())
-				return;
-			for (const auto& e : input->events())
-				if (e.host_id() == member->host_id() && e.has_replay_resource() &&
-				    key(e.replay_resource().pool()) == key(member->replay_resource().pool()) &&
-				    !proven.contains(key(e.id())))
-					return;
-		}
-	}
+		return true;
+	};
 	auto restored = budget;
 	if (!restore_solver_policy(*input, restored))
 		return;
-	const auto sim = validated_simulation(*input, id, changes, selected, policy_, unix_nano(now()), restored);
-	const auto& v = sim.validation();
-	if (!sim.has_signed_delta_ns() || sim.signed_delta_ns() <= 0 || v.ci95_lower_ns() <= 0 ||
-	    v.ci95_upper_ns() < v.ci95_lower_ns() || sim.validation_ref().empty() || budget.interrupted())
+	std::optional<v1::Simulation> best;
+	int64_t expires = 0;
+	for (const auto& scenario : scenarios) {
+		if (budget.interrupted())
+			return;
+		const auto record = calibration(id, 1, scenario);
+		if (!record || record->validation.revoked || record->validation.expires_at_ns <= unix_nano(now()))
+			continue;
+		const auto changes = record->changes();
+		if (!supported(changes))
+			continue;
+		auto sim = validated_simulation(*input, id, changes, &*record, policy_, unix_nano(now()), restored);
+		const auto& stats = sim.validation();
+		if (!sim.has_signed_delta_ns() || sim.signed_delta_ns() <= 0 || stats.ci95_lower_ns() <= 0 ||
+		    stats.ci95_upper_ns() < stats.ci95_lower_ns() || sim.validation_ref().empty() ||
+		    budget.interrupted())
+			continue;
+		if (persist_calibrations_)
+			persist(repo_, tenant_, simulation_slot(id, scenario), 1, ArtifactKind::calibration,
+			        record->serialize());
+		if (!best || stats.ci95_lower_ns() > best->validation().ci95_lower_ns()) {
+			best = std::move(sim);
+			expires = record->validation.expires_at_ns;
+		}
+	}
+	if (!best)
 		return;
+	const auto& sim = *best;
+	const auto& v = sim.validation();
 	auto current = repo_.diagnosis(tenant_, id);
 	if (!current || current->graph_revision() != 1 || current->status() != "COMPLETE" ||
 	    (current->snapshot_expires_at_ns() > 0 && current->snapshot_expires_at_ns() <= unix_nano(now())) ||
@@ -515,7 +547,7 @@ void SimulationService::validate_impact(const std::string& id, const std::string
 	    !std::ranges::any_of(
 	            current->impact_summary().targets(),
 	            [&](const auto& match) { return match.SerializeAsString() == target.SerializeAsString(); }) ||
-	    selected->validation.expires_at_ns <= unix_nano(now()) || budget.interrupted())
+	    expires <= unix_nano(now()) || budget.interrupted())
 		return;
 	target.set_strongest_claim("L3");
 	target.set_validation_ref(sim.validation_ref());

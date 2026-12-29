@@ -131,6 +131,12 @@ v1::WindowInput Store::load(std::string_view tenant, const causality::Job& job, 
 					    b.valid_from_ns() >= input.end_ns())
 						continue;
 				}
+				const auto* field = e.GetDescriptor()->FindFieldByNumber(e.payload_case());
+				if (e.contract_revision() > opts_.worker_contract_revision ||
+				    (!opts_.worker_payloads.empty() &&
+				     (!field || std::ranges::find(opts_.worker_payloads, field->name()) ==
+				                        opts_.worker_payloads.end())))
+					throw Error("unsupported window reader contract");
 				if (context == Context::lifetime && !e.has_lifecycle())
 					throw Error("unexpected lifecycle row");
 				bytes += row.size();

@@ -55,6 +55,7 @@ struct TopologyCandidates {
 	std::vector<std::string> jobs, topology_refs, boundaries;
 	int64_t processed_until_ns = 0;
 	std::vector<uint8_t> missing_shards{};
+	std::vector<v1::ImpactIndexStatus::PhysicalShard> physical_shards{};
 };
 
 class Repository : public FactWriter {
@@ -68,6 +69,9 @@ public:
 	                           ArtifactKind kind, const Artifact& artifact) = 0;
 	virtual std::vector<Artifact> artifacts(std::string_view tenant, std::string_view id, uint64_t revision,
 	                                        int64_t cutoff, ArtifactKind kind, size_t limit) = 0;
+	virtual std::vector<Artifact> active_calibrations(std::string_view, uint64_t, const std::vector<std::string>&) {
+		return {};
+	}
 	virtual void fail_job(std::string_view tenant, const Job& job, std::string_view reason, int64_t retry_ns) = 0;
 	virtual std::vector<Followup> followups(std::string_view tenant, std::string_view parent,
 	                                        std::string_view job = {}) = 0;

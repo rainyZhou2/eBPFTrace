@@ -38,7 +38,11 @@ $(OUT)/libetrace-verbs.so: $(OUT)/publisher.o $(OUT)/verbs.o $(OUT)/verbs_tracke
 	$(CXX) -shared -Wl,-z,defs,--exclude-libs,ALL $(LDFLAGS) $^ $(VERBS_LIB) -o $@
 $(OUT)/native_test: ../../test/sdk/native_test.cpp $(OUT)/publisher.o $(OUT)/stream_order.o $(OUT)/cupti_coverage.o $(OUT)/cupti_codec.o $(OUT)/nccl.o $(OUT)/verbs_tracker.o
 	$(CXX) $(CPPFLAGS) -isystem $(CUDA_HOME)/include -isystem $(CUPTI_HOME)/include -isystem $(NCCL_HEADERS) $(CXXFLAGS) -UNDEBUG $(LDFLAGS) $^ -ldl -o $@
-test: $(OUT)/native_test test-nccl test-coverage
+test: $(OUT)/native_test test-publisher test-nccl test-coverage
+.PHONY: test-publisher
+test-publisher: $(OUT)/publisher_test
+$(OUT)/publisher_test: ../../test/sdk/publisher_test.cpp $(OUT)/publisher.o
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -UNDEBUG $(LDFLAGS) $^ -o $@
 test-rdma: $(OUT)/verbs_test test-transport
 test-transport: $(OUT)/transport_test
 .PHONY: test-nccl
@@ -49,7 +53,7 @@ $(OUT)/nccl_test: ../../test/sdk/nccl_test.cpp $(OUT)/publisher.o $(OUT)/nccl.o
 test-coverage: $(OUT)/coverage_test
 $(OUT)/coverage_test: ../../test/sdk/coverage_test.cpp $(OUT)/publisher.o $(OUT)/stream_order.o $(OUT)/cupti_coverage.o $(OUT)/cupti_codec.o
 	$(CXX) $(CPPFLAGS) -isystem $(CUDA_HOME)/include -isystem $(CUPTI_HOME)/include $(CXXFLAGS) -UNDEBUG $(LDFLAGS) $^ -o $@
-test test-rdma test-transport test-nccl test-coverage:
+test test-rdma test-transport test-nccl test-coverage test-publisher:
 	@set -eu; work=$$(mktemp -d); trap 'rm -f "$$work/test.sock" "$$work/test.sock.capabilities" "$$work/membership.json" "$$work/test.sock.gpu" "$$work/test.sock.receipt" "$$work/test.sock.receipt.heartbeat" "$$work/test.sock.captured" "$$work/test.sock.incomplete" "$$work/test.sock.stale" "$$work/test.sock.incomplete.heartbeat" "$$work/test.sock.stale.heartbeat"; rmdir "$$work"' EXIT; \
 	if [ "$@" = test-nccl ]; then PYTHONPATH=. python3 ../../test/sdk/gpu_registration.py "$$work"; export ETRACE_MEMBERSHIP_FILE="$$work/membership.json"; fi; \
 	ETRACE_FACT_SOCKET="$$work/test.sock" ETRACE_HOST_ID=node ETRACE_JOB_ID=job ETRACE_CLOCK_ERROR_NS=1000 ETRACE_MEMBERSHIP_EPOCH=9 $<; \

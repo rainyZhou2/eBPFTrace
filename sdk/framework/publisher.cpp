@@ -175,6 +175,15 @@ Publisher::Publisher(std::string provider, bool background_yield, std::string in
 	if (instance.size() > 256)
 		throw std::invalid_argument("invalid source instance");
 	instance_ = std::move(instance);
+	if (background_yield_) {
+		try {
+			const auto doc = sdk_document("ETRACE_CAPABILITIES_FILE", 65536, path + ".capabilities");
+			receipts_ =
+			        doc.is_object() && doc.contains("stream_receipts") && doc.at("stream_receipts") == 1;
+		} catch (const std::exception&) {
+			receipts_ = false;
+		}
+	}
 	address_.sun_family = AF_UNIX;
 	std::memcpy(address_.sun_path, path.c_str(), path.size() + 1);
 	fd_ = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -182,8 +191,40 @@ Publisher::Publisher(std::string provider, bool background_yield, std::string in
 		throw std::system_error(errno, std::generic_category(), "fact socket");
 	const int sndbuf = 4 * 1024 * 1024;
 	(void)setsockopt(fd_, SOL_SOCKET, SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+	pulse();
 }
+
+bool Publisher::pulse(bool final) noexcept {
+	if (!receipts_ || closed_)
+		return true;
+	if (pid_ != getpid())
+		return false;
+	try {
+		const auto data = "ETRACE/1 " + Json{{"host", host_},
+		                                     {"job", job_},
+		                                     {"source", instance_},
+		                                     {"provider", provider_},
+		                                     {"pulse", ++pulse_},
+		                                     {"closed", final},
+		                                     {"first", sequence_ ? 1 : 0},
+		                                     {"last", sequence_},
+		                                     {"watermark", sequence_},
+		                                     {"sent", sent_},
+		                                     {"dropped", sequence_ - sent_}}
+		                                        .dump();
+		if (sendto(fd_, data.data(), data.size(), MSG_DONTWAIT | MSG_NOSIGNAL,
+		           reinterpret_cast<const sockaddr*>(&address_),
+		           sizeof(address_)) != static_cast<ssize_t>(data.size()))
+			return false;
+		closed_ = final;
+		return true;
+	} catch (...) {
+		return false;
+	}
+}
+
 Publisher::~Publisher() {
+	pulse(true);
 	if (fd_ >= 0)
 		close(fd_);
 }
@@ -249,6 +290,10 @@ Json Publisher::stamp(uint64_t ns, std::string_view domain, uint64_t uncertainty
 	        {"calibration_epoch", 1}};
 }
 bool Publisher::send(Json event, uint64_t ns) noexcept {
+	if (closed_ || sequence_ == UINT64_MAX) {
+		++dropped_;
+		return false;
+	}
 	++sequence_;
 	try {
 		event["id"] = {{"source_instance", instance_}, {"sequence", sequence_}};
@@ -265,8 +310,10 @@ bool Publisher::send(Json event, uint64_t ns) noexcept {
 				const ssize_t rc =
 				        sendto(fd_, bytes.data(), bytes.size(), MSG_DONTWAIT | MSG_NOSIGNAL,
 				               reinterpret_cast<const sockaddr*>(&address_), sizeof(address_));
-				if (rc == static_cast<ssize_t>(bytes.size()))
+				if (rc == static_cast<ssize_t>(bytes.size())) {
+					++sent_;
 					return true;
+				}
 				if (rc < 0 && errno == EINTR)
 					continue;
 				if (!background_yield_ || attempt + 1 >= max_attempts ||
@@ -285,6 +332,10 @@ bool Publisher::send(Json event, uint64_t ns) noexcept {
 void Publisher::gap(uint64_t count, std::string_view reason) noexcept {
 	if (!count)
 		return;
+	if (closed_ || count >= UINT64_MAX - sequence_) {
+		++dropped_;
+		return;
+	}
 	gaps_ += count;
 	auto first = sequence_ + 1;
 	sequence_ += count;

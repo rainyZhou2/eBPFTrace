@@ -278,6 +278,9 @@ class EventSender:
         self._retrying = set()
         self._seen = OrderedDict()
         self._sources = {}
+        self._sent = {}
+        self._pulse = 0
+        self._heartbeat = None
         self._pid = os.getpid()
         self.sequence = self.dropped = self.invalid = self.unsupported_contract = 0
         self.delivery_retries = 0
@@ -296,6 +299,38 @@ class EventSender:
             if self._socket.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF) < 65536:
                 self._socket.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
 
+        try:
+            doc = read_document(os.environ.get("ETRACE_CAPABILITIES_FILE", self.path + ".capabilities"), 65536)
+            enabled = type(doc.get("stream_receipts")) is int and doc["stream_receipts"] == 1
+        except (OSError, ValueError, RecursionError):
+            enabled = False
+        self.receipt_errors = 0
+        if enabled:
+            self._heartbeat = threading.Thread(target=self._pulses, name="etrace-receipts", daemon=True)
+            self._heartbeat.start()
+
+    def _receipt(self, provider, closed=False):
+        if not self._heartbeat or self._pid != os.getpid():
+            return
+        self._pulse += 1
+        source, last = self._sources[provider]
+        sent = self._sent.get(provider, 0)
+        doc = dict(job=self.job, host=self.host, provider=provider, source=source, pulse=self._pulse,
+                   closed=closed, first=int(last != 0), last=last, sent=sent, dropped=last-sent, watermark=last)
+        payload = b"ETRACE/1 " + json.dumps(doc, separators=(",", ":")).encode()
+        try:
+            if self._socket.sendto(payload, self.path) != len(payload):
+                self.receipt_errors += 1
+        except OSError:
+            self.receipt_errors += 1
+
+    def _pulses(self):
+        with self._lock:
+            while not self._lock.wait_for(lambda: self._closed, 5):
+                for provider in self._sources:
+                    if provider not in self._retrying:
+                        self._receipt(provider)
+
     def __enter__(self):
         return self
 
@@ -303,10 +338,21 @@ class EventSender:
         self.close()
 
     def close(self):
+        if self._pid != os.getpid():
+            self._socket.close()
+            return
         with self._lock:
+            if self._closed:
+                return
             self._closed = True
+            for provider in self._sources:
+                self._receipt(provider, True)
             self._lock.notify_all()
             self._socket.close()
+        if self._heartbeat:
+            self._heartbeat.join(timeout=1)
+            if self._heartbeat.is_alive():
+                raise TimeoutError("SDK receipt worker did not stop")
 
     def _backoff(self, provider, attempt, deadline, retry_budget_ms):
         delay = .0002
@@ -335,6 +381,8 @@ class EventSender:
             provider = fact["provider"]
             if provider not in self._sources:
                 self._sources[provider] = (uuid.uuid4().hex, 0)
+                if not self._closed:
+                    self._receipt(provider)
             source, previous = self._sources[provider]
             self._sources[provider] = (source, previous + 1)
             self.sequence += 1
@@ -348,6 +396,7 @@ class EventSender:
                 for attempt in range(attempts):
                     try:
                         if self._socket.sendto(payload, self.path) == len(payload):
+                            self._sent[provider] = self._sent.get(provider, 0) + 1
                             if key is not None:
                                 self._seen[key] = None
                                 if len(self._seen) > 65536:

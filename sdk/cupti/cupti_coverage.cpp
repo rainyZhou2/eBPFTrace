@@ -197,6 +197,7 @@ void CuptiCoverage::heartbeat(Publisher& out, uint64_t lost, bool invalidated) c
 	for (auto& [ordinal, d] : devices_) {
 		if (!d.source)
 			continue;
+		d.source->pulse();
 		Json pulse = {{"source", d.source->instance()},
 		              {"epoch", d.epoch},
 		              {"last_seq", d.source->sequence()},
@@ -234,7 +235,8 @@ void CuptiCoverage::finish(Publisher& out, uint64_t lost, bool invalidated) {
 	heartbeat(out, lost, invalidated);
 	Json receipts = Json::array();
 	for (const auto& [ordinal, device] : devices_) {
-		if (invalidated || !device.source || device.invalid || device.peer_activity)
+		if (invalidated || !device.source || !device.source->pulse(true) || device.invalid ||
+		    device.peer_activity)
 			continue;
 		uint64_t watermark = UINT64_MAX;
 		Json completed = Json::array();

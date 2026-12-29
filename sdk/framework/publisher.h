@@ -51,6 +51,8 @@ public:
 	uint64_t dropped() const { return dropped_.load(); }
 	uint64_t gaps() const { return gaps_; }
 	uint64_t sequence() const { return sequence_; }
+	bool receipts() const { return receipts_; }
+	bool pulse(bool final = false) noexcept;
 
 private:
 	std::string provider_, instance_, host_, job_;
@@ -60,6 +62,8 @@ private:
 	int fd_ = -1;
 	pid_t pid_;
 	bool background_yield_ = false;
+	bool receipts_ = false, closed_ = false;
+	uint64_t sent_ = 0, pulse_ = 0;
 };
 
 template <class Record, class Codec>
@@ -85,6 +89,7 @@ public:
 				destination_.gap(1, "provider_finish_failed");
 			}
 		}
+		destination_.pulse(true);
 	}
 	bool push(const Record& record) noexcept {
 		std::lock_guard guard(mutex_);
@@ -109,6 +114,8 @@ private:
 		using Clock = std::chrono::steady_clock;
 		auto due = Clock::time_point::max();
 		constexpr auto interval = std::chrono::seconds(5);
+		if (destination_.receipts())
+			due = Clock::now() + interval;
 		if constexpr (requires {
 			              codec_.heartbeats();
 			              codec_.heartbeat(destination_, dropped());
@@ -125,20 +132,22 @@ private:
 					ready_.wait(lock, ready);
 				else
 					ready_.wait_until(lock, due, ready);
-				if constexpr (requires {
-					              codec_.heartbeats();
-					              codec_.heartbeat(destination_, dropped());
-				              }) {
-					if (!closing_ && due != Clock::time_point::max() && Clock::now() >= due) {
-						lock.unlock();
+				if (!closing_ && due != Clock::time_point::max() && Clock::now() >= due) {
+					lock.unlock();
+					if constexpr (requires {
+						              codec_.heartbeats();
+						              codec_.heartbeat(destination_, dropped());
+					              }) {
 						try {
-							codec_.heartbeat(destination_, dropped());
+							if (codec_.heartbeats())
+								codec_.heartbeat(destination_, dropped());
 						} catch (...) {
 							lose(1);
 						}
-						due = Clock::now() + interval;
-						continue;
 					}
+					destination_.pulse();
+					due = Clock::now() + interval;
+					continue;
 				}
 				done = !count_;
 				if (!done) {

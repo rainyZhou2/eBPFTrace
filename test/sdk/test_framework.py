@@ -33,6 +33,28 @@ class FrameworkTests(unittest.TestCase):
             Parse(data, Event())
         return json.loads(data)
 
+    def test_negotiated_stream_reports_last_datagram_loss_once(self):
+        with open(self.path + ".capabilities", "w") as metadata:
+            json.dump(dict(stream_receipts=1), metadata)
+        sender = sdk.EventSender(self.path, host_id="h", job_id="j", clock_error_ns=7)
+        with sender:
+            self.assertTrue(sender.emit(self.op, "HOST_ARRIVAL", 101))
+            start = self.server.recv(2048)
+            self.assertTrue(start.startswith(b"ETRACE/1 "))
+            opened = json.loads(start[9:])
+            self.assertEqual(opened["last"], 0)
+            self.assertFalse(opened["closed"])
+            first = self.read()
+            self.assertEqual(opened["source"], first["id"]["source_instance"])
+            self.assertFalse(sender._send(dict(provider="etrace-pytorch", excess="x"*65536)))
+        sender.close()
+        final = json.loads(self.server.recv(2048)[9:])
+        self.assertTrue(final["closed"])
+        self.assertEqual((final["first"], final["last"], final["watermark"]), (1, 2, 2))
+        self.assertEqual((final["sent"], final["dropped"]), (1, 1))
+        self.assertGreater(final["pulse"], opened["pulse"])
+        self.assertFalse(sender._heartbeat.is_alive())
+
     def test_wire_identity_phase_and_sequence(self):
         self.assertTrue(self.sender.emit(self.op, "HOST_ARRIVAL", 101))
         self.assertTrue(self.sender.emit(self.op, "ENQUEUED", 103))
@@ -87,6 +109,7 @@ class FrameworkTests(unittest.TestCase):
             started.set()
             raise BlockingIOError(errno.EAGAIN, "queue busy")
 
+        self.addCleanup(self.sender._socket.close)
         with patch.object(self.sender, "_socket", Mock()) as channel:
             def recover(payload, path):
                 channel.sendto.side_effect = lambda data, dest: len(data)

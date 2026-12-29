@@ -1,11 +1,39 @@
 #include "agent/source/process_scope.h"
 #include <sys/stat.h>
 #include <unistd.h>
+#include <algorithm>
 #include <charconv>
 #include <fstream>
 #include <sstream>
 
 namespace etrace::agent {
+bool matches_pod_cgroup(std::string_view cgroup, std::string_view pod_uid, std::string_view container_id) {
+	const auto sep = container_id.find("://");
+	if (sep == std::string_view::npos || pod_uid.size() != 36 ||
+	    pod_uid.find_first_not_of("0123456789abcdef-") != std::string_view::npos)
+		return false;
+	const auto id = container_id.substr(sep + 3);
+	if (id.size() != 64 || id.find_first_not_of("0123456789abcdef") != std::string_view::npos)
+		return false;
+	const auto uid = std::string(pod_uid);
+	auto escaped = uid;
+	std::ranges::replace(escaped, '-', '_');
+	std::istringstream lines{std::string(cgroup)};
+	std::string line;
+	while (std::getline(lines, line)) {
+		if (!line.starts_with("0::/"))
+			continue;
+		auto pos = line.rfind('/');
+		const auto parent = line.substr(0, pos);
+		if (!parent.ends_with("/pod" + uid) && !parent.ends_with("-pod" + escaped + ".slice"))
+			continue;
+		auto leaf = line.substr(pos + 1);
+		return leaf == id || leaf == "cri-containerd-" + std::string(id) + ".scope" ||
+		       leaf == "crio-" + std::string(id) + ".scope" || leaf == "docker-" + std::string(id) + ".scope";
+	}
+	return false;
+}
+
 uint64_t birth_ns(const std::string& dir) {
 	std::ifstream stream(dir + "/stat");
 	std::string line;

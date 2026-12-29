@@ -1,10 +1,13 @@
 #include "agent/control_server.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <format>
 #include <fstream>
 #include <nlohmann/json.hpp>
 #include <thread>
+#include "agent/source/linux/catalog.h"
+#include "agent/source/process_scope.h"
 
 #include "agent/policy/cluster_profile.h"
 
@@ -16,57 +19,89 @@ class FactRuntimeSession final : public DynamicSession {
 public:
 	FactRuntimeSession(const FactOptions& opts, const grpcexp::Options& transport, const std::string& host,
 	                   const std::string& spool_dir, int64_t max_bytes, const backoff::Policy& retry, Deps deps)
-	    : runtime_(opts, transport, host, spool_dir, max_bytes, retry, deps) {
-		auto tok = stop_.get_token();
-		threads_.emplace_back([this, tok] { runtime_.collect(tok); });
-		threads_.emplace_back([this, tok] { runtime_.ship(tok); });
-		if (!opts.sdk_socket.empty()) {
-			threads_.emplace_back([this, tok] { runtime_.receive(tok); });
-		}
-		if (!opts.trusted_stall_socket.empty()) {
-			threads_.emplace_back([this, tok] { runtime_.receive_stalls(tok); });
-		}
-		if (opts.adaptive) {
-			threads_.emplace_back([this, tok] { runtime_.control(tok); });
+	    : runtime_(opts, transport, host, spool_dir, max_bytes, retry, {deps.log, metrics_, deps.proc_root}),
+	      log_(deps.log) {
+		try {
+			launch(&FactRuntime::collect);
+			launch(&FactRuntime::ship);
+			if (!opts.sdk_socket.empty())
+				launch(&FactRuntime::receive);
+			if (!opts.trusted_stall_socket.empty())
+				launch(&FactRuntime::receive_stalls);
+			if (opts.adaptive)
+				launch(&FactRuntime::control);
+		} catch (...) {
+			stop();
+			throw;
 		}
 	}
 
 	~FactRuntimeSession() override { stop(); }
-
 	uint64_t backlog_bytes() const override { return runtime_.spool_bytes(); }
+	bool healthy() const override { return !stop_.stop_requested(); }
 
 	void stop() noexcept override {
-		if (stopped_.exchange(true)) {
+		if (stopped_.exchange(true))
 			return;
-		}
 		stop_.request_stop();
-		for (auto& t : threads_) {
-			if (t.joinable()) {
-				try {
-					t.join();
-				} catch (...) {
-				}
-			}
-		}
 		threads_.clear();
 		try {
 			runtime_.finish();
 		} catch (...) {
+			log_.error("dynamic session final flush failed");
 		}
 	}
 
 private:
+	void launch(void (FactRuntime::*task)(std::stop_token)) {
+		threads_.emplace_back([this, task] {
+			try {
+				(runtime_.*task)(stop_.get_token());
+			} catch (...) {
+				stop_.request_stop();
+				log_.error("dynamic session worker failed");
+			}
+		});
+	}
+	telemetry::Registry metrics_{false};
 	FactRuntime runtime_;
+	log::Logger log_;
 	std::stop_source stop_;
 	std::vector<std::jthread> threads_;
 	std::atomic<bool> stopped_{false};
+};
+
+constexpr auto binding_ttl = 90s;
+
+uint64_t verify_target(const DynamicSessionSpec& spec) {
+	if (spec.binding_id.empty() || spec.binding_id.size() > 128 ||
+	    spec.binding_id.find_first_not_of("0123456789abcdef") != std::string::npos)
+		throw Error("invalid binding ID");
+	const auto proc = "/proc/" + std::to_string(spec.target_pid);
+	const auto birth = birth_ns(proc);
+	std::ifstream file(proc + "/cgroup");
+	const std::string data{std::istreambuf_iterator<char>(file), {}};
+	if (!birth || !matches_pod_cgroup(data, spec.pod_uid, spec.container_id) || birth_ns(proc) != birth)
+		throw Error("host PID does not belong to Pod and container");
+	return birth;
+}
+
+struct SessionChange {
+	std::mutex& mutex;
+	std::set<std::string>& changing;
+	const std::string& job;
+	~SessionChange() {
+		std::lock_guard lock(mutex);
+		changing.erase(job);
+	}
 };
 
 }  // namespace
 
 void decode_fields(config::Fields& f, ControlConfig& c) {
 	f("http", c.http)("tokens", c.tokens)("allow_unauthenticated", c.allow_unauthenticated)(
-	        "max_sessions", c.max_sessions)("socket_dir", c.socket_dir);
+	        "max_sessions", c.max_sessions)("socket_dir", c.socket_dir)("allowed_probes", c.allowed_probes)(
+	        "require_pod_identity", c.require_pod_identity);
 }
 
 void ControlConfig::validate() const {
@@ -86,6 +121,15 @@ void ControlConfig::validate() const {
 	if (!http.tls.enabled && !http.tls.allow_insecure && !tokens.empty()) {
 		throw Error("control: token authentication over HTTP requires tls.enabled or tls.allow_insecure");
 	}
+	if (allow_unauthenticated && (!tokens.empty() || require_pod_identity))
+		throw Error("control: conflicting authentication modes");
+	if (require_pod_identity && (tokens.empty() || allowed_probes.empty() || !http.tls.enabled))
+		throw Error("control: Fleet sessions require TLS, tokens and a local probe allowlist");
+	for (const auto& probe : allowed_probes)
+		if (probe == "sched_base" ||
+		    (probe != linux_source::sync_alias &&
+		     std::ranges::find(linux_source::names, probe) == linux_source::names.end()))
+			throw Error("control: unknown local probe");
 	if (max_sessions == 0 || max_sessions > 256) {
 		throw Error("control: max_sessions must be in 1..256");
 	}
@@ -106,6 +150,8 @@ FactOptions DynamicSessionSpec::to_fact_options(const std::string& kill_file) co
 	fo.allowed_probes = allowed_probes;
 	fo.startup_probes = startup_probes;
 	fo.sdk_socket = sdk_socket;
+	if (!binding_id.empty())
+		fo.sdk_peer_pid = target_pid;
 	if (events_per_second > 0) {
 		fo.events_per_second = events_per_second;
 	}
@@ -146,7 +192,7 @@ SessionFactory ControlServer::make_runtime_factory(grpcexp::Options transport, s
 }
 
 bool ControlServer::check_auth(const httplib::Request& req, httplib::Response& res) const {
-	if (cfg_.allow_unauthenticated || allow_mtls_) {
+	if (cfg_.allow_unauthenticated || (allow_mtls_ && tokens_.empty())) {
 		return true;
 	}
 	if (req.get_header_value_count("Authorization") == 1) {
@@ -209,7 +255,49 @@ void ControlServer::run(std::stop_token st) {
 	}
 	srv_ = std::make_unique<http::Server>("agent-control", cfg_.http, log_);
 	routes(srv_->server());
+	std::jthread reaper([this](std::stop_token stop) {
+		while (!stop.stop_requested()) {
+			std::this_thread::sleep_for(500ms);
+			expire_sessions();
+		}
+	});
 	srv_->run(st);
+}
+
+void ControlServer::expire_sessions() {
+	std::map<std::string, std::pair<uint32_t, uint64_t>> stale;
+	{
+		std::lock_guard lock(mu_);
+		for (const auto& [job, entry] : sessions_)
+			if (entry.spec.process_birth)
+				stale.emplace(job, std::pair{entry.spec.target_pid, entry.spec.process_birth});
+	}
+	std::erase_if(stale, [](const auto& item) {
+		const auto& [pid, birth] = item.second;
+		return birth_ns("/proc/" + std::to_string(pid)) == birth;
+	});
+	std::map<std::string, Entry> expired;
+	{
+		std::lock_guard lock(mu_);
+		const auto now = std::chrono::steady_clock::now();
+		for (auto it = sessions_.begin(); it != sessions_.end();) {
+			const auto old = stale.find(it->first);
+			const auto& spec = it->second.spec;
+			if ((old != stale.end() && old->second == std::pair{spec.target_pid, spec.process_birth}) ||
+			    !it->second.session->healthy() ||
+			    (!it->second.spec.binding_id.empty() && now >= it->second.expires)) {
+				changing_.insert(it->first);
+				expired.insert(sessions_.extract(it++));
+			} else
+				++it;
+		}
+	}
+	for (auto& [id, entry] : expired) {
+		SessionChange change{mu_, changing_, id};
+		entry.session->stop();
+		entry.session.reset();
+		log_.warn("dynamic session expired");
+	}
 }
 
 void ControlServer::close() noexcept {
@@ -274,7 +362,23 @@ void ControlServer::handle_put_session(const httplib::Request& req, httplib::Res
 	spec.job_id = job_id;
 	FactOptions fo;
 	try {
+		if (req.body.size() > 16384 || job_id == "." || job_id == ".." || job_id.size() > 128)
+			throw Error("invalid session request");
 		auto j = nlohmann::json::parse(req.body);
+		if (!j.is_object())
+			throw Error("expected session object");
+		for (const auto* key : {"target_pid", "events_per_second", "trigger_wait_ns", "trigger_p99_ns",
+		                        "trigger_step_ns", "trigger_ttft_ns", "trigger_tpot_ns"}) {
+			if (!j.contains(key))
+				continue;
+			if (!j[key].is_number_unsigned() ||
+			    ((std::string_view(key) == "target_pid" || std::string_view(key) == "events_per_second") &&
+			     j[key].get<uint64_t>() > INT32_MAX))
+				throw Error("invalid numeric session field");
+		}
+		spec.binding_id = j.value("binding_id", std::string{});
+		spec.pod_uid = j.value("pod_uid", std::string{});
+		spec.container_id = j.value("container_id", std::string{});
 		spec.cluster_tier = j.value("cluster_tier", std::string("medium"));
 		spec.target_pid = j.value("target_pid", uint32_t{0});
 		spec.linux_events = j.value("linux_events", true);
@@ -290,77 +394,107 @@ void ControlServer::handle_put_session(const httplib::Request& req, httplib::Res
 		spec.trigger_ttft_ns = j.value("trigger_ttft_ns", uint64_t{0});
 		spec.trigger_tpot_ns = j.value("trigger_tpot_ns", uint64_t{0});
 		validate_socket_path(spec.sdk_socket);
+		if (!spec.sdk_socket.empty() &&
+		    spec.sdk_socket != (std::filesystem::path(cfg_.socket_dir) / job_id / "events.sock").string())
+			throw Error("invalid job socket");
+		for (const auto* probes : {&spec.allowed_probes, &spec.startup_probes})
+			for (const auto& name : *probes)
+				if (!cfg_.allowed_probes.empty() &&
+				    std::ranges::find(cfg_.allowed_probes, name) == cfg_.allowed_probes.end())
+					throw Error("probe denied by local allowlist");
 		fo = spec.to_fact_options(kill_file_);
-	} catch (const std::exception& e) {
-		http::write_json(res, 400, nlohmann::json{{"error", e.what()}}.dump());
+		if (cfg_.require_pod_identity || !spec.binding_id.empty() || !spec.pod_uid.empty() ||
+		    !spec.container_id.empty())
+			spec.process_birth = verify_target(spec);
+	} catch (const std::exception&) {
+		http::write_json(res, 400, R"({"error":"invalid session, target identity or probe policy"})");
 		return;
 	}
 
-	if (!spec.sdk_socket.empty()) {
-		std::error_code ec;
-		std::filesystem::create_directories(std::filesystem::path(spec.sdk_socket).parent_path(), ec);
-	}
-
-	std::unique_ptr<DynamicSession> old_session;
+	const auto accepted = nlohmann::json{
+	        {"job_id", job_id},
+	        {"bound", true},
+	        {"binding_id", spec.binding_id},
+	        {"target_pid",
+	         spec.target_pid}}.dump();
+	std::unique_ptr<DynamicSession> old;
 	{
 		std::lock_guard lock(mu_);
-		if (closed_) {
-			http::write_json(res, 503, R"({"error":"shutting down"})");
-			return;
-		}
+		if (closed_)
+			return http::write_json(res, 503, R"({"error":"shutting down"})");
+		if (changing_.contains(job_id))
+			return http::write_json(res, 409, R"({"error":"session changing"})");
 		auto existing = sessions_.find(job_id);
-		if (existing == sessions_.end() && sessions_.size() >= cfg_.max_sessions) {
-			http::write_json(res, 429, R"({"error":"max_sessions reached"})");
-			return;
-		}
 		if (existing != sessions_.end()) {
-			old_session = std::move(existing->second.session);
-			sessions_.erase(existing);
-		}
-	}
-	if (old_session) {
-		old_session->stop();
-	}
-
-	std::unique_ptr<DynamicSession> created;
-	try {
-		created = factory_(fo);
-	} catch (const std::exception& e) {
-		http::write_json(res, 500, nlohmann::json{{"error", e.what()}}.dump());
-		return;
-	}
-
-	{
-		std::unique_lock lock(mu_);
-		if (closed_ || sessions_.size() >= cfg_.max_sessions) {
-			lock.unlock();
-			if (created) {
-				created->stop();
+			if (existing->second.spec.binding_id != spec.binding_id)
+				return http::write_json(res, 409, R"({"error":"session owner conflict"})");
+			if (existing->second.spec == spec && existing->second.session->healthy()) {
+				existing->second.expires = std::chrono::steady_clock::now() + binding_ttl;
+				return http::write_json(res, 200, accepted);
 			}
-			http::write_json(res, 503,
-			                 R"({"error":"session rejected during concurrent shutdown or limit"})");
-			return;
+			old = std::move(existing->second.session);
+			sessions_.erase(existing);
+		} else if (sessions_.size() + changing_.size() >= cfg_.max_sessions) {
+			return http::write_json(res, 429, R"({"error":"max_sessions reached"})");
 		}
-		sessions_[job_id] = Entry{std::move(spec), std::move(created)};
+		changing_.insert(job_id);
 	}
-	http::write_json(res, 200, nlohmann::json{{"job_id", job_id}, {"bound", true}}.dump());
+	SessionChange change{mu_, changing_, job_id};
+	if (old) {
+		old->stop();
+		old.reset();
+	}
+	try {
+		if (!spec.sdk_socket.empty()) {
+			const auto base = std::filesystem::path(cfg_.socket_dir);
+			if (std::filesystem::is_symlink(base))
+				throw Error("unsafe socket root");
+			const auto dir = base / job_id;
+			std::filesystem::create_directories(dir);
+			if (std::filesystem::is_symlink(dir))
+				throw Error("unsafe socket directory");
+		}
+		auto created = factory_(fo);
+		if (!created || !created->healthy() ||
+		    (spec.process_birth && verify_target(spec) != spec.process_birth))
+			throw Error("session failed startup");
+		std::unique_lock lock(mu_);
+		if (closed_) {
+			lock.unlock();
+			created->stop();
+			return http::write_json(res, 503, R"({"error":"shutting down"})");
+		}
+		sessions_.emplace(job_id, Entry{std::move(spec), std::move(created),
+		                                std::chrono::steady_clock::now() + binding_ttl});
+	} catch (const std::exception&) {
+		log_.error("dynamic session startup failed");
+		return http::write_json(res, 500, R"({"error":"session startup failed"})");
+	}
+	log_.info("dynamic session bound");
+	http::write_json(res, 200, accepted);
 }
 
-void ControlServer::handle_delete_session(const httplib::Request&, httplib::Response& res, const std::string& job_id) {
+void ControlServer::handle_delete_session(const httplib::Request& req, httplib::Response& res,
+                                          const std::string& job_id) {
 	std::unique_ptr<DynamicSession> victim;
 	{
 		std::lock_guard lock(mu_);
+		if (changing_.contains(job_id))
+			return http::write_json(res, 409, R"({"error":"session changing"})");
 		auto it = sessions_.find(job_id);
-		if (it == sessions_.end()) {
-			http::write_json(res, 404, R"({"error":"session not found"})");
-			return;
-		}
+		if (it == sessions_.end())
+			return http::write_json(res, 404, R"({"error":"session not found"})");
+		if (req.get_header_value_count("If-Match") > 1 ||
+		    it->second.spec.binding_id != req.get_header_value("If-Match"))
+			return http::write_json(res, 412, R"({"error":"binding changed"})");
+		changing_.insert(job_id);
 		victim = std::move(it->second.session);
 		sessions_.erase(it);
 	}
-	if (victim) {
-		victim->stop();
-	}
+	SessionChange change{mu_, changing_, job_id};
+	victim->stop();
+	victim.reset();
+	log_.info("dynamic session unbound");
 	http::write_json(res, 200, nlohmann::json{{"job_id", job_id}, {"unbound", true}}.dump());
 }
 
@@ -393,6 +527,8 @@ void ControlServer::handle_cai(const httplib::Request& req, httplib::Response& r
 			}
 		} else {
 			std::filesystem::remove(kill_file_, ec);
+			if (ec)
+				return http::write_json(res, 500, R"({"error":"cannot remove freeze sentinel"})");
 		}
 		frozen_ = want_frozen;
 		count = sessions_.size();

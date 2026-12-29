@@ -197,7 +197,8 @@ FactRuntime::FactRuntime(FactOptions options, const grpcexp::Options& transport,
 		                                        options_.trusted_stall_pid);
 	if (!options_.sdk_socket.empty())
 		socket_ = std::make_unique<SdkSocket>(options_.sdk_socket, host_, pipeline_, deps.registry, 0,
-		                                      options_.storage_source_pid);
+		                                      options_.storage_source_pid, options_.sdk_peer_pid,
+		                                      options_.job_id);
 	if (options_.linux_events) {
 		source_ = std::make_unique<linux_source::Source>(options_.target_pid);
 		auto status =

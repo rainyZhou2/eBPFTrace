@@ -3,6 +3,8 @@
 
 #include <atomic>
 #include <filesystem>
+#include <future>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <thread>
 
@@ -42,15 +44,18 @@ TEST(AgentControl, EnforcesAuthAndManagesDynamicJobSessions) {
 	cfg.http.tls.allow_insecure = true;
 	cfg.tokens = {"operator-secret"};
 	cfg.max_sessions = 2;
+	cfg.allowed_probes = {"sched_detail", "cgroup_quota", "nvidia_driver", "gpu_uvm"};
 	cfg.socket_dir = sock_dir;
 	cfg.validate();
 
 	std::atomic<int> stops{0};
 	std::atomic<uint64_t> base_spool{1024};
+	std::mutex opts_mutex;
 	agent::FactOptions last_opts;
 	agent::ControlServer ctrl(
 	        cfg, "gpu-node-1", tmp.path(), [&] { return base_spool.load(); },
 	        [&](const agent::FactOptions& fo) -> std::unique_ptr<agent::DynamicSession> {
+		        std::lock_guard lock(opts_mutex);
 		        last_opts = fo;
 		        return std::make_unique<FakeDynamicSession>(fo, stops, 2048);
 	        },
@@ -94,10 +99,28 @@ TEST(AgentControl, EnforcesAuthAndManagesDynamicJobSessions) {
 	auto put1 = cli.Put("/api/v1/control/sessions/pytorch-job-1", auth, body.dump(), "application/json");
 	ASSERT_TRUE(put1);
 	ASSERT_EQ(put1->status, 200) << put1->body;
-	EXPECT_EQ(last_opts.job_id, "pytorch-job-1");
-	EXPECT_EQ(last_opts.target_pid, 4242u);
-	EXPECT_EQ(last_opts.slo.step_ns, 200'000'000ULL);
-	EXPECT_EQ(last_opts.kill_file, ctrl.kill_file_path());
+	{
+		std::lock_guard lock(opts_mutex);
+		EXPECT_EQ(last_opts.job_id, "pytorch-job-1");
+		EXPECT_EQ(last_opts.target_pid, 4242u);
+		EXPECT_EQ(last_opts.slo.step_ns, 200'000'000ULL);
+		EXPECT_EQ(last_opts.kill_file, ctrl.kill_file_path());
+	}
+	ASSERT_EQ(cli.Put("/api/v1/control/sessions/pytorch-job-1", auth, body.dump(), "application/json")->status,
+	          200);
+	EXPECT_EQ(stops.load(), 0);
+	auto invalid = body;
+	invalid["allowed_probes"] = {"rdma_verbs"};
+	EXPECT_EQ(cli.Put("/api/v1/control/sessions/pytorch-job-1", auth, invalid.dump(), "application/json")->status,
+	          400);
+	invalid = body;
+	invalid["target_pid"] = 4294967297ULL;
+	EXPECT_EQ(cli.Put("/api/v1/control/sessions/pytorch-job-1", auth, invalid.dump(), "application/json")->status,
+	          400);
+	auto stale = auth;
+	stale.emplace("If-Match", "stale");
+	EXPECT_EQ(cli.Delete("/api/v1/control/sessions/pytorch-job-1", stale)->status, 412);
+	EXPECT_EQ(stops.load(), 0);
 
 	// 3. Status reflects active session and aggregated spool bytes (1024 + 2048 = 3072).
 	auto st = cli.Get("/api/v1/control/status", auth);
@@ -148,6 +171,56 @@ TEST(AgentControl, EnforcesAuthAndManagesDynamicJobSessions) {
 
 	ctrl.close();
 	EXPECT_EQ(stops.load(), 2);
+}
+
+TEST(AgentControl, ConcurrentReservationAndShutdownFenceLateStartup) {
+	testing::TempDir tmp;
+	const auto path = tmp / "control.sock";
+	agent::ControlConfig cfg;
+	cfg.http.listen = "127.0.0.1:0";
+	cfg.http.tls.allow_insecure = true;
+	cfg.tokens = {"operator-secret"};
+	cfg.allowed_probes = {"sched_detail"};
+	cfg.validate();
+	std::atomic<int> stops{0};
+	std::promise<void> entered, release;
+	auto gate = release.get_future().share();
+	agent::ControlServer ctrl(
+	        cfg, "node", tmp.path(), [] { return 0; },
+	        [&](const agent::FactOptions& fo) -> std::unique_ptr<agent::DynamicSession> {
+		        entered.set_value();
+		        if (gate.wait_for(std::chrono::seconds(5)) != std::future_status::ready)
+			        return {};
+		        return std::make_unique<FakeDynamicSession>(fo, stops);
+	        },
+	        log::Logger::discard());
+	httplib::Server server;
+	server.set_address_family(AF_UNIX);
+	ctrl.routes(server);
+	ASSERT_TRUE(server.bind_to_port(path, 80));
+	std::jthread serving([&] { server.listen_after_bind(); });
+	server.wait_until_ready();
+	auto bind = [&] {
+		httplib::Client client(path, 80);
+		client.set_address_family(AF_UNIX);
+		client.set_read_timeout(8, 0);
+		auto res = client.Put("/api/v1/control/sessions/work", {{"Authorization", "Bearer operator-secret"}},
+		                      R"({"target_pid":42,"allowed_probes":["sched_detail"]})", "application/json");
+		return res ? res->status : -1;
+	};
+	auto initial = std::async(std::launch::async, bind);
+	const auto status = entered.get_future().wait_for(std::chrono::seconds(3));
+	EXPECT_EQ(status, std::future_status::ready);
+	if (status == std::future_status::ready) {
+		EXPECT_EQ(bind(), 409);
+	}
+	ctrl.close();
+	release.set_value();
+	EXPECT_EQ(initial.get(), 503);
+	server.stop();
+	serving.join();
+	EXPECT_EQ(stops.load(), 1);
+	EXPECT_EQ(ctrl.active_session_count(), 0u);
 }
 
 TEST(AgentControl, ConfigFailsClosedWithoutAuth) {

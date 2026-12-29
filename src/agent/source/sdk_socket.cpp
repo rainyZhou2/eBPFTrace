@@ -19,13 +19,19 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <set>
+#include <sstream>
 #include "agent/source/process_scope.h"
 
 #include "platform/error.h"
+#include "platform/hex.h"
 
 namespace etrace::agent {
 namespace {
+bool sdk_provider(std::string_view provider) {
+	return provider == "etrace-cupti" || provider == "etrace-nccl" || provider == "etrace-rdma" ||
+	       provider == "etrace-pytorch" || provider == "etrace-pytorch-fr" || provider == "etrace-workload";
+}
+
 [[noreturn]] void fail(const char* what) {
 	throw Error(std::string("fact socket ") + what + ": " + std::strerror(errno));
 }
@@ -49,14 +55,22 @@ struct SdkSocket::Peer {
 };
 
 SdkSocket::SdkSocket(std::string path, std::string host, causality::IEventSink& sink, telemetry::Registry& reg,
-                     uint32_t coverage_pid, uint32_t storage_pid)
-    : path_(std::move(path)),
+                     uint32_t coverage_pid, uint32_t storage_pid, uint32_t peer_pid, std::string job)
+    : job_(std::move(job)),
+      gap_source_("sdk-loss-" + random_hex(16)),
+      path_(std::move(path)),
       host_(std::move(host)),
       sink_(sink),
       rejected_(reg.counter(coverage_pid ? "etrace_agent_coverage_rejected_total" : "etrace_agent_sdk_rejected_total")),
       received_(reg.counter(coverage_pid ? "etrace_agent_coverage_received_total" : "etrace_agent_sdk_received_total")),
+      stream_gaps_(reg.counter("etrace_agent_sdk_stream_gaps_total")),
+      stream_closed_(reg.counter("etrace_agent_sdk_stream_closed_total")),
+      stream_empty_(reg.counter("etrace_agent_sdk_stream_empty_total")),
       coverage_pid_(coverage_pid),
-      storage_pid_(storage_pid) {
+      storage_pid_(storage_pid),
+      peer_pid_(peer_pid),
+      peer_uid_(::geteuid()),
+      peer_gid_(::getegid()) {
 	if (storage_pid_) {
 		if (coverage_pid_ || storage_pid_ > INT32_MAX)
 			throw Error("storage producer requires a separate SDK socket and valid PID");
@@ -81,6 +95,25 @@ SdkSocket::SdkSocket(std::string path, std::string host, causality::IEventSink& 
 		fail("open lock");
 	bool bound = false;
 	try {
+		if (peer_pid_) {
+			if (coverage_pid_ || storage_pid_ || peer_pid_ > INT32_MAX)
+				throw Error("invalid SDK peer");
+			pid_fd_ = static_cast<int>(::syscall(SYS_pidfd_open, peer_pid_, 0));
+			if (pid_fd_ < 0)
+				fail("pin SDK peer");
+			std::ifstream status("/proc/" + std::to_string(peer_pid_) + "/status");
+			bool uid = false, gid = false;
+			std::string line;
+			while (std::getline(status, line)) {
+				if (line.starts_with("Uid:"))
+					uid = static_cast<bool>(std::istringstream(line.substr(4)) >> peer_uid_);
+				if (line.starts_with("Gid:"))
+					gid = static_cast<bool>(std::istringstream(line.substr(4)) >> peer_gid_);
+			}
+			pollfd peer{pid_fd_, POLLIN, 0};
+			if (!uid || !gid || ::poll(&peer, 1, 0) != 0)
+				throw Error("invalid SDK peer credentials");
+		}
 		if (coverage_pid_) {
 			pid_fd_ = static_cast<int>(::syscall(SYS_pidfd_open, coverage_pid_, 0));
 			if (pid_fd_ < 0)
@@ -110,7 +143,9 @@ SdkSocket::SdkSocket(std::string path, std::string host, causality::IEventSink& 
 		if (::bind(fd_, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)))
 			fail("bind");
 		bound = true;
-		if (::chmod(path_.c_str(), 0600))
+		if (peer_pid_ && peer_gid_ != ::getegid() && ::chown(path_.c_str(), -1, peer_gid_))
+			fail("set SDK peer group");
+		if (::chmod(path_.c_str(), peer_pid_ ? 0620 : 0600))
 			fail("restrict");
 		advertise({});
 	} catch (...) {
@@ -137,7 +172,11 @@ void SdkSocket::advertise(const causality::v1::ContractCapabilities& remote) {
 		    std::ranges::find(remote.payload_tags(), static_cast<uint32_t>(tag)) != remote.payload_tags().end())
 			tags.push_back(tag);
 	}
-	auto data = nlohmann::json{{"contract_revision", tags.empty() ? 0 : 1}, {"payload_tags", tags}}.dump();
+	auto data = nlohmann::json{
+	        {"contract_revision", tags.empty() ? 0 : 1},
+	        {"stream_receipts", coverage_pid_ || job_.empty() ? 0 : 1},
+	        {"payload_tags",
+	         tags}}.dump();
 	if (data == advertised_)
 		return;
 	auto dest = path_ + ".capabilities";
@@ -153,8 +192,9 @@ void SdkSocket::advertise(const causality::v1::ContractCapabilities& remote) {
 			::unlink(path);
 		}
 	} file{fd, tmp.c_str()};
-	if (::write(fd, data.data(), data.size()) != static_cast<ssize_t>(data.size()) || ::fchmod(fd, 0400) ||
-	    ::rename(tmp.c_str(), dest.c_str()))
+	if (::write(fd, data.data(), data.size()) != static_cast<ssize_t>(data.size()) ||
+	    (peer_pid_ && peer_gid_ != ::getegid() && ::fchown(fd, -1, peer_gid_)) ||
+	    ::fchmod(fd, peer_pid_ ? 0440 : 0400) || ::rename(tmp.c_str(), dest.c_str()))
 		fail("publish capabilities");
 	advertised_ = std::move(data);
 }
@@ -249,7 +289,66 @@ bool SdkSocket::assign_scope(causality::v1::Event& e, int pid) {
 	return peer.active();
 }
 
+void SdkSocket::gap(const StreamLoss& loss) {
+	stream_gaps_.Increment();
+	causality::v1::Event e;
+	e.set_schema_version(1);
+	e.set_provider("etrace-agent");
+	e.mutable_id()->set_source_instance(gap_source_);
+	auto* stamp = e.mutable_stamp();
+	stamp->set_domain("unix");
+	stamp->set_raw_ns(unix_nano(now()));
+	stamp->set_normalized_ns(stamp->raw_ns());
+	stamp->set_calibration_epoch(1);
+	auto* g = e.mutable_gap();
+	g->set_affected_source(loss.source);
+	g->set_reason(loss.reason);
+	g->set_first_missing(loss.first);
+	g->set_last_missing(loss.last);
+	if (!sink_.emit(std::move(e)).ok())
+		rejected_.Increment();
+}
+
+bool SdkSocket::pulse(std::string_view bytes, int pid) {
+	if (job_.empty() || coverage_pid_ || bytes.size() > 2048)
+		return false;
+	StreamPulse p;
+	try {
+		const auto data = nlohmann::json::parse(bytes);
+		if (data.at("job") != job_ || (data.at("host") != "" && data.at("host") != host_) ||
+		    !data.at("closed").is_boolean())
+			return false;
+		p.source = data.at("source").get<std::string>();
+		p.provider = data.at("provider").get<std::string>();
+		if (!sdk_provider(p.provider))
+			return false;
+		for (const auto* key : {"pulse", "first", "last", "sent", "dropped", "watermark"})
+			if (!data.at(key).is_number_unsigned())
+				return false;
+		p.pulse = data.at("pulse");
+		p.last = data.at("last");
+		p.sent = data.at("sent");
+		p.dropped = data.at("dropped");
+		p.closed = data.at("closed");
+		if (data.at("first") != (p.last ? 1 : 0) || data.at("watermark") != p.last)
+			return false;
+	} catch (const nlohmann::json::exception&) {
+		return false;
+	}
+	const auto outcome = streams_.pulse(p, pid, SdkStreams::Clock::now());
+	if (outcome.loss)
+		gap(*outcome.loss);
+	if (outcome.closed)
+		stream_closed_.Increment();
+	if (outcome.empty)
+		stream_empty_.Increment();
+	return outcome.accepted;
+}
+
 bool SdkSocket::process(std::string_view bytes, int pid) {
+	constexpr std::string_view prefix = "ETRACE/1 ";
+	if (bytes.starts_with(prefix))
+		return pulse(bytes.substr(prefix.size()), pid);
 	namespace v1 = causality::v1;
 	v1::Event e;
 	if (!google::protobuf::json::JsonStringToMessage(bytes, &e).ok() || !causality::valid(e.id()) ||
@@ -284,9 +383,8 @@ bool SdkSocket::process(std::string_view bytes, int pid) {
 		}
 		return storage_peer_->active() && sink_.emit(std::move(e)).ok();
 	}
-	static const std::set<std::string> providers = {"etrace-cupti",      "etrace-nccl", "etrace-pytorch",
-	                                                "etrace-pytorch-fr", "etrace-rdma", "etrace-workload"};
-	if (!providers.contains(e.provider()))
+	if (!sdk_provider(e.provider()) || (e.has_gap() && !e.gap().affected_source().empty() &&
+	                                    e.gap().affected_source() != e.id().source_instance()))
 		return false;
 	if (!e.has_gap() && causality::latency_kind(e).empty() &&
 	    !((e.provider() == "etrace-cupti" &&
@@ -327,13 +425,26 @@ bool SdkSocket::process(std::string_view bytes, int pid) {
 		    }))
 			return false;
 	}
-	return sink_.emit(std::move(e)).ok();
+	const auto sequence = e.id().sequence();
+	const auto source = e.id().source_instance();
+	if (!streams_.accepts(source, e.provider(), pid, sequence) || !sink_.emit(std::move(e)).ok())
+		return false;
+	if (auto loss = streams_.received(source, sequence))
+		gap(*loss);
+	return true;
 }
 
 void SdkSocket::run(std::stop_token stop) {
 	std::array<char, 65536> data;
 	pollfd poll_fd{fd_, POLLIN, 0};
+	auto next = SdkStreams::Clock::now() + 1s;
 	while (!stop.stop_requested()) {
+		const auto current = SdkStreams::Clock::now();
+		if (current >= next) {
+			for (const auto& loss : streams_.expire(current))
+				gap(loss);
+			next = current + 1s;
+		}
 		auto status = ::poll(&poll_fd, 1, 100);
 		if (status < 0 && errno == EINTR)
 			continue;
@@ -366,7 +477,9 @@ void SdkSocket::run(std::stop_token stop) {
 			}
 			std::memcpy(&sender, CMSG_DATA(header), sizeof(sender));
 			pollfd peer{pid_fd_, POLLIN, 0};
-			if (sender.uid != ::geteuid() ||
+			if (sender.uid != peer_uid_ ||
+			    (peer_pid_ &&
+			     (static_cast<uint32_t>(sender.pid) != peer_pid_ || ::poll(&peer, 1, 0) != 0)) ||
 			    (coverage_pid_ &&
 			     (static_cast<uint32_t>(sender.pid) != coverage_pid_ || ::poll(&peer, 1, 0) != 0)) ||
 			    !process({data.data(), static_cast<size_t>(count)}, sender.pid))
@@ -375,6 +488,8 @@ void SdkSocket::run(std::stop_token stop) {
 				received_.Increment();
 		}
 	}
+	for (const auto& loss : streams_.expire(SdkStreams::Clock::now(), true))
+		gap(loss);
 }
 
 }  // namespace etrace::agent

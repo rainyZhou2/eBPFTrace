@@ -20,6 +20,7 @@ struct FactOptions {
 	std::string trusted_stall_socket;
 	uint32_t trusted_stall_pid = 0;
 	uint32_t storage_source_pid = 0;
+	uint32_t sdk_peer_pid = 0;
 	std::string clock_mode = "configured";
 	std::string clock_file;
 	bool auto_followups = false;

@@ -2,11 +2,13 @@
 
 #include <httplib.h>
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <stop_token>
 #include <string>
 #include <vector>
@@ -24,6 +26,8 @@ struct ControlConfig {
 	http::ServerConfig http;
 	std::vector<std::string> tokens;
 	bool allow_unauthenticated = false;
+	bool require_pod_identity = false;
+	std::vector<std::string> allowed_probes;
 	uint32_t max_sessions = 16;
 	std::string socket_dir = "/var/run/etrace/jobs";
 
@@ -36,6 +40,9 @@ void decode_fields(config::Fields& f, ControlConfig& c);
 
 struct DynamicSessionSpec {
 	std::string job_id;
+	std::string binding_id, pod_uid, container_id;
+	uint64_t process_birth = 0;
+	bool operator==(const DynamicSessionSpec&) const = default;
 	std::string cluster_tier = "medium";
 	uint32_t target_pid = 0;
 	bool linux_events = true;
@@ -58,6 +65,7 @@ class DynamicSession {
 public:
 	virtual ~DynamicSession() = default;
 	virtual uint64_t backlog_bytes() const = 0;
+	virtual bool healthy() const { return true; }
 	virtual void stop() noexcept = 0;
 };
 
@@ -88,8 +96,10 @@ private:
 	struct Entry {
 		DynamicSessionSpec spec;
 		std::unique_ptr<DynamicSession> session;
+		std::chrono::steady_clock::time_point expires;
 	};
 
+	void expire_sessions();
 	bool check_auth(const httplib::Request& req, httplib::Response& res) const;
 	void validate_socket_path(const std::string& path) const;
 
@@ -113,6 +123,7 @@ private:
 	bool frozen_ = false;
 	bool closed_ = false;
 	std::map<std::string, Entry> sessions_;
+	std::set<std::string> changing_;
 };
 
 }  // namespace etrace::agent

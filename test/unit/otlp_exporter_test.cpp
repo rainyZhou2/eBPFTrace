@@ -153,6 +153,7 @@ TEST(OtlpExporter, BuildsProfilesWithDictionaryInvariantsAndSpanLinks) {
 				EXPECT_GT(smp.stack_index(), 0);
 				if (smp.link_index() > 0) {
 					linked_samples++;
+					EXPECT_TRUE(st_name == "off_cpu_event" || st_name == "gpu_wait_event");
 					ASSERT_EQ(smp.timestamps_unix_nano_size(), smp.values_size());
 				}
 			}

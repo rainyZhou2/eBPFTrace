@@ -519,8 +519,8 @@ ExportProfilesServiceRequest Exporter::build_profiles(const model::Batch& b) con
 
 		emit_agg(bucket.offcpu_agg, "off_cpu");
 		emit_agg(bucket.gpu_agg, "gpu_wait");
-		emit_events(bucket.offcpu_ev, "off_cpu");
-		emit_events(bucket.gpu_ev, "gpu_wait");
+		emit_events(bucket.offcpu_ev, "off_cpu_event");
+		emit_events(bucket.gpu_ev, "gpu_wait_event");
 		++group_idx;
 	}
 	return req;

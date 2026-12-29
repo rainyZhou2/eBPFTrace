@@ -102,3 +102,32 @@ class StorageExtents(unittest.TestCase):
         data["services"][1]["backoff_ns"] = 6
         with self.assertRaises(ValueError):
             services(data)
+
+    def test_writeback_by_page_vector_cannot_guess_bio_owners(self):
+        from _device import Callbacks
+
+        def collect(vector, tail="45", dirty="15", end="3072", generation="2"):
+            data = merged()
+            dev = Callbacks(data, "server", "boot")
+            for i, (operation, request) in enumerate([("io", "request"), ("io2", "second")]):
+                dev.accept("TARGET", [operation, request, "1", "t", "disk", "2", "3", "a", "head", str(i*2048),
+                                      "2048", "WRITE", "1", "", "0", "cluster", "node", "chunk", "chain", "1"])
+                dev.accept("DIRTY", [operation, "page", str(i+1), str(i*2048), "2048", dirty])
+                dev.accept("PAGE_WRITEBACK", [operation, "page", str(i+1), "wb", "19"])
+            dev.accept("DEVICE_PAGES", ["disk", generation, "a", "1", "0", "4096", "20", *vector])
+            dev.accept("BIO_END", ["a", "1", "40", "SATISFIED", end])
+            dev.accept("BIO_PAGES", ["a", "2", "3072", "1024", tail, "page", "2"])
+            dev.accept("BIO_END", ["a", "2", "60", "SATISFIED", "1024"])
+            for name in ("io", "io2"):
+                dev.accept("FLUSH", [name, "65", "70"])
+                dev.accept("CONFIRM", [name, "80"])
+            data["services"] = list(dev.hits())
+            return services(data)
+        vector = ["page", "1", "page", "2"]
+        self.assertEqual(sum(s["storage_io"]["phase"] == "DEVICE_SERVICE" for s in collect(vector)), 3)
+        for malformed in (["page", "1"], ["page", "2", "page", "1"], ["page", "1", "page", "3"]):
+            with self.assertRaises(ValueError):
+                collect(malformed)
+        for change in (dict(tail="39"), dict(end="2048"), dict(dirty="21"), dict(generation="3")):
+            with self.assertRaises(ValueError):
+                collect(vector, **change)

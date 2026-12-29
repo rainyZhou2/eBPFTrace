@@ -117,6 +117,14 @@ class NativeStorage(unittest.TestCase):
         root, _ = self.prepare("foreign")
         self.assertFalse((root / "server").exists())
 
+    def test_native_batch_read_and_failed_observation_preserve_request(self):
+        root, base = self.prepare("batch-read")
+        data = self.assemble(root, base)
+        self.assertEqual(data["requests"][0]["operation"], "READ")
+        self.assertEqual(data["services"][0]["threefs"]["operation"], "READ")
+        root, _ = self.prepare("bad-batch")
+        self.assertFalse((root / "client").exists())
+
     def test_short_native_write_and_secondary_ack(self):
         import etrace_storage
         root, base = self.prepare("short")
@@ -180,6 +188,8 @@ class NativeStorage(unittest.TestCase):
         from etrace_storage import export
         root, base = self.prepare("device")
         data = self.assemble(root, base)
+        vector, placement = self.prepare("vector")
+        self.assertEqual(self.assemble(vector, placement), data)
         rows = data["services"]
         self.assertEqual(sorted(s["length"] for s in rows), [1024, 1024, 2048])
         self.assertEqual(len({s["physical_id"] for s in rows}), 2)

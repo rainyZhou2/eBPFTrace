@@ -130,3 +130,34 @@ def seal_device(path, base, entries, callbacks, *, host, boot, deployment, opaqu
         count += 1
     spool.extend(_row("SEAL", count, zlib.crc32(spool)))
     _publish(path, spool)
+
+
+def _entries(stream):
+    import json
+    from etrace_storage import unique_object
+    from storage_capture import MAX_LINE
+
+    remaining = MAX_BYTES
+    for _ in range(16385):
+        raw = stream.readline(MAX_LINE + 1)
+        if not raw:
+            return
+        remaining -= len(raw)
+        require(remaining >= 0 and len(raw) <= MAX_LINE and raw.endswith(b"\n"), "invalid MinIO audit framing")
+        try:
+            entry = json.loads(raw, object_pairs_hook=unique_object)
+        except (ValueError, UnicodeError, RecursionError):
+            raise ValueError("invalid MinIO audit JSON") from None
+        require(isinstance(entry, dict), "invalid MinIO audit entry")
+        yield entry
+    raise ValueError("MinIO audit capacity")
+
+
+def export_audit(path, base, authenticated_stream, callbacks, sources, *, host, boot, deployment, opaque):
+    """Drain one authorized, capture-scoped audit JSONL stream into a host-local FactBatch."""
+    from storage_capture import assemble, export
+
+    seal_device(path, base, _entries(authenticated_stream), callbacks, host=host, boot=boot,
+                deployment=deployment, opaque=opaque)
+    capture = assemble(base, [("server", host, boot, path), *sources])
+    return export(capture, job=base["job"], cluster=base["cluster"], host=host)

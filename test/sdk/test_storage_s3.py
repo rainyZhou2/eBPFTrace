@@ -162,3 +162,14 @@ class MinioAudit(unittest.TestCase):
             data = assemble(base, sources)
             self.assertEqual(data["services"][0]["bio_generation"], 11)
             self.assertEqual(data["services"][0]["ack_ns"], 75)
+            from etrace_minio import export_audit
+            import json
+            payload = json.dumps(entry).encode() + b"\n"
+            batch = export_audit(root / "bound", base, io.BytesIO(payload), journal, sources[1:], **args)
+            self.assertIn("DEVICE_SERVICE", json.dumps(batch))
+            self.assertNotIn(b"private", (root / "bound").read_bytes())
+            for invalid in (payload[:-1], payload + payload, b"x" * 65537 + b"\n",
+                            payload.replace(b'{"version":', b'{"version":"bad","version":')):
+                with self.assertRaises(ValueError):
+                    export_audit(root / "rejected", base, io.BytesIO(invalid), journal, sources[1:], **args)
+                self.assertFalse((root / "rejected").exists())

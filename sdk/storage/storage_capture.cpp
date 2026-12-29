@@ -376,6 +376,20 @@ bool Journal::submit_bio(DeviceRef bio, uint64_t offset, uint64_t length, uint64
 	});
 }
 
+bool Journal::submit_pages(DeviceRef bio, uint64_t offset, uint64_t length, uint64_t at,
+                           std::span<const DeviceRef> pages, DeviceRef device) noexcept {
+	return impl_->enqueue(Role::Server, [&] {
+		check(!pages.empty() && pages.size() <= 64 && length && at);
+		auto fields = device.id.empty() && !device.generation ? std::string("BIO_PAGES\t")
+		                                                      : "DEVICE_PAGES\t" + reference(device) + "\t";
+		fields += reference(bio) + "\t" + std::to_string(offset) + "\t" + std::to_string(length) + "\t" +
+		          std::to_string(at);
+		for (const auto& page : pages)
+			fields += "\t" + reference(page);
+		return fields;
+	});
+}
+
 bool Journal::dispatch_bio(DeviceRef bio, uint64_t at) noexcept {
 	return impl_->enqueue(Role::Server, [&] {
 		return "BIO_DISPATCH\t" + reference(bio) + "\t" + std::to_string(at);

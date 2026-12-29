@@ -3,7 +3,7 @@
 
 from _records import digest, number, outcome, require, token
 
-KINDS = {"TARGET", "DIRTY", "PAGE_WRITEBACK", "BIO_SUBMIT", "BIO_DISPATCH", "BIO_END", "FLUSH", "CONFIRM"}
+KINDS = {"TARGET", "DIRTY", "PAGE_WRITEBACK", "BIO_SUBMIT", "BIO_PAGES", "DEVICE_PAGES", "BIO_DISPATCH", "BIO_END", "FLUSH", "CONFIRM"}
 
 
 def _int(value, low=1, high=(1 << 63) - 1):
@@ -23,7 +23,7 @@ class Callbacks:
         self.host, self.boot = token(host), token(boot)
         self.targets = {token(t["id"]): t for t in base["targets"]}
         self.cluster, self.backend = base["cluster"], base["backend"]
-        self.logical, self.bios, self.pages = {}, {}, {}
+        self.logical, self.bios, self.pages, self.owners = {}, {}, {}, {}
         self.count = self.projections = 0
 
     def accept(self, kind, args):
@@ -31,6 +31,11 @@ class Callbacks:
         require(self.count <= 65536 and kind in KINDS, "device callback budget")
         if kind == "TARGET":
             self._target(args)
+        elif kind == "DEVICE_PAGES":
+            device, generation, *values = args
+            self._vectors(values, (token(device), _int(generation)))
+        elif kind == "BIO_PAGES":
+            self._vectors(args)
         elif kind == "BIO_SUBMIT":
             self._submit(args)
         elif kind in ("BIO_DISPATCH", "BIO_END"):
@@ -40,7 +45,7 @@ class Callbacks:
             row = self.logical[token(name)]
             require("ack_ns" not in row and (kind == "CONFIRM" or not row.get("durable")), "retired target")
             if kind in ("DIRTY", "PAGE_WRITEBACK"):
-                self._page(kind, row, fields)
+                self._page(kind, name, row, fields)
             elif kind == "FLUSH":
                 begin, end = fields
                 require(row["buffered"] and row["bios"], "missing buffered write")
@@ -80,7 +85,7 @@ class Callbacks:
             require(self.backend == "object" and not binding, "unexpected target evidence")
         self.logical[name] = member
 
-    def _page(self, kind, row, args):
+    def _page(self, kind, name, row, args):
         page, epoch, *fields = args
         key = token(page), _int(epoch)
         require(row["buffered"], "invalid page callback")
@@ -90,12 +95,35 @@ class Callbacks:
             require(key not in self.pages and len(row["pages"]) < 64 and row["offset"] <= start
                     and end <= row["offset"] + row["length"], "unbound dirty page")
             self.pages[key] = dict(id=page, generation=key[1], offset=start, length=end - start, dirty_ns=_int(dirty))
+            self.owners[key] = name
             row["pages"].append(key)
         else:
             writeback, at = fields
             data = self.pages[key]
             require(key in row["pages"] and "writeback_ns" not in data, "writeback generation mismatch")
             data.update(writeback_id=token(writeback), writeback_ns=_int(at, data["dirty_ns"]))
+
+    def _vectors(self, args, device=None):
+        _, _, offset, length, at, *refs = args
+        require(2 <= len(refs) <= 128 and len(refs) % 2 == 0, "invalid BIO vectors")
+        cursor, end = _range(offset, length)
+        members = []
+        for i in range(0, len(refs), 2):
+            key = token(refs[i]), _int(refs[i + 1])
+            require(key in self.pages, "unknown BIO page")
+            page = self.pages[key]
+            require(0 < page.get("writeback_ns", 0) <= _int(at) and
+                    (page["offset"] == cursor or (i == 0 and page["offset"] < cursor)) and
+                    cursor < min(end, page["offset"] + page["length"]), "missing or stale BIO page")
+            cursor = min(end, page["offset"] + page["length"])
+            owner = self.owners[key]
+            if device:
+                target = self.logical[owner]
+                require((target["device"], target["device_generation"]) == device, "BIO device mismatch")
+            if not members or members[-1] != owner:
+                members.append(owner)
+        require(cursor == end, "incomplete BIO vectors")
+        self._submit(args[:5] + members)
 
     def _submit(self, args):
         bio, generation, offset, length, at, *members = args
@@ -123,6 +151,12 @@ class Callbacks:
                                               if self.pages[p]["offset"] < right and
                                               self.pages[p]["offset"] + self.pages[p]["length"] > left),
                         "missing writeback before submission")
+            for prior in row["bios"]:
+                previous = self.bios[prior]
+                if previous["bio_offset"] < right and previous["bio_offset"] + previous["bio_length"] > left:
+                    require(previous.get("status") == "SATISFIED" and previous["complete_ns"] <= _int(at)
+                            and previous["bio_offset"] + previous["bio_completed"] <= left,
+                            "unverified short write retry")
             row["bios"].append(key)
         require(cursor == end, "incomplete BIO")
         self.bios[key] = dict(issue_ns=_int(at), bio_generation=key[1], slices=slices, bio_offset=start,

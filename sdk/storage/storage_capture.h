@@ -103,6 +103,8 @@ public:
 	                                  uint64_t at) noexcept;
 	[[nodiscard]] bool submit_bio(DeviceRef bio, uint64_t offset, uint64_t length, uint64_t at,
 	                              std::span<const std::string_view> targets) noexcept;
+	[[nodiscard]] bool submit_pages(DeviceRef bio, uint64_t offset, uint64_t length, uint64_t at,
+	                                std::span<const DeviceRef> pages, DeviceRef device = {}) noexcept;
 	[[nodiscard]] bool dispatch_bio(DeviceRef bio, uint64_t at) noexcept;
 	[[nodiscard]] bool end_bio(DeviceRef bio, uint64_t at, Outcome, uint64_t transferred) noexcept;
 	[[nodiscard]] bool flush_target(std::string_view target, uint64_t begin, uint64_t end) noexcept;
@@ -131,6 +133,7 @@ public:
 
 private:
 	friend class ThreeFSObserver;
+	friend class LinuxWriteback;
 	[[nodiscard]] bool reject() noexcept;
 	[[nodiscard]] bool target_threefs(const TargetBinding&, const Request&, std::string_view target,
 	                                  std::string_view cluster, std::string_view node, std::string_view chunk,

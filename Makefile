@@ -152,6 +152,14 @@ operator-build:
 operator-image:
 	docker buildx build --platform linux/$(HOST_ARCH) --load -f deploy/fleet/Dockerfile -t $(IMAGE)-operator:$(VERSION) deploy/fleet
 
+.PHONY: test-presets test-presets-e2e
+test-presets:
+	$(IN_BUILDER) sh -ec '$(CONFIGURE) >/dev/null && ninja -C /build etrace && cd /src && \
+		PYTHONDONTWRITEBYTECODE=1 ETRACE_BINARY=/build/etrace python3 -m unittest discover -s test/presets'
+
+test-presets-e2e: test-presets
+	BUILD_VOLUME="$(BUILD_VOLUME)" BUILDER="$(BUILDER)" CLICKHOUSE_IMAGE="$(CLICKHOUSE_IMAGE)" bash test/presets/run.sh
+
 .PHONY: test-fleet-query check-capabilities
 
 check-capabilities:

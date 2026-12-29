@@ -125,6 +125,7 @@ jobs:
       - name: Check the SDK and UI
         run: |
           make check-capabilities
+          make test-presets BUILDER="${BUILDER_IMAGE}"
           PYTHONPATH=sdk/framework python3 -m unittest discover -s test/sdk
           node --check src/query/ui/app.js
 

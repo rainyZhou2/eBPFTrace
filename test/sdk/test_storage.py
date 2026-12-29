@@ -3,6 +3,8 @@ import copy
 import json
 import os
 import pathlib
+import socket
+import tempfile
 import subprocess
 import sys
 import unittest
@@ -92,6 +94,34 @@ class StorageExporter(unittest.TestCase):
             self.assertEqual(event["host_id"], host)
             self.assertEqual(event["job_id"], "job")
         return events
+
+    def test_agent_delivery_preflights_every_tag_and_preserves_storage_ids(self):
+        with tempfile.TemporaryDirectory() as root, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+            path = os.path.join(root, "agent")
+            receiver.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 128 << 10)
+            receiver.bind(path)
+            receiver.settimeout(1)
+            contract = pathlib.Path(path + ".capabilities")
+            for host in ("server", "trainer"):
+                expected = self.run_export(capture(), host)
+                for ready in (False, True):
+                    tags = [34, 35, 38] if ready else [34]
+                    contract.write_text(json.dumps(dict(contract_revision=1, payload_tags=tags)))
+                    env = dict(os.environ, PYTHONPATH=str(SDK.parent.parent / "framework"))
+                    cmd = [sys.executable, str(SDK), "--agent-socket", path, "--job", "job",
+                           "--host", host, "--cluster", "cluster"]
+                    run = subprocess.run(cmd, env=env, input=json.dumps(capture()), text=True,
+                                         capture_output=True, timeout=5)
+                    if not ready:
+                        self.assertNotEqual(run.returncode, 0)
+                        with self.assertRaises(BlockingIOError):
+                            receiver.setblocking(False)
+                            receiver.recv(65536)
+                        receiver.settimeout(1)
+                        continue
+                    self.assertEqual(run.returncode, 0, run.stderr)
+                    self.assertEqual(json.loads(run.stdout)["submitted"], len(expected))
+                    self.assertEqual([json.loads(receiver.recv(65536)) for _ in expected], expected)
 
     def test_paginated_history_and_join(self):
         c = capture()

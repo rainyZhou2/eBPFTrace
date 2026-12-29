@@ -87,12 +87,13 @@ TEST(SdkContractFile, StorageRequiresOptInPinnedProcessAndLocalJob) {
 		causality::v1::ContractCapabilities remote;
 		remote.set_contract_revision(1);
 		remote.add_payload_tags(34);
+		remote.add_payload_tags(38);
 		socket.advertise(remote);
 		EXPECT_EQ(nlohmann::json::parse(std::ifstream(path + ".capabilities")).at("payload_tags").size(),
-		          pid ? 1u : 0u);
+		          pid ? 2u : 0u);
 		std::jthread thread([&](std::stop_token stop) { socket.run(stop); });
 		const auto event = nlohmann::json::parse(
-		        R"({"schema_version":1,"contract_revision":1,"provider":"etrace-storage","job_id":"job","host_id":"host","id":{"source_instance":"storage","sequence":"1"},"stamp":{"domain":"unix","raw_ns":"12","normalized_ns":"12","uncertainty_ns":"0","calibration_epoch":"1"},"storage_io":{"phase":"DEVICE_SERVICE","attempt":1,"request_id":"req","end":{"domain":"unix","raw_ns":"18","normalized_ns":"18","uncertainty_ns":"0","calibration_epoch":"1"}}})");
+		        R"({"schema_version":1,"contract_revision":1,"provider":"etrace-storage","capture_ref":"capture-1","job_id":"job","host_id":"host","id":{"source_instance":"storage","sequence":"1"},"stamp":{"domain":"unix","raw_ns":"12","normalized_ns":"12","uncertainty_ns":"0","calibration_epoch":"1"},"storage_io":{"phase":"DEVICE_SERVICE","attempt":1,"request_id":"req","end":{"domain":"unix","raw_ns":"18","normalized_ns":"18","uncertainty_ns":"0","calibration_epoch":"1"}}})");
 		sockaddr_un addr{};
 		addr.sun_family = AF_UNIX;
 		std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
@@ -126,6 +127,7 @@ TEST(SdkContractFile, StorageRequiresOptInPinnedProcessAndLocalJob) {
 		auto data = pipeline.drain_batches(1000000000);
 		ASSERT_EQ(data.size(), allowed ? 1u : 0u);
 		if (allowed) {
+			EXPECT_EQ(data.front().events(0).capture_ref(), "capture-1");
 			const auto& scope = data.front().events(0).execution_scope();
 			EXPECT_EQ(scope.host_tgid(), static_cast<uint32_t>(pid));
 			EXPECT_TRUE(causality::stable(scope.process()));

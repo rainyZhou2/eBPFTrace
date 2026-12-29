@@ -129,8 +129,9 @@ void SdkSocket::advertise(const causality::v1::ContractCapabilities& remote) {
 	using Event = causality::v1::Event;
 	std::vector<int> tags;
 	for (auto tag : {Event::kCoverageManifest, Event::kGroupMembership, Event::kStorageIo, Event::kWorkloadPhase,
-	                 Event::kBatchMembership}) {
-		if (tag == Event::kStorageIo && (!storage_peer_ || !storage_peer_->active()))
+	                 Event::kBatchMembership, Event::kTopologyBinding}) {
+		if ((tag == Event::kStorageIo || tag == Event::kTopologyBinding) &&
+		    (!storage_peer_ || !storage_peer_->active()))
 			continue;
 		if ((tag == Event::kCoverageManifest) == (coverage_pid_ != 0) && remote.contract_revision() &&
 		    std::ranges::find(remote.payload_tags(), static_cast<uint32_t>(tag)) != remote.payload_tags().end())
@@ -254,22 +255,34 @@ bool SdkSocket::process(std::string_view bytes, int pid) {
 	if (!google::protobuf::json::JsonStringToMessage(bytes, &e).ok() || !causality::valid(e.id()) ||
 	    e.has_capabilities() || e.has_execution_scope() || !e.dependencies().empty() || !e.probe_source().empty() ||
 	    !e.workload_class().empty() || !e.workload_cohort().empty() || !e.probe_version().empty() ||
-	    (!e.capture_ref().empty() &&
-	     (!coverage_pid_ || !e.has_device_stall() || e.capture_ref().size() > 256 ||
-	      std::ranges::any_of(e.capture_ref(), [](unsigned char c) { return c < 32 || c == 127; }))) ||
+	    e.capture_ref().size() > 256 ||
+	    std::ranges::any_of(e.capture_ref(), [](unsigned char c) { return c < 32 || c == 127; }) ||
 	    (e.has_device_stall() || e.has_coverage_manifest()) != (coverage_pid_ != 0))
 		return false;
 	if (coverage_pid_) {
+		if (!e.capture_ref().empty() && !e.has_device_stall())
+			return false;
 		if (e.host_id().empty())
 			e.set_host_id(host_);
 		return e.host_id() == host_ && causality::valid_device_evidence(e) && sink_.emit(std::move(e)).ok();
 	}
-	if (e.provider() == "etrace-storage" || e.has_storage_io()) {
+	if (e.provider() == "etrace-storage" || e.has_storage_io() || e.has_topology_binding() ||
+	    !e.capture_ref().empty()) {
 		if (!storage_peer_ || static_cast<uint32_t>(pid) != storage_pid_ || !storage_peer_->active() ||
-		    !e.has_storage_io() || e.host_id() != host_ || e.job_id().empty() ||
-		    !causality::valid_storage_io(e) || !assign_scope(e, pid) || !storage_peer_->active())
+		    e.host_id() != host_ || e.job_id().empty())
 			return false;
-		return sink_.emit(std::move(e)).ok();
+		if (e.has_storage_io()) {
+			if (!causality::valid_storage_io(e) || !assign_scope(e, pid))
+				return false;
+		} else if (e.has_topology_binding()) {
+			if (!causality::valid_topology(e))
+				return false;
+		} else if (e.provider() != "etrace-workload" || e.workload_phase().phase() != "CHECKPOINT_WAIT" ||
+		           e.workload_phase().engine_version() != "storage-v1" ||
+		           !causality::valid(e.workload_phase().boundary_ref())) {
+			return false;
+		}
+		return storage_peer_->active() && sink_.emit(std::move(e)).ok();
 	}
 	static const std::set<std::string> providers = {"etrace-cupti",      "etrace-nccl", "etrace-pytorch",
 	                                                "etrace-pytorch-fr", "etrace-rdma", "etrace-workload"};

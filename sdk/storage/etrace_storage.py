@@ -378,7 +378,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for field in ("job", "host", "cluster"):
         parser.add_argument("--" + field, required=True)
-    parser.add_argument("--manifest", action="store_true", help="print audit metadata instead of a fact batch")
+    delivery = parser.add_mutually_exclusive_group()
+    delivery.add_argument("--agent-socket", help="Submit a capture from the pinned storage producer")
+    delivery.add_argument("--manifest", action="store_true", help="print audit metadata instead of a fact batch")
     parser.add_argument("--topology-only", action="store_true", help="omit client, server and consumption evidence")
     args = parser.parse_args()
     try:
@@ -386,7 +388,14 @@ def main():
         raw = sys.stdin.buffer.read(limit + 1)
         require(len(raw) <= limit, "capture exceeds input limit")
         capture = json.loads(raw, object_pairs_hook=unique_object)
-        print(canonical(export(capture, **vars(args))))
+        path = vars(args).pop("agent_socket")
+        result = export(capture, **vars(args))
+        if path is not None:
+            from etrace_storage_agent import submit
+            result = submit(path, result)
+        print(canonical(result))
+    except (OSError, ImportError):
+        parser.error("agent submission unavailable")
     except (ValueError, KeyError, TypeError, AttributeError, OverflowError, IndexError, RecursionError) as exc:
         message = str(exc) if isinstance(exc, InvalidCapture) else "invalid capture structure"
         parser.error(message)

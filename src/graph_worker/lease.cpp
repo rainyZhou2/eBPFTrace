@@ -1,5 +1,6 @@
 #include "graph_worker/lease.h"
 #include "platform/error.h"
+#include "platform/hex.h"
 
 namespace etrace::causality {
 namespace {
@@ -9,6 +10,14 @@ bool owns(const Lease& slot, const Lease& lease) {
 	       slot.fencing_token == lease.fencing_token;
 }
 }  // namespace
+bool Publication::valid() const {
+	return revision && cutoff > 0 && is_lower_hex(digest, 64);
+}
+bool Publication::can_follow(const Publication& previous) const {
+	return valid() && (!previous.revision || *this == previous ||
+	                   (revision - 1 == previous.revision && cutoff >= previous.cutoff));
+}
+
 std::optional<Lease> LocalLeaseCoordinator::acquire(std::string_view partition_key, std::string_view holder_id,
                                                     Duration ttl) {
 	if (ttl <= 0s || holder_id.empty() || partition_key.empty())
@@ -60,12 +69,9 @@ bool LocalLeaseCoordinator::commit(const Lease& lease, const Publication& next) 
 	std::lock_guard lock(mu_);
 	auto it = leases_.find(lease.partition_key);
 	if (it == leases_.end() || !owns(it->second, lease) || it->second.expires_at <= Clock::now() ||
-	    !next.revision || next.digest.empty())
+	    !next.can_follow(it->second.committed))
 		return false;
-	auto& pinned = it->second.committed;
-	if (pinned.revision >= next.revision)
-		return pinned.revision == next.revision && pinned.cutoff == next.cutoff && pinned.digest == next.digest;
-	pinned = next;
+	it->second.committed = next;
 	return true;
 }
 void LocalLeaseCoordinator::settled(const Lease& lease) {

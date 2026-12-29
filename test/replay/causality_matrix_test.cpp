@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <map>
+#include <nlohmann/json.hpp>
 #include <string>
 
 #include "agent/policy/control_loop.h"
@@ -207,8 +208,11 @@ TEST(SpecMatrixF02, K8sLeaseCoordinatorEnforcesOptimisticCas) {
 			                         : causality::HttpResponse{200, it->second};
 		}
 		causality::HttpResponse post(const std::string& path, const std::string& body) override {
-			store[path + "/etrace-"] = body;
-			return {201, body};
+			auto created = nlohmann::json::parse(body);
+			created["metadata"]["uid"] = "lease-uid";
+			created["metadata"]["resourceVersion"] = "1";
+			store[path + "/" + created["metadata"]["name"].get<std::string>()] = created.dump();
+			return {201, created.dump()};
 		}
 		causality::HttpResponse put(const std::string& path, const std::string& body) override {
 			store[path] = body;
@@ -218,8 +222,8 @@ TEST(SpecMatrixF02, K8sLeaseCoordinatorEnforcesOptimisticCas) {
 
 	causality::K8sLeaseCoordinator coord(http, "etrace-system");
 	auto lease = coord.acquire("tenant:job:0:100", "worker-1", 30s);
-	// Note: FakeHttp stores under exact path on put; verify lease creation succeeds.
 	ASSERT_TRUE(lease.has_value());
+	EXPECT_TRUE(coord.valid(*lease));
 	EXPECT_EQ(lease->holder_id, "worker-1");
 	EXPECT_GE(lease->fencing_token, 1u);
 }

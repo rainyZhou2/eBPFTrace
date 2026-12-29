@@ -84,6 +84,8 @@ Worker 在写入前识别已经可见的相同结果，计入 `etrace_worker_pub
 
 `storage.options.fact_ttl_days` 默认 1，`diagnosis_ttl_days` 默认 7，范围均为 1–365。修改旧表 TTL 需要显式启用 `update_causal_ttl`。缩短保留期前先备份。升级时先执行 Collector 增量迁移，再部署 Worker、Query 和 Agent。滚动回退前先停自动触发，等队列排空并将 Worker 缩至单副本。保留新增表和列。旧版不理解子任务、重试及校准状态，未处理的任务应先在新版本处置。
 
+Worker 同时核对 Lease UID、持有者、转换计数和存活时间，写入保留服务端 `resourceVersion`。同名对象重建后，旧持有者不能续约、提交或释放新对象。提交响应丢失时只回读一次，核对版本、截止时间和摘要。无法确认时停止本轮发布，保留已保存的输入供下次接管。检查 `etrace_worker_lost_leases_total`、Lease 注解和已发布修订，避免在恢复期间删除 Lease。删除对象会一并删除其中的提交记录。
+
 ### 分阶段求解与版本切换
 
 超过 5 分钟、最长 1 小时的普通诊断窗口可使用分阶段读取。Worker 固定租户、作业、修订和截止时间，最多依次读取 12 段。只有跨段通信证据覆盖全部边界且满足总输入预算才合并。边界缺失会退回原有受限读取路径，取消或截止后不再回退。关注 `etrace_diagnosis_seconds` 的 `stage_load` 和 `load`。前者已包含在后者中。首次任务的 `queue` 从提交到开始处理，重试从允许重试时间起算。缺少提交时间或出现负时间差时省略该值。`queue_after_poll` 仅计同批任务的本地等待。跨节点测量要求节点时钟同步。

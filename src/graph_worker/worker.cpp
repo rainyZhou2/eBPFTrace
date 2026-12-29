@@ -354,7 +354,16 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 		if (budget.interrupted())
 			throw Error("publication timed out");
 		if (changed) {
-			if (!coordinator.commit(lease, {job.revision, job.input_cutoff, digest})) {
+			bool confirmed = false;
+			try {
+				confirmed = coordinator.commit(lease, {job.revision, job.input_cutoff, digest});
+			} catch (const std::exception&) {
+				metrics.lost.Increment();
+				log.warn("publication CAS unconfirmed",
+				         {{"diagnosis", job.id}, {"revision", job.revision}});
+				return false;
+			}
+			if (!confirmed) {
 				metrics.lost.Increment();
 				log.warn("diagnosis publication rejected",
 				         {{"diagnosis", job.id}, {"revision", job.revision}});

@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <array>
 #include <nlohmann/json.hpp>
 
 #include "agent/policy/control_loop.h"
@@ -13,6 +14,8 @@ namespace {
 class LeaseApi final : public causality::LeaseHttpClient {
 public:
 	nlohmann::json lease;
+	bool missing_identity = false, lost_ack = false;
+	unsigned writes = 0;
 	causality::HttpResponse get(const std::string&) override {
 		if (lease.is_null())
 			return {404, {}};
@@ -21,16 +24,87 @@ public:
 	causality::HttpResponse post(const std::string&, const std::string& body) override {
 		lease = nlohmann::json::parse(body);
 		lease["metadata"]["resourceVersion"] = "1";
+		if (!missing_identity)
+			lease["metadata"]["uid"] = "uid-1";
 		return {201, lease.dump()};
 	}
 	causality::HttpResponse put(const std::string&, const std::string& body) override {
 		auto next = nlohmann::json::parse(body);
 		if (next["metadata"]["resourceVersion"] != lease["metadata"]["resourceVersion"])
 			return {409, {}};
+		next["metadata"]["resourceVersion"] = std::to_string(++writes + 1);
 		lease = std::move(next);
+		if (lost_ack)
+			return {0, {}};
 		return {200, lease.dump()};
 	}
 };
+
+TEST(WorkerLease, RecreatedObjectCannotBeMutatedByOldHolder) {
+	LeaseApi api;
+	causality::K8sLeaseCoordinator coordinator(api, "tenant");
+	auto old = coordinator.acquire("window", "worker", 10s);
+	ASSERT_TRUE(old);
+	api.lease["metadata"]["uid"] = "uid-2";
+	EXPECT_FALSE(coordinator.valid(*old));
+	EXPECT_FALSE(coordinator.renew(*old, 10s));
+	EXPECT_FALSE(coordinator.commit(*old, {1, 100, std::string(64, 'a')}));
+	coordinator.release(*old);
+	EXPECT_EQ(api.writes, 0u);
+}
+
+TEST(WorkerLease, RequiresServerIdentityAndVersionBeforeWrites) {
+	LeaseApi api;
+	causality::K8sLeaseCoordinator coordinator(api, "tenant");
+	api.missing_identity = true;
+	EXPECT_FALSE(coordinator.acquire("window", "worker", 10s));
+	api.lease = nullptr;
+	api.missing_identity = false;
+	auto lease = coordinator.acquire("window", "worker", 1500ms);
+	ASSERT_TRUE(lease);
+	EXPECT_EQ(api.lease["spec"]["leaseDurationSeconds"], 2);
+	api.lease["metadata"].erase("resourceVersion");
+	EXPECT_FALSE(coordinator.renew(*lease, 10s));
+	coordinator.release(*lease);
+	EXPECT_EQ(api.writes, 0u);
+}
+
+TEST(WorkerLease, MalformedActiveLeaseCannotBeTreatedAsExpired) {
+	LeaseApi api;
+	causality::K8sLeaseCoordinator coordinator(api, "tenant");
+	ASSERT_TRUE(coordinator.acquire("window", "worker", 10s));
+	api.lease["spec"]["leaseDurationSeconds"] = 0;
+	EXPECT_FALSE(coordinator.acquire("window", "other", 10s));
+	EXPECT_EQ(api.writes, 0u);
+}
+
+TEST(WorkerLease, ReadsBackCommittedPublicationOnLostCasReply) {
+	LeaseApi api;
+	causality::K8sLeaseCoordinator coordinator(api, "tenant");
+	auto lease = coordinator.acquire("window", "worker", 10s);
+	ASSERT_TRUE(lease);
+	api.lost_ack = true;
+	ASSERT_TRUE(coordinator.commit(*lease, {1, 250, std::string(64, 'a')}));
+	EXPECT_FALSE(coordinator.commit(*lease, {1, 251, std::string(64, 'a')}));
+	EXPECT_EQ(api.writes, 1u);
+}
+
+TEST(WorkerLease, LocalAndClusterUseSamePublicationRules) {
+	causality::LocalLeaseCoordinator local;
+	LeaseApi api;
+	causality::K8sLeaseCoordinator cluster(api, "tenant");
+	for (causality::LeaseCoordinator* coordinator : std::array<causality::LeaseCoordinator*, 2>{&local, &cluster}) {
+		auto lease = coordinator->acquire("window", "worker", 10s);
+		ASSERT_TRUE(lease);
+		const std::string digest(64, 'a');
+		EXPECT_FALSE(coordinator->commit(*lease, {1, 100, std::string(64, 'z')}));
+		EXPECT_FALSE(coordinator->commit(*lease, {1, 0, digest}));
+		ASSERT_TRUE(coordinator->commit(*lease, {1, 100, digest}));
+		EXPECT_FALSE(coordinator->commit(*lease, {2, 99, digest}));
+		EXPECT_FALSE(coordinator->commit(*lease, {3, 200, digest}));
+		EXPECT_TRUE(coordinator->commit(*lease, {2, 101, digest}));
+	}
+}
 
 TEST(WorkerLease, UsesMicroTimeAndRejectsStaleRenewal) {
 	LeaseApi http;

@@ -16,6 +16,9 @@ struct Publication {
 	uint64_t revision = 0;
 	int64_t cutoff = 0;
 	std::string digest;
+	bool valid() const;
+	bool can_follow(const Publication& previous) const;
+	bool operator==(const Publication&) const = default;
 };
 
 struct Lease {
@@ -24,6 +27,7 @@ struct Lease {
 	uint64_t fencing_token = 0;
 	std::chrono::steady_clock::time_point expires_at{};
 	Publication committed;
+	std::string resource_uid;
 };
 
 // Coordination port for partition ownership; implementations backed by

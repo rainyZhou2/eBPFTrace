@@ -23,6 +23,7 @@ public:
 	int commits = 0;
 	std::atomic<bool> held = true;
 	bool lose_after_commit = false;
+	bool throw_after_commit = false;
 	std::optional<Lease> acquire(std::string_view key, std::string_view holder, Duration ttl) override {
 		return Lease{std::string(key), std::string(holder), 1, std::chrono::steady_clock::now() + ttl,
 		             committed};
@@ -35,6 +36,8 @@ public:
 		if (committed.revision == next.revision && committed.digest != next.digest)
 			return false;
 		committed = next;
+		if (throw_after_commit)
+			throw Error("publication CAS reply lost");
 		if (lose_after_commit)
 			held = false;
 		return true;
@@ -432,6 +435,21 @@ TEST_F(WorkerRenewal, UncommittedSnapshotDoesNotPinNewHolder) {
 	EXPECT_EQ(lease.committed.cutoff, job.input_cutoff);
 	EXPECT_EQ(successes, 1);
 }
+TEST_F(WorkerRenewal, AmbiguousCommitNeverMarksPinnedResultFailed) {
+	job.attempts = 1;
+	lease.throw_after_commit = true;
+	attempt();
+	EXPECT_EQ(writes, 0);
+	EXPECT_TRUE(failure.empty());
+	EXPECT_EQ(retry_at, -1);
+	lease.throw_after_commit = false;
+	job.input_cutoff += 10;
+	attempt();
+	EXPECT_EQ(writes, 1);
+	EXPECT_EQ(loads, 1);
+	EXPECT_EQ(successes, 1);
+}
+
 TEST_F(WorkerRenewal, LostLeaseAfterCommitRecoversOnlyPinnedInput) {
 	lease.lose_after_commit = true;
 	attempt();

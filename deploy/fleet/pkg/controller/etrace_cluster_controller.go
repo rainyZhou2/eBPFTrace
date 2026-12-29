@@ -2,8 +2,12 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
+	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -12,12 +16,12 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	coordinationv1 "k8s.io/api/coordination/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 )
 
 type ETraceClusterReconciler struct {
@@ -26,6 +30,7 @@ type ETraceClusterReconciler struct {
 	ControlToken    string
 	ControlPort     int
 	ReleasePrefix   string
+	Namespace       string
 	AgentURLForNode func(nodeName string) string
 }
 
@@ -52,19 +57,24 @@ func (r *ETraceClusterReconciler) agentURLs(ctx context.Context, ns string) ([]s
 		port = 9435
 	}
 	var urls []string
+	nodes := map[string]bool{}
 	for i := range pods.Items {
 		p := &pods.Items[i]
-		if p.Status.Phase != corev1.PodRunning {
+		if p.Status.Phase != corev1.PodRunning || !p.DeletionTimestamp.IsZero() || p.Spec.NodeName == "" {
 			continue
 		}
-		if r.AgentURLForNode != nil && p.Spec.NodeName != "" {
+		if nodes[p.Spec.NodeName] {
+			return nil, fmt.Errorf("multiple running Agents on a node")
+		}
+		nodes[p.Spec.NodeName] = true
+		if r.AgentURLForNode != nil {
 			if u := r.AgentURLForNode(p.Spec.NodeName); u != "" {
 				urls = append(urls, u)
 				continue
 			}
 		}
-		if p.Status.PodIP != "" {
-			urls = append(urls, fmt.Sprintf("https://%s:%d", p.Status.PodIP, port))
+		if net.ParseIP(p.Status.PodIP) != nil {
+			urls = append(urls, "https://"+net.JoinHostPort(p.Status.PodIP, strconv.Itoa(port)))
 		}
 	}
 	return urls, nil
@@ -101,7 +111,7 @@ func statefulSetReadyAtImage(sts *appsv1.StatefulSet, image string) bool {
 	if sts.Spec.Replicas != nil {
 		want = *sts.Spec.Replicas
 	}
-	return sts.Status.ReadyReplicas >= want && sts.Status.UpdatedReplicas >= want
+	return sts.Status.ObservedGeneration >= sts.Generation && sts.Status.ReadyReplicas >= want && sts.Status.UpdatedReplicas >= want
 }
 
 func deploymentReadyAtImage(dep *appsv1.Deployment, image string) bool {
@@ -112,17 +122,26 @@ func deploymentReadyAtImage(dep *appsv1.Deployment, image string) bool {
 	if dep.Spec.Replicas != nil {
 		want = *dep.Spec.Replicas
 	}
-	return dep.Status.UpdatedReplicas >= want && dep.Status.AvailableReplicas >= want
+	return dep.Status.ObservedGeneration >= dep.Generation && dep.Status.UpdatedReplicas >= want && dep.Status.AvailableReplicas >= want
 }
 
 func daemonSetReadyAtImage(ds *appsv1.DaemonSet, image string) bool {
 	if len(ds.Spec.Template.Spec.Containers) == 0 || ds.Spec.Template.Spec.Containers[0].Image != image {
 		return false
 	}
-	return ds.Status.NumberUnavailable == 0 && ds.Status.UpdatedNumberScheduled >= ds.Status.DesiredNumberScheduled
+	return ds.Status.ObservedGeneration >= ds.Generation && ds.Status.DesiredNumberScheduled > 0 && ds.Status.NumberReady >= ds.Status.DesiredNumberScheduled && ds.Status.NumberUnavailable == 0 && ds.Status.UpdatedNumberScheduled >= ds.Status.DesiredNumberScheduled
 }
 
 func (r *ETraceClusterReconciler) updateStatus(ctx context.Context, c *fleetv1alpha1.ETraceCluster, phase fleetv1alpha1.ClusterPhase, msg string) error {
+	if c.Status.Phase == phase && c.Status.Message == msg {
+		var persisted fleetv1alpha1.ETraceCluster
+		if err := r.Client.Get(ctx, client.ObjectKeyFromObject(c), &persisted); err != nil {
+			return err
+		}
+		if reflect.DeepEqual(c.Status, persisted.Status) {
+			return nil
+		}
+	}
 	c.Status.Phase = phase
 	c.Status.Message = msg
 	return r.Client.Status().Update(ctx, c)
@@ -139,14 +158,19 @@ func (r *ETraceClusterReconciler) reconcileRollback(ctx context.Context, c *flee
 		return ctrl.Result{}, err
 	}
 
-	// Step 1: Freeze CAI adaptive capture across agents before touching any workload!
+	var ds appsv1.DaemonSet
+	if err := r.Client.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: pfx + "-agent"}, &ds); err != nil {
+		return ctrl.Result{}, err
+	}
+	if len(urls) == 0 || int(ds.Status.DesiredNumberScheduled) != len(urls) {
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, r.updateStatus(ctx, c, c.Status.Phase, "rollback blocked, incomplete Agent inventory")
+	}
 	if c.Status.Phase != fleetv1alpha1.ClusterPhaseDrainingQueues &&
 		c.Status.Phase != fleetv1alpha1.ClusterPhaseScalingDownWorker &&
 		c.Status.Phase != fleetv1alpha1.ClusterPhaseRollingBackWorkloads {
 		for _, u := range urls {
 			if err := setAgentCAIFrozen(ctx, r.HTTPClient, u, r.ControlToken, true); err != nil {
-				_ = r.updateStatus(ctx, c, fleetv1alpha1.ClusterPhaseDisablingAdaptiveCapture, err.Error())
-				return ctrl.Result{RequeueAfter: 2 * time.Second}, err
+				return ctrl.Result{}, errors.Join(err, r.updateStatus(ctx, c, fleetv1alpha1.ClusterPhaseDisablingAdaptiveCapture, "failed to freeze an Agent"))
 			}
 		}
 		now := metav1.Now()
@@ -165,6 +189,12 @@ func (r *ETraceClusterReconciler) reconcileRollback(ctx context.Context, c *flee
 			if err != nil {
 				return ctrl.Result{RequeueAfter: 2 * time.Second}, err
 			}
+			if !st.AdaptiveFrozen {
+				if err := setAgentCAIFrozen(ctx, r.HTTPClient, u, r.ControlToken, true); err != nil {
+					return ctrl.Result{}, err
+				}
+				return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+			}
 			totalSpool += st.SpoolBytes
 		}
 		timeout := 60 * time.Second
@@ -172,10 +202,12 @@ func (r *ETraceClusterReconciler) reconcileRollback(ctx context.Context, c *flee
 			timeout = time.Duration(c.Spec.Rollback.DrainTimeoutSeconds) * time.Second
 		}
 		timedOut := c.Status.DrainStartedAt != nil && time.Since(c.Status.DrainStartedAt.Time) >= timeout
-		if totalSpool > 0 && !timedOut {
-			_ = r.updateStatus(ctx, c, fleetv1alpha1.ClusterPhaseDrainingQueues,
+		if totalSpool > 0 && timedOut {
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, r.updateStatus(ctx, c, fleetv1alpha1.ClusterPhaseDrainingQueues, "spool drain deadline exceeded, rollback blocked")
+		}
+		if totalSpool > 0 {
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, r.updateStatus(ctx, c, fleetv1alpha1.ClusterPhaseDrainingQueues,
 				fmt.Sprintf("waiting for %d bytes in agent spools to drain", totalSpool))
-			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
 		}
 		if err := r.updateStatus(ctx, c, fleetv1alpha1.ClusterPhaseScalingDownWorker, "queues drained; scaling graph-worker to single replica"); err != nil {
 			return ctrl.Result{}, err
@@ -205,10 +237,6 @@ func (r *ETraceClusterReconciler) reconcileRollback(ctx context.Context, c *flee
 	}
 
 	// Step 4: Roll agent, query, collector, and graph-worker images back to targetImg.
-	var ds appsv1.DaemonSet
-	if err := r.Client.Get(ctx, types.NamespacedName{Namespace: c.Namespace, Name: pfx + "-agent"}, &ds); err != nil {
-		return ctrl.Result{}, err
-	}
 	if len(ds.Spec.Template.Spec.Containers) > 0 && ds.Spec.Template.Spec.Containers[0].Image != targetImg {
 		ds.Spec.Template.Spec.Containers[0].Image = targetImg
 		if err := r.Client.Update(ctx, &ds); err != nil {
@@ -226,6 +254,9 @@ func (r *ETraceClusterReconciler) reconcileRollback(ctx context.Context, c *flee
 				return ctrl.Result{}, err
 			}
 		}
+		if !deploymentReadyAtImage(&dep, targetImg) {
+			return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+		}
 	}
 	if len(sts.Spec.Template.Spec.Containers) > 0 && sts.Spec.Template.Spec.Containers[0].Image != targetImg {
 		sts.Spec.Template.Spec.Containers[0].Image = targetImg
@@ -234,8 +265,13 @@ func (r *ETraceClusterReconciler) reconcileRollback(ctx context.Context, c *flee
 		}
 	}
 
+	if !daemonSetReadyAtImage(&ds, targetImg) || !statefulSetReadyAtImage(&sts, targetImg) {
+		return ctrl.Result{RequeueAfter: 2 * time.Second}, nil
+	}
 	for _, u := range urls {
-		_ = setAgentCAIFrozen(ctx, r.HTTPClient, u, r.ControlToken, false)
+		if err := setAgentCAIFrozen(ctx, r.HTTPClient, u, r.ControlToken, false); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 	c.Status.CurrentVersion = targetVer
 	c.Status.DrainStartedAt = nil
@@ -252,23 +288,29 @@ func (r *ETraceClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 
-	// Rollback takes precedence whenever TargetVersion is set: roll back if not yet
-	// at TargetVersion, and hold steady at TargetVersion until Rollback.TargetVersion is cleared.
-	if cluster.Spec.Rollback.TargetVersion != "" {
-		if cluster.Spec.Rollback.TargetVersion != cluster.Status.CurrentVersion {
-			return r.reconcileRollback(ctx, &cluster)
-		}
-		if cluster.Status.Phase != fleetv1alpha1.ClusterPhaseReady {
-			_ = r.updateStatus(ctx, &cluster, fleetv1alpha1.ClusterPhaseReady, "pinned at rollback version "+cluster.Status.CurrentVersion)
-		}
+	if r.Namespace != "" && cluster.Namespace != r.Namespace {
 		return ctrl.Result{}, nil
 	}
-
-	if cluster.Spec.Version == "" || cluster.Spec.Version == cluster.Status.CurrentVersion {
-		if cluster.Status.Phase != fleetv1alpha1.ClusterPhaseReady {
-			_ = r.updateStatus(ctx, &cluster, fleetv1alpha1.ClusterPhaseReady, "cluster up to date")
+	if cluster.Spec.Rollback.TargetVersion != "" {
+		if cluster.Spec.Rollback.TargetVersion == cluster.Status.CurrentVersion && cluster.Status.Phase == fleetv1alpha1.ClusterPhaseReady {
+			return ctrl.Result{}, nil
 		}
-		return ctrl.Result{}, nil
+		if busy, err := r.previousMigrationActive(ctx, &cluster); err != nil {
+			return ctrl.Result{}, err
+		} else if busy {
+			return ctrl.Result{RequeueAfter: 3 * time.Second}, r.updateStatus(ctx, &cluster, fleetv1alpha1.ClusterPhaseMigratingSchema, "rollback waiting for migration to terminate")
+		}
+		return r.reconcileRollback(ctx, &cluster)
+	}
+
+	if cluster.Spec.Version == "" || cluster.Spec.ImageRepository == "" {
+		return ctrl.Result{}, r.updateStatus(ctx, &cluster, fleetv1alpha1.ClusterPhaseFailed, "missing target image")
+	}
+	if cluster.Spec.Version == cluster.Status.CurrentVersion {
+		if cluster.Status.Phase == fleetv1alpha1.ClusterPhaseReady {
+			return ctrl.Result{}, nil
+		}
+		return ctrl.Result{}, r.updateStatus(ctx, &cluster, fleetv1alpha1.ClusterPhaseFailed, "interrupted rollout, set rollback.targetVersion to reconcile all workloads")
 	}
 
 	targetVer := cluster.Spec.Version
@@ -276,82 +318,31 @@ func (r *ETraceClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	cluster.Status.TargetVersion = targetVer
 	pfx := r.prefix(&cluster)
 
-	// Step 1: One-shot ClickHouse schema migration Job.
-	jobName := fmt.Sprintf("%s-migrate-%s", pfx, shortDigest(targetImg))
-	var migJob batchv1.Job
-	err := r.Client.Get(ctx, types.NamespacedName{Namespace: cluster.Namespace, Name: jobName}, &migJob)
-	if apierrors.IsNotFound(err) {
-		cmd := cluster.Spec.MigrationCommand
-		if len(cmd) == 0 {
-			cmd = []string{"/usr/local/bin/etrace", "collector", "-config", "/etc/etrace/migrate.yaml"}
-		}
-		backoff := int32(3)
-		newJob := batchv1.Job{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      jobName,
-				Namespace: cluster.Namespace,
-				Labels: map[string]string{
-					"app.kubernetes.io/managed-by": "etrace-operator",
-					"etrace.io/target-version":     targetVer,
-				},
-			},
-			Spec: batchv1.JobSpec{
-				BackoffLimit: &backoff,
-				Template: corev1.PodTemplateSpec{
-					Spec: corev1.PodSpec{
-						RestartPolicy: corev1.RestartPolicyOnFailure,
-						Containers: []corev1.Container{
-							{
-								Name:    "migrate",
-								Image:   targetImg,
-								Command: cmd,
-							},
-						},
-					},
-				},
-			},
-		}
-		if cluster.UID != "" {
-			newJob.OwnerReferences = []metav1.OwnerReference{
-				{
-					APIVersion: fleetv1alpha1.GroupVersion.String(),
-					Kind:       "ETraceCluster",
-					Name:       cluster.Name,
-					UID:        cluster.UID,
-				},
-			}
-		}
-		if err := r.Client.Create(ctx, &newJob); err != nil {
-			return ctrl.Result{}, err
-		}
-		cluster.Status.MigrationJobName = jobName
-		cluster.Status.CanaryStepIndex = 0
-		if err := r.updateStatus(ctx, &cluster, fleetv1alpha1.ClusterPhaseMigratingSchema, "running ClickHouse schema migration job "+jobName); err != nil {
-			return ctrl.Result{}, err
-		}
-		return ctrl.Result{RequeueAfter: 3 * time.Second}, nil
-	}
-	if err != nil {
-		return ctrl.Result{}, err
-	}
-	if migJob.Status.Succeeded < 1 {
-		if migJob.Spec.BackoffLimit != nil && migJob.Status.Failed > *migJob.Spec.BackoffLimit {
-			_ = r.updateStatus(ctx, &cluster, fleetv1alpha1.ClusterPhaseFailed, "schema migration job exceeded backoff limit")
-			return ctrl.Result{}, nil
-		}
-		cluster.Status.MigrationJobName = jobName
-		_ = r.updateStatus(ctx, &cluster, fleetv1alpha1.ClusterPhaseMigratingSchema, "waiting for schema migration job "+jobName)
-		return ctrl.Result{RequeueAfter: 3 * time.Second}, nil
+	if done, result, err := r.migrate(ctx, &cluster, targetImg); !done || err != nil {
+		return result, err
 	}
 
 	// Step 2: Roll Graph Worker StatefulSet after verifying Lease health.
 	if err := r.checkLeasesHealthy(ctx, cluster.Namespace); err != nil {
-		_ = r.updateStatus(ctx, &cluster, fleetv1alpha1.ClusterPhaseRollingGraphWorker, err.Error())
-		return ctrl.Result{RequeueAfter: 5 * time.Second}, err
+		return ctrl.Result{}, errors.Join(err, r.updateStatus(ctx, &cluster, fleetv1alpha1.ClusterPhaseRollingGraphWorker, "graph-worker Lease check failed"))
 	}
 	var sts appsv1.StatefulSet
 	if err := r.Client.Get(ctx, types.NamespacedName{Namespace: cluster.Namespace, Name: pfx + "-graph-worker"}, &sts); err != nil {
 		return ctrl.Result{}, err
+	}
+	if cluster.Spec.GraphWorkerReplicas > 1 || (sts.Spec.Replicas != nil && *sts.Spec.Replicas > 1) {
+		var cm corev1.ConfigMap
+		if err := r.Client.Get(ctx, types.NamespacedName{Namespace: cluster.Namespace, Name: pfx + "-graph-worker"}, &cm); err != nil {
+			return ctrl.Result{}, err
+		}
+		var cfg struct {
+			Lease struct {
+				K8sEnabled bool `json:"k8s_enabled"`
+			}
+		}
+		if err := yaml.Unmarshal([]byte(cm.Data["graph-worker.yaml"]), &cfg); err != nil || !cfg.Lease.K8sEnabled {
+			return ctrl.Result{}, r.updateStatus(ctx, &cluster, fleetv1alpha1.ClusterPhaseFailed, "multi-replica graph-worker requires a Kubernetes Lease")
+		}
 	}
 	if len(sts.Spec.Template.Spec.Containers) > 0 && sts.Spec.Template.Spec.Containers[0].Image != targetImg {
 		sts.Spec.Template.Spec.Containers[0].Image = targetImg
@@ -368,8 +359,7 @@ func (r *ETraceClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 		return ctrl.Result{RequeueAfter: 3 * time.Second}, nil
 	}
 	if !statefulSetReadyAtImage(&sts, targetImg) {
-		_ = r.updateStatus(ctx, &cluster, fleetv1alpha1.ClusterPhaseRollingGraphWorker, "waiting for graph-worker replicas ready")
-		return ctrl.Result{RequeueAfter: 3 * time.Second}, nil
+		return ctrl.Result{RequeueAfter: 3 * time.Second}, r.updateStatus(ctx, &cluster, fleetv1alpha1.ClusterPhaseRollingGraphWorker, "waiting for graph-worker replicas ready")
 	}
 
 	// Step 3: Roll Collector and Query Deployments.
@@ -408,40 +398,40 @@ func (r *ETraceClusterReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	idx := cluster.Status.CanaryStepIndex
-	if idx < len(steps) {
-		stepVal := intstr.FromString(steps[idx])
-		if ds.Spec.UpdateStrategy.RollingUpdate == nil {
-			ds.Spec.UpdateStrategy.Type = appsv1.RollingUpdateDaemonSetStrategyType
-			ds.Spec.UpdateStrategy.RollingUpdate = &appsv1.RollingUpdateDaemonSet{}
+	if idx < 0 || idx >= len(steps) {
+		return ctrl.Result{}, r.updateStatus(ctx, &cluster, fleetv1alpha1.ClusterPhaseFailed, "canary steps changed during rollout, restore the rollout policy")
+	}
+	stepVal := intstr.FromString(steps[idx])
+	if ds.Spec.UpdateStrategy.RollingUpdate == nil {
+		ds.Spec.UpdateStrategy.Type = appsv1.RollingUpdateDaemonSetStrategyType
+		ds.Spec.UpdateStrategy.RollingUpdate = &appsv1.RollingUpdateDaemonSet{}
+	}
+	needUpdate := false
+	if len(ds.Spec.Template.Spec.Containers) > 0 && ds.Spec.Template.Spec.Containers[0].Image != targetImg {
+		ds.Spec.Template.Spec.Containers[0].Image = targetImg
+		needUpdate = true
+	}
+	if ds.Spec.UpdateStrategy.RollingUpdate.MaxUnavailable == nil ||
+		ds.Spec.UpdateStrategy.RollingUpdate.MaxUnavailable.String() != stepVal.String() {
+		ds.Spec.UpdateStrategy.RollingUpdate.MaxUnavailable = &stepVal
+		needUpdate = true
+	}
+	if needUpdate {
+		if err := r.Client.Update(ctx, &ds); err != nil {
+			return ctrl.Result{}, err
 		}
-		needUpdate := false
-		if len(ds.Spec.Template.Spec.Containers) > 0 && ds.Spec.Template.Spec.Containers[0].Image != targetImg {
-			ds.Spec.Template.Spec.Containers[0].Image = targetImg
-			needUpdate = true
+	}
+	if !daemonSetReadyAtImage(&ds, targetImg) {
+		return ctrl.Result{RequeueAfter: 3 * time.Second}, r.updateStatus(ctx, &cluster, fleetv1alpha1.ClusterPhaseCanaryAgent,
+			fmt.Sprintf("waiting for agent canary step %d/%d (%s)", idx+1, len(steps), steps[idx]))
+	}
+	cluster.Status.CanaryStepIndex = idx + 1
+	if cluster.Status.CanaryStepIndex < len(steps) {
+		if err := r.updateStatus(ctx, &cluster, fleetv1alpha1.ClusterPhaseCanaryAgent,
+			fmt.Sprintf("completed agent canary step %d/%d (%s)", idx+1, len(steps), steps[idx])); err != nil {
+			return ctrl.Result{}, err
 		}
-		if ds.Spec.UpdateStrategy.RollingUpdate.MaxUnavailable == nil ||
-			ds.Spec.UpdateStrategy.RollingUpdate.MaxUnavailable.String() != stepVal.String() {
-			ds.Spec.UpdateStrategy.RollingUpdate.MaxUnavailable = &stepVal
-			needUpdate = true
-		}
-		if needUpdate {
-			if err := r.Client.Update(ctx, &ds); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		if !daemonSetReadyAtImage(&ds, targetImg) {
-			_ = r.updateStatus(ctx, &cluster, fleetv1alpha1.ClusterPhaseCanaryAgent,
-				fmt.Sprintf("waiting for agent canary step %d/%d (%s)", idx+1, len(steps), steps[idx]))
-			return ctrl.Result{RequeueAfter: 3 * time.Second}, nil
-		}
-		cluster.Status.CanaryStepIndex = idx + 1
-		if cluster.Status.CanaryStepIndex < len(steps) {
-			if err := r.updateStatus(ctx, &cluster, fleetv1alpha1.ClusterPhaseCanaryAgent,
-				fmt.Sprintf("completed agent canary step %d/%d (%s)", idx+1, len(steps), steps[idx])); err != nil {
-				return ctrl.Result{}, err
-			}
-			return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
-		}
+		return ctrl.Result{RequeueAfter: 1 * time.Second}, nil
 	}
 
 	cluster.Status.CurrentVersion = targetVer

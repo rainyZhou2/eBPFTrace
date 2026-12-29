@@ -118,15 +118,24 @@ type RollbackSpec struct {
 	DrainTimeoutSeconds int64  `json:"drainTimeoutSeconds,omitempty"`
 }
 
+type MigrationSpec struct {
+	ConfigMap         string `json:"configMap,omitempty"`
+	CredentialsSecret string `json:"credentialsSecret,omitempty"`
+	CASecret          string `json:"caSecret,omitempty"`
+	TimeoutSeconds    int64  `json:"timeoutSeconds,omitempty"`
+	Attempt           int32  `json:"attempt,omitempty"`
+}
+
 // ETraceClusterSpec codifies the production rollout & rollback state machine
 // from docs/reliability.md.
 type ETraceClusterSpec struct {
-	ImageRepository     string       `json:"imageRepository"`
-	Version             string       `json:"version"`
-	GraphWorkerReplicas int32        `json:"graphWorkerReplicas,omitempty"`
-	AgentCanarySteps    []string     `json:"agentCanarySteps,omitempty"`
-	MigrationCommand    []string     `json:"migrationCommand,omitempty"`
-	Rollback            RollbackSpec `json:"rollback,omitempty"`
+	Migration           MigrationSpec `json:"migration,omitempty"`
+	ImageRepository     string        `json:"imageRepository"`
+	Version             string        `json:"version"`
+	GraphWorkerReplicas int32         `json:"graphWorkerReplicas,omitempty"`
+	AgentCanarySteps    []string      `json:"agentCanarySteps,omitempty"`
+	MigrationCommand    []string      `json:"migrationCommand,omitempty"`
+	Rollback            RollbackSpec  `json:"rollback,omitempty"`
 }
 
 type ETraceClusterStatus struct {

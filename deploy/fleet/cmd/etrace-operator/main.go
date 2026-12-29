@@ -121,6 +121,7 @@ func main() {
 		Client:        mgr.GetClient(),
 		ControlToken:  controlToken,
 		ReleasePrefix: releasePrefix,
+		Namespace:     agentNamespace,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to register ETraceCluster controller")
 		os.Exit(1)

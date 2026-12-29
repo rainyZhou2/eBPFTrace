@@ -125,8 +125,13 @@ func setAgentCAIFrozen(ctx context.Context, hc *http.Client, baseURL, token stri
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("agent set cai frozen=%v: status %d: %s", frozen, resp.StatusCode, strings.TrimSpace(string(msg)))
+		return fmt.Errorf("agent freeze: status %d", resp.StatusCode)
+	}
+	var receipt struct {
+		Frozen *bool `json:"adaptive_frozen"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&receipt); err != nil || receipt.Frozen == nil || *receipt.Frozen != frozen {
+		return fmt.Errorf("agent freeze not acknowledged")
 	}
 	return nil
 }
@@ -147,13 +152,17 @@ func fetchAgentStatus(ctx context.Context, hc *http.Client, baseURL, token strin
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return st, fmt.Errorf("agent status: %d: %s", resp.StatusCode, strings.TrimSpace(string(msg)))
+		return st, fmt.Errorf("agent status: %d", resp.StatusCode)
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
-		return st, err
+	var body struct {
+		Node   string  `json:"node"`
+		Frozen *bool   `json:"adaptive_frozen"`
+		Spool  *uint64 `json:"spool_bytes"`
 	}
-	return st, nil
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&body); err != nil || body.Frozen == nil || body.Spool == nil {
+		return st, fmt.Errorf("incomplete Agent drain status")
+	}
+	return AgentControlStatus{Node: body.Node, AdaptiveFrozen: *body.Frozen, SpoolBytes: *body.Spool}, nil
 }
 
 // HostProcPIDResolver resolves a container's host root TGID by scanning <procRoot>/<pid>/cgroup

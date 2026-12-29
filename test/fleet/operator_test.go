@@ -405,7 +405,7 @@ func TestETraceClusterUpgradeAndSafeRollbackStateMachines(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&req)
 			agentFrozen = req.Frozen
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"ok":true}`))
+			_ = json.NewEncoder(w).Encode(map[string]bool{"adaptive_frozen": agentFrozen})
 		case r.Method == http.MethodGet && r.URL.Path == "/api/v1/control/status":
 			w.WriteHeader(http.StatusOK)
 			_ = json.NewEncoder(w).Encode(map[string]interface{}{
@@ -485,6 +485,13 @@ func TestETraceClusterUpgradeAndSafeRollbackStateMachines(t *testing.T) {
 		Spec:   corev1.PodSpec{NodeName: "node-1"},
 		Status: corev1.PodStatus{Phase: corev1.PodRunning, PodIP: "10.0.0.1"},
 	}
+	agentAt := func(node string) *corev1.Pod {
+		p := agentPod.DeepCopy()
+		p.Name = "etrace-agent-" + node
+		p.Spec.NodeName = node
+		return p
+	}
+	workerConfig := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: workerSts.Name, Namespace: workerSts.Namespace}, Data: map[string]string{"graph-worker.yaml": "lease: {k8s_enabled: false}"}}
 	lease := &coordinationv1.Lease{
 		ObjectMeta: metav1.ObjectMeta{Name: "etrace-partition-0", Namespace: "etrace"},
 		Spec: coordinationv1.LeaseSpec{
@@ -510,7 +517,7 @@ func TestETraceClusterUpgradeAndSafeRollbackStateMachines(t *testing.T) {
 	cli := fake.NewClientBuilder().
 		WithScheme(scheme).
 		WithStatusSubresource(&fleetv1alpha1.ETraceCluster{}).
-		WithObjects(workerSts, collectorDep, queryDep, agentDS, agentPod, lease, cluster).
+		WithObjects(workerSts, collectorDep, queryDep, agentDS, agentPod, agentAt("node-2"), agentAt("node-3"), agentAt("node-4"), workerConfig, lease, cluster, migrationConfig(), migrationCredentials()).
 		Build()
 
 	rec := &controller.ETraceClusterReconciler{
@@ -536,12 +543,25 @@ func TestETraceClusterUpgradeAndSafeRollbackStateMachines(t *testing.T) {
 	if err := cli.Get(ctx, types.NamespacedName{Namespace: "etrace", Name: cur.Status.MigrationJobName}, &migJob); err != nil {
 		t.Fatalf("get migration job: %v", err)
 	}
+	if c := migJob.Spec.Template.Spec.Containers[0]; len(c.Command) != 4 || c.Command[1] != "migrate" || len(c.Env) != 2 || c.Env[1].ValueFrom.SecretKeyRef.Name != "etrace-clickhouse" || len(c.VolumeMounts) == 0 || !c.VolumeMounts[0].ReadOnly || *migJob.Spec.ActiveDeadlineSeconds != 600 {
+		t.Fatal("migration inputs or deadline missing")
+	}
 	migJob.Status.Succeeded = 1
+	migJob.Status.Conditions = []batchv1.JobCondition{{Type: batchv1.JobComplete, Status: corev1.ConditionTrue}}
 	if err := cli.Status().Update(ctx, &migJob); err != nil {
 		t.Fatalf("update migration job status: %v", err)
 	}
 
-	// Step 2: Migration succeeded -> rolls Graph Worker (checks Lease health!) -> PhaseRollingGraphWorker.
+	if _, err := rec.Reconcile(ctx, key); err != nil {
+		t.Fatal(err)
+	}
+	if err := cli.Get(ctx, key.NamespacedName, &cur); err != nil || cur.Status.Phase != fleetv1alpha1.ClusterPhaseFailed {
+		t.Fatal("multi-replica local Lease was not rejected")
+	}
+	workerConfig.Data["graph-worker.yaml"] = "lease: {k8s_enabled: true}"
+	if err := cli.Update(ctx, workerConfig); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := rec.Reconcile(ctx, key); err != nil {
 		t.Fatalf("step 2 graph worker: %v", err)
 	}

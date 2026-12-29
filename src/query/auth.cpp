@@ -22,8 +22,8 @@ bool AccessScope::allows(std::string_view job) const {
 void decode_fields(config::Fields& f, AccessScope& scope) {
 	// The general decoder resets null booleans to false, which would grant writes.
 	YAML::Node read_only(true);
-	f("token", scope.token)("jobs", scope.jobs)("read_only", read_only)("cross_job_impacts",
-	                                                                    scope.cross_job_impacts);
+	f("token", scope.token)("tenant", scope.tenant)("jobs", scope.jobs)("read_only", read_only)(
+	        "cross_job_impacts", scope.cross_job_impacts);
 	if (read_only.IsNull()) {
 		config::fail(f.path() + ".read_only", "expected a boolean");
 	}
@@ -53,6 +53,8 @@ void AuthConfig::check() const {
 		    !configured.insert(scope.token).second) {
 			throw Error("query auth: invalid or duplicate scoped token");
 		}
+		if (!scope.tenant.empty() && !valid_query_token(scope.tenant))
+			throw Error("query auth: invalid scoped tenant");
 		if (scope.jobs.empty()) {
 			throw Error("query auth: scoped token requires at least one job");
 		}

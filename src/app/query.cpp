@@ -1,5 +1,8 @@
 #include "app/query.h"
 
+#include <array>
+#include <filesystem>
+#include <fstream>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -14,7 +17,47 @@
 
 namespace etrace::app::query {
 
+namespace {
+
+void append_scopes(const std::string& file, etrace::query::AuthConfig& auth) {
+	if (!std::filesystem::path(file).is_absolute() || file.find('\0') != std::string::npos ||
+	    !std::filesystem::is_regular_file(file))
+		throw Error("query auth: scoped token file must be an absolute regular file");
+	std::ifstream input(file, std::ios::binary);
+	std::array<char, 65537> bytes;
+	input.read(bytes.data(), bytes.size());
+	if (!input.eof() || input.bad() || input.gcount() <= 0)
+		throw Error("query auth: missing, unreadable or oversized scoped token file");
+	std::vector<etrace::query::AccessScope> scopes;
+	try {
+		const auto docs = YAML::LoadAll(std::string(bytes.data(), input.gcount()));
+		if (docs.size() != 1 || !docs[0].IsMap() || docs[0].size() != 1 || !docs[0]["scoped_tokens"])
+			throw Error("invalid scope document");
+		const auto list = docs[0]["scoped_tokens"];
+		if (!list.IsSequence() || !list.size() || list.size() > 256)
+			throw Error("invalid scope list");
+		for (const auto& item : list) {
+			std::set<std::string> keys;
+			for (const auto& pair : item)
+				if (!keys.insert(pair.first.Scalar()).second)
+					throw Error("duplicate scope key");
+		}
+		config::decode(list, scopes, "scoped_tokens");
+	} catch (const std::exception&) {
+		throw Error("query auth: invalid scoped token file");
+	}
+	for (auto& scope : scopes) {
+		if (scope.tenant.empty() || scope.jobs.size() != 1 || scope.cross_job_impacts)
+			throw Error("query auth: mounted scope requires a tenant and a single job");
+		auth.scoped_tokens.push_back(std::move(scope));
+	}
+}
+
+}  // namespace
+
 void decode_fields(config::Fields& f, Config& c) {
+	std::vector<std::string> files;
+	f("scoped_token_files", files);
 	decode_common(f, c.common);
 	f("http", c.http)("max_range", c.max_range)("trace_lookback", c.trace_lookback)(
 	        "max_chain_depth", c.max_chain_depth)("max_events", c.max_events)(
@@ -22,6 +65,10 @@ void decode_fields(config::Fields& f, Config& c) {
 	        "storage", c.storage)("trace_backend", c.trace_backend)("causality_tenant", c.causality_tenant)(
 	        "simulation_calibrations", c.simulation_calibrations)("persist_calibrations", c.persist_calibrations)(
 	        "simulation", c.simulation);
+	if (files.size() > 128)
+		throw Error("query auth: too many scoped token files");
+	for (const auto& file : files)
+		append_scopes(file, c.auth);
 }
 
 void Config::validate() const {
@@ -32,6 +79,9 @@ void Config::validate() const {
 	auto effective = auth;
 	effective.allow_mtls = http.tls.enabled && http.tls.require_client_cert && auth.scoped_tokens.empty();
 	effective.check();
+	for (const auto& scope : auth.scoped_tokens)
+		if (!scope.tenant.empty() && scope.tenant != causality_tenant)
+			throw Error("query auth: scoped tenant mismatch");
 	rate_limit.validate();
 	simulation.validate();
 	if ((simulation.publish_predictions && causality_tenant.empty()) ||

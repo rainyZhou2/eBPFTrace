@@ -104,6 +104,12 @@ void Config::validate() const {
 	}
 }
 
+void verify_storage(const Config& cfg) {
+	if (cfg.causality_tenant.empty())
+		throw Error("schema verification requires a causality tenant");
+	storage::verify_causality_schema(cfg.storage);
+}
+
 void run(std::stop_token st, const Config& cfg) {
 	auto log = log::make(cfg.common.log, "etrace-query");
 	telemetry::Registry reg;

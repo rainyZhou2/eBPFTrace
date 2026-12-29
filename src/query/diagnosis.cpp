@@ -281,6 +281,8 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 			           }
 			           if (e->has_collective()) {
 				           row["group"] = e->collective().group_uuid();
+				           row["membership_epoch"] = std::to_string(e->collective().membership_epoch());
+				           row["sequence_namespace"] = e->collective().sequence_namespace();
 				           row["collective_sequence"] = std::to_string(e->collective().sequence());
 				           row["rank"] = e->collective().rank();
 				           row["phase"] = v1::Phase_Name(e->collective().phase());

@@ -153,7 +153,7 @@ FactOptions DynamicSessionSpec::to_fact_options(const std::string& kill_file) co
 	fo.allowed_probes = allowed_probes;
 	fo.startup_probes = startup_probes;
 	fo.sdk_socket = sdk_socket;
-	if (!binding_id.empty())
+	if (!binding_id.empty() && !sdk_socket.empty())
 		fo.sdk_peer_pid = target_pid;
 	if (events_per_second > 0) {
 		fo.events_per_second = std::min(fo.events_per_second, events_per_second);

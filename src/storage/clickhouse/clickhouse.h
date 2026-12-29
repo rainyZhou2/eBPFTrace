@@ -81,6 +81,7 @@ public:
 
 	void migrate();
 	void execute(const std::string& sql);
+	void verify_schema();
 
 	int64_t snapshot_expiration(int64_t cutoff) const override;
 	causality::TopologyCandidates candidates(std::string_view tenant,

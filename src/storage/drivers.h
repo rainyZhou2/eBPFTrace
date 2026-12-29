@@ -7,8 +7,7 @@
 
 namespace etrace::storage {
 
-// open builds the configured driver: "memory" or "clickhouse". Adding a
-// driver means implementing Store and adding it here.
+void verify_causality_schema(const config::Plugin& cfg);
 bool supports_causality(const config::Plugin& cfg);
 std::unique_ptr<Store> open(const config::Plugin& cfg);
 

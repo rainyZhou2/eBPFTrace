@@ -10,11 +10,20 @@
 
 namespace etrace::agent {
 
+namespace {
+offcpu::Options source_options(const config::Plugin& cfg) {
+	if (cfg.driver != "offcpu")
+		throw Error(std::format("unknown source \"{}\", available: [offcpu]", cfg.driver));
+	return cfg.options_as<offcpu::Options>();
+}
+}  // namespace
+
+void validate_source(const config::Plugin& cfg) {
+	source_options(cfg);
+}
+
 std::unique_ptr<Source> new_source(const config::Plugin& cfg, Deps deps) {
-	if (cfg.driver == "offcpu") {
-		return std::make_unique<offcpu::Source>(cfg.options_as<offcpu::Options>(), deps);
-	}
-	throw Error(std::format("unknown source \"{}\", available: [offcpu]", cfg.driver));
+	return std::make_unique<offcpu::Source>(source_options(cfg), deps);
 }
 
 std::unique_ptr<Processor> new_processor(const config::Plugin& cfg, Deps deps) {

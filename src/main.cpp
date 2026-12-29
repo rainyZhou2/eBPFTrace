@@ -21,7 +21,7 @@ namespace {
 using namespace etrace;
 
 void usage() {
-	std::cerr << "usage: etrace <command> [-config path]\n"
+	std::cerr << "usage: etrace <command> [-config path] [-check-config]\n"
 	          << "  agent      run the node agent\n"
 	          << "  migrate    apply ClickHouse schema changes once\n"
 	          << "  collector  run the ingest collector\n"
@@ -34,10 +34,16 @@ void usage() {
 }
 
 template <class Config, class Run>
-int serve(const std::string& name, const std::vector<std::string>& args, Run run) {
+int serve(const std::string& name, const std::vector<std::string>& args, Run run,
+          void (*verify)(const Config&) = nullptr) {
 	std::string path = "/etc/etrace/" + name + ".yaml";
 	flags::FlagSet fs(name, std::cerr);
 	fs.string("config", path, "config file path");
+	bool check_config = false;
+	bool check_storage = false;
+	fs.boolean("check-config", check_config, "validate configuration and exit without starting services");
+	if (verify)
+		fs.boolean("check-storage", check_storage, "verify storage schema without writes");
 	std::string expected;
 	if (name == "migrate")
 		fs.string("config-sha256", expected, "expected SHA-256 of the mounted configuration");
@@ -53,6 +59,14 @@ int serve(const std::string& name, const std::vector<std::string>& args, Run run
 		if (!expected.empty() && sha256_hex(data) != expected)
 			throw Error("migration configuration changed");
 		auto cfg = config::parse<Config>(data);
+		if (check_config && check_storage)
+			throw Error("select only one verification mode");
+		if (check_config || check_storage) {
+			if (check_storage)
+				verify(cfg);
+			std::cout << name << (check_storage ? " schema OK\n" : " configuration OK\n");
+			return 0;
+		}
 		lifecycle::SignalWatcher signals;
 		run(signals.token(), cfg);
 	} catch (const std::exception& e) {
@@ -117,7 +131,7 @@ int main(int argc, char** argv) {
 		return serve<app::causality_cli::PushConfig>(name, args, app::causality_cli::push);
 	}
 	if (name == "query") {
-		return serve<app::query::Config>(name, args, app::query::run);
+		return serve<app::query::Config>(name, args, app::query::run, app::query::verify_storage);
 	}
 	usage();
 	return 2;

@@ -52,10 +52,12 @@ void Config::validate() {
 	if (interval < 1s) {
 		throw Error("interval must be at least 1s");
 	}
-	if (!causality.job_id.empty() || causality.linux_events || !causality.sdk_socket.empty() ||
-	    !causality.trusted_stall_socket.empty() || causality.trusted_stall_pid || causality.storage_source_pid ||
-	    causality.triggers() || causality.adaptive || !causality.startup_probes.empty() ||
-	    !causality.allowed_probes.empty()) {
+	for (const auto& source : sources)
+		etrace::agent::validate_source(source);
+	if (!causality.job_id.empty() || causality.sdk_peer_pid || causality.linux_events ||
+	    !causality.sdk_socket.empty() || !causality.trusted_stall_socket.empty() || causality.trusted_stall_pid ||
+	    causality.storage_source_pid || causality.triggers() || causality.adaptive ||
+	    !causality.startup_probes.empty() || !causality.allowed_probes.empty()) {
 		causality.validate();
 	}
 	if (!causality.job_id.empty() || control.enabled()) {

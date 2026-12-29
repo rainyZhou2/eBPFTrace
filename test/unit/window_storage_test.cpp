@@ -78,6 +78,14 @@ protected:
 			store->execute("DROP DATABASE IF EXISTS " + storage::clickhouse::quote_ident(db));
 	}
 };
+TEST_F(WindowStorage, ReadOnlySchemaCheckRejectsMissingEvidenceColumnsWithoutRepairing) {
+	EXPECT_NO_THROW(store->verify_schema());
+	store->execute("ALTER TABLE " + storage::clickhouse::quote_ident(db) +
+	               ".offcpu_events DROP COLUMN evidence_id");
+	EXPECT_THROW(store->verify_schema(), Error);
+	EXPECT_THROW(store->verify_schema(), Error);
+}
+
 TEST_F(WindowStorage, HistoricalTopologyCandidatesRequireExactGenerationScopeAndVisibility) {
 	auto old = make("old", 1, -100);
 	old.set_provider("etrace-storage");

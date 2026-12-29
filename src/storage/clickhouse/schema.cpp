@@ -104,6 +104,27 @@ std::string quote_ident(const std::string& s) {
 	return out + "`";
 }
 
+void Store::verify_schema() {
+	auto verify = [&](const std::string& table, std::string_view columns) {
+		try {
+			execute(std::format("SELECT {} FROM {} LIMIT 0", columns, qualified(table)));
+		} catch (const std::exception&) {
+			throw Error("cannot read required ClickHouse columns in " + table);
+		}
+	};
+	verify(opts_.events_table, "node,start_time,evidence_tenant,evidence_job,evidence_id,pod_uid,chain_wake_stack");
+	verify(opts_.samples_table, "batch_id,stack,chain_wait_stack");
+	verify(opts_.spans_table, "trace_id,span_id");
+	verify("causality_events_v1", "tenant,job,source,sequence,received_ns,trace_key,payload_kind,provider,data");
+	verify("causality_diagnoses_v1", "tenant,id,job,revision,cutoff,publication_version,publication,data");
+	verify("causality_artifacts_v1", "tenant,id,revision,cutoff,digest,data,reader_contract,reader_payloads");
+	verify("causality_resource_index_v2", "tenant,resource_ref,job,bucket,salt");
+	verify("causality_index_progress_v1", "tenant,job,through_ns");
+	verify("causality_lifecycle_v1", "tenant,job,resource_kind");
+	verify("causality_coverage_v1", "tenant,diagnosis_id,accepted_events");
+	verify("causality_edges_v1", "tenant,diagnosis_id,revision");
+}
+
 void Options::validate() const {
 	if (worker_contract_revision > 1)
 		throw Error("unsupported worker contract revision");

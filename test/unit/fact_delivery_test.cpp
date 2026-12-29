@@ -168,6 +168,21 @@ exporter:
 	EXPECT_THROW(config::parse<app::agent::Config>(cfg), Error);
 }
 
+TEST(FactDelivery, PinsConfiguredSdkPeerToSingleTarget) {
+	const auto cfg = R"(
+node: node
+exporter: {driver: grpc, options: {target: "collector:4317", token: ingest, tls: {enabled: true}}}
+causality: {job_id: job, target_pid: 21, sdk_socket: /run/etrace/facts.sock, sdk_peer_pid: 21}
+)";
+	auto loaded = config::parse<app::agent::Config>(cfg);
+	EXPECT_EQ(loaded.causality.sdk_peer_pid, 21u);
+	loaded.causality.sdk_peer_pid = 22;
+	EXPECT_THROW(loaded.validate(), Error);
+	loaded.causality.sdk_peer_pid = 21;
+	loaded.causality.sdk_socket.clear();
+	EXPECT_THROW(loaded.validate(), Error);
+}
+
 TEST(FactDelivery, DynamicSessionsRequireIndependentAuthenticatedFactTransport) {
 	const std::string cfg = R"(
 node: host1

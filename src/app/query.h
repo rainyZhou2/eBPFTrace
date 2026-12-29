@@ -34,6 +34,7 @@ struct Config {
 
 void decode_fields(config::Fields& f, Config& c);
 
+void verify_storage(const Config& cfg);
 void run(std::stop_token st, const Config& cfg);
 
 }  // namespace etrace::app::query

@@ -70,8 +70,7 @@ public:
 	virtual void export_batch(std::stop_token st, const model::Batch& b) = 0;
 };
 
-// The factories build the configured driver or throw Error naming the
-// available ones.
+void validate_source(const config::Plugin& cfg);
 std::unique_ptr<Source> new_source(const config::Plugin& cfg, Deps deps);
 std::unique_ptr<Processor> new_processor(const config::Plugin& cfg, Deps deps);
 std::unique_ptr<Exporter> new_exporter(const config::Plugin& cfg, Deps deps);

@@ -157,6 +157,18 @@ jobs:
         if: matrix.arch != 'amd64'
         run: make build BUILDER="${BUILDER_IMAGE}"
 
+      - uses: actions/setup-go@v5
+        if: matrix.arch == 'amd64'
+        with:
+          go-version: "1.25.x"
+          cache-dependency-path: |
+            deploy/fleet/go.sum
+            test/fleet/go.sum
+
+      - name: Verify scoped Query access and ClickHouse migrations over TLS
+        if: matrix.arch == 'amd64'
+        run: make test-fleet-query BUILDER="${BUILDER_IMAGE}" CLICKHOUSE_IMAGE=clickhouse/clickhouse-server:24.8
+
       - name: Upload the release binary
         uses: actions/upload-artifact@v4
         with:

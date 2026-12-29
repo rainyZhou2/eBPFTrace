@@ -163,14 +163,16 @@ TEST_F(ImpactPath, AggregateBindsEveryReadyMemberAndCapsAgainstTheSecondLatest) 
 	auto& earlier = service("rank", 100, 162);
 	auto& done = service("target", 180, 180);
 	done.mutable_execution()->set_kind(v1::TARGET_BOUNDARY);
-	auto solve_gate = [&](int gate_time, bool complete, bool duplicate) {
+	auto solve_gate = [&](int gate_time, bool complete, bool duplicate, unsigned quorum = 0) {
 		detail::Solved result;
 		Window window(input, {}, result.diagnosis);
 		result.events = {&seed, &earlier, &done};
 		result.graph = {{80, {}}, {62, {}}, {0, {3}}, {0, {0, 1}}};
 		auto* gate = result.diagnosis.add_aggregate_nodes();
 		gate->set_aggregate_id("group");
-		gate->set_predicate(v1::ALL);
+		gate->set_predicate(quorum ? v1::QUORUM : v1::ALL);
+		if (quorum)
+			gate->set_quorum(quorum);
 		gate->set_complete(complete);
 		gate->set_maximum_ready_ns(gate_time);
 		gate->set_upper_ready_ns(gate_time);
@@ -194,6 +196,12 @@ TEST_F(ImpactPath, AggregateBindsEveryReadyMemberAndCapsAgainstTheSecondLatest) 
 	EXPECT_FALSE(solve_gate(181, true, false).has_delay_ns());
 	EXPECT_FALSE(solve_gate(180, false, false).has_delay_ns());
 	EXPECT_FALSE(solve_gate(180, true, true).has_delay_ns());
+	EXPECT_FALSE(solve_gate(162, true, false, 1).has_delay_ns());
+	*earlier.mutable_execution()->mutable_end() = stamp(192);
+	auto first = solve_gate(180, true, false, 1);
+	EXPECT_EQ(first.strongest_claim(), "L2") << first.DebugString();
+	*earlier.mutable_execution()->mutable_end() = stamp(180);
+	EXPECT_FALSE(solve_gate(180, true, false, 1).has_delay_ns());
 }
 
 TEST_F(ImpactPath, ClosedAnyAndQuorumKeepWitnessAndRejectFasterUnselectedWork) {
@@ -274,6 +282,13 @@ TEST_F(ImpactPath, ConcurrentPoolNeedsSpareCapacityAndProvenIndependentOccupants
 	other.mutable_replay_resource()->set_members_complete(true);
 	other.mutable_replay_resource()->set_capacity(1);
 	seed.mutable_replay_resource()->set_capacity(1);
+	EXPECT_FALSE(target().has_delay_ns());
+	*other.mutable_stamp() = stamp(180);
+	*other.mutable_execution()->mutable_end() = stamp(200);
+	other.set_replay_release_ns(15);
+	auto queued = target();
+	EXPECT_EQ(queued.strongest_claim(), "L2") << queued.DebugString();
+	*other.mutable_stamp() = stamp(182);
 	EXPECT_FALSE(target().has_delay_ns());
 }
 

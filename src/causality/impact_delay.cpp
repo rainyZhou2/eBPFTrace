@@ -1,4 +1,5 @@
 #include "causality/impact_delay.h"
+#include "analysis/counterfactual.h"
 #include "analysis/storage_io.h"
 #include "causality/replay_evidence.h"
 #include "platform/hex.h"
@@ -193,11 +194,14 @@ std::optional<int64_t> completion(const Solved& result, size_t index) {
 	    !gate.failed_ranks().empty() || gate.members().empty() ||
 	    result.graph[index].prerequisites.size() != static_cast<size_t>(gate.members_size()))
 		return {};
-	if (gate.predicate() != v1::ALL && ((gate.predicate() != v1::ANY && gate.predicate() != v1::QUORUM) ||
-	                                    gate.quorum() != static_cast<uint32_t>(gate.members_size())))
+	const size_t threshold = gate.predicate() == v1::ALL      ? static_cast<size_t>(gate.members_size())
+	                         : gate.predicate() == v1::ANY    ? 1
+	                         : gate.predicate() == v1::QUORUM ? gate.quorum()
+	                                                          : 0;
+	if (!threshold || threshold > static_cast<size_t>(gate.members_size()))
 		return {};
+	std::vector<int64_t> readiness;
 	// CollectiveGraph::link preserves the rank-ordered member positions of each materialized gate.
-	int64_t latest = INT64_MIN;
 	for (int i = 0; i < gate.members_size(); ++i) {
 		const auto& member = gate.members(i);
 		const auto position = result.graph[index].prerequisites[i];
@@ -209,9 +213,11 @@ std::optional<int64_t> completion(const Solved& result, size_t index) {
 		const auto& at = dependency_time(*result.events[position], true);
 		if (!exact(at) || at.normalized_ns() != member.latest_ns())
 			return {};
-		latest = std::max(latest, member.latest_ns());
+		readiness.push_back(member.latest_ns());
 	}
-	if (latest != gate.maximum_ready_ns())
+	std::ranges::sort(readiness);
+	const auto latest = readiness[threshold - 1];
+	if ((threshold < readiness.size() && readiness[threshold] == latest) || latest != gate.maximum_ready_ns())
 		return {};
 	return latest;
 }
@@ -225,14 +231,14 @@ bool overlapping_work(const v1::Event& seed, const v1::Event& other) {
 	return !a || !b || (a->earliest < end(seed)->normalized_ns() && b->latest > seed.stamp().normalized_ns());
 }
 
-bool uncontended(const Window& window, const v1::Event& event) {
+bool verified_schedule(const Window& window, const v1::Event& event) {
 	if (!event.has_replay_resource())
 		return true;
 	if (!verified_pool_member(event) || window.incomplete_index || window.incomplete_candidates)
 		return false;
 	const auto& spec = event.replay_resource();
 	const auto members = window.events_for_resource(key(spec.pool()));
-	if (members.empty() || members.size() > spec.capacity())
+	if (members.empty() || members.size() > window.candidate_limit())
 		return false;
 	for (const auto* member : members) {
 		if (window.interrupted() || !verified_pool_member(*member) || !window.contains_interval(*member) ||
@@ -242,6 +248,38 @@ bool uncontended(const Window& window, const v1::Event& event) {
 		    key(member->replay_resource().pool()) != key(spec.pool()))
 			return false;
 	}
+	if (members.size() <= spec.capacity())
+		return true;
+	std::vector<SimTask> tasks;
+	int64_t first = INT64_MAX;
+	uint64_t released = UINT64_MAX;
+	for (const auto* e : members) {
+		const auto* finish = end(*e);
+		if (!finish || !exact(e->stamp()) || !exact(*finish) || e->dependencies_size() ||
+		    e->stamp().normalized_ns() >= finish->normalized_ns() ||
+		    !(e->execution().predecessors_complete() || e->activity().predecessors_complete() ||
+		      e->storage_io().phase() == IO::DEVICE_SERVICE))
+			return false;
+		const auto duration = elapsed(e->stamp(), *finish);
+		if (!duration || *duration != distance(e->stamp().normalized_ns(), finish->normalized_ns()))
+			return false;
+		first = std::min(first, e->stamp().normalized_ns());
+		released = std::min(released, e->replay_release_ns());
+		auto& task = tasks.emplace_back();
+		task.resource_pool = "pool";
+		task.duration_ns = *duration;
+		task.release_ns = e->replay_release_ns();
+		task.priority = e->replay_resource().priority();
+		task.source = e->id().source_instance();
+		task.sequence = e->id().sequence();
+	}
+	const auto schedule = simulate_discrete_events(tasks, {{"pool", spec.capacity()}}, 0);
+	if (!schedule.valid || window.interrupted())
+		return false;
+	for (size_t i = 0; i < members.size(); ++i)
+		if (schedule.start_ns[i] < released ||
+		    schedule.start_ns[i] - released != distance(first, members[i]->stamp().normalized_ns()))
+			return false;
 	return true;
 }
 
@@ -347,8 +385,8 @@ void assess_delay(const Solved& result, const Window& window, const std::vector<
 		return missing("comparable_baseline");
 	if (!c.independent() || !is_lower_hex(c.context_digest(), 64))
 		return missing("shared_confounder");
-	if (!end(seed) || !exact(seed.stamp()) || !exact(*end(seed)) || !uncontended(window, seed) ||
-	    seed.replay_release_ns() ||
+	if (!end(seed) || !exact(seed.stamp()) || !exact(*end(seed)) || !verified_schedule(window, seed) ||
+	    (seed.replay_release_ns() && !seed.has_replay_resource()) ||
 	    (seed.has_storage_io() &&
 	     (io.outcome() != v1::SATISFIED || io.operation().empty() || io.phase() != IO::DEVICE_SERVICE ||
 	      (io.attempt() != 1 && !retry(window, seed)))))
@@ -369,7 +407,7 @@ void assess_delay(const Solved& result, const Window& window, const std::vector<
 			const auto& child = *result.events[child_index];
 			participants.insert(key(child.id()));
 			const auto& at = dependency_time(child, false);
-			if (!exact(at) || *before > at.normalized_ns() || !uncontended(window, child))
+			if (!exact(at) || *before > at.normalized_ns() || !verified_schedule(window, child))
 				return missing("unverified_delay_path");
 			const auto& s = child.storage_io();
 			if (s.phase() == IO::CONSUME || child.has_wait()) {
@@ -381,7 +419,7 @@ void assess_delay(const Solved& result, const Window& window, const std::vector<
 			}
 			if (!child.has_storage_io() && !child.has_wait() && at.normalized_ns() != *before)
 				return missing("unmodeled_slack");
-			if (child.replay_release_ns())
+			if (child.replay_release_ns() && !child.has_replay_resource())
 				return missing("unverified_release");
 			if ((s.phase() == IO::COMMIT || s.phase() == IO::EC_DECODE) &&
 			    (s.required() != parents.size() ||
@@ -394,8 +432,12 @@ void assess_delay(const Solved& result, const Window& window, const std::vector<
 				participants.insert(key(ref));
 			for (auto& ref : s.replay_gate().candidates())
 				participants.insert(key(ref));
-		} else if (!completion(result, child_index)) {
-			return missing("unverified_aggregate");
+		} else {
+			const auto ready = completion(result, child_index);
+			if (!ready)
+				return missing("unverified_aggregate");
+			if (*ready != *before)
+				return missing("noncritical_branch");
 		}
 		for (auto other : parents) {
 			if (other == path[j])
@@ -405,6 +447,8 @@ void assess_delay(const Solved& result, const Window& window, const std::vector<
 				return missing("unverified_alternatives");
 			if (other < result.events.size())
 				participants.insert(key(result.events[other]->id()));
+			if (child_index >= result.events.size() && *t > *before)
+				continue;
 			if (*t >= *before) {
 				if (other < result.events.size())
 					*target.add_contradicting_refs() = result.events[other]->id();

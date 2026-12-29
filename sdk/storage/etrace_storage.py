@@ -278,12 +278,31 @@ class Trace:
             observed = {name for name, (s, _) in self.services.items() if request_key(s) == request_key(request)}
             require(mode in ("ANY", "QUORUM") and not multipart and len(names) <= 64
                     and len(set(names)) == len(names) and set(names) == observed and set(selected) <= observed
-                    and all(proof[k] is True for k in ("complete", "no_cancellation", "equivalent")),
+                    and all(proof[k] is True for k in ("complete", "equivalent"))
+                    and type(proof["no_cancellation"]) is bool,
                     "unproven replica race")
             require(all(self.services[name][0]["status"] == self.services[name][0]["ack_status"] == "SATISFIED"
                         for name in names), "unsuccessful replica")
-            body["replay_gate"] = dict(complete=True, no_cancellation=True, equivalent=True,
-                                       candidates=[self.acks[name] for name in names])
+            gate = dict(complete=True, no_cancellation=proof["no_cancellation"], equivalent=True,
+                        candidates=[self.acks[name] for name in names])
+            if proof["no_cancellation"]:
+                require(not {"winner_costs", "cancellation_barrier_ns"}.intersection(proof),
+                        "unexpected cancellation costs")
+            else:
+                costs = proof["winner_costs"]
+                barrier = number(proof["cancellation_barrier_ns"], 0)
+                finish = max(s["ack_ns"] for s in services)
+                require(isinstance(costs, dict) and set(costs) == observed and at - finish == barrier,
+                        "incomplete cancellation measurements")
+                measured = []
+                for name in names:
+                    ack = self.services[name][0]["ack_ns"]
+                    cost = number(costs[name], 0)
+                    require((name in selected or ack >= finish) and (ack != finish or cost == barrier),
+                            "conflicting winning acknowledgement")
+                    measured.append(dict(winner=self.acks[name], cancellation_ns=str(cost)))
+                gate.update(cancellation_barrier_ns=str(barrier), winner_costs=measured)
+            body["replay_gate"] = gate
         if "decode_start_ns" in commit:
             require(mode == "QUORUM" and request["operation"] == "READ", "invalid decoder")
             start = number(commit["decode_start_ns"], max(s["ack_ns"] for s in services), commit["decode_ns"])

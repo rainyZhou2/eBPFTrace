@@ -363,6 +363,35 @@ TEST(StorageIO, ReplayReevaluatesOnlyCompleteNonCancellingReplicaRaces) {
 	gate.set_no_cancellation(false);
 	EXPECT_FALSE(simulate(trace.input, {change}, check).has_signed_delta_ns());
 }
+TEST(StorageIO, CancellationUsesMeasuredWinningAcknowledgement) {
+	StorageTrace trace;
+	const auto& other = trace.replica("other", 100);
+	const auto& first = trace.replica("first", 60);
+	trace.join(first);
+	auto& commit = *trace.input.mutable_events(4)->mutable_storage_io();
+	commit.set_acknowledgement(v1::ANY);
+	auto& gate = *commit.mutable_replay_gate();
+	gate.set_complete(true);
+	gate.set_equivalent(true);
+	gate.set_cancellation_barrier_ns(59);
+	for (auto* ack : {&first, &other}) {
+		*gate.add_candidates() = ack->id();
+		auto& cost = *gate.add_winner_costs();
+		*cost.mutable_winner() = ack->id();
+		cost.set_cancellation_ns(ack == &first ? 59 : 10);
+	}
+	v1::Intervention change;
+	*change.mutable_event() = trace.input.events(0).id();
+	change.set_reduction_ns(80);
+	CalibrationCheck check{true, .01, 120,
+	                       CalibrationScope{"tenant", "job", "io6", 1, 1, scenario_key({change}), false, true}};
+	auto result = simulate(trace.input, {change}, check);
+	ASSERT_TRUE(result.has_signed_delta_ns()) << result.DebugString();
+	EXPECT_EQ(result.signed_delta_ns(), 89);
+	gate.mutable_winner_costs(0)->set_cancellation_ns(58);
+	EXPECT_FALSE(simulate(trace.input, {change}, check).has_signed_delta_ns());
+}
+
 TEST(StorageIO, ReplicaRaceAdmitsOnlyValidatedPoolReleaseAndService) {
 	StorageTrace trace;
 	const auto& other = trace.replica("other", 100);

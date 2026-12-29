@@ -49,6 +49,17 @@ SimResult simulate_discrete_events(const std::vector<SimTask>& tasks, const std:
 			out.status = "invalid_quorum";
 			return out;
 		}
+		const auto& task = tasks[i];
+		if ((!task.winner_durations.empty() || task.timeout_ns) &&
+		    (!task.minimum_ready || !task.resource_pool.empty() || reductions.contains(i) ||
+		     (task.timeout_ns && *task.timeout_ns < task.release_ns) ||
+		     (!task.winner_durations.empty() && (task.winner_durations.size() != pending[i] ||
+		                                         !std::ranges::all_of(task.prerequisites, [&](auto id) {
+			                                         return task.winner_durations.contains(id);
+		                                         }))))) {
+			out.status = "invalid_exit_cost";
+			return out;
+		}
 		has_threshold |= tasks[i].minimum_ready != 0;
 		for (auto p : tasks[i].prerequisites) {
 			if (p >= tasks.size() || last_edge[p] == i) {
@@ -82,6 +93,8 @@ SimResult simulate_discrete_events(const std::vector<SimTask>& tasks, const std:
 	out.start_ns.assign(tasks.size(), 0);
 	out.finish_ns.assign(tasks.size(), 0);
 	std::vector<uint64_t> ready_at(tasks.size(), 0);
+	std::vector<std::optional<uint64_t>> costs(tasks.size());
+	std::vector<bool> resolved(tasks.size());
 
 	struct ReadyItem {
 		uint64_t ready_ns;
@@ -89,10 +102,13 @@ SimResult simulate_discrete_events(const std::vector<SimTask>& tasks, const std:
 		size_t id;
 		std::string_view source;
 		uint64_t sequence;
+		bool timer = false;
 		bool operator>(const ReadyItem& o) const {
 			if (ready_ns != o.ready_ns) {
 				return ready_ns > o.ready_ns;
 			}
+			if (timer != o.timer)
+				return !timer;
 			if (priority != o.priority) {
 				return priority < o.priority;
 			}
@@ -105,6 +121,8 @@ SimResult simulate_discrete_events(const std::vector<SimTask>& tasks, const std:
 		pq.push({std::max(ready_at[i], task.release_ns), task.priority, i, task.source, task.sequence});
 	};
 	for (size_t i = 0; i < tasks.size(); ++i) {
+		if (tasks[i].timeout_ns)
+			pq.push({*tasks[i].timeout_ns, 0, i, tasks[i].source, tasks[i].sequence, true});
 		if (pending[i] == 0) {
 			enqueue(i);
 		}
@@ -118,8 +136,24 @@ SimResult simulate_discrete_events(const std::vector<SimTask>& tasks, const std:
 			const auto [finish, parent] = completions.top();
 			completions.pop();
 			for (auto child : dependents[parent]) {
-				if (!pending[child])
+				const auto& exits = tasks[child].winner_durations;
+				if (!exits.empty() && ready_at[child] == finish && costs[child] &&
+				    *costs[child] != exits.at(parent)) {
+					out.status = "ambiguous_winner_cost";
+					return out;
+				}
+				if (!pending[child] || resolved[child])
 					continue;
+				if (!exits.empty()) {
+					if (ready_at[child] != finish)
+						costs[child].reset();
+					if (!costs[child])
+						costs[child] = exits.at(parent);
+					else if (*costs[child] != exits.at(parent)) {
+						out.status = "ambiguous_winner_cost";
+						return out;
+					}
+				}
 				ready_at[child] = finish;
 				if (!--pending[child])
 					enqueue(child);
@@ -129,6 +163,8 @@ SimResult simulate_discrete_events(const std::vector<SimTask>& tasks, const std:
 		const auto item = pq.top();
 		pq.pop();
 		const size_t u = item.id;
+		if (resolved[u])
+			continue;
 		uint64_t start = item.ready_ns;
 
 		if (!tasks[u].resource_pool.empty()) {
@@ -143,13 +179,19 @@ SimResult simulate_discrete_events(const std::vector<SimTask>& tasks, const std:
 		}
 
 		auto red = reductions.find(u);
-		const uint64_t dur = tasks[u].duration_ns -
-		                     (red == reductions.end() ? 0 : std::min(red->second, tasks[u].duration_ns));
+		const uint64_t dur =
+		        item.timer
+		                ? tasks[u].timeout_exit_ns
+		                : costs[u].value_or(tasks[u].duration_ns) -
+		                          (red == reductions.end() ? 0 : std::min(red->second, tasks[u].duration_ns));
 		uint64_t finish;
 		if (!add_duration(start, dur, finish)) {
 			out.status = "duration_overflow";
 			return out;
 		}
+		if (!item.timer && tasks[u].timeout_ns && finish >= *tasks[u].timeout_ns)
+			continue;
+		resolved[u] = true;
 		out.start_ns[u] = start;
 		out.finish_ns[u] = finish;
 

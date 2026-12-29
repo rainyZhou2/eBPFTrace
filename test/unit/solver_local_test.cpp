@@ -434,8 +434,10 @@ TEST_F(LocalSolver, ActiveWaitCycleIncludesOwnersAndNeverCombinesDifferentHosts)
 	ASSERT_EQ(out.wait_cycles_size(), 1);
 	EXPECT_EQ(out.wait_cycles(0).evidence_refs_size(), 4);
 	EXPECT_TRUE(reason(out, "confirmed_wait_for_cycle"));
-	for (auto* e : {&acquireA, &acquireB})
+	for (auto* e : {&acquireA, &acquireB}) {
 		e->mutable_resources(0)->set_kind("exclusive_lease");
+		e->mutable_synchronization()->set_lease_until_ns(1200);
+	}
 	for (auto* e : {&waitA, &waitB})
 		e->mutable_wait()->mutable_prerequisites(0)->set_kind("exclusive_lease");
 	EXPECT_TRUE(reason(solve(input), "confirmed_wait_for_cycle"));
@@ -488,7 +490,20 @@ TEST_F(LocalSolver, CrossHostCycleRequiresExplicitJobWideExclusiveOwnership) {
 		wait.set_mode(v1::ALL);
 		*wait.add_prerequisites() = waiter == &first ? lease.resources(0) : slot.resources(0);
 	}
+	EXPECT_FALSE(reason(solve(input), "confirmed_wait_for_cycle"));
+	lease.mutable_synchronization()->set_lease_until_ns(1200);
 	EXPECT_TRUE(reason(solve(input), "confirmed_wait_for_cycle"));
+	auto& prior = *input.add_lifecycle_context();
+	prior = lease;
+	prior.mutable_id()->set_source_instance("allocator");
+	prior.set_host_id("control");
+	prior.mutable_stamp()->set_normalized_ns(input.begin_ns() - 1);
+	*prior.mutable_lifecycle()->mutable_resource() = lease.resources(0);
+	prior.mutable_lifecycle()->set_action(v1::ResourceLifecycle::DESTROY);
+	EXPECT_FALSE(reason(solve(input), "confirmed_wait_for_cycle"));
+	prior.mutable_lifecycle()->set_action(v1::ResourceLifecycle::CREATE);
+	EXPECT_TRUE(reason(solve(input), "confirmed_wait_for_cycle"));
+	input.clear_lifecycle_context();
 	lease.mutable_stamp()->set_uncertainty_ns(10);
 	EXPECT_FALSE(reason(solve(input), "confirmed_wait_for_cycle"));
 	lease.mutable_stamp()->set_uncertainty_ns(0);
@@ -695,6 +710,21 @@ TEST_F(LocalSolver, ReplayClosedWaitReselectsWinner) {
 	auto with_cancel = simulate(input, {change}, check);
 	ASSERT_TRUE(with_cancel.has_benefit_ns()) << with_cancel.DebugString();
 	EXPECT_EQ(with_cancel.benefit_ns(), 20);
+	for (const auto* e : {&first, &second}) {
+		auto& cost = *gate.add_winner_costs();
+		*cost.mutable_winner() = e->id();
+		cost.set_cancellation_ns(e == &first ? 5 : 12);
+	}
+	auto variable = simulate(input, {change}, check);
+	ASSERT_TRUE(variable.has_benefit_ns()) << variable.DebugString();
+	EXPECT_EQ(variable.benefit_ns(), 13);
+	gate.mutable_winner_costs(1)->set_cancellation_ns(80);
+	EXPECT_FALSE(simulate(input, {change}, check).has_benefit_ns());
+	gate.set_timeout_exit_ns(3);
+	auto timed = simulate(input, {change}, check);
+	EXPECT_EQ(timed.scenario_ns(), 63u) << timed.DebugString();
+	gate.clear_winner_costs();
+	gate.clear_timeout_exit_ns();
 	wait.set_timeout_ns(44);
 	EXPECT_FALSE(simulate(input, {change}, check).has_benefit_ns());
 	wait.clear_timeout_ns();

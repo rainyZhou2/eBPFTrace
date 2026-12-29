@@ -113,6 +113,12 @@ bool bind_wait(Solved& result, const Window& window, size_t i, size_t& remaining
 	    (wait.has_timeout_ns() &&
 	     distance(event.stamp().normalized_ns(), wait.end().normalized_ns()) >= wait.timeout_ns()))
 		return false;
+	for (const auto& cost : gate.winner_costs()) {
+		const auto* winner = window.find_event(key(cost.winner()));
+		if (!winner || (end(*winner) && end(*winner)->normalized_ns() == latest &&
+		                cost.cancellation_ns() != gate.cancellation_barrier_ns()))
+			return false;
+	}
 	result.graph[i].duration = gate.cancellation_barrier_ns();
 	thresholds.emplace(i, k);
 	return true;
@@ -283,8 +289,18 @@ bool bind_replica_races(Solved& result, const v1::WindowInput& input, const Solv
 			auto parent = result.positions.find(key(ref));
 			if (selected != (parent != result.positions.end()))
 				return false;
-			auto begin = bind_storage_chain(result, window, *service, selected ? parent->second : i,
-			                                selected, remaining, budget);
+			size_t child = selected ? parent->second : i;
+			if (!selected && !gate.winner_costs().empty()) {
+				if (!remaining || result.events.size() >= budget.max_events)
+					return false;
+				--remaining;
+				child = result.events.size();
+				result.positions.emplace(key(ref), child);
+				result.events.push_back(ack);
+				result.graph.push_back({0, {}});
+				result.graph[i].prerequisites.push_back(child);
+			}
+			auto begin = bind_storage_chain(result, window, *service, child, selected, remaining, budget);
 			if (!begin || (ack_overhead && *ack_overhead != overhead))
 				return false;
 			if (!service->has_replay_resource()) {
@@ -300,6 +316,14 @@ bool bind_replica_races(Solved& result, const v1::WindowInput& input, const Solv
 		}
 		if (!observed.empty() || earliest_loser < latest_winner)
 			return false;
+		for (const auto& cost : gate.winner_costs()) {
+			const auto* winner = window.find_event(key(cost.winner()));
+			if (!winner || !ack_overhead || !exact(winner->stamp()) ||
+			    (winner->stamp().normalized_ns() >= latest_winner &&
+			     distance(latest_winner, winner->stamp().normalized_ns()) == *ack_overhead &&
+			     cost.cancellation_ns() != gate.cancellation_barrier_ns()))
+				return false;
+		}
 		if (gate.has_cancellation_barrier_ns()) {
 			uint64_t exit_cost;
 			if (!ack_overhead || !exact(commit.stamp()) || latest_winner > commit.stamp().normalized_ns() ||
@@ -353,27 +377,31 @@ bool progress_modeled(const Solved& result, size_t node) {
 			return bytes && bytes == e.collective().bytes();
 		}
 	}
-	const auto& ref = e.has_activity() ? e.activity().progress_service() : e.collective().progress_service();
-	if (!valid(ref))
-		return false;
-	const auto pos = result.positions.find(key(ref));
-	if (pos == result.positions.end() || pos->second >= result.events.size() ||
-	    !result.graph[pos->second].duration.value_or(0))
-		return false;
-	const auto& work = *result.events[pos->second];
-	const auto* gpu = e.has_activity() ? device(e) : &e.collective().device();
-	if (!gpu || !stable(*gpu) || !has_resource(work, *gpu) || work.host_id() != e.host_id() ||
-	    !work.execution().predecessors_complete() || work.execution().kind() != v1::RESOURCE_SERVICE ||
-	    !exact(work.stamp()) || !exact(work.execution().end()) ||
-	    !std::ranges::any_of(work.resources(), [&](const auto& r) {
-		    return r.kind() == "communication_progress" && stable(r) && has_resource(e, r);
-	    }))
-		return false;
-	const auto& parents = result.graph[node].prerequisites;
-	return std::ranges::find(parents, pos->second) != parents.end() &&
-	       (!e.has_activity() || work.stamp().normalized_ns() >= e.stamp().normalized_ns()) &&
-	       work.execution().end().normalized_ns() <=
-	               (e.has_activity() ? e.activity().end() : e.stamp()).normalized_ns();
+	auto verified = [&](const v1::EventId& ref) {
+		if (!valid(ref))
+			return false;
+		const auto pos = result.positions.find(key(ref));
+		if (pos == result.positions.end() || pos->second >= result.events.size() ||
+		    !result.graph[pos->second].duration.value_or(0))
+			return false;
+		const auto& work = *result.events[pos->second];
+		const auto* gpu = e.has_activity() ? device(e) : &e.collective().device();
+		if (!gpu || !stable(*gpu) || !has_resource(work, *gpu) || work.host_id() != e.host_id() ||
+		    !work.execution().predecessors_complete() || work.execution().kind() != v1::RESOURCE_SERVICE ||
+		    !exact(work.stamp()) || !exact(work.execution().end()) ||
+		    !std::ranges::any_of(work.resources(), [&](const auto& r) {
+			    return r.kind() == "communication_progress" && stable(r) && has_resource(e, r);
+		    }))
+			return false;
+		const auto& parents = result.graph[node].prerequisites;
+		return std::ranges::find(parents, pos->second) != parents.end() &&
+		       (!e.has_activity() || work.stamp().normalized_ns() >= e.stamp().normalized_ns()) &&
+		       work.execution().end().normalized_ns() <=
+		               (e.has_activity() ? e.activity().end() : e.stamp()).normalized_ns();
+	};
+	if (e.has_collective() && e.collective().progress_services_size())
+		return std::ranges::all_of(e.collective().progress_services(), verified);
+	return verified(e.has_activity() ? e.activity().progress_service() : e.collective().progress_service());
 }
 
 void allocation_delta(const Solved& result, const std::vector<uint64_t>& baseline,

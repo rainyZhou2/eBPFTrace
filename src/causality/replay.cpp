@@ -121,9 +121,13 @@ struct Model {
 				return "incomplete_resource_pool";
 			queued_starts.emplace(index, distance(earliest, e.stamp().normalized_ns()));
 		}
+		bool dynamic_exit = false;
 		for (const auto& threshold : thresholds) {
 			const auto i = threshold.first;
 			const auto& event = *result.events[i];
+			const auto& gate =
+			        event.has_wait() ? event.wait().replay_gate() : event.storage_io().replay_gate();
+			dynamic_exit |= gate.has_timeout_exit_ns() || !gate.winner_costs().empty();
 			if (!event.has_wait())
 				continue;
 			const auto start = distance(earliest, event.stamp().normalized_ns());
@@ -131,7 +135,8 @@ struct Model {
 				uint64_t deadline;
 				if (!add_duration(start, event.wait().timeout_ns(), deadline))
 					return "invalid_timeout";
-				deadlines.emplace(i, deadline);
+				if (!gate.has_timeout_exit_ns())
+					deadlines.emplace(i, deadline);
 			}
 			for (auto index : result.graph[i].prerequisites) {
 				const auto& parent = *result.events[index];
@@ -142,7 +147,7 @@ struct Model {
 				queued_starts.emplace(index, distance(earliest, parent.stamp().normalized_ns()));
 			}
 		}
-		if (pools.empty()) {
+		if (pools.empty() && !dynamic_exit) {
 			dag.emplace(std::move(result.graph), 0, std::move(thresholds));
 		} else {
 			if (result.graph.size() < result.events.size())
@@ -175,7 +180,32 @@ struct Model {
 				task.release_ns = result.graph[i].release_ns;
 				task.source = result.events[i]->id().source_instance();
 				task.sequence = result.events[i]->id().sequence();
-				if (strict && task.duration_ns && !result.events[i]->has_replay_release_ns())
+				const auto& e = *result.events[i];
+				const auto& gate = e.has_wait() ? e.wait().replay_gate() : e.storage_io().replay_gate();
+				if (task.minimum_ready && !gate.winner_costs().empty()) {
+					if (task.duration_ns < gate.cancellation_barrier_ns())
+						return "invalid_exit_cost";
+					const auto base = task.duration_ns - gate.cancellation_barrier_ns();
+					for (const auto& cost : gate.winner_costs()) {
+						auto pos = result.positions.find(key(cost.winner()));
+						uint64_t duration;
+						if (pos == result.positions.end() ||
+						    !add_duration(base, cost.cancellation_ns(), duration) ||
+						    !task.winner_durations.emplace(pos->second, duration).second)
+							return "invalid_exit_cost";
+					}
+				}
+				if (task.minimum_ready && gate.has_timeout_exit_ns()) {
+					uint64_t expiry;
+					if (!e.wait().has_timeout_ns() ||
+					    !add_duration(distance(earliest, e.stamp().normalized_ns()),
+					                  e.wait().timeout_ns(), expiry))
+						return "invalid_timeout";
+					task.timeout_ns = expiry;
+					task.timeout_exit_ns = gate.timeout_exit_ns();
+				}
+				if (strict && !pools.empty() && task.duration_ns &&
+				    !result.events[i]->has_replay_release_ns())
 					return "unknown_release";
 				if (auto pool = pool_of.find(i); pool != pool_of.end()) {
 					task.resource_pool = pools[pool->second].name;

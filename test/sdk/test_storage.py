@@ -133,6 +133,22 @@ class StorageExporter(unittest.TestCase):
             with self.subTest(change=change):
                 self.run_export(c, "trainer", invalid=True)
 
+    def test_measured_cancellation_costs_bind_acknowledgements(self):
+        c = objects()
+        c["services"][1]["ack_ns"] = 83
+        proof = dict(complete=True, no_cancellation=False, equivalent=True, candidates=["io", "io2"],
+                     winner_costs={"io": 4, "io2": 5}, cancellation_barrier_ns=4)
+        c["commit"].update(predicate="ANY", required=1, accepted=["io"], replay_gate=proof)
+        gate = self.run_export(c, "trainer")[0]["storage_io"]["replay_gate"]
+        self.assertEqual([w["winner"] for w in gate["winner_costs"]], gate["candidates"])
+        self.assertEqual([int(w["cancellation_ns"]) for w in gate["winner_costs"]], [4, 5])
+        for costs in ({"io": 4}, {"io": 2, "io2": 4}, {"io": 4, "io2": -1}):
+            proof["winner_costs"] = costs
+            self.run_export(c, "trainer", invalid=True)
+        proof["winner_costs"] = {"io": 4, "io2": 5}
+        c["services"][1]["ack_ns"] = 81
+        self.run_export(c, "trainer", invalid=True)
+
     def test_proven_race_and_control_refs(self):
         c = objects()
         c["commit"].update(predicate="ANY", required=1, accepted=["io"], replay_gate=dict(

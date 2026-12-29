@@ -158,6 +158,12 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 				    (!charge(window.events_for_resource(key(resource)).size()) ||
 				     (!controls.has_before() && !charge(window.events.size())) ||
 				     !std::ranges::all_of(path, [&](auto node) {
+					     if (node < count && result.events[node]->has_replay_resource() &&
+					         !charge(window
+					                         .events_for_resource(key(
+					                                 result.events[node]->replay_resource().pool()))
+					                         .size()))
+						     return false;
 					     return charge(result.graph[node].prerequisites.size());
 				     }))) {
 					mark_boundary(out, source.id(), "impact_control_budget");

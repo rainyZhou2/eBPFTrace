@@ -23,6 +23,9 @@ struct SimTask {
 	std::string source;
 	uint64_t sequence = 0;
 	size_t minimum_ready = 0;
+	std::map<size_t, uint64_t> winner_durations{};
+	std::optional<uint64_t> timeout_ns{};
+	uint64_t timeout_exit_ns = 0;
 };
 
 struct SimResult {

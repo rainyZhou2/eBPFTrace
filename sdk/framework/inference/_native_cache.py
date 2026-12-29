@@ -66,6 +66,21 @@ class _Hit:
     block: CacheBlock
     tokens: int
     ids: tuple
+    groups: tuple
+
+
+@dataclass(frozen=True)
+class _Candidate:
+    block: CacheBlock
+    at: int
+    prior: int
+    reused: int
+    groups: tuple
+    transfer: dict
+
+    def matches(self, groups):
+        return (len(self.groups) == len(groups)
+                and all(actual[:len(prefix)] == prefix for prefix, actual in zip(self.groups, groups)))
 
 
 class NativeCache:
@@ -104,7 +119,7 @@ class NativeCache:
             raise ValueError("missing physical KV block identity")
         block = self._block(key, groups[0] if len(groups) == 1 else groups, self.cb._run["engine_epoch"],
                             generation=self._generation)
-        return _Hit(block, tokens, ids)
+        return _Hit(block, tokens, ids, groups)
 
     def partial(self, key, phase, begin, end, **counts):
         self.cb.kv(key, phase, begin, end, model_version=self.scope.model_version,
@@ -155,7 +170,19 @@ class NativeCache:
         self._track(key, hit)
         self.cb.cache(key, hit.block, "KV_VERIFIED_HIT", at, at, input_tokens=hit.tokens,
                       reused_tokens=hit.tokens)
-        self._available[key] = hit.block, {}, hit.tokens, at
+        self._available.setdefault(key, {})["VERIFIED_HIT"] = _Candidate(
+            hit.block, at, hit.tokens, hit.tokens, hit.groups, {})
+
+    def recomputed(self, key, begin, end, prior, tokens, groups):
+        if not groups or not any(groups):
+            self.partial(key, "KV_RECOMPUTE", begin, end, input_tokens=tokens)
+            return
+        self._generation += 1
+        rebuilt = self._local(key, groups, tokens)
+        self._track(key, rebuilt)
+        self.cb.cache(key, rebuilt.block, "KV_RECOMPUTE", begin, end, input_tokens=tokens)
+        self._available.setdefault(key, {})["RECOMPUTE"] = _Candidate(
+            rebuilt.block, end, prior + tokens, 0, groups, {})
 
     def _track(self, key, hit):
         ref = key, hit.block
@@ -181,9 +208,14 @@ class NativeCache:
         if key in self._matched and self._matched[key].block == block:
             self._matched.pop(key)
             return False
-        ready = self._available.get(key)
-        if ready and ready[0] == block:
-            self._available.pop(key)
+        ready = self._available.get(key, {})
+        for kind, candidate in tuple(ready.items()):
+            if candidate.block == block:
+                del ready[kind]
+        received = self._received.get(key)
+        if received and received[0] == block:
+            self._received.pop(key)
+            self._allocated_remote.discard(key)
         return True
 
     def evict(self, block_id, begin, end):
@@ -216,27 +248,31 @@ class NativeCache:
         block, details = self._transfer(key, native)
         self.cb.cache(key, block, "KV_TRANSFER_START", at, at, requires=requires, **details)
 
-    def allocate_remote(self, key, request, count):
+    def allocate_remote(self, key, request, count, blocks):
         if _number(count, 32) and request.kv_transfer_params:
             if key in self._received:
                 raise ValueError("ambiguous remote allocation")
             block, details = self._transfer(key, request.kv_transfer_params)
-            self._received[key] = block, details, count
+            groups = _block_groups(blocks.get_block_ids()) if hasattr(blocks, "get_block_ids") else ()
+            if any(groups):
+                ids = tuple(dict.fromkeys(i for group in groups for i in group))
+                self._track(key, _Hit(block, count, ids, groups))
+            self._received[key] = block, details, count, groups
             self._allocated_remote.add(key)
 
     def receive(self, key, at, req=None):
         if req is not None:
             block, details = self._transfer(key, req)
-            self._received[key] = block, details, None
+            self._received[key] = block, details, None, ()
         elif key in self._allocated_remote:
             self._allocated_remote.remove(key)
-            block, details, _ = self._received[key]
+            block, details, _, _ = self._received[key]
         else:
             raise ValueError("unmatched remote completion")
         self.cb.cache(key, block, "KV_TRANSFER_END", at, at, **details)
 
     def available(self, key, at, request=None):
-        block, details, count = self._received.pop(key)
+        block, details, count, groups = self._received.pop(key)
         self.cb.cache(key, block, "KV_AVAILABLE", at, at, **details)
         if request is not None:
             # NIXL transfers the full prefix, then vLLM recomputes its last token for logits.
@@ -245,18 +281,27 @@ class NativeCache:
             if local < 0 or confirmed <= 0:
                 return
             count = min(count, confirmed)
-        self._available[key] = block, details, count, at
+        self._available.setdefault(key, {})["TRANSFER"] = _Candidate(
+            block, at, count or 0, count or 0, groups, details)
 
-    def consume(self, key, at, prior, op):
-        ready = self._available.get(key)
-        if ready is None or ready[3] > at:
+    def consume(self, key, at, prior, op, groups):
+        ready = self._available.get(key, {})
+        candidates = [(name, c) for name, c in ready.items() if c.at <= at and prior >= c.prior]
+        if not candidates:
             return 0, ()
-        block, details, tokens, _ = self._available.pop(key)
-        if tokens is not None and prior < tokens:
-            raise ValueError("request does not use the verified prefix")
-        self.cb.cache(key, block, "KV_CONSUME", at, at, winner="TRANSFER" if details else "VERIFIED_HIT",
-                      operation_id=op, **details)
-        return tokens or 0, (op,)
+        for name, _ in candidates:
+            del ready[name]
+        if len(candidates) > 1 and (not groups or any(not any(c.groups) for _, c in candidates)):
+            raise ValueError("missing KV winner evidence")
+        selected = [(name, c) for name, c in candidates if
+                    (c.matches(groups) if groups and any(c.groups) else name != "RECOMPUTE")]
+        if not selected:
+            return 0, ()
+        if len(selected) != 1:
+            raise ValueError("ambiguous KV winner")
+        name, winner = selected[0]
+        self.cb.cache(key, winner.block, "KV_CONSUME", at, at, winner=name, operation_id=op, **winner.transfer)
+        return winner.reused, (op,)
 
     def retire(self, key):
         # A physical block may outlive the request that allocated or used it.

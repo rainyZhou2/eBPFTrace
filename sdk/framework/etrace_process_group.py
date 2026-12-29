@@ -4,7 +4,9 @@ import ctypes
 import hashlib
 import os
 import secrets
+import threading
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 
 from etrace_flight_recorder import Collective, _number, invocation_fields, invocation_namespace
@@ -131,13 +133,44 @@ class ProcessGroupTrace:
         if invocation_metadata is not None and not callable(invocation_metadata):
             raise ValueError("expected a collective invocation metadata reader")
         self._metadata = invocation_metadata
+        self._retry_lock = threading.Lock()
+        self._failed = OrderedDict()
         self._profiler = None
         if nccl_profiler is not None:
             if not os.path.isabs(nccl_profiler):
                 raise ValueError("absolute path to the loaded NCCL profiler required")
-            self._profiler = ctypes.CDLL(nccl_profiler, mode=os.RTLD_NOLOAD)
-            self._profiler.etrace_nccl_operation_begin.argtypes = [ctypes.c_uint64, ctypes.c_uint32]
-            self._profiler.etrace_nccl_operation_end.argtypes = [ctypes.c_uint64]
+            self._profiler = self._load_profiler(nccl_profiler)
+
+    @staticmethod
+    def _load_profiler(path):
+        profiler = ctypes.CDLL(path, mode=os.RTLD_NOLOAD)
+        profiler.etrace_nccl_operation_begin.argtypes = [ctypes.c_uint64, ctypes.c_uint32]
+        profiler.etrace_nccl_operation_end.argtypes = [ctypes.c_uint64]
+        return profiler
+
+    def _bridge(self):
+        if self._profiler is None:
+            path = os.environ.get("NCCL_PROFILER_PLUGIN", "")
+            if not os.path.isabs(path) or (self.uuid, self.epoch, "RANK_GLOBAL") not in getattr(self.sender, "_groups", {}):
+                return None
+            try:
+                self._profiler = self._load_profiler(path)
+            except (AttributeError, OSError):
+                return None
+        return secrets.randbits(64) or 1
+
+    def _retry(self, key, descriptor, metadata, attempt):
+        with self._retry_lock:
+            previous = self._failed.get(key)
+            if not previous:
+                return attempt
+            if previous[0] != descriptor:
+                raise ValueError("retry operation changed")
+            if "attempt" in metadata or "retry_generation" in metadata:
+                if attempt <= previous[1]:
+                    raise ValueError("stale collective retry")
+                return attempt
+            return _number(previous[1] + 1, 32)
 
     def _new_event(self):
         try:
@@ -163,6 +196,10 @@ class ProcessGroupTrace:
                     raise ValueError("conflicting collective invocation identity")
                 metadata[field] = value
         attempt, channel, segment = invocation_fields(metadata)
+        count = tensor.numel() if count_override is None else count_override
+        retry_key = (name, _number(sequence), pair, channel, segment)
+        descriptor = (uuid, count, str(tensor.dtype), tensor.element_size(), root)
+        attempt = self._retry(retry_key, descriptor, metadata, attempt)
         members = self.members
         namespace = invocation_namespace(f"torch_pg:{name}", channel, segment)
         direction = ""
@@ -180,8 +217,7 @@ class ProcessGroupTrace:
                 sends = token
             else:
                 receives = token
-        count = tensor.numel() if count_override is None else count_override
-        bridge = (secrets.randbits(64) or 1) if self._profiler else None
+        bridge = self._bridge()
         op = Collective(self.uuid, self.epoch, sequence, self.rank, members, name, count,
                         str(tensor.dtype).removeprefix("torch."), tensor.element_size() * count,
                         sequence_namespace=namespace, root=root, device_uuid=uuid, direction=direction, attempt=attempt,
@@ -202,8 +238,15 @@ class ProcessGroupTrace:
                 if active and self._profiler.etrace_nccl_operation_end(bridge):
                     self.sender.invalid += 1
         except Exception:
+            with self._retry_lock:
+                self._failed[retry_key] = descriptor, attempt
+                self._failed.move_to_end(retry_key)
+                if len(self._failed) > 4096:
+                    self._failed.popitem(last=False)
             self.sender.emit(op, "ENQUEUED", outcome="ERROR")
             raise
+        with self._retry_lock:
+            self._failed.pop(retry_key, None)
         complete_earliest = time.time_ns()
         self.sender.emit(op, "ENQUEUED")
         complete.record(stream)

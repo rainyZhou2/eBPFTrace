@@ -11,6 +11,7 @@ import time
 
 from etrace_capabilities import supports
 from etrace_flight_recorder import _identity, _number
+from ._activity import open_activity
 
 
 def label(value):
@@ -57,6 +58,8 @@ class WorkloadCallbacks:
         self._revision = contract_revision
         self._owner = os.getpid()
         self._cuda = ContextVar("etrace_cuda_scope", default=None)
+        self._observed = ContextVar("etrace_observed_submission", default=None)
+        self._activity = open_activity() if self._revision and getattr(sender, "_devices", None) else None
         self._pending = deque(maxlen=queue_capacity)
         self._queued_members = 0
         self._ready = threading.Condition()
@@ -103,19 +106,46 @@ class WorkloadCallbacks:
         return dict(domain="unix", raw_ns=str(ns), normalized_ns=str(ns),
                     uncertainty_ns=str(self._sender.error), calibration_epoch="1")
 
+    def _resources(self, device_uuid, session, context, stream, generation):
+        host = self._sender.host
+        device = self._sender._devices.get(_identity("gpu", label(device_uuid), 0, host)["opaque_id"])
+        if not device or _number(stream, 32) == 0xffffffff:
+            raise ValueError("unregistered CUDA device or stream")
+        key = f"{label(session)}:{_number(context, 32, 1)}"
+        return [dict(device), _identity("cuda_context", key, 1, host),
+                _identity("cuda_stream", f"{key}:{stream}", _number(generation, minimum=1), host)]
+
+    def _submission_begin(self):
+        if self._activity and self._owner == os.getpid() and not self._closed:
+            try:
+                return self._activity.begin()
+            except Exception:
+                self._drop("cuda_submission_unavailable")
+
+    def _submission_end(self, token):
+        if token:
+            try:
+                observed = self._activity.end(token)
+                if observed is not None:
+                    return self._resources(*observed)
+            except Exception:
+                self._drop("cuda_submission_unavailable")
+
+    @contextmanager
+    def _submission(self, resources):
+        token = self._observed.set(resources)
+        try:
+            yield
+        finally:
+            self._observed.reset(token)
+
     @contextmanager
     def cuda_scope(self, *, device_uuid, session, context, stream, generation, valid_from_ns, valid_until_ns):
         """Bind callbacks to a registered UUID and a CUPTI stream incarnation over a half-open interval."""
         self._check_owner()
-        host = self._sender.host
-        device = self._sender._devices.get(_identity("gpu", label(device_uuid), 0, host)["opaque_id"])
         begin = _number(valid_from_ns, 63, 1)
         end = _number(valid_until_ns, 63, begin + 1)
-        if not device or _number(stream, 32) == 0xffffffff:
-            raise ValueError("unregistered CUDA device or stream")
-        key = f"{label(session)}:{_number(context, 32, 1)}"
-        resources = [dict(device), _identity("cuda_context", key, 1, host),
-                     _identity("cuda_stream", f"{key}:{stream}", _number(generation, minimum=1), host)]
+        resources = self._resources(device_uuid, session, context, stream, generation)
         token = self._cuda.set((begin, end, resources))
         try:
             yield
@@ -124,11 +154,17 @@ class WorkloadCallbacks:
 
     def _event(self, begin, **payload):
         binding = self._cuda.get()
+        observed = self._observed.get()
+        if observed and "gap" not in payload:
+            payload["resources"] = observed
         if binding and "gap" not in payload:
             start, stop, resources = binding
             phase = payload.get("workload_phase") or payload["batch_membership"]
             finish = int(phase["end"]["raw_ns"])
-            if begin - self._sender.error >= start and finish + self._sender.error < stop:
+            if observed and observed != resources:
+                payload.pop("resources")
+                self._drop("cuda_submission_conflict")
+            elif begin - self._sender.error >= start and finish + self._sender.error < stop:
                 payload["resources"] = resources
             else:
                 self._drop("cuda_scope_outside_lifetime")

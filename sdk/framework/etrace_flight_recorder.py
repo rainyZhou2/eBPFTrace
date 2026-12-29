@@ -485,15 +485,16 @@ class EventSender:
             if (phase != "TRANSFER" or op.segment is None or _number(segment_bytes, 32, 1) > op.nbytes):
                 raise ValueError("invalid observed segment length")
             fact["resources"].append(_identity("rdma_segment_bytes", str(segment_bytes), op.membership_epoch, self.job))
+        intervals = [] if measured_service is None else [measured_service]
         if self._protocol and (phase == "DEVICE_COMPLETE" or (phase == "TRANSFER" and outcome)):
             service, binding = self._protocol.consume(op, segment_bytes)
             if outcome == "SATISFIED":
-                if ((service and measured_service is not None and service != measured_service)
+                if ((service and intervals and service != intervals)
                         or (binding and transport is not None and binding != transport)):
                     raise ValueError("conflicting protocol evidence")
-                measured_service = service or measured_service
+                intervals = service or intervals
                 transport = binding or transport
-        if transport is not None or measured_service is not None:
+        if transport is not None or intervals:
             if not self._extended:
                 self.unsupported_contract += 1
                 return False
@@ -505,23 +506,34 @@ class EventSender:
                 raise ValueError("missing transport segment")
             fact["collective"].update(transport_id=_label(token), connection_epoch=_number(epoch, minimum=1))
             fact["resources"].append(_identity("rdma_transfer", token, epoch, self.job))
-        if measured_service is not None:
-            begin, end = (_number(t, 63, 1) for t in measured_service)
-            device = self._devices.get(fact["collective"].get("device", {}).get("opaque_id"))
-            if device is None or not begin < end <= stamp or end + self.error >= 1 << 63:
+        if intervals and not self._send_progress(fact, intervals, op.membership_epoch, stamp):
+            return False
+        return self._send_collective(fact)
+
+    def _send_progress(self, fact, intervals, epoch, stamp):
+        device = self._devices.get(fact["collective"].get("device", {}).get("opaque_id"))
+        for begin, end in intervals:
+            if device is None or not _number(begin, 63, 1) < _number(end, 63, 1) <= stamp or end + self.error >= 1 << 63:
                 raise ValueError("unregistered device or invalid measured service")
-            token = _identity("communication_progress", uuid.uuid4().hex, op.membership_epoch, self.host)
-            def at(ns):
-                return dict(domain="unix", raw_ns=ns, normalized_ns=ns, calibration_epoch=1,
-                            uncertainty_ns=self.error)
+        token = _identity("communication_progress", uuid.uuid4().hex, epoch, self.host)
+
+        def at(ns):
+            return dict(domain="unix", raw_ns=ns, normalized_ns=ns, calibration_epoch=1, uncertainty_ns=self.error)
+
+        references = []
+        for begin, end in intervals:
             service = dict(schema_version=1, contract_revision=1, provider="etrace-pytorch", job_id=self.job,
                            host_id=self.host, resources=[device, token], stamp=at(begin),
                            execution=dict(kind="RESOURCE_SERVICE", end=at(end), predecessors_complete=True))
             if not self._send(service):
                 return False
-            fact["collective"]["progress_service"] = service["id"]
-            fact["resources"].insert(1, token)
-        return self._send_collective(fact)
+            references.append(service["id"])
+        if len(references) == 1:
+            fact["collective"]["progress_service"] = references[0]
+        else:
+            fact["collective"]["progress_services"] = references
+        fact["resources"].insert(1, token)
+        return True
 
     def emit_latency(self, kind, begin_ns, end_ns, *, allow_yield=False, retry_budget_ms=None):
         if retry_budget_ms is not None and (not allow_yield or type(retry_budget_ms) is not int

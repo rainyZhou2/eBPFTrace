@@ -176,6 +176,31 @@ class ContractTest(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     sender.emit(replace(op, dtype="int32"), "TRANSFER", 99, outcome="SATISFIED", segment_bytes=16)
 
+    def test_discontinuous_device_progress_binds_one_complete_byte_counter(self):
+        self.caps.write_text('{"contract_revision":1,"payload_tags":[33]}')
+        device = "4"*32
+        inventory = self.base / "device"
+        inventory.write_text(json.dumps(dict(job_id="job", host_id="node", devices=[dict(uuid=device, generation=2)])))
+        op = Collective("dp", 9, 7, 1, (0, 1), "all_reduce", 8, "float32", 32, device_uuid=device)
+        with patch.dict(os.environ, ETRACE_DEVICE_MAP_FILE=str(inventory), ETRACE_MEMBERSHIP_FILE=""), self.sender() as sender:
+            for generation, begin, end, counter in ((1, 10, 15, 0), (2, 24, 27, 16)):
+                sender.progress_marker(op, "BEGIN", begin, generation=generation, completed_bytes=counter)
+                sender.progress_marker(op, "END", end, generation=generation, completed_bytes=counter + 16)
+            self.assertTrue(sender.emit(op, "DEVICE_COMPLETE", 30, outcome="SATISFIED"))
+            first, second, done = self.read(), self.read(), self.read()
+            self.assertEqual(done["collective"]["progress_services"], [first["id"], second["id"]])
+            self.assertNotIn("progress_service", done["collective"])
+            self.assertEqual(first["resources"], second["resources"])
+            self.assertIn(first["resources"][1], done["resources"])
+            self.assertEqual(first["execution"]["end"]["raw_ns"], 15)
+            self.assertEqual(second["stamp"]["raw_ns"], 24)
+            sender.progress_marker(op, "BEGIN", 40, generation=3, completed_bytes=0)
+            sender.progress_marker(op, "END", 41, generation=3, completed_bytes=16)
+            with self.assertRaises(ValueError):
+                sender.progress_marker(op, "BEGIN", 42, generation=4, completed_bytes=9)
+            with self.assertRaises(ValueError):
+                sender.emit(op, "DEVICE_COMPLETE", 43, outcome="SATISFIED")
+
     def test_capabilities_fail_closed(self):
         from etrace_capabilities import supports
         self.assertFalse(supports(33))

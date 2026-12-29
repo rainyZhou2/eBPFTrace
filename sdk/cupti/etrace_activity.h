@@ -17,6 +17,14 @@ int etrace_activity_pop(uint64_t id);
 int etrace_activity_nccl_enter(uint64_t id);
 int etrace_activity_nccl_exit(uint64_t id);
 int etrace_activity_current_device_uuid(char out_hex33[33]);
+typedef struct etrace_submission_scope {
+	uint32_t context, stream;
+	uint64_t generation;
+	char session[33], device_uuid[33];
+} etrace_submission_scope;
+// Pair on one thread. Only a single live stream observed in successful submissions can be returned.
+uint64_t etrace_activity_submission_begin(void);
+int etrace_activity_submission_end(uint64_t token, etrace_submission_scope* scope);
 #ifdef __cplusplus
 }
 #endif

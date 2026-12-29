@@ -2,6 +2,56 @@
 #include <algorithm>
 
 namespace etrace::sdk {
+void StreamOrderTracker::retire_observations() noexcept {
+	std::lock_guard lock(mu_);
+	observations_closed_ = true;
+	observations_.clear();
+}
+
+uint64_t StreamOrderTracker::begin_observation() noexcept {
+	std::lock_guard lock(mu_);
+	if (observations_closed_)
+		return 0;
+	const auto thread = std::this_thread::get_id();
+	try {
+		if (observations_.size() >= kMaxPendingSyncs && !observations_.contains(thread))
+			return 0;
+		auto& stack = observations_[thread];
+		if (stack.size() >= 16)
+			return 0;
+		stack.push_back({++serial_});
+		return serial_;
+	} catch (...) {
+		observations_.erase(thread);
+		++lost_;
+		return 0;
+	}
+}
+
+std::optional<StreamOrderTracker::SubmissionScope> StreamOrderTracker::end_observation(uint64_t token) noexcept {
+	std::lock_guard lock(mu_);
+	auto it = observations_.find(std::this_thread::get_id());
+	if (it == observations_.end())
+		return {};
+	const auto state = it->second.back();
+	if (state.token != token) {
+		observations_.erase(it);
+		++lost_;
+		return {};
+	}
+	it->second.pop_back();
+	if (it->second.empty())
+		observations_.erase(it);
+	const auto& scope = state.scope;
+	if (state.ambiguous || !scope.generation)
+		return {};
+	auto stream = streams_.find({scope.context, scope.stream});
+	if (stream == streams_.end() || stream->second.generation != scope.generation || stream->second.poisoned ||
+	    stream->second.capturing)
+		return {};
+	return scope;
+}
+
 StreamOrderTracker::StreamState* StreamOrderTracker::ensure_stream_locked(uint32_t context, uint32_t stream) noexcept {
 	if (!context || stream == UINT32_MAX)
 		return nullptr;
@@ -136,6 +186,22 @@ void StreamOrderTracker::on_enqueue_exit(uint32_t correlation, bool succeeded, u
                                          bool is_graph) noexcept {
 	std::lock_guard lock(mu_);
 	auto it = tickets_.find(correlation);
+	if (!observations_.empty()) {
+		auto active = observations_.find(std::this_thread::get_id());
+		if (active != observations_.end()) {
+			for (auto& frame : active->second) {
+				if (!succeeded || it == tickets_.end() || it->second.aborted ||
+				    it->second.context != context || it->second.stream != stream ||
+				    it->second.is_graph != is_graph) {
+					frame.ambiguous = true;
+					continue;
+				}
+				const SubmissionScope current{context, stream, it->second.generation};
+				frame.ambiguous |= frame.scope.generation && frame.scope != current;
+				frame.scope = current;
+			}
+		}
+	}
 	if (it == tickets_.end())
 		return;
 	auto& t = it->second;

@@ -450,8 +450,13 @@ void CUPTIAPI subscriber(void*, CUpti_CallbackDomain domain, CUpti_CallbackId cb
 	const auto* info = static_cast<const CUpti_CallbackData*>(cbdata);
 	const auto parsed = domain == CUPTI_CB_DOMAIN_DRIVER_API ? parse_driver_callback(cbid, info)
 	                                                         : parse_runtime_callback(cbid, info);
-	if (parsed.action == CallbackAction::none)
+	if (parsed.action == CallbackAction::none) {
+		const auto kind = domain == CUPTI_CB_DOMAIN_DRIVER_API ? CUPTI_ACTIVITY_KIND_DRIVER
+		                                                     : CUPTI_ACTIVITY_KIND_RUNTIME;
+		if (parsed.ok && ends_context_generation(kind, cbid))
+			tracker->retire_observations();
 		return;
+	}
 	uint32_t stream_id = CUPTI_SYNCHRONIZATION_INVALID_VALUE;
 	if (parsed.action == CallbackAction::stream_destroy && info->callbackSite == CUPTI_API_EXIT) {
 		if (info->correlationData && *info->correlationData != 0)
@@ -607,6 +612,10 @@ extern "C" int etrace_activity_start() {
 			return -1;
 		};
 		constexpr std::array driver_cbids = {
+		        CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxReset,
+		        CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxReset_v2,
+		        CUPTI_DRIVER_TRACE_CBID_cuCtxDestroy,
+		        CUPTI_DRIVER_TRACE_CBID_cuCtxDestroy_v2,
 		        CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel,
 		        CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel_ptsz,
 		        CUPTI_DRIVER_TRACE_CBID_cuLaunchKernelEx,
@@ -655,6 +664,7 @@ extern "C" int etrace_activity_start() {
 		        CUPTI_DRIVER_TRACE_CBID_cuStreamDestroy_v2,
 		};
 		constexpr std::array runtime_cbids = {
+		        CUPTI_RUNTIME_TRACE_CBID_cudaDeviceReset_v3020,
 		        CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_v7000,
 		        CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernel_ptsz_v7000,
 		        CUPTI_RUNTIME_TRACE_CBID_cudaLaunchKernelExC_v11060,
@@ -930,6 +940,41 @@ extern "C" __attribute__((visibility("default"))) int etrace_activity_current_de
 		out_hex33[i * 2 + 1] = kHex[b & 0x0f];
 	}
 	out_hex33[32] = '\0';
+	return 0;
+}
+
+extern "C" uint64_t etrace_activity_submission_begin() {
+	auto tracker = session().tracker.load();
+	return tracker && session().queue.load() ? tracker->begin_observation() : 0;
+}
+
+extern "C" int etrace_activity_submission_end(uint64_t token, etrace_submission_scope* scope) {
+	auto tracker = session().tracker.load();
+	auto queue = session().queue.load();
+	if (!tracker || !token)
+		return -1;
+	const auto submission = tracker->end_observation(token);
+	if (!scope || !queue || queue->instance().size() != 32)
+		return -1;
+	*scope = {};
+	if (!submission)
+		return 1;
+	using Current = CUresult (*)(CUcontext*);
+	auto* library = dlopen("libcuda.so.1", RTLD_LAZY | RTLD_NOLOAD);
+	if (!library)
+		return -1;
+	auto current = reinterpret_cast<Current>(dlsym(library, "cuCtxGetCurrent"));
+	CUcontext context = nullptr;
+	const bool matched = current && current(&context) == CUDA_SUCCESS && context &&
+	                     cuptiGetContextId(context, &scope->context) == CUPTI_SUCCESS &&
+	                     scope->context == submission->context &&
+	                     etrace_activity_current_device_uuid(scope->device_uuid) == 0;
+	dlclose(library);
+	if (!matched)
+		return -1;
+	scope->stream = submission->stream;
+	scope->generation = submission->generation;
+	std::memcpy(scope->session, queue->instance().c_str(), sizeof(scope->session));
 	return 0;
 }
 

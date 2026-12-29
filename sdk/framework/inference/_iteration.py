@@ -54,6 +54,9 @@ class Iteration:
         self._routes = {}
         self._joins = []
         self._done = False
+        self._schedule = _operation(self._base, "TRAINING_SCHEDULE")
+        declared = time.time_ns()
+        self._record(self._base, "TRAINING_SCHEDULE", declared, declared, expected=self._count)
 
     def _unit(self, microbatch):
         self._cb._check_owner()
@@ -74,7 +77,7 @@ class Iteration:
         if len(self._observed) >= 16384:
             raise BufferError("iteration operation capacity")
         self._cb.phase(unit, phase, begin, end, operation_id=op, attempt=self._attempt,
-                       requires=parents, expected_contributors=expected, **fields)
+                       requires=parents, expected_contributors=expected, schedule_id=self._schedule, **fields)
         self._observed.add(op)
         return op
 
@@ -147,17 +150,21 @@ class Iteration:
 
     @contextmanager
     def span(self, phase, **options):
+        token = self._cb._submission_begin()
         begin = time.time_ns()
         try:
             yield
         except BaseException:
+            self._cb._submission_end(token)
             try:
                 self.phase(phase, begin, time.time_ns(), result="ERROR", **options)
             except (ValueError, RuntimeError, BufferError):
                 self._cb._drop("training_callback_error")
             raise
         else:
-            self.phase(phase, begin, time.time_ns(), **options)
+            end = time.time_ns()
+            with self._cb._submission(self._cb._submission_end(token)):
+                self.phase(phase, begin, end, **options)
 
     def route(self, begin_ns, end_ns, *, experts, microbatch=0):
         unit = self._unit(microbatch)
@@ -169,7 +176,7 @@ class Iteration:
             _number(tokens, 32, 1)
             if _number(rank, 32) >= self._world:
                 raise ValueError("expert rank outside world")
-        self._record(unit, "MOE_DISPATCH", begin_ns, end_ns, expected=len(experts))
+        self._record(unit, "MOE_DISPATCH", begin_ns, end_ns, expected=len(experts), expected_experts=tuple(experts))
         parents = []
         for expert, (rank, tokens) in sorted(experts.items()):
             self._record(unit, "MOE_ROUTE", begin_ns, end_ns, keys=(expert, rank), expert_id=expert,
@@ -194,7 +201,7 @@ class Iteration:
 
     def _checkpoint_writer(self, write, checkpoint_id, resource_id):
         unit = self._unit(self._count - 1)
-        cb, attempt = self._cb, self._attempt
+        cb, attempt, schedule = self._cb, self._attempt, self._schedule
         keys = (label(checkpoint_id),)
         details = dict(checkpoint_id=checkpoint_id, resource_id=label(resource_id))
         start = time.time_ns()
@@ -210,7 +217,8 @@ class Iteration:
             finally:
                 try:
                     cb.phase(unit, "CHECKPOINT_WRITE", begin, time.time_ns(), result=outcome, attempt=attempt,
-                             operation_id=operation, requires=(submitted,), expected_contributors=1, **details)
+                             operation_id=operation, requires=(submitted,), expected_contributors=1,
+                             schedule_id=schedule, **details)
                 except (RuntimeError, ValueError, BufferError):
                     cb._drop("training_callback_error")
 

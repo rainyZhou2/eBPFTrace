@@ -770,6 +770,7 @@ void try_finalize_task(TaskSlot& slot) noexcept {
 					xfer.segment = segment;
 					xfer.segment_bytes = bytes;
 					xfer.phase = PhaseKind::transfer;
+					xfer.transfer_outgoing = peer.is_send;
 					xfer.transfer_peer_count = 1;
 					xfer.transfer_peers[0] = {peer.peer, peer.channel};
 					to_emit.push_back(xfer);
@@ -1286,7 +1287,7 @@ ncclResult_t stop(void* handle) noexcept {
 			}
 			if (step.receive.ambiguous)
 				step.receive = {};
-			if (!step.is_send && step.observed) {
+			if (step.observed) {
 				const auto when = step.received ? step.received : unix_ns();
 				auto& peer = task.peers[step.peer_index];
 				peer.ready_or_recv_ns = std::max(peer.ready_or_recv_ns, when);
@@ -1320,6 +1321,8 @@ ncclResult_t update(void* handle, ncclProfilerEventState_v5_t state, ncclProfile
 			return ncclSuccess;
 		auto* p = &task.peers[step.peer_index];
 		if (step.is_send && state == ncclProfilerProxyStepSendWait) {
+			step.observed = true;
+			step.received = now;
 			++p->steps;
 			if (args)
 				p->bytes += args->proxyStep.transSize;

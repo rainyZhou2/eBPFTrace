@@ -5,13 +5,14 @@ from contextlib import ExitStack
 from dataclasses import dataclass
 from functools import wraps
 import importlib.metadata
+import inspect
 import secrets
 import threading
 import time
 import weakref
 
 from etrace_flight_recorder import _number
-from ._native_cache import NativeCache
+from ._native_cache import NativeCache, _block_groups
 
 
 @dataclass(frozen=True)
@@ -21,6 +22,7 @@ class _Stage:
     prior: int = 0
     reused: int = 0
     drafts: int = 0
+    blocks: tuple = ()
 
 
 def _arg(args, kwargs, name, index=0):
@@ -46,16 +48,24 @@ class SchedulerHooks:
     """Attach on a quiescent, single-threaded scheduler. No model or token objects are retained."""
 
     def __init__(self, callbacks, scheduler, request_identity, cache=None, split=None, model_loader=None,
-                 load_requests=None):
+                 load_requests=None, phase_sink=None, model_runner=None):
         if split is not None and (cache is None or not callable(request_identity)):
             raise ValueError("split execution requires cache scope and a shared request identity")
         self._cb = callbacks
         self._cache = NativeCache(callbacks, cache, split) if cache is not None else None
         self._split = split
         self._scheduler = scheduler
+        if model_runner is None and callbacks._kind == "vllm":
+            model_runner = getattr(scheduler, "model_runner", None)
+        self._runner = model_runner
         self._identity = request_identity
-        if (model_loader is not None and not callable(load_requests)) or (model_loader is None and load_requests is not None):
-            raise ValueError("a model loader requires a request membership reader")
+        if model_loader is None and callable(getattr(scheduler, "load_model", None)):
+            model_loader = scheduler
+        if load_requests is not None and (not callable(load_requests) or model_loader is None):
+            raise ValueError("invalid model load request reader")
+        if phase_sink is not None and not callable(phase_sink):
+            raise ValueError("invalid phase sink")
+        self._phase_sink = phase_sink
         self._loader = model_loader
         self._load_requests = load_requests
         self._loaded = {}
@@ -83,6 +93,8 @@ class SchedulerHooks:
                  if engine == "sglang" else ("add_request", "schedule", "update_from_output", "finish_requests"))
         with ExitStack() as stack:
             targets = [(self._scheduler, name) for name in names]
+            if self._runner is not None and self._cb._activity:
+                targets.append((self._runner, "execute_model"))
             if self._loader is not None:
                 targets.append((self._loader, "load_model"))
             for obj, name in self._optional_targets():
@@ -149,6 +161,10 @@ class SchedulerHooks:
         self.errors += 1
         self._cb._drop(reason)
 
+    def _signal(self, rid, phase):
+        if self._phase_sink and rid in self._handles:
+            self._observe(self._phase_sink, rid, phase)
+
     def _wrap(self, name, original):
         @wraps(original)
         def wrapped(*args, **kwargs):
@@ -156,13 +172,17 @@ class SchedulerHooks:
             prior = None
             if name in ("update_from_output", "send_kv_chunk", "load_model"):
                 prior = self._observe(self._before, name, args, kwargs)
+            token = self._cb._submission_begin() if name in ("run_batch", "execute_model", "load_model") else None
             try:
                 result = original(*args, **kwargs)
             except BaseException:
+                self._cb._submission_end(token)
                 if name == "load_model" and prior:
                     self._observe(self._model_load, prior, begin, time.time_ns(), "ERROR")
                 raise
-            self._observe(self._after, name, args, kwargs, result, begin, time.time_ns(), prior)
+            end = time.time_ns()
+            scope = self._cb._submission_end(token)
+            self._observe(self._after, name, args, kwargs, result, begin, end, prior, scope)
             return result
 
         wrapped._etrace_attached = True
@@ -170,7 +190,22 @@ class SchedulerHooks:
 
     def _before(self, name, args, kwargs):
         if name == "load_model":
-            requests = self._load_requests(*args, **kwargs)
+            if self._load_requests:
+                requests = self._load_requests(*args, **kwargs)
+            else:
+                params = inspect.signature(self._loader.load_model).bind(*args, **kwargs).arguments
+                keys = ("request_ids", "request_id", "requests", "request", "reqs", "req", "rid")
+                fields = [key for key in keys if key in params]
+                if not fields:
+                    return ()
+                if len(fields) != 1:
+                    raise ValueError("ambiguous model load membership")
+                field, = fields
+                requests = params[field] if field.endswith("s") else (params[field],)
+                if not isinstance(requests, (list, tuple)) or len(requests) > 256:
+                    raise ValueError("invalid model load membership")
+                attr = "rid" if self._cb._kind == "sglang" else "request_id"
+                requests = tuple(r if isinstance(r, str) else getattr(r, attr) for r in requests)
             if (not isinstance(requests, (list, tuple)) or len(requests) > 256
                     or len(set(requests)) != len(requests)):
                 raise ValueError("invalid model load membership")
@@ -197,10 +232,20 @@ class SchedulerHooks:
             if outcome == "SATISFIED":
                 self._loaded[key] = end, operation
 
-    def _after(self, name, args, kwargs, result, begin, end, prior):
+    def _after(self, name, args, kwargs, result, begin, end, prior, scope):
+        if name == "execute_model":
+            batch = _arg(args, kwargs, "scheduler_output")
+            if batch.num_scheduled_tokens:
+                ref, snapshot, stages, previous = self._pending[id(batch)]
+                if ref() is not batch or previous is not None:
+                    self._pending.pop(id(batch))
+                    raise ValueError("ambiguous model execution")
+                self._pending[id(batch)] = ref, snapshot, stages, scope
+            return
         if name == "load_model":
             if prior:
-                self._model_load(prior, begin, end, "SATISFIED")
+                with self._cb._submission(scope):
+                    self._model_load(prior, begin, end, "SATISFIED")
             return
         if name in ("_add_request_to_queue", "add_request"):
             sgl = name == "_add_request_to_queue"
@@ -212,6 +257,7 @@ class SchedulerHooks:
                 if not sgl:
                     raise ValueError("duplicate request")
                 self._cb.stage(self._handles[rid], "PREEMPT", begin, begin)
+                self._signal(rid, "preempt")
                 self._cb.stage(self._handles[rid], "REQUEUE", end, end)
                 if self._cache:
                     self._cache.retire(self._handles[rid])
@@ -223,6 +269,12 @@ class SchedulerHooks:
             if sgl:
                 self._spec[rid] = (getattr(request, "spec_verify_ct", 0), getattr(request, "spec_accepted_tokens", 0))
             self._queued[rid] = end
+            self._signal(rid, "queue")
+            if self._phase_sink:
+                length = (len(request.origin_input_ids) if sgl and hasattr(request, "origin_input_ids")
+                          else getattr(request, "num_prompt_tokens", None))
+                if type(length) is int and (0 < length <= 16 or length >= 512):
+                    self._signal(rid, "long_input" if length >= 512 else "short_input")
         elif name == "abort_request":
             signal = _arg(args, kwargs, "recv_req")
             for rid in tuple(self._handles):
@@ -242,7 +294,7 @@ class SchedulerHooks:
             if len(batch.reqs) > 256:
                 raise ValueError("scheduler batch capacity")
             if batch.reqs and batch.forward_mode.name != "PREBUILT":
-                self._sglang_dispatch(batch, result, begin)
+                self._sglang_dispatch(batch, result, begin, scope)
         elif name == "schedule":
             self._vllm_schedule(result, end)
         elif name in ("process_batch_result", "process_batch_result_disagg_prefill"):
@@ -284,9 +336,11 @@ class SchedulerHooks:
             final = args[1] if len(args) > 1 else kwargs.get("last_chunk")
             if final and prior is not None and req.start_send_idx > prior:
                 self._cache.send(self._handles[req.rid], req, end)
+                self._signal(req.rid, "kv_transfer")
         elif name == "_commit_transfer_to_req":
             req = _arg(args, kwargs, "decode_req").req
             self._cache.receive(self._handles[req.rid], end, req)
+            self._signal(req.rid, "kv_transfer")
         elif name == "pop_transferred":
             for req in result:
                 key = self._handles[req.rid]
@@ -299,21 +353,24 @@ class SchedulerHooks:
             for rid in _arg(args, kwargs, "kv_connector_output").finished_recving or ():
                 if rid in self._handles:
                     self._cache.receive(self._handles[rid], end)
+                    self._signal(rid, "kv_transfer")
         else:
             req = _arg(args, kwargs, "request")
             key = self._handles[req.request_id]
             if name == "get_computed_blocks":
                 self._cache.lookup(key, result, begin, end)
+                self._signal(req.request_id, "prefix_hit" if result[1] else "prefix_miss")
             elif name == "allocate_slots":
                 matched = args[2] if len(args) > 2 else kwargs.get("num_new_computed_tokens", 0)
                 computed = args[3] if len(args) > 3 else kwargs.get("new_computed_blocks")
                 self._cache.allocated(key, result, matched, begin, end, computed)
             elif name == "update_state_after_alloc":
-                self._cache.allocate_remote(key, req, _arg(args, kwargs, "num_external_tokens", 2))
+                self._cache.allocate_remote(key, req, _arg(args, kwargs, "num_external_tokens", 2),
+                                            _arg(args, kwargs, "blocks", 1))
             elif name == "_update_waiting_for_remote_kv" and result:
                 self._cache.available(key, end, req)
 
-    def _sglang_dispatch(self, batch, ticket, begin):
+    def _sglang_dispatch(self, batch, ticket, begin, scope):
         mode = batch.forward_mode.name
         decoding = set()
         if mode == "MIXED":
@@ -332,6 +389,8 @@ class SchedulerHooks:
                 raise ValueError("unknown scheduler request")
             cached = _number(getattr(req, "cached_tokens", 0), 32)
             reused = max(0, cached - self._cached.get(rid, 0))
+            if hasattr(req, "cached_tokens") and rid not in self._cached:
+                self._signal(rid, "prefix_hit" if reused else "prefix_miss")
             computed = _number(getattr(req, "extend_input_len", 0), 32)
             stages[rid] = _Stage("PREFILL", computed, len(getattr(req, "prefix_indices", ())) or reused, reused)
             if self._cache:
@@ -340,7 +399,7 @@ class SchedulerHooks:
                 if computed and getattr(batch, "out_cache_loc", None) is not None:
                     self._cache.partial(key, "KV_ALLOCATE", begin, begin)
             self._cached[rid] = cached
-        self._dispatch(batch, ticket, begin, None, stages)
+        self._dispatch(batch, ticket, begin, None, stages, scope)
 
     def _vllm_schedule(self, native, begin):
         counts = native.num_scheduled_tokens
@@ -355,9 +414,12 @@ class SchedulerHooks:
             if resumed:
                 # The resume flag proves a transition, but carries no preemption duration.
                 self._cb.stage(self._handles[rid], "PREEMPT", begin, begin)
+                self._signal(rid, "preempt")
                 self._cb.stage(self._handles[rid], "REQUEUE", begin, begin)
         stages = {}
         drafts = getattr(native, "scheduled_spec_decode_tokens", {})
+        block_ids = getattr(getattr(self._scheduler, "kv_cache_manager", None), "get_block_ids", None)
+        remaining = 4096
         for rid, count in counts.items():
             request = self._scheduler.requests[rid]
             # vLLM 0.11.0 updates the computed count before schedule() returns.
@@ -365,12 +427,18 @@ class SchedulerHooks:
             if prior < 0:
                 raise ValueError("invalid computed token delta")
             phase = "PREFILL" if prior < request.num_prompt_tokens else "DECODE"
-            stages[rid] = _Stage(phase, count, prior, drafts=len(drafts.get(rid, ())))
+            blocks = ()
+            if self._cache and callable(block_ids):
+                blocks = _block_groups(block_ids(rid))
+                remaining -= sum(map(len, blocks))
+                if remaining < 0:
+                    raise BufferError("scheduler KV snapshot capacity")
+            stages[rid] = _Stage(phase, count, prior, drafts=len(drafts.get(rid, ())), blocks=blocks)
         modes = {stage.phase for stage in stages.values()}
         phase = next(iter(modes)) if len(modes) == 1 else "MIXED"
         self._dispatch(native, native, begin, phase, stages)
 
-    def _dispatch(self, native, ticket, begin, phase, stages):
+    def _dispatch(self, native, ticket, begin, phase, stages, scope=None):
         if len(self._pending) >= 64:
             self._pending = {k: v for k, v in self._pending.items() if v[0]() is not None}
         if len(self._pending) >= 64 or (id(ticket) in self._pending and self._pending[id(ticket)][0]() is ticket):
@@ -378,18 +446,23 @@ class SchedulerHooks:
         self._generation += 1
         snapshot = self._cb.scheduled(native, self._handles, begin, batch_id=self._batch,
                                       generation=self._generation, phase=phase)
-        self._pending[id(ticket)] = weakref.ref(ticket), snapshot, stages
-        for rid in stages:
+        self._pending[id(ticket)] = weakref.ref(ticket), snapshot, stages, scope
+        for rid, stage in stages.items():
+            self._signal(rid, stage.phase.lower())
+            if snapshot.phase == "MIXED":
+                self._signal(rid, "mixed_batch")
+            if stage.drafts:
+                self._signal(rid, "speculative")
             queued = self._queued.pop(rid, None)
             if queued is not None:
                 self._cb.stage(self._handles[rid], "QUEUE", queued, begin)
 
-    def _stage(self, rid, key, stage, begin, end):
+    def _stage(self, rid, key, stage, begin, end, scope):
         op = secrets.token_hex(16)
         parents = ()
         reused = stage.reused
         if self._cache:
-            observed = self._observe(self._cache.consume, key, begin, stage.prior, secrets.token_hex(16))
+            observed = self._observe(self._cache.consume, key, begin, stage.prior, secrets.token_hex(16), stage.blocks)
             if observed:
                 tokens, parents = observed
                 reused = max(reused, tokens)
@@ -400,11 +473,12 @@ class SchedulerHooks:
         if stage.phase == "PREFILL":
             counts = dict(input_tokens=stage.computed + reused, reused_tokens=reused)
             high = self._computed.get(rid, 0)
-            if self._cache and stage.prior < high:
-                self._cache.partial(key, "KV_RECOMPUTE", begin, end,
-                                    input_tokens=min(high - stage.prior, stage.computed))
+            if self._cache and stage.computed and stage.prior < high:
+                self._cache.recomputed(key, begin, end, stage.prior, min(high - stage.prior, stage.computed),
+                                       stage.blocks)
             self._computed[rid] = max(high, stage.prior + stage.computed)
-        self._cb.stage(key, stage.phase, begin, end, operation_id=op, requires=parents, **counts)
+        with self._cb._submission(scope):
+            self._cb.stage(key, stage.phase, begin, end, operation_id=op, requires=parents, **counts)
         return (op,)
 
     def _speculation(self, rid, stage, count, accepts, sglang):
@@ -430,7 +504,7 @@ class SchedulerHooks:
         return dict(draft_tokens=drafts, accepted_tokens=accepted)
 
     def _complete(self, ticket, outputs, end, *, accepts=None, transfers=None, sglang=None):
-        ref, snapshot, stages = self._pending.pop(id(ticket))
+        ref, snapshot, stages, scope = self._pending.pop(id(ticket))
         if ref() is not ticket or len({row[0] for row in outputs}) != len(outputs):
             raise ValueError("ambiguous completion")
         members = dict(zip(stages, snapshot.members))
@@ -440,7 +514,8 @@ class SchedulerHooks:
             raise ValueError("invalid scheduler output")
         binding = {}
         if len(active) == len(stages):
-            self._cb.completed(snapshot, end)
+            with self._cb._submission(scope):
+                self._cb.completed(snapshot, end)
             binding = dict(batch_id=snapshot.batch_id, generation=snapshot.generation)
         else:
             self._gap("workload_unverified_batch")
@@ -449,7 +524,7 @@ class SchedulerHooks:
         for rid in stages:
             if rid in active and rid not in failed:
                 requirements[rid] = self._observe(self._stage, rid, members[rid], stages[rid],
-                                                  snapshot.begin_ns, end) or ()
+                                                  snapshot.begin_ns, end, scope) or ()
         for rid, count, outcome in outputs:
             if rid not in active:
                 continue
@@ -457,8 +532,11 @@ class SchedulerHooks:
             if (self._split and transfers and rid in transfers and outcome == "SATISFIED"
                     and transfers[rid].get("do_remote_prefill")):
                 self._observe(self._cache.send, members[rid], transfers[rid], end, parents)
+                self._signal(rid, "kv_transfer")
             if count:
                 spec = self._observe(self._speculation, rid, stages[rid], count, accepts, sglang) or {}
+                if sglang and spec:
+                    self._signal(rid, "speculative")
                 self._cb.output(members[rid], end, token_index=self._counts[rid], tokens=count,
                                 requires=parents, **binding, **spec)
                 self._counts[rid] += count

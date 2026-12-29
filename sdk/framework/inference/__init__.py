@@ -295,9 +295,10 @@ class SchedulerCallbacks(InferenceCallbacks):
             return ScheduledBatch(keys, participants, phase, begin_ns, label(batch_id), _number(generation, minimum=1))
 
     def attach(self, scheduler, *, request_identity=None, cache=None, split=None, model_loader=None,
-               load_requests=None):
+               load_requests=None, phase_sink=None, model_runner=None):
         """Install and restore instance-local callbacks on the scheduler thread."""
-        return SchedulerHooks(self, scheduler, request_identity, cache, split, model_loader, load_requests)
+        return SchedulerHooks(self, scheduler, request_identity, cache, split, model_loader, load_requests,
+                              phase_sink, model_runner)
 
     def _current_members(self, scheduled):
         self._check_owner()

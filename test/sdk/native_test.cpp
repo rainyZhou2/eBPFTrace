@@ -325,7 +325,10 @@ int main() {
 		};
 		stream_tracker->on_enqueue_enter(101, 1, 7, false);
 		stream_tracker->on_enqueue_enter(101, 1, 7, false);  // inner Driver callback with same correlationId
+		auto scope = stream_tracker->begin_observation();
 		stream_tracker->on_enqueue_exit(101, true, 1, 7, false);
+		auto observed = stream_tracker->end_observation(scope);
+		assert(observed && observed->context == 1 && observed->stream == 7 && observed->generation == 1);
 		api.kind = CUPTI_ACTIVITY_KIND_RUNTIME;
 		api.correlationId = 101;
 		api.start = 200;
@@ -347,9 +350,12 @@ int main() {
 		assert(t_k1["activity"]["stream_sequence"] == 1 && t_k1["activity"]["predecessors_complete"] == true);
 
 		// Failed launch rolls back sequence without leaving a hole; context sync proves stream drained.
+		scope = stream_tracker->begin_observation();
 		stream_tracker->on_enqueue_enter(102, 1, 7, false);
 		stream_tracker->on_enqueue_exit(102, false, 1, 7, false);
+		assert(!stream_tracker->end_observation(scope));
 		stream_tracker->finish_sync(stream_tracker->begin_sync(1), true, 1);
+		scope = stream_tracker->begin_observation();
 		stream_tracker->on_enqueue_enter(103, 1, 7, false);
 		stream_tracker->on_enqueue_exit(103, true, 1, 7, false);
 		api.correlationId = 103;
@@ -369,6 +375,7 @@ int main() {
 		assert(has_drained);
 
 		const uint64_t destroyed_gen = stream_tracker->on_stream_destroy(1, 7);
+		assert(!stream_tracker->end_observation(scope));
 		assert(destroyed_gen == 1);
 		ActivityRecord destroy_rec{};
 		destroy_rec.start = destroy_rec.end = 300;
@@ -383,6 +390,7 @@ int main() {
 
 		// Cross-stream EventRecord (including untimed deviceTimestamp == 0 deferred until kernel
 		// completion) -> StreamWaitEvent (CUDA_EVENT_GATE) -> NCCL collective kernel (CUSTOM1).
+		scope = stream_tracker->begin_observation();
 		stream_tracker->on_enqueue_enter(201, 1, 9, false);
 		stream_tracker->on_enqueue_exit(201, true, 1, 9, false);
 		stream_tracker->on_marker_enter(202, 1, 9);
@@ -391,8 +399,11 @@ int main() {
 		stream_tracker->on_marker_exit(203, true, 1, 10);
 		const uint64_t nccl_tok = 9001;
 		stream_tracker->register_nccl_scope(77, &nccl_tok, 1);
+		const auto nested = stream_tracker->begin_observation();
 		stream_tracker->on_enqueue_enter(204, 1, 10, false);
 		stream_tracker->on_enqueue_exit(204, true, 1, 10, false);
+		assert(stream_tracker->end_observation(nested)->stream == 10);
+		assert(!stream_tracker->end_observation(scope));
 
 		CUpti_ActivityExternalCorrelation nccl_ext{};
 		nccl_ext.kind = CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION;
@@ -458,6 +469,16 @@ int main() {
 		assert(nccl_k["activity"]["activity_kind"] == "cuda_nccl_kernel" &&
 		       nccl_k["activity"]["stream_sequence"] == 1 &&
 		       nccl_k["resources"].back()["kind"] == "cuda_external");
+		scope = stream_tracker->begin_observation();
+		stream_tracker->on_enqueue_enter(205, 1, 10, false);
+		stream_tracker->on_enqueue_exit(205, true, 1, 10, false);
+		ActivityRecord reset{};
+		reset.kind = CUPTI_ACTIVITY_KIND_RUNTIME;
+		reset.cbid = CUPTI_RUNTIME_TRACE_CBID_cudaDeviceReset_v3020;
+		tracked_codec(out, reset);
+		assert(receive()["gap"]["reason"] == "cupti_context_generation_ended");
+		assert(!stream_tracker->end_observation(scope));
+		assert(!stream_tracker->begin_observation());
 	}
 
 	{

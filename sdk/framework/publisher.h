@@ -102,6 +102,7 @@ public:
 		lost_.fetch_add(count);
 	}
 	uint64_t dropped() const noexcept { return lost_.load() + destination_.dropped(); }
+	const std::string& instance() const { return destination_.instance(); }
 
 private:
 	void run() noexcept {

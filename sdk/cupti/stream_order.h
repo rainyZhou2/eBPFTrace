@@ -5,6 +5,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -27,6 +28,15 @@ public:
 		std::optional<uint64_t> prefix;
 		bool prev_synced = false;
 	};
+	struct SubmissionScope {
+		uint32_t context = 0, stream = 0;
+		uint64_t generation = 0;
+		bool operator==(const SubmissionScope&) const = default;
+	};
+
+	uint64_t begin_observation() noexcept;
+	void retire_observations() noexcept;
+	std::optional<SubmissionScope> end_observation(uint64_t token) noexcept;
 
 	void on_capture_begin(uint32_t context, uint32_t stream) noexcept;
 	void on_capture_end(uint32_t context, uint32_t stream) noexcept;
@@ -74,6 +84,11 @@ private:
 		uint32_t context;
 		std::optional<uint32_t> stream;
 	};
+	struct Observation {
+		uint64_t token;
+		SubmissionScope scope{};
+		bool ambiguous = false;
+	};
 	struct MarkerTicket {
 		uint32_t context = 0;
 		uint32_t stream = 0;
@@ -92,6 +107,8 @@ private:
 	mutable std::atomic<uint64_t> lost_{0};
 	uint64_t serial_ = 0;
 	std::unordered_map<uint64_t, SyncTicket> pending_;
+	std::map<std::thread::id, std::vector<Observation>> observations_;
+	bool observations_closed_ = false;
 	std::map<StreamKey, StreamState> streams_;
 	std::unordered_map<uint32_t, Ticket> tickets_;
 	std::deque<uint32_t> order_;

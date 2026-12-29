@@ -6,6 +6,15 @@
 
 namespace etrace::sdk {
 static_assert(CUPTI_SYNCHRONIZATION_INVALID_VALUE == UINT32_MAX);
+bool ends_context_generation(CUpti_ActivityKind kind, uint32_t cbid) noexcept {
+	if (kind == CUPTI_ACTIVITY_KIND_RUNTIME)
+		return cbid == CUPTI_RUNTIME_TRACE_CBID_cudaDeviceReset_v3020;
+	return kind == CUPTI_ACTIVITY_KIND_DRIVER &&
+	       (cbid == CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxReset ||
+	        cbid == CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxReset_v2 ||
+	        cbid == CUPTI_DRIVER_TRACE_CBID_cuCtxDestroy || cbid == CUPTI_DRIVER_TRACE_CBID_cuCtxDestroy_v2);
+}
+
 namespace {
 template <typename T>
 void device_interval(ActivityRecord& r, const T& s) noexcept {
@@ -26,17 +35,6 @@ std::string uuid_string(const CUuuid& uuid) {
 	for (unsigned char byte : uuid.bytes)
 		value += std::format("{:02x}", byte);
 	return value;
-}
-
-bool ends_context_generation(const ActivityRecord& r) noexcept {
-	if (r.status)
-		return false;
-	if (r.kind == CUPTI_ACTIVITY_KIND_RUNTIME)
-		return r.cbid == CUPTI_RUNTIME_TRACE_CBID_cudaDeviceReset_v3020;
-	return r.kind == CUPTI_ACTIVITY_KIND_DRIVER &&
-	       (r.cbid == CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxReset ||
-	        r.cbid == CUPTI_DRIVER_TRACE_CBID_cuDevicePrimaryCtxReset_v2 ||
-	        r.cbid == CUPTI_DRIVER_TRACE_CBID_cuCtxDestroy || r.cbid == CUPTI_DRIVER_TRACE_CBID_cuCtxDestroy_v2);
 }
 
 bool is_sync_or_event_cbid(CUpti_ActivityKind kind, uint32_t cbid) noexcept {
@@ -258,8 +256,10 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 	// ActivityAPI lacks the reset target. The source generation ends because an ordinal cannot disambiguate reuse.
 	if (generation_lost_)
 		return;
-	if (ends_context_generation(r)) {
+	if (!r.status && ends_context_generation(r.kind, r.cbid)) {
 		generation_lost_ = true;
+		if (tracker_)
+			tracker_->retire_observations();
 		out.gap(1, "cupti_context_generation_ended");
 		return;
 	}

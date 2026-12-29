@@ -43,12 +43,24 @@ class TrainingCallbacks(WorkloadCallbacks):
 
     def phase(self, unit, phase, begin_ns, end_ns, *, attempt=1, result="SATISFIED", boundary_ref=None,
               operation_id=None, requires=(), checkpoint_id=None, resource_id=None, expert_id=None, routed_tokens=0,
-              expected_contributors=0):
+              expected_contributors=0, schedule_id=None, expected_experts=()):
         self._check_owner()
         if not isinstance(unit, TrainingUnit) or phase not in _TRAINING:
             raise ValueError("invalid training unit or phase")
         member = dict(unit_key=unit.token(), branch="main", attempt=str(_number(attempt, minimum=1)))
         details = dependencies(operation_id, requires)
+        if schedule_id is not None:
+            if not operation_id or (phase == "TRAINING_SCHEDULE" and schedule_id != operation_id):
+                raise ValueError("invalid schedule reference")
+            details["schedule_id"] = label(schedule_id)
+        if expected_experts or (phase == "MOE_DISPATCH" and schedule_id is not None):
+            if (phase != "MOE_DISPATCH" or not isinstance(expected_experts, (list, tuple))
+                    or not 1 <= len(expected_experts) <= 64 or len(expected_experts) != expected_contributors):
+                raise ValueError("invalid expert set")
+            experts = sorted(_number(expert, 32) for expert in expected_experts)
+            if len(set(experts)) != len(experts):
+                raise ValueError("duplicate expert")
+            details["expected_experts"] = experts
         declaration = phase in ("TRAINING_SCHEDULE", "MOE_DISPATCH")
         if declaration and (not operation_id or not expected_contributors or
                             (phase == "TRAINING_SCHEDULE" and unit.microbatch) or
@@ -131,10 +143,12 @@ class DistributedTraining(TrainingCallbacks):
         self._fields(unit)
         _number(attempt, minimum=1)
         boundary(boundary_ref)
+        token = self._submission_begin()
         begin = time.time_ns()
         try:
             yield
         except BaseException:
+            self._submission_end(token)
             try:
                 self.phase(unit, phase, begin, time.time_ns(), attempt=attempt, result="ERROR")
             except (ValueError, RuntimeError):
@@ -142,4 +156,6 @@ class DistributedTraining(TrainingCallbacks):
                     self.dropped += 1
             raise
         else:
-            self.phase(unit, phase, begin, time.time_ns(), attempt=attempt, boundary_ref=boundary_ref)
+            end = time.time_ns()
+            with self._submission(self._submission_end(token)):
+                self.phase(unit, phase, begin, end, attempt=attempt, boundary_ref=boundary_ref)

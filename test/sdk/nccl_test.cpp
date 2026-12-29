@@ -20,7 +20,7 @@ using etrace::sdk::Json;
 
 namespace {
 
-void test_callbacks(int socket, bool overflow) {
+void test_callbacks(int socket, bool overflow, bool sending = false) {
 	void* context = nullptr;
 	int mask = 0;
 	assert(ncclProfiler_v5.init(&context, 77, &mask, nullptr, 1, 80, 0, nullptr) == ncclSuccess);
@@ -44,6 +44,7 @@ void test_callbacks(int socket, bool overflow) {
 		proxy.parentObj = task;
 		proxy.proxyOp.pid = getpid();
 		proxy.proxyOp.channelId = i % 2;
+		proxy.proxyOp.isSend = sending;
 		proxy.proxyOp.peer = overflow ? 1 + i / 2 : 1 + (i % 3) / 2;
 		proxy.proxyOp.nSteps = 1;
 		void* op = nullptr;
@@ -58,8 +59,10 @@ void test_callbacks(int socket, bool overflow) {
 		step.proxyStep.step = i;
 		void* child = nullptr;
 		assert(ncclProfiler_v5.startEvent(context, &child, &step) == ncclSuccess && child);
-		assert(ncclProfiler_v5.recordEventState(child, ncclProfilerProxyStepRecvWait, nullptr) == ncclSuccess);
-		if (!overflow && i >= 1) {
+		if (!sending)
+			assert(ncclProfiler_v5.recordEventState(child, ncclProfilerProxyStepRecvWait, nullptr) ==
+			       ncclSuccess);
+		if (!sending && !overflow && i >= 1) {
 			ncclProfilerNetIbDescr_v1_t data{};
 			data.type = ncclProfileQp;
 			data.qp.qpNum = 17;
@@ -90,8 +93,8 @@ void test_callbacks(int socket, bool overflow) {
 		if (!overflow || i < 2) {
 			ncclProfilerEventStateArgs_v5_t args{};
 			args.proxyStep.transSize = 32;
-			assert(ncclProfiler_v5.recordEventState(child, ncclProfilerProxyStepRecvFlushWait, &args) ==
-			       ncclSuccess);
+			const auto phase = sending ? ncclProfilerProxyStepSendWait : ncclProfilerProxyStepRecvFlushWait;
+			assert(ncclProfiler_v5.recordEventState(child, phase, &args) == ncclSuccess);
 		}
 		assert(ncclProfiler_v5.stopEvent(child) == ncclSuccess);
 		assert(ncclProfiler_v5.stopEvent(op) == ncclSuccess);
@@ -113,10 +116,12 @@ void test_callbacks(int socket, bool overflow) {
 			gap |= row["gap"]["reason"] == "peer_slot_overflow";
 		} else if (row["collective"]["phase"] == "TRANSFER") {
 			assert(row["collective"].contains("segment"));
-			assert(row["collective"]["role"] == "RECV");
+			assert(row["collective"]["role"] == (sending ? "SEND" : "RECV"));
 			assert(row["collective"]["phase_origin"] == "nccl_proxy_callback");
 			assert(row["collective"]["channel"] == row["collective"]["segment"].get<int>() % 2);
-			if (row["collective"]["segment"] == 0) {
+			if (sending) {
+				assert(!row["collective"].contains("transport_id"));
+			} else if (row["collective"]["segment"] == 0) {
 				assert(row["collective"]["transport_id"] == "rdma-segment");
 				assert(row["collective"]["connection_epoch"] == 3);
 				assert(row["collective"]["outcome"] == "SATISFIED");
@@ -215,6 +220,7 @@ int main() {
 	test_callbacks(fd, false);
 	assert(unsetenv("ETRACE_TRANSPORT_MAP_FILE") == 0);
 	assert(unlink(mapping.c_str()) == 0);
+	test_callbacks(fd, false, true);
 	test_callbacks(fd, true);
 	test_large_group(fd);
 	close(fd);

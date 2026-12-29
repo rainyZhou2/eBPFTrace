@@ -36,6 +36,7 @@ struct ActivityRecord {
 	CUuuid uuid{}, physical_uuid{};
 };
 
+bool ends_context_generation(CUpti_ActivityKind kind, uint32_t cbid) noexcept;
 std::optional<ActivityRecord> decode(const void* source) noexcept;
 class CuptiCodec {
 public:

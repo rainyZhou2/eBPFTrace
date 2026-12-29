@@ -68,15 +68,13 @@ class TrainingHooks:
     def __enter__(self):
         if self._stack or not self._targets:
             raise ValueError("empty or active training hooks")
-        unit = self._step._unit(0)
+        self._step._unit(0)
         self._stack = ExitStack()
         try:
             for obj, method, phase in self._targets:
                 self._install(obj, method, self._wrap(getattr(obj, method), method, phase))
             if self._executor is not None:
                 self._install(self._executor, "submit", self._submit(self._executor.submit))
-            now = time.time_ns()
-            self._step._record(unit, "TRAINING_SCHEDULE", now, now, expected=self._step._count)
         except BaseException:
             self.__exit__()
             raise
@@ -91,6 +89,8 @@ class TrainingHooks:
 
         @wraps(original)
         def observe(*args, **kwargs):
+            cb = self._step._cb
+            token = cb._submission_begin()
             begin, outcome, result = time.time_ns(), "ERROR", None
             try:
                 result = original(*args, **kwargs)
@@ -98,10 +98,12 @@ class TrainingHooks:
                 return result
             finally:
                 end = time.time_ns()
+                scope = cb._submission_end(token)
                 try:
                     fields = signature.bind(*args, **kwargs)
                     fields.apply_defaults()
-                    self._record(phase, name, begin, end, fields.arguments, outcome, result)
+                    with cb._submission(scope if outcome == "SATISFIED" else None):
+                        self._record(phase, name, begin, end, fields.arguments, outcome, result)
                 except Exception:
                     self._gap()
 

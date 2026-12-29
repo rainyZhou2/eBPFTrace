@@ -87,22 +87,34 @@ class ProtocolEvidence:
     def record(self, op, begin, end):
         key = _key(op)
         with self._lock:
+            previous = self._pending.get(key)
+            if previous and previous[2] is None and previous[0][-1][1] <= begin:
+                if len(previous[0]) >= 64:
+                    self._pending[key] = None
+                    raise BufferError("progress interval limit")
+                previous[0].append((begin, end))
+                return
             if key in self._pending or key in self._markers:
                 self._markers.pop(key, None)
                 self._pending[key] = None
                 raise ValueError("ambiguous progress service")
             if len(self._pending) + len(self._markers) >= 4096:
                 raise BufferError("progress observation limit")
-            self._pending[key] = (begin, end, None)
+            self._pending[key] = ([(begin, end)], None, None)
 
     def marker(self, op, phase, at, generation, completed):
         key = _key(op)
         with self._lock:
             if phase == "BEGIN":
-                if (generation <= self._generations.get(key, 0) or key in self._markers
-                        or key in self._pending):
+                if generation <= self._generations.get(key, 0) or key in self._markers:
                     raise ValueError("duplicate progress start")
-                if len(self._markers) + len(self._pending) >= 4096:
+                if key in self._pending:
+                    previous = self._pending[key]
+                    if (not previous or previous[2] != completed or at < previous[0][-1][1]):
+                        raise ValueError("discontinuous progress counter")
+                    if len(previous[0]) >= 64:
+                        raise BufferError("progress interval limit")
+                elif len(self._markers) + len(self._pending) >= 4096:
                     raise BufferError("progress marker limit")
                 self._markers[key] = generation, at, completed
                 _remember(self._generations, key, generation)
@@ -112,9 +124,12 @@ class ProtocolEvidence:
                 raise ValueError("unmatched progress marker")
             del self._markers[key]
             moved = completed - start[2]
-            if at <= start[1] or not 0 < moved <= op.nbytes or key in self._pending:
+            intervals, initial, _ = self._pending.get(key, ([], start[2], None))
+            if at <= start[1] or moved <= 0 or completed - initial > op.nbytes:
+                self._pending[key] = None
                 raise ValueError("invalid progress interval or byte delta")
-            self._pending[key] = start[1], at, moved
+            intervals.append((start[1], at))
+            self._pending[key] = intervals, initial, completed
 
     def delivered(self, op, event):
         key = _transport_key(op)
@@ -150,7 +165,8 @@ class ProtocolEvidence:
             if self._pending or self._markers:
                 key = _key(op)
                 service = self._pending.pop(key, None)
-                self._markers.pop(key, None)
+                if self._markers.pop(key, None):
+                    service = None
             live = self._live.pop(segment_key, None)
             if live and live[0] != _key(op):
                 raise ValueError("transport operation conflict")
@@ -160,6 +176,6 @@ class ProtocolEvidence:
                 if segment[0] != expected:
                     raise ValueError("transport length conflict")
                 transport = segment[1]
-            if service and service[2] is not None and service[2] != expected:
+            if service and service[2] is not None and service[2] - service[1] != expected:
                 raise ValueError("progress length conflict")
-        return service[:2] if service else None, transport
+        return service[0] if service else None, transport

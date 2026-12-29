@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include <algorithm>
+#include <atomic>
 #include <cstdlib>
 #include <map>
 #include <thread>
@@ -374,8 +375,18 @@ TEST_F(WindowStorage, ResolvesOriginalWaitOnlyThroughAuthorizedPublishedGraph) {
 	query::Handler handler(svc, nullptr, options, log::Logger::discard());
 	httplib::Server server;
 	handler.routes(server);
+	struct WaitStore final : storage::EvidenceReader {
+		explicit WaitStore(storage::EvidenceReader& source) : source(source) {}
+		storage::EvidenceLookup lookup_evidence(const storage::EvidenceKey& key) override {
+			if (unavailable)
+				throw Error("evidence read unavailable");
+			return source.lookup_evidence(key);
+		}
+		storage::EvidenceReader& source;
+		std::atomic<bool> unavailable{false};
+	} evidence(*store);
 	query::DiagnosisRoutes routes(*store, "tenant", log::Logger::discard(), handler.auth(), {}, false, {}, nullptr,
-	                              store.get());
+	                              &evidence);
 	routes.routes(server);
 	int port = server.bind_to_any_port("127.0.0.1");
 	ASSERT_GT(port, 0);
@@ -409,6 +420,13 @@ TEST_F(WindowStorage, ResolvesOriginalWaitOnlyThroughAuthorizedPublishedGraph) {
 	EXPECT_EQ(graph["nodes"][0]["trace_id"], row.trace.trace_id_hex());
 	EXPECT_EQ(graph["nodes"][0]["span_id"], row.trace.span_id_hex());
 	EXPECT_EQ(get()["status"], "MISSING");
+	evidence.unavailable = true;
+	auto unavailable = client.Get(profile, reader);
+	ASSERT_TRUE(unavailable);
+	EXPECT_EQ(unavailable->status, 503);
+	EXPECT_EQ(nlohmann::json::parse(unavailable->body)["error"], "PROFILE_BACKEND_UNAVAILABLE");
+	EXPECT_EQ(client.Get(profile, other)->status, 404);
+	evidence.unavailable = false;
 	store->write_batch(raw);
 	store->write_batch(raw);
 	auto response = get();

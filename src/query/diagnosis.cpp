@@ -1,8 +1,8 @@
 #include "query/diagnosis.h"
 #include "platform/url.h"
 #include "query/evidence_health.h"
-#include "query/profile_http.h"
 #include "query/original_wait.h"
+#include "query/profile_http.h"
 
 #include "analysis/chakra.h"
 #include "query/impact.h"
@@ -483,7 +483,13 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		           if (req.get_param_value_count("format") > 1 ||
 		               (!format.empty() && format != "json" && format != "pprof"))
 			           throw ClientError{400, "invalid evidence format"};
-		           const auto result = original_wait(*evidence_, tenant_, report, ref);
+		           std::optional<storage::EvidenceLookup> result;
+		           try {
+			           result = original_wait(*evidence_, tenant_, report, ref);
+		           } catch (const Error& e) {
+			           log_.warn("wait evidence read failed", {{"revision", revision}, {"err", e}});
+			           throw ClientError{503, "PROFILE_BACKEND_UNAVAILABLE"};
+		           }
 		           if (!result)
 			           throw ClientError{404, "diagnosis or revision not found"};
 		           if (format == "pprof")

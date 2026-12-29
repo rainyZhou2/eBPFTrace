@@ -20,6 +20,7 @@
 #include "agent/source/process_scope.h"
 #include "analysis/probe_plan.h"
 #include "core/causality/ingest.h"
+#include "model/offcpu_evidence.h"
 #include "platform/digest.h"
 #include "platform/hex.h"
 #include "platform/sync.h"
@@ -287,12 +288,13 @@ causality::Status FactRuntime::flush(std::stop_token stop) {
 	return pipeline_.flush(stop);
 }
 
-void FactRuntime::observe(const model::Batch& batch) {
+void FactRuntime::observe(model::Batch& batch) {
 	HostScopes scopes(proc_root_);
 	const auto tick = 1000000000ULL / std::max(1L, sysconf(_SC_CLK_TCK));
 	if (batch.gpu_identity_gaps)
 		report_loss("gpu_identity_incomplete", batch.gpu_identity_gaps);
-	for (const auto& event : batch.events) {
+	for (size_t i = 0; i < batch.events.size(); ++i) {
+		auto& event = batch.events[i];
 		if (options_.target_pid && event.task.pid != options_.target_pid)
 			continue;
 		v1::Event e;
@@ -327,6 +329,9 @@ void FactRuntime::observe(const model::Batch& batch) {
 			default:
 				continue;
 		}
+		batch.evidence_job = options_.job_id;
+		event.evidence_id = model::offcpu_evidence_id(batch, batch.evidence_job, i);
+		interval->set_evidence_ref(event.evidence_id);
 		if (!emit(std::move(e)).ok()) {
 			log_.warn("offcpu fact rejected");
 			break;

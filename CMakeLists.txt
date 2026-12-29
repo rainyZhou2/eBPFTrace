@@ -212,7 +212,7 @@ etrace_library(etrace_causality
           src/analysis/probe_plan.cpp src/analysis/probe_plan_feedback.cpp
           src/analysis/probe_cost.cpp src/analysis/counterfactual.cpp src/analysis/chakra.cpp
   DEPS etrace_digest etrace_causality_proto absl::flat_hash_map absl::flat_hash_set)
-etrace_library(etrace_model SOURCES src/model/model.cpp DEPS etrace_platform)
+etrace_library(etrace_model SOURCES src/model/model.cpp src/model/offcpu_evidence.cpp DEPS etrace_platform)
 etrace_library(etrace_wire SOURCES src/wire/wire.cpp DEPS etrace_model etrace_proto)
 etrace_library(etrace_storage SOURCES src/storage/storage.cpp src/storage/memory/memory.cpp DEPS etrace_model)
 etrace_library(etrace_storage_clickhouse

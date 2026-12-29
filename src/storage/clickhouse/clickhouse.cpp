@@ -8,6 +8,7 @@
 #include <format>
 #include <map>
 
+#include "platform/hex.h"
 #include "storage/clickhouse/detail.h"
 
 namespace ch = ::clickhouse;
@@ -214,7 +215,7 @@ constexpr const char* kEventColumns =
         "batch_id, node, agent_id, labels, trace_id, span_id, start_time, end_time, duration_ns, pid, tid, comm, "
         "container_id, reason, stack, chain_comm, chain_pid, chain_wake_stack, chain_wait_stack, chain_wait_ns, "
         "chain_trace_id, chain_span_id, chain_wake_evidence, chain_wait_evidence, pod_uid, pod, namespace, "
-        "container, gpu_stream, gpu_launches";
+        "container, gpu_stream, gpu_launches, evidence_tenant, evidence_job, evidence_id";
 constexpr const char* kSpanColumns =
         "batch_id, trace_id, span_id, parent_id, service, name, start_time, end_time, duration_ns, attrs";
 
@@ -417,6 +418,9 @@ void Store::write_batch(const model::Batch& b) {
 		auto cid = std::make_shared<ch::ColumnString>();
 		auto reason = std::make_shared<LcString>();
 		auto stack = std::make_shared<ch::ColumnArrayT<ch::ColumnString>>();
+		auto tenant = std::make_shared<ch::ColumnString>();
+		auto job = std::make_shared<ch::ColumnString>();
+		auto identity = std::make_shared<ch::ColumnString>();
 		auto gpu_stream = std::make_shared<ch::ColumnUInt64>();
 		auto gpu_launches = std::make_shared<ch::ColumnUInt32>();
 		ChainColumns chain;
@@ -441,6 +445,9 @@ void Store::write_batch(const model::Batch& b) {
 			pod.append(e.task.pod);
 			gpu_stream->Append(e.gpu.stream);
 			gpu_launches->Append(e.gpu.launches);
+			tenant->Append(e.evidence_id.empty() ? "" : b.evidence_tenant);
+			job->Append(e.evidence_id.empty() ? "" : b.evidence_job);
+			identity->Append(e.evidence_id);
 		}
 		block.AppendColumn("batch_id", batch_id);
 		block.AppendColumn("node", node);
@@ -461,6 +468,9 @@ void Store::write_batch(const model::Batch& b) {
 		pod.add_to(block);
 		block.AppendColumn("gpu_stream", gpu_stream);
 		block.AppendColumn("gpu_launches", gpu_launches);
+		block.AppendColumn("evidence_tenant", tenant);
+		block.AppendColumn("evidence_job", job);
+		block.AppendColumn("evidence_id", identity);
 		insert(events_, kEventColumns, b.id + ":events", block);
 	}
 }
@@ -531,8 +541,41 @@ std::vector<Event> Store::events(const EventQuery& q) {
 	return out;
 }
 
+EvidenceLookup Store::lookup_evidence(const EvidenceKey& key) {
+	if (key.tenant.empty() || key.job.empty() || key.host.empty() || !is_lower_hex(key.id, 64) || key.start_ns < 0)
+		throw Error("invalid offcpu evidence key");
+	const auto age = unix_nano(now()) / 1000000000 - key.start_ns / 1000000000;
+	if (age >= static_cast<int64_t>(opts_.ttl_days) * 86400)
+		return {EvidenceState::expired, {}};
+	EventQuery query;
+	query.filter.node = key.host;
+	query.limit = 2;
+	EvidenceLookup result{EvidenceState::missing, {}};
+	read_events(
+	        query,
+	        [&](Event event) {
+		        if (result.event)
+			        result = {EvidenceState::conflict, {}};
+		        else
+			        result = {EvidenceState::available, std::move(event)};
+	        },
+	        &key);
+	return result;
+}
+
 void Store::visit_events(const EventQuery& q, const EventVisitor& visit) {
+	read_events(q, visit, nullptr);
+}
+
+void Store::read_events(const EventQuery& q, const EventVisitor& visit, const EvidenceKey* evidence_key) {
 	auto w = build_where(q.filter, "start_time", "end_time");
+	if (evidence_key) {
+		w.conds.push_back("evidence_tenant = " + w.param("String", std::string(evidence_key->tenant)));
+		w.conds.push_back("evidence_job = " + w.param("String", std::string(evidence_key->job)));
+		w.conds.push_back("evidence_id = " + w.param("String", std::string(evidence_key->id)));
+		w.conds.push_back("start_time = fromUnixTimestamp64Nano(" +
+		                  w.param("Int64", std::to_string(evidence_key->start_ns)) + ", 'UTC')");
+	}
 	if (!q.trace_id.empty()) {
 		w.conds.push_back("trace_id = " + w.param("String", q.trace_id));
 	}
@@ -543,12 +586,12 @@ void Store::visit_events(const EventQuery& q, const EventVisitor& visit) {
 		w.conds.push_back("duration_ns >= " + w.param("UInt64", std::to_string(q.min_duration.count())));
 	}
 	auto sql = std::format(
-	        R"(SELECT toString(node), pid, tid, toString(comm), container_id, toString(pod), toString(namespace),
+	        R"(SELECT {}toString(node), pid, tid, toString(comm), container_id, toString(pod), toString(namespace),
 	toString(container), stack, CAST(chain_comm AS Array(String)), chain_pid, chain_wake_stack, chain_wait_stack,
 	chain_wait_ns, chain_trace_id, chain_span_id, toUnixTimestamp64Nano(start_time), toUnixTimestamp64Nano(end_time),
-	toString(reason), trace_id, span_id, gpu_stream, gpu_launches, chain_wake_evidence, chain_wait_evidence
+	toString(reason), trace_id, span_id, gpu_stream, gpu_launches, chain_wake_evidence, chain_wait_evidence, pod_uid
 FROM {} {} ORDER BY start_time)",
-	        events_, w.sql());
+	        evidence_key ? "DISTINCT " : "", events_, w.sql());
 	if (q.limit > 0) {
 		sql += std::format(" LIMIT {}", q.limit);
 	}
@@ -595,6 +638,7 @@ FROM {} {} ORDER BY start_time)",
 			e.span_id = string_at(b[20], r);
 			e.gpu_stream = number_at<uint64_t>(b[21], r);
 			e.gpu_launches = number_at<uint32_t>(b[22], r);
+			e.pod_uid = string_at(b[25], r);
 			visit(std::move(e));
 		}
 	});

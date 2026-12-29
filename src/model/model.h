@@ -129,6 +129,7 @@ struct OffCPUEvent {
 	TraceContext trace;
 	GPUWait gpu;
 	uint64_t thread_birth_ns = 0;
+	std::string evidence_id;
 
 	Duration duration() const { return end - start; }
 };
@@ -148,6 +149,11 @@ struct Batch {
 	std::vector<OffCPUSample> offcpu;
 	std::vector<OffCPUEvent> events;
 	uint64_t gpu_identity_gaps = 0;  // Local loss accounting for the fact observer.
+
+	std::string evidence_job;
+	std::string evidence_tenant;
+	std::string original_batch_id;
+	uint32_t event_offset = 0;
 
 	bool empty() const { return offcpu.empty() && events.empty(); }
 };

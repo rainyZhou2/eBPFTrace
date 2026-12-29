@@ -2,6 +2,7 @@
 
 #include <string>
 
+#include "model/offcpu_evidence.h"
 #include "platform/digest.h"
 
 namespace etrace::collector {
@@ -58,6 +59,8 @@ void write_legacy_observations(causality::FactWriter& writer, std::string_view t
 		stamp(*event->mutable_stamp(), legacy.start);
 		auto* interval = event->mutable_observation();
 		stamp(*interval->mutable_end(), legacy.end);
+		interval->set_evidence_ref(legacy.evidence_id.empty() ? model::offcpu_evidence_id(batch, job->second, i)
+		                                                      : legacy.evidence_id);
 		switch (legacy.reason) {
 			case model::OffCPUReason::blocked:
 				interval->set_kind(v1::ObservedInterval::OFF_CPU_BLOCKED);

@@ -24,10 +24,15 @@ constexpr size_t kItemSlack = 6;
 std::vector<etrace::v1::PushRequest> split(etrace::v1::Batch& full, size_t limit, size_t& dropped) {
 	etrace::v1::Batch header;
 	header.set_id(full.id());
+	if (!full.evidence_job().empty() || full.resource().labels().contains("job_attempt")) {
+		header.set_evidence_job(full.evidence_job());
+		header.set_original_batch_id(full.original_batch_id().empty() ? full.id() : full.original_batch_id());
+	}
 	*header.mutable_resource() = full.resource();
 	header.set_window_start_unix_nano(full.window_start_unix_nano());
 	header.set_window_end_unix_nano(full.window_end_unix_nano());
-	size_t base = header.ByteSizeLong() + kPartSlack;
+	constexpr size_t kOffsetSlack = 6;
+	const auto base = header.ByteSizeLong() + kPartSlack + (header.original_batch_id().empty() ? 0 : kOffsetSlack);
 
 	std::vector<etrace::v1::PushRequest> parts;
 	etrace::v1::PushRequest cur;
@@ -44,6 +49,8 @@ std::vector<etrace::v1::PushRequest> split(etrace::v1::Batch& full, size_t limit
 	auto add = [&](auto& item, auto append) {
 		size_t n = item.ByteSizeLong() + kItemSlack;
 		if (base + n > limit) {
+			if (!header.original_batch_id().empty())
+				flush();
 			dropped++;
 			return;
 		}
@@ -59,8 +66,14 @@ std::vector<etrace::v1::PushRequest> split(etrace::v1::Batch& full, size_t limit
 	for (auto& s : *full.mutable_offcpu()) {
 		add(s, [](etrace::v1::Batch* p) { return p->add_offcpu(); });
 	}
+	uint32_t ordinal = full.event_offset();
 	for (auto& e : *full.mutable_events()) {
-		add(e, [](etrace::v1::Batch* p) { return p->add_events(); });
+		add(e, [ordinal](etrace::v1::Batch* part) {
+			if (part->events().empty() && !part->original_batch_id().empty())
+				part->set_event_offset(ordinal);
+			return part->add_events();
+		});
+		++ordinal;
 	}
 	flush();
 	return parts;

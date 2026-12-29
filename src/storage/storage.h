@@ -124,6 +124,7 @@ struct Event {
 	// GPU waits only, see model::GPUWait.
 	uint64_t gpu_stream = 0;
 	uint32_t gpu_launches = 0;
+	std::string pod_uid;
 };
 
 struct EventQuery {

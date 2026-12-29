@@ -8,7 +8,7 @@
 
 #include "platform/config.h"
 #include "storage/causality.h"
-#include "storage/storage.h"
+#include "storage/evidence.h"
 
 namespace clickhouse {
 class Client;
@@ -60,7 +60,7 @@ std::vector<std::string> schema_statements(const Options& o);
 
 // Store writes to and reads from ClickHouse over the native protocol, with
 // a bounded pool of connections spread round robin over addrs.
-class Store : public storage::Store, public causality::Repository {
+class Store : public storage::Store, public causality::Repository, public EvidenceReader {
 public:
 	explicit Store(Options o);
 	~Store() override;
@@ -72,6 +72,7 @@ public:
 	void write_spans(std::string_view batch_id, const std::vector<TraceSpan>& spans) override;
 	std::vector<ChainValue> offcpu_chains(const ChainQuery& q) override;
 	std::vector<Event> events(const EventQuery& q) override;
+	EvidenceLookup lookup_evidence(const EvidenceKey& key) override;
 	void visit_events(const EventQuery& q, const EventVisitor& visit) override;
 	std::vector<TraceSpan> trace_spans(std::string_view trace_id) override;
 	std::vector<TraceRecord> search_traces(const TraceSearch& q) override;
@@ -116,6 +117,7 @@ public:
 
 private:
 	class Lease;
+	void read_events(const EventQuery& q, const EventVisitor& visit, const EvidenceKey* evidence);
 	void verify_publication(std::string_view tenant, std::string_view id, const causality::v1::Diagnosis& report,
 	                        bool historical = false);
 	std::string qualified(std::string_view name) const;

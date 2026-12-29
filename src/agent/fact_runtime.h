@@ -60,7 +60,7 @@ public:
 	void receive_stalls(std::stop_token stop);
 	void control(std::stop_token stop);
 	void finish();
-	void observe(const model::Batch& batch);
+	void observe(model::Batch& batch);
 	bool saturated() const;
 	uint64_t spool_bytes() const noexcept;
 

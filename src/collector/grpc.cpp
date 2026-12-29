@@ -1,5 +1,6 @@
 #include "collector/grpc.h"
 #include "core/causality/evidence.h"
+#include "model/offcpu_evidence.h"
 
 #include <set>
 #include <string_view>
@@ -152,10 +153,17 @@ grpc::Status GrpcHandler::Push(grpc::ServerContext* ctx, const etrace::v1::PushR
 		if (ctx->IsCancelled()) {
 			return grpc::Status(grpc::StatusCode::CANCELLED, "context canceled");
 		}
-		if (facts_ && b.resource.labels.contains("job_attempt") &&
-		    !granted(grants_, bearer(*ctx), b.resource.labels.at("job_attempt"), b.resource.node,
-		             "etrace.offcpu"))
-			return {grpc::StatusCode::INVALID_ARGUMENT, "untrusted legacy fact scope"};
+		const auto legacy = b.resource.labels.find("job_attempt");
+		if (facts_ && legacy != b.resource.labels.end())
+			b.evidence_job = legacy->second;
+		if (facts_ && (!b.evidence_job.empty() || legacy != b.resource.labels.end())) {
+			if (!granted(grants_, bearer(*ctx), b.evidence_job, b.resource.node, "etrace.offcpu"))
+				return {grpc::StatusCode::INVALID_ARGUMENT, "untrusted legacy fact scope"};
+			b.evidence_tenant = tenant_;
+			if (legacy != b.resource.labels.end())
+				for (size_t i = 0; i < b.events.size(); ++i)
+					b.events[i].evidence_id = model::offcpu_evidence_id(b, b.evidence_job, i);
+		}
 		resp->set_duplicate(ingester_.ingest(b));
 		if (facts_) {
 			write_legacy_observations(*facts_, tenant_, b);

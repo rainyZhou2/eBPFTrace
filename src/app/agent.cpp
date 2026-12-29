@@ -122,7 +122,7 @@ void run(std::stop_token st, const Config& cfg) {
 		facts = std::make_unique<etrace::agent::FactRuntime>(
 		        causal_cfg, cfg.exporter.options_as<etrace::agent::grpcexp::Options>(), cfg.node, cfg.spool.dir,
 		        cfg.spool.max_bytes, cfg.retry, deps);
-		pc.observe = [&facts](const auto& batch) { facts->observe(batch); };
+		pc.observe = [&facts](auto& batch) { facts->observe(batch); };
 		admin.add_readiness_check("fact-spool", [&facts](Duration) {
 			if (facts->saturated())
 				throw Error("fact spool full");

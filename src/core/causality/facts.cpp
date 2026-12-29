@@ -204,6 +204,11 @@ bool consistent_scope(const v1::Event& event) {
 }  // namespace
 
 bool valid(const v1::Event& event) {
+	if (!event.observation().evidence_ref().empty() &&
+	    (event.provider() != "etrace.offcpu" || !is_lower_hex(event.observation().evidence_ref(), 64) ||
+	     (event.stamp().domain() != "unix" && event.stamp().domain() != "legacy_wall_projection") ||
+	     event.stamp().raw_ns() > INT64_MAX))
+		return false;
 	if ((!event.workload_cohort().empty() && !is_lower_hex(event.workload_cohort(), 64)) ||
 	    event.probe_version().size() > 128 || (!event.probe_version().empty() && event.probe_source().empty()) ||
 	    (event.synchronization().has_lease_until_ns() &&

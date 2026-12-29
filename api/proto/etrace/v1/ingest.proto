@@ -27,6 +27,9 @@ message Batch {
   int64 window_end_unix_nano = 4;
   repeated OffCPUSample offcpu = 5;
   repeated OffCPUEvent events = 6;
+  string evidence_job = 7;
+  string original_batch_id = 8;
+  uint32 event_offset = 9;
 }
 
 message Resource {
@@ -124,4 +127,5 @@ message OffCPUEvent {
   // wait on it.
   uint64 gpu_stream = 8;
   uint32 gpu_launches = 9;
+  string evidence_id = 10;
 }

@@ -27,7 +27,7 @@ struct PipelineConfig {
 	std::unique_ptr<Exporter> exporter;
 	backoff::Policy retry;
 	log::Logger log = log::Logger::discard();
-	std::function<void(const model::Batch&)> observe;
+	std::function<void(model::Batch&)> observe;
 };
 
 // Pipeline decouples collection from delivery through a durable queue:

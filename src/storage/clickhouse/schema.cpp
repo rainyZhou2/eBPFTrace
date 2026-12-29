@@ -80,7 +80,10 @@ constexpr const char* kAddColumns =
         "ADD COLUMN IF NOT EXISTS chain_wait_evidence Array(UInt8) DEFAULT []";
 constexpr const char* kAddEventColumns =
         ", ADD COLUMN IF NOT EXISTS gpu_stream UInt64 DEFAULT 0, "
-        "ADD COLUMN IF NOT EXISTS gpu_launches UInt32 DEFAULT 0";
+        "ADD COLUMN IF NOT EXISTS gpu_launches UInt32 DEFAULT 0, "
+        "ADD COLUMN IF NOT EXISTS evidence_tenant String DEFAULT '', "
+        "ADD COLUMN IF NOT EXISTS evidence_job String DEFAULT '', "
+        "ADD COLUMN IF NOT EXISTS evidence_id String DEFAULT ''";
 
 bool ident(const std::string& s) {
 	static const std::regex re("^[A-Za-z_][A-Za-z0-9_]*$");

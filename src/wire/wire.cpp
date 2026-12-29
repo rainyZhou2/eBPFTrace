@@ -1,4 +1,5 @@
 #include "wire/wire.h"
+#include "model/offcpu_evidence.h"
 
 #include <algorithm>
 #include <format>
@@ -159,6 +160,9 @@ std::vector<model::Hop> chain_from_proto(const Msg& m, const Limits& limits) {
 
 void to_proto(const model::Batch& b, pb::Batch& out) {
 	out.set_id(b.id);
+	out.set_evidence_job(b.evidence_job);
+	out.set_original_batch_id(b.original_batch_id);
+	out.set_event_offset(b.event_offset);
 	auto* r = out.mutable_resource();
 	r->set_node(b.resource.node);
 	r->set_agent_id(b.resource.agent_id);
@@ -194,6 +198,7 @@ void to_proto(const model::Batch& b, pb::Batch& out) {
 		if (e.trace.valid()) {
 			trace_to_proto(e.trace, pe->mutable_trace());
 		}
+		pe->set_evidence_id(e.evidence_id);
 		pe->set_gpu_stream(e.gpu.stream);
 		pe->set_gpu_launches(e.gpu.launches);
 	}
@@ -225,6 +230,24 @@ model::Batch from_proto(const pb::Batch& p, const Limits& limits) {
 	}
 	model::Batch b;
 	b.id = p.id();
+	if (p.evidence_job().size() > 128 || (!p.evidence_job().empty() && r.labels().contains("job_attempt")))
+		throw InvalidBatch("invalid evidence job scope");
+	b.evidence_job = p.evidence_job();
+	const bool scoped = !b.evidence_job.empty() || r.labels().contains("job_attempt");
+	if (scoped && (p.id().size() > 512 || r.agent_id().size() > 256 || r.node().size() > 256))
+		throw InvalidBatch("oversized evidence identity");
+	if (p.original_batch_id().empty()) {
+		if (p.event_offset())
+			throw InvalidBatch("missing original batch");
+	} else {
+		const auto prefix = p.original_batch_id() + "/";
+		if (!scoped || !p.id().starts_with(prefix) || p.id().size() <= prefix.size() ||
+		    p.id().find_first_not_of("0123456789", prefix.size()) != std::string::npos ||
+		    p.event_offset() > UINT32_MAX - static_cast<uint32_t>(p.events_size()))
+			throw InvalidBatch("invalid evidence batch partition");
+		b.original_batch_id = p.original_batch_id();
+		b.event_offset = p.event_offset();
+	}
 	b.resource.node = r.node();
 	b.resource.agent_id = r.agent_id();
 	b.resource.agent_version = r.agent_version();
@@ -252,6 +275,12 @@ model::Batch from_proto(const pb::Batch& p, const Limits& limits) {
 		        chain_from_proto(e, limits), from_unix_nano(e.start_unix_nano()),
 		        from_unix_nano(e.end_unix_nano()), static_cast<model::OffCPUReason>(e.reason()),
 		        trace_from_proto(e.trace()), model::GPUWait{e.gpu_stream(), e.gpu_launches()}});
+		if (!e.evidence_id().empty()) {
+			if (b.evidence_job.empty() || e.evidence_id().size() != 64 ||
+			    e.evidence_id() != model::offcpu_evidence_id(b, b.evidence_job, b.events.size() - 1))
+				throw InvalidBatch("invalid offcpu evidence identity");
+			b.events.back().evidence_id = e.evidence_id();
+		}
 	}
 	return b;
 }

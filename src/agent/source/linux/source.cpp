@@ -435,6 +435,37 @@ public:
 			group.clear();
 	}
 
+	std::map<std::string, ProgramTimings> program_timings() const {
+		std::map<std::string, ProgramTimings> samples;
+		unsigned stats = 0;
+		if (!(std::ifstream("/proc/sys/kernel/bpf_stats_enabled") >> stats) || !stats)
+			return samples;
+		for (size_t i = 0; i < groups.size(); ++i) {
+			ProgramTimings sample;
+			for (auto* name : programs_of(i)) {
+				if (!name)
+					break;
+				auto* program = bpf_object__find_program_by_name(object_.get(), program_name(name));
+				const auto fd = program ? bpf_program__fd(program) : -1;
+				bpf_prog_info info{};
+				uint32_t size = sizeof(info);
+				if (fd < 0 || bpf_prog_get_info_by_fd(fd, &info, &size) ||
+				    size < offsetof(bpf_prog_info, run_cnt) + sizeof(info.run_cnt) || !info.id ||
+				    !sample.programs
+				             .emplace(info.id, ProgramTimings::Counter{info.run_cnt, info.run_time_ns})
+				             .second) {
+					sample.programs.clear();
+					break;
+				}
+			}
+			if (!sample.programs.empty()) {
+				sample.sample_ns = monotonic();
+				samples.emplace(names[i], std::move(sample));
+			}
+		}
+		return samples;
+	}
+
 	Usage usage(ring_buffer* ring) const {
 		Usage out;
 		out.map_bytes = payload_bytes_;
@@ -998,6 +1029,36 @@ causality::CapabilitySet Source::capabilities() const {
 		return inactive_;
 	std::lock_guard guard(runtime_->mu);
 	return runtime_->caps;
+}
+
+std::optional<uint64_t> ProgramTimings::cpu_ppm(const ProgramTimings& previous) const {
+	if (!previous.sample_ns || sample_ns <= previous.sample_ns || programs.empty() ||
+	    programs.size() != previous.programs.size())
+		return {};
+	__uint128_t total = 0;
+	for (const auto& [id, now] : programs) {
+		auto old = previous.programs.find(id);
+		if (old == previous.programs.end() || now.runs < old->second.runs ||
+		    now.runtime_ns < old->second.runtime_ns ||
+		    (now.runs == old->second.runs && now.runtime_ns != old->second.runtime_ns))
+			return {};
+		total += now.runtime_ns - old->second.runtime_ns;
+	}
+	const auto ppm = total * 1000000 / (sample_ns - previous.sample_ns);
+	if (ppm > UINT64_MAX)
+		return {};
+	return static_cast<uint64_t>(ppm);
+}
+
+std::map<std::string, ProgramTimings> Source::program_timings() const {
+	std::shared_ptr<Runtime> runtime;
+	{
+		std::lock_guard lock(mutex_);
+		runtime = runtime_;
+	}
+	if (!runtime)
+		return {};
+	return runtime->probes.program_timings();
 }
 
 std::optional<double> Usage::runtime_ratio(const Usage& previous) const {

@@ -309,6 +309,8 @@ TEST(Capture, LateDeliveryAmendsOnlyPendingCountersAndKeepsCpuScope) {
 	event.set_probe_source("block_io");
 	meter.bind(event);
 	meter.record_cpu(event.capture_ref(), event.probe_source(), 5000u);
+	meter.record_bpf("other", "sched_detail", 3000u);
+	meter.record_bpf(event.capture_ref(), event.probe_source(), 120u);
 	meter.record(batch, agent::policy::Delivery::persisted);
 	v1::PlanOutcome receipt;
 	receipt.set_plan_id(grant.plan_id());
@@ -323,6 +325,9 @@ TEST(Capture, LateDeliveryAmendsOnlyPendingCountersAndKeepsCpuScope) {
 	EXPECT_EQ(receipt.deliveries(0).pending(), 1u);
 	EXPECT_FALSE(receipt.deliveries(0).incremental_cost().has_export_bytes_per_second());
 	EXPECT_EQ(receipt.deliveries(0).incremental_cost().user_cpu_ppm(), 5000u);
+	EXPECT_EQ(receipt.deliveries(0).incremental_cost().bpf_cpu_ppm(), 120u);
+	EXPECT_FALSE(receipt.deliveries(1).incremental_cost().has_bpf_cpu_ppm());
+	EXPECT_EQ(receipt.deliveries(0).cost_scope(), "ingest_thread+bpf_program");
 	EXPECT_FALSE(receipt.deliveries(0).incremental_cost().has_rss_bytes());
 	EXPECT_FALSE(receipt.deliveries(1).incremental_cost().has_user_cpu_ppm());
 	EXPECT_FALSE(meter.correction());
@@ -344,6 +349,9 @@ TEST(Capture, LateDeliveryAmendsOnlyPendingCountersAndKeepsCpuScope) {
 	correction->set_state("REVOKED");
 	EXPECT_FALSE(collector::valid_delivery_correction(receipt, *correction));
 	correction->set_state("EXPIRED");
+	correction->mutable_deliveries(0)->mutable_incremental_cost()->set_bpf_cpu_ppm(5000);
+	EXPECT_FALSE(collector::valid_delivery_correction(receipt, *correction));
+	correction->mutable_deliveries(0)->mutable_incremental_cost()->set_bpf_cpu_ppm(120);
 	correction->mutable_deliveries(0)->mutable_incremental_cost()->set_user_cpu_ppm(5);
 	EXPECT_FALSE(collector::valid_delivery_correction(receipt, *correction));
 	meter.ack_correction("first");

@@ -117,6 +117,29 @@ TEST(ReplayCalibration, RequiresMatchingMeasuredBaselineAndIntervention) {
 	EXPECT_FALSE(query::calibrated_model(input, id, {cal}).calibrated);
 }
 
+TEST(ProbeBudget, RuntimeCostRequiresEveryProgramToKeepItsIdentityAndCounters) {
+	using agent::linux_source::ProgramTimings;
+	ProgramTimings first{1000, {{11, {10, 20}}, {14, {30, 60}}}};
+	auto last = first;
+	EXPECT_FALSE(last.cpu_ppm(first));
+	last.sample_ns += 100;
+	last.programs.at(11).runs++;
+	last.programs.at(11).runtime_ns += 2;
+	last.programs.at(14).runs++;
+	last.programs.at(14).runtime_ns += 4;
+	EXPECT_EQ(last.cpu_ppm(first), 60000u);
+	auto wrong = last;
+	wrong.programs.erase(11);
+	EXPECT_FALSE(wrong.cpu_ppm(first));
+	wrong.programs.emplace(12, last.programs.at(11));
+	EXPECT_FALSE(wrong.cpu_ppm(first));
+	last.programs.at(14).runs = 0;
+	EXPECT_FALSE(last.cpu_ppm(first));
+	last.programs.at(14).runs = 35;
+	last.programs.at(14).runtime_ns = 10;
+	EXPECT_FALSE(last.cpu_ppm(first));
+}
+
 TEST(ProbeBudget, MissingRuntimeCannotAuthorizeExtraProbes) {
 	agent::policy::CaiTelemetry sample;
 	EXPECT_TRUE(sample.allows_expansion());

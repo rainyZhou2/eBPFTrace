@@ -51,6 +51,13 @@ ProbeCounts* ProbeAccounting::lookup(const std::string& id) {
 	return previous == pending_.end() ? nullptr : &previous->second.counts;
 }
 
+void ProbeAccounting::record_bpf(const std::string& id, const std::string& source, uint64_t cpu_ppm) {
+	std::lock_guard lock(mutex_);
+	auto it = counts_.deliveries.find(source);
+	if (!closing_ && id == id_ && it != counts_.deliveries.end())
+		it->second.mutable_incremental_cost()->set_bpf_cpu_ppm(cpu_ppm);
+}
+
 void ProbeAccounting::record_cpu(const std::string& id, const std::string& source, std::optional<uint64_t> cpu_ns) {
 	std::lock_guard lock(mutex_);
 	if (id != id_ || !counts_.deliveries.contains(source))
@@ -160,15 +167,13 @@ bool ProbeAccounting::finalize(v1::PlanOutcome& receipt, std::chrono::millisecon
 	if (counts.deliveries.empty())
 		return false;
 	for (auto& [source, delivery] : counts.deliveries) {
-		delivery.set_cost_scope(receipt.shared_cost_measurement() ? "shared_process" : "unknown");
 		const auto cpu = cpu_ns_.find(source);
-		if (!receipt.duration_ns() || cpu == cpu_ns_.end() || !cpu->second)
-			continue;
-		const auto ppm = static_cast<__uint128_t>(*cpu->second) * 1000000 / receipt.duration_ns();
-		if (ppm <= UINT64_MAX) {
-			delivery.mutable_incremental_cost()->set_user_cpu_ppm(static_cast<uint64_t>(ppm));
-			delivery.set_cost_scope("ingest_thread");
+		if (receipt.duration_ns() && cpu != cpu_ns_.end() && cpu->second) {
+			const auto ppm = static_cast<__uint128_t>(*cpu->second) * 1000000 / receipt.duration_ns();
+			if (ppm <= UINT64_MAX)
+				delivery.mutable_incremental_cost()->set_user_cpu_ppm(static_cast<uint64_t>(ppm));
 		}
+		delivery.set_cost_scope(causality::delivery_scope(delivery, receipt.shared_cost_measurement()));
 	}
 	write_delivery(receipt, counts);
 	receipt.set_delivery_revision(1);

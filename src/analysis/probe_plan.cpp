@@ -162,6 +162,15 @@ void prioritize_probe_hosts(std::vector<v1::ProbePlan*>& plans, std::string_view
 	plans.swap(ordered);
 }
 
+const char* delivery_scope(const v1::ProbeDelivery& delivery, bool shared) {
+	const auto& cost = delivery.incremental_cost();
+	if (cost.has_user_cpu_ppm())
+		return cost.has_bpf_cpu_ppm() ? "ingest_thread+bpf_program" : "ingest_thread";
+	if (cost.has_bpf_cpu_ppm())
+		return "bpf_program";
+	return shared ? "shared_process" : "unknown";
+}
+
 void set_delivery_rate(v1::ProbeDelivery& delivery, uint64_t duration_ns) {
 	if (delivery.pending() || !duration_ns)
 		return;

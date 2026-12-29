@@ -228,6 +228,7 @@ grpc::Status GrpcHandler::ReportPlanOutcome(grpc::ServerContext* ctx, const caus
 				if (receipt->delivery_revision()) {
 					auto extra = row.incremental_cost();
 					extra.clear_user_cpu_ppm();
+					extra.clear_bpf_cpu_ppm();
 					extra.clear_export_bytes_per_second();
 					auto measured = row;
 					if (measured.has_incremental_cost())
@@ -235,12 +236,8 @@ grpc::Status GrpcHandler::ReportPlanOutcome(grpc::ServerContext* ctx, const caus
 					causality::set_delivery_rate(measured, receipt->duration_ns());
 					if (extra.ByteSizeLong() ||
 					    measured.SerializeAsString() != row.SerializeAsString() ||
-					    (row.cost_scope() == "ingest_thread") !=
-					            row.incremental_cost().has_user_cpu_ppm() ||
-					    (row.cost_scope() != "ingest_thread" &&
-					     row.cost_scope() != "shared_process" && row.cost_scope() != "unknown") ||
-					    (row.cost_scope() == "shared_process" &&
-					     !receipt->shared_cost_measurement()))
+					    row.cost_scope() !=
+					            causality::delivery_scope(row, receipt->shared_cost_measurement()))
 						return {grpc::StatusCode::INVALID_ARGUMENT,
 						        "inconsistent source cost scope"};
 				}

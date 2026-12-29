@@ -27,6 +27,7 @@ public:
 	void reject(const std::string& id, const std::string& source);
 	void record(const causality::v1::FactBatch& batch, Delivery stage);
 	ProbeCounts finish(const std::string& id);
+	void record_bpf(const std::string& id, const std::string& source, uint64_t cpu_ppm);
 	void record_cpu(const std::string& id, const std::string& source, std::optional<uint64_t> cpu_ns);
 	bool finalize(causality::v1::PlanOutcome& receipt, std::chrono::milliseconds timeout = 750ms);
 	void published(const std::string& id);

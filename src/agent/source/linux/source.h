@@ -1,12 +1,23 @@
 #pragma once
 
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <string>
 
 #include "core/causality/contracts.h"
 
 namespace etrace::agent::linux_source {
+
+struct ProgramTimings {
+	struct Counter {
+		uint64_t runs, runtime_ns;
+	};
+	uint64_t sample_ns = 0;
+	std::map<uint32_t, Counter> programs;
+	std::optional<uint64_t> cpu_ppm(const ProgramTimings& previous) const;
+};
 
 struct Usage {
 	uint64_t bpf_runtime_ns = 0;
@@ -24,6 +35,7 @@ public:
 	~Source() override;
 	causality::CapabilitySet capabilities() const override;
 	Usage usage() const;
+	std::map<std::string, ProgramTimings> program_timings() const;
 	causality::Status start(const causality::SourceConfig& cfg, causality::IEventSink& sink) override;
 	causality::Status reconfigure(const causality::ProbePolicy& policy) override;
 	void stop() noexcept override;

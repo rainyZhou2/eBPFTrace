@@ -20,6 +20,7 @@ std::string fenced_plan_id(const std::string& reservation_digest, uint64_t polic
 std::string plan_identifier(const std::string& id, uint64_t revision, const v1::ProbePlan& plan,
                             uint64_t policy_epoch = 0);
 std::string workload_shape(const v1::WorkloadPhase& phase);
+const char* delivery_scope(const v1::ProbeDelivery& delivery, bool shared);
 void set_delivery_rate(v1::ProbeDelivery& delivery, uint64_t duration_ns);
 bool comparable_workload(const v1::Event& event);
 void prioritize_probe_hosts(std::vector<v1::ProbePlan*>& plans, std::string_view seed, uint64_t revision);

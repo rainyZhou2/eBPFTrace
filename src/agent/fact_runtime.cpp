@@ -586,6 +586,7 @@ void FactRuntime::control(std::stop_token stop) {
 	v1::PlanAssignment active;
 	std::map<std::string, std::pair<uint64_t, Clock::time_point>> applied;
 	auto last_usage = source_->usage();
+	std::map<std::string, linux_source::ProgramTimings> initial_programs;
 	uint64_t events = event_count_.load(), bytes = exported_bytes_.load();
 	auto next = Clock::now();
 	auto last_cpu = std::clock();
@@ -643,6 +644,15 @@ void FactRuntime::control(std::stop_token stop) {
 			receipt.set_duration_ns(
 			        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - activated).count());
 			if (receipt.stopped_ns()) {
+				if (!initial_programs.empty()) {
+					for (const auto& [name, current] : source_->program_timings()) {
+						const auto start = initial_programs.find(name);
+						if (start == initial_programs.end())
+							continue;
+						if (auto cost = current.cpu_ppm(start->second))
+							accounting_.record_bpf(plan.plan_id(), name, *cost);
+					}
+				}
 				if (!flush(stop).ok())
 					log_.warn("pending probe flush failed", {{"plan_id", plan.plan_id()}});
 				if (!accounting_.finalize(receipt))
@@ -865,6 +875,10 @@ void FactRuntime::control(std::stop_token stop) {
 			continue;
 		}
 		audit(assigned, "ACCEPTED", "local_policy_verified");
+		initial_programs = source_->program_timings();
+		for (const auto& capability : capabilities.capabilities().sources())
+			if (capability.active())
+				initial_programs.erase(capability.name());
 		const auto started = Clock::now();
 		try {
 			action = controller_.apply_plan(Clock::now(), *allowed, health);

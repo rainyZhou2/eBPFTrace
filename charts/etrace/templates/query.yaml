@@ -1,4 +1,7 @@
 {{- if .Values.query.enabled }}
+{{- if and .Values.query.scopedTokenSecrets (or (not .Values.tls.enabled) (not .Values.causality.enabled)) }}
+{{- fail "Job-scoped credentials require TLS and causality" }}
+{{- end }}
 {{- $fullname := include "etrace.fullname" . -}}
 {{- $ns := .Release.Namespace -}}
 {{- $replicas := int (include "etrace.queryReplicas" .) -}}
@@ -31,6 +34,12 @@ data:
         - "${ETRACE_QUERY_TOKEN:?query token is required}"
       basic_user: "${ETRACE_QUERY_USER}"
       basic_password: "${ETRACE_QUERY_PASSWORD}"
+    {{- with .Values.query.scopedTokenSecrets }}
+    scoped_token_files:
+      {{- range $index, $name := . }}
+      - /etc/etrace/scopes/{{ $index }}.yaml
+      {{- end }}
+    {{- end }}
     rate_limit:
       enabled: {{ .Values.query.rateLimit.enabled }}
       rate: {{ .Values.query.rateLimit.rate }}
@@ -41,6 +50,9 @@ data:
     storage:
       driver: clickhouse
       options:
+        {{- if .Values.clickhouse.tlsCASecret }}
+        tls_ca_file: /etc/etrace/clickhouse/ca.crt
+        {{- end }}
         addrs: {{ toJson .Values.clickhouse.addresses }}
         database: {{ .Values.clickhouse.database | quote }}
         cluster: {{ .Values.clickhouse.cluster | quote }}
@@ -86,7 +98,8 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/config: {{ printf "%s-%s-%v" .Values.global.clusterTier .Values.query.traceBackend.driver .Values.tls.enabled | sha256sum }}
+        checksum/config: {{ printf "%s-%s-%v-%v" .Values.global.clusterTier .Values.query.traceBackend.driver .Values.tls.enabled .Values.query.scopedTokenSecrets | sha256sum }}
+        checksum/storage: {{ include "etrace.clickhouseConfig" . | sha256sum }}
       labels:
         {{- include "etrace.componentLabels" (dict "root" . "component" "query") | nindent 8 }}
     spec:
@@ -115,6 +128,7 @@ spec:
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
+        fsGroup: 65532
       containers:
         - name: query
           image: {{ include "etrace.image" . | quote }}
@@ -179,6 +193,16 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            {{- if .Values.clickhouse.tlsCASecret }}
+            - name: clickhouse-ca
+              mountPath: /etc/etrace/clickhouse
+              readOnly: true
+            {{- end }}
+            {{- if .Values.query.scopedTokenSecrets }}
+            - name: scopes
+              mountPath: /etc/etrace/scopes
+              readOnly: true
+            {{- end }}
             - name: config
               mountPath: /etc/etrace
               readOnly: true
@@ -188,6 +212,25 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        {{- if .Values.clickhouse.tlsCASecret }}
+        - name: clickhouse-ca
+          secret:
+            secretName: {{ .Values.clickhouse.tlsCASecret | quote }}
+            items: [{key: ca.crt, path: ca.crt}]
+        {{- end }}
+        {{- with .Values.query.scopedTokenSecrets }}
+        - name: scopes
+          projected:
+            defaultMode: 0440
+            sources:
+              {{- range $index, $name := . }}
+              - secret:
+                  name: {{ $name | quote }}
+                  items:
+                    - key: scoped-tokens.yaml
+                      path: {{ $index }}.yaml
+              {{- end }}
+        {{- end }}
         - name: config
           configMap:
             name: {{ $fullname }}-query

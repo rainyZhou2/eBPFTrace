@@ -64,11 +64,24 @@ jobs:
           kubectl create namespace etrace
           kubectl apply -f deploy/fleet/manifests/crds.yaml
           kubectl wait --for=condition=Established --timeout=60s crd/etraceinstrumentations.fleet.etrace.io crd/causalitypolicies.fleet.etrace.io crd/etraceclusters.fleet.etrace.io
+          umask 077
+          work=$(mktemp -d)
+          openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=etrace-ci \
+            -keyout "$work/ca.key" -out "$work/ca.crt"
+          for component in agent collector query; do
+            name="etrace-$component"
+            openssl req -newkey rsa:2048 -nodes -subj "/CN=$name" \
+              -keyout "$work/tls.key" -out "$work/tls.csr"
+            echo "subjectAltName=DNS:$name,DNS:$name.etrace.svc,DNS:$name.etrace.svc.cluster.local,DNS:$name-headless.etrace.svc.cluster.local" > "$work/san"
+            openssl x509 -req -in "$work/tls.csr" -CA "$work/ca.crt" -CAkey "$work/ca.key" \
+              -CAcreateserial -days 1 -extfile "$work/san" -out "$work/tls.crt"
+            kubectl -n etrace create secret generic "$name-tls" \
+              --from-file="$work/ca.crt" --from-file="$work/tls.crt" --from-file="$work/tls.key"
+          done
           helm install etrace charts/etrace \
             --namespace etrace \
             --set global.clusterTier=small \
-            --set tls.enabled=false \
-            --set tls.allowInsecure=true
+            --set tls.certManager.enabled=false
 
   # Unit tests run on both architectures natively. arm64 is the cheap way to
   # catch the aarch64 BPF target and the layout_test BTF checks; it requires

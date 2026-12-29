@@ -1,4 +1,7 @@
 {{- if .Values.agent.enabled }}
+{{- if and .Values.agent.control.enabled (or (not .Values.tls.enabled) (empty .Values.agent.control.allowedProbes)) }}
+{{- fail "Fleet control requires TLS and a non-empty local probe allowlist" }}
+{{- end }}
 {{- $fullname := include "etrace.fullname" . -}}
 {{- $ns := .Release.Namespace -}}
 apiVersion: v1
@@ -53,6 +56,8 @@ data:
         {{- end }}
       tokens:
         - "${ETRACE_CONTROL_TOKEN:?control token is required}"
+      require_pod_identity: true
+      allowed_probes: {{ toJson .Values.agent.control.allowedProbes }}
       max_sessions: {{ .Values.agent.control.maxSessions }}
       socket_dir: {{ .Values.agent.control.socketDir | quote }}
     {{- end }}
@@ -127,7 +132,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/config: {{ printf "%s-%s-%v" .Values.global.clusterTier .Values.agent.exporter.driver .Values.tls.enabled | sha256sum }}
+        checksum/config: {{ printf "%s-%s-%v-%s" .Values.global.clusterTier .Values.agent.exporter.driver .Values.tls.enabled (toJson .Values.agent.control) | sha256sum }}
       labels:
         {{- include "etrace.componentLabels" (dict "root" . "component" "agent") | nindent 8 }}
     spec:
@@ -268,7 +273,7 @@ spec:
             privileged: false
             readOnlyRootFilesystem: true
             capabilities:
-              add: ["BPF", "PERFMON", "SYS_RESOURCE", "SYS_PTRACE", "SYSLOG"]
+              add: [{{ if .Values.agent.control.enabled }}"CHOWN", {{ end }}"BPF", "PERFMON", "SYS_RESOURCE", "SYS_PTRACE", "SYSLOG"]
               drop: ["ALL"]
           {{- if not (and .Values.agent.preflight.enabled (eq .Values.agent.preflight.mode "park")) }}
           livenessProbe:

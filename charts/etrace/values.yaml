@@ -67,9 +67,12 @@ clickhouse:
     password: clickhouse-password
   username: etrace
   password: ""
+  tlsCASecret: ""
   migrationJob:
     enabled: false
-    backoffLimit: 3
+    managedByOperator: false
+    backoffLimit: 0
+    deadlineSeconds: 600
 
 causality:
   enabled: true
@@ -118,6 +121,7 @@ agent:
     enabled: true
     port: 9435
     maxSessions: 16
+    allowedProbes: [sched_detail, cgroup_quota, futex_sync, block_io, tcp_socket, nvidia_driver, gpu_uvm]
     socketDir: /var/run/etrace/jobs
   # Kernel capability preflight InitContainer verifying /sys/kernel/btf/vmlinux and cgroup v2.
   preflight:
@@ -172,6 +176,7 @@ graphWorker:
 
 query:
   enabled: true
+  scopedTokenSecrets: []
   # null = auto-derived from global.clusterTier (small: 1, medium: 2, large: 3)
   replicas: null
   service:

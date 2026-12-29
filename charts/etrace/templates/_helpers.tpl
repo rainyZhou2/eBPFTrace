@@ -56,6 +56,10 @@ app.kubernetes.io/component: {{ .component }}
 {{- end -}}
 {{- end -}}
 
+{{- define "etrace.clickhouseConfig" -}}
+{{- toJson (pick .Values.clickhouse "addresses" "database" "cluster" "ttlDays" "factTtlDays" "diagnosisTtlDays" "tlsCASecret" "migrationJob") -}}
+{{- end -}}
+
 {{- define "etrace.clickhouseSecretName" -}}
 {{- if .Values.clickhouse.existingSecret -}}
 {{- .Values.clickhouse.existingSecret -}}

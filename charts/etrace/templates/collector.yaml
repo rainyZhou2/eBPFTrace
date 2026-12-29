@@ -83,6 +83,9 @@ data:
     storage:
       driver: clickhouse
       options:
+        {{- if .Values.clickhouse.tlsCASecret }}
+        tls_ca_file: /etc/etrace/clickhouse/ca.crt
+        {{- end }}
         addrs: {{ toJson .Values.clickhouse.addresses }}
         database: {{ .Values.clickhouse.database | quote }}
         cluster: {{ .Values.clickhouse.cluster | quote }}
@@ -92,7 +95,7 @@ data:
         fact_ttl_days: {{ .Values.clickhouse.factTtlDays }}
         diagnosis_ttl_days: {{ .Values.clickhouse.diagnosisTtlDays }}
         causality_enabled: {{ .Values.causality.enabled }}
-        auto_migrate: {{ not .Values.clickhouse.migrationJob.enabled }}
+        auto_migrate: {{ not (or .Values.clickhouse.migrationJob.enabled .Values.clickhouse.migrationJob.managedByOperator) }}
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -115,6 +118,7 @@ spec:
     metadata:
       annotations:
         checksum/config: {{ printf "%s-%v-%v" .Values.global.clusterTier .Values.tls.enabled (toJson .Values.causality) | sha256sum }}
+        checksum/storage: {{ include "etrace.clickhouseConfig" . | sha256sum }}
       labels:
         {{- include "etrace.componentLabels" (dict "root" . "component" "collector") | nindent 8 }}
     spec:
@@ -223,6 +227,11 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            {{- if .Values.clickhouse.tlsCASecret }}
+            - name: clickhouse-ca
+              mountPath: /etc/etrace/clickhouse
+              readOnly: true
+            {{- end }}
             - name: config
               mountPath: /etc/etrace
               readOnly: true
@@ -232,6 +241,12 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        {{- if .Values.clickhouse.tlsCASecret }}
+        - name: clickhouse-ca
+          secret:
+            secretName: {{ .Values.clickhouse.tlsCASecret | quote }}
+            items: [{key: ca.crt, path: ca.crt}]
+        {{- end }}
         - name: config
           configMap:
             name: {{ $fullname }}-collector

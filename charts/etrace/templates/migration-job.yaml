@@ -1,4 +1,10 @@
-{{- if .Values.clickhouse.migrationJob.enabled }}
+{{- if or .Values.clickhouse.migrationJob.enabled .Values.clickhouse.migrationJob.managedByOperator }}
+{{- if and .Values.clickhouse.migrationJob.enabled .Values.clickhouse.migrationJob.managedByOperator }}
+{{- fail "choose one migration owner" }}
+{{- end }}
+{{- if and .Values.clickhouse.migrationJob.enabled (empty .Values.clickhouse.existingSecret) }}
+{{- fail "migration hook requires an existing ClickHouse Secret" }}
+{{- end }}
 {{- $fullname := include "etrace.fullname" . -}}
 {{- $ns := .Release.Namespace -}}
 apiVersion: v1
@@ -6,22 +12,22 @@ kind: ConfigMap
 metadata:
   name: {{ $fullname }}-migrate
   namespace: {{ $ns }}
+  {{- if .Values.clickhouse.migrationJob.enabled }}
   annotations:
     "helm.sh/hook": pre-install,pre-upgrade
     "helm.sh/hook-weight": "-5"
     "helm.sh/hook-delete-policy": before-hook-creation,hook-succeeded
+  {{- end }}
   labels:
     {{- include "etrace.componentLabels" (dict "root" . "component" "migrate") | nindent 4 }}
 data:
   migrate.yaml: |
-    admin:
-      listen: "127.0.0.1:9432"
-    grpc:
-      listen: "127.0.0.1:14317"
-    allow_unauthenticated: true
     storage:
       driver: clickhouse
       options:
+        {{- if .Values.clickhouse.tlsCASecret }}
+        tls_ca_file: /etc/etrace/clickhouse/ca.crt
+        {{- end }}
         addrs: {{ toJson .Values.clickhouse.addresses }}
         database: {{ .Values.clickhouse.database | quote }}
         cluster: {{ .Values.clickhouse.cluster | quote }}
@@ -32,6 +38,7 @@ data:
         diagnosis_ttl_days: {{ .Values.clickhouse.diagnosisTtlDays }}
         causality_enabled: {{ .Values.causality.enabled }}
         auto_migrate: true
+{{- if .Values.clickhouse.migrationJob.enabled }}
 ---
 apiVersion: batch/v1
 kind: Job
@@ -45,6 +52,7 @@ metadata:
   labels:
     {{- include "etrace.componentLabels" (dict "root" . "component" "migrate") | nindent 4 }}
 spec:
+  activeDeadlineSeconds: {{ .Values.clickhouse.migrationJob.deadlineSeconds }}
   backoffLimit: {{ .Values.clickhouse.migrationJob.backoffLimit }}
   template:
     metadata:
@@ -52,7 +60,7 @@ spec:
         {{- include "etrace.componentLabels" (dict "root" . "component" "migrate") | nindent 8 }}
     spec:
       automountServiceAccountToken: false
-      restartPolicy: OnFailure
+      restartPolicy: Never
       securityContext:
         runAsNonRoot: true
         runAsUser: 65532
@@ -60,27 +68,7 @@ spec:
         - name: migrate
           image: {{ include "etrace.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          command:
-            - /bin/sh
-            - -ec
-            - |
-              /usr/local/bin/etrace collector -config /etc/etrace/migrate.yaml &
-              pid=$!
-              for i in $(seq 1 30); do
-                if kill -0 "$pid" 2>/dev/null; then
-                  sleep 1
-                else
-                  wait "$pid"
-                  exit $?
-                fi
-                if [ "$i" -ge 3 ]; then
-                  kill -TERM "$pid" 2>/dev/null || true
-                  wait "$pid" || true
-                  exit 0
-                fi
-              done
-              kill -TERM "$pid" 2>/dev/null || true
-              wait "$pid"
+          command: ["/usr/local/bin/etrace", "migrate", "-config", "/etc/etrace/migrate.yaml"]
           env:
             - name: CLICKHOUSE_USER
               valueFrom:
@@ -98,11 +86,23 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            {{- if .Values.clickhouse.tlsCASecret }}
+            - name: clickhouse-ca
+              mountPath: /etc/etrace/clickhouse
+              readOnly: true
+            {{- end }}
             - name: config
               mountPath: /etc/etrace
               readOnly: true
       volumes:
+        {{- if .Values.clickhouse.tlsCASecret }}
+        - name: clickhouse-ca
+          secret:
+            secretName: {{ .Values.clickhouse.tlsCASecret | quote }}
+            items: [{key: ca.crt, path: ca.crt}]
+        {{- end }}
         - name: config
           configMap:
             name: {{ $fullname }}-migrate
+{{- end }}
 {{- end }}

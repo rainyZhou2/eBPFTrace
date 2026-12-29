@@ -366,3 +366,95 @@ func TestHelmScopedCollectorGrants(t *testing.T) {
 	}
 	t.Fatal("collector configuration missing")
 }
+
+func mountedConfigs(t *testing.T) (string, string) {
+	t.Helper()
+	objects, err := renderChart(t, map[string]interface{}{
+		"clickhouse": map[string]interface{}{
+			"addresses":    []interface{}{"localhost:9440"},
+			"tlsCASecret":  "db-ca",
+			"migrationJob": map[string]interface{}{"managedByOperator": true},
+		},
+		"query": map[string]interface{}{"scopedTokenSecrets": []interface{}{"job-one", "job-two"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var migration, query string
+	found := map[string]bool{}
+	for _, o := range objects {
+		if o.GetKind() == "Job" {
+			t.Fatal("Helm must not start an Operator-owned migration")
+		}
+		if o.GetKind() == "Deployment" && o.GetName() == "etrace-query" {
+			var dep appsv1.Deployment
+			if err := sigsyaml.Unmarshal(mustJSON(t, o.Object), &dep); err != nil {
+				t.Fatal(err)
+			}
+			for _, volume := range dep.Spec.Template.Spec.Volumes {
+				if volume.Name != "scopes" {
+					continue
+				}
+				proj := volume.Projected
+				if proj == nil || proj.DefaultMode == nil || *proj.DefaultMode != 0440 || len(proj.Sources) != 2 ||
+					proj.Sources[0].Secret.Name != "job-one" || proj.Sources[1].Secret.Name != "job-two" ||
+					proj.Sources[1].Secret.Items[0].Key != "scoped-tokens.yaml" || proj.Sources[1].Secret.Items[0].Path != "1.yaml" {
+					t.Fatal("scoped token projections")
+				}
+				found["scopes"] = true
+			}
+		}
+		if o.GetKind() != "ConfigMap" {
+			continue
+		}
+		data, _, _ := unstructured.NestedStringMap(o.Object, "data")
+		for name, body := range data {
+			switch name {
+			case "migrate.yaml":
+				if len(o.GetAnnotations()) != 0 || o.GetName() != "etrace-migrate" {
+					t.Fatal("not a persistent migration ConfigMap")
+				}
+				migration = body
+			case "query.yaml":
+				query = body
+				if !strings.Contains(body, "/etc/etrace/scopes/1.yaml") {
+					t.Fatal("missing Query scope path")
+				}
+				fallthrough
+			case "collector.yaml", "graph-worker.yaml":
+				if !strings.Contains(body, "auto_migrate: false") || !strings.Contains(body, "tls_ca_file: /etc/etrace/clickhouse/ca.crt") {
+					t.Fatalf("wrong migration owner or TLS in %s", name)
+				}
+				found[name] = true
+			}
+		}
+	}
+	if migration == "" || len(found) != 4 {
+		t.Fatalf("missing operator inputs: %v", found)
+	}
+	return migration, query
+}
+
+func mustJSON(t *testing.T, obj any) []byte {
+	t.Helper()
+	data, err := json.Marshal(obj)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestFleetMountsAndSingleMigrationOwner(t *testing.T) {
+	mountedConfigs(t)
+	for _, invalid := range []map[string]interface{}{
+		{"tls": map[string]interface{}{"enabled": false, "allowInsecure": true}},
+		{"clickhouse": map[string]interface{}{"migrationJob": map[string]interface{}{"enabled": true}}},
+		{"clickhouse": map[string]interface{}{"existingSecret": "db", "migrationJob": map[string]interface{}{"enabled": true, "managedByOperator": true}}},
+		{"query": map[string]interface{}{"scopedTokenSecrets": []interface{}{"job", "job"}}},
+		{"query": map[string]interface{}{"scopedTokenSecrets": []interface{}{"../secret"}}},
+	} {
+		if _, err := renderChart(t, invalid); err == nil {
+			t.Fatalf("unsafe configuration accepted: %v", invalid)
+		}
+	}
+}

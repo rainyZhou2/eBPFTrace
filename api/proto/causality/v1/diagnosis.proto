@@ -197,12 +197,22 @@ message ProbeTrial {
   string gap = 4;
   uint32 attempts = 5;
   uint32 resolved = 6;
+  string host = 7;
+  EventId evidence = 8;
+  EventId dependent = 9;
 }
 
 message ProbeRecommendation {
   string gap = 1;
   string action = 2;
   string reason = 3;
+  string host = 4;
+  string source = 5;
+  string version = 6;
+  repeated string prerequisites = 7;
+  repeated string conflicts = 8;
+  EventId capability_evidence = 9;
+  string permission = 10;
 }
 
 message Claim {
@@ -326,6 +336,7 @@ message Diagnosis {
   string snapshot_state = 50;
   sint64 snapshot_expires_at_ns = 51;
   SnapshotManifest manifest = 52;
+  StageRead stage_read = 53;
   string capture_ref = 41;
   uint64 parent_revision = 42;
   repeated ProbeRecommendation probe_recommendations = 43;

@@ -51,6 +51,13 @@ message ImpactIndexStatus {
   repeated uint32 missing_shards = 2;
   repeated string boundaries = 3;
   bool used_fallback = 4;
+  message PhysicalShard {
+    uint32 id = 1;
+    sint64 processed_until_ns = 2;
+    bool responded = 3;
+    repeated uint32 missing_salts = 4;
+  }
+  repeated PhysicalShard physical_shards = 5;
 }
 
 message ImpactRequest {
@@ -108,6 +115,8 @@ message ProbeDelivery {
   uint64 exported_bytes = 3;
   uint64 losses = 4;
   uint64 pending = 5;
+  ProbeCost incremental_cost = 6;
+  string cost_scope = 7;
 }
 
 message PlanOutcome {
@@ -134,4 +143,5 @@ message PlanOutcome {
   ProbeCost estimated_cost = 21;
   repeated ProbeDelivery deliveries = 22;
   bool shared_cost_measurement = 23;
+  uint32 delivery_revision = 24;
 }

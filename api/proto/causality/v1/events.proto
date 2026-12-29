@@ -292,6 +292,7 @@ message CollectiveActivity {
   string transport_id = 27;
   uint64 connection_epoch = 28;
   optional uint32 ordered_channel = 29;
+  repeated EventId progress_services = 30;
 }
 
 message CoverageGap {
@@ -447,6 +448,8 @@ message CoverageManifest {
     EventId completion = 2;
   }
   repeated Context contexts = 15;
+  optional uint64 agent_received = 16;
+  optional uint64 agent_persisted = 17;
 }
 
 message WindowInput {
@@ -465,6 +468,19 @@ message WindowInput {
   sint64 input_cutoff_ns = 12;
   SolverPolicy solver_policy = 13;
   SnapshotManifest manifest = 14;
+  StageRead stage_read = 15;
+}
+
+message StageRead {
+  message Slice {
+    sint64 begin_ns = 1;
+    sint64 end_ns = 2;
+    uint64 events = 3;
+    uint64 bytes = 4;
+    string digest = 5;
+  }
+  repeated Slice slices = 1;
+  string fallback_reason = 2;
 }
 
 message WorkloadPhase {
@@ -516,6 +532,8 @@ message WorkloadPhase {
   uint32 routed_tokens = 46;
   uint64 producer_epoch = 47;
   uint32 expected_contributors = 48;
+  repeated uint32 expected_experts = 49;
+  string schedule_id = 50;
 }
 
 message BatchMember {
@@ -671,6 +689,7 @@ message SolverPolicy {
   bool feedback_available = 14;
   uint32 previous_semantic_edges = 15;
   repeated string trusted_memberships = 22;
+  string probe_rotation_seed = 23;
 }
 
 message ProbeCost {
@@ -707,6 +726,12 @@ message ReplayGate {
   bool no_cancellation = 3;
   bool equivalent = 4;
   optional uint64 cancellation_barrier_ns = 5;
+  message WinnerCost {
+    EventId winner = 1;
+    uint64 cancellation_ns = 2;
+  }
+  repeated WinnerCost winner_costs = 6;
+  optional uint64 timeout_exit_ns = 7;
 }
 
 message ControlGroup {

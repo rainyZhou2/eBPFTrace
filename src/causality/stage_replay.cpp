@@ -175,15 +175,23 @@ struct Anchors {
 };
 }  // namespace
 
-std::optional<v1::WindowInput> load_collective_stages(std::string_view tenant, const v1::DiagnosisRequest& request,
-                                                      uint64_t revision, int64_t cutoff, const SolveBudget& budget,
-                                                      const StageLoader& load) {
+namespace {
+std::optional<v1::WindowInput> read_stages(std::string_view tenant, const v1::DiagnosisRequest& request,
+                                           uint64_t revision, int64_t cutoff, const SolveBudget& budget,
+                                           const StageLoader& load, v1::StageRead* trace) {
+	auto fail = [&](const char* reason) -> std::optional<v1::WindowInput> {
+		if (trace)
+			trace->set_fallback_reason(reason);
+		return std::nullopt;
+	};
 	if (request.has_impact() || request.begin_ns() < 0 || request.end_ns() <= request.begin_ns() ||
 	    request.end_ns() > cutoff || !valid(request.target()) || !revision || tenant.empty() ||
 	    request.job_id().empty() || !load)
 		return std::nullopt;
 	const auto duration = request.end_ns() - request.begin_ns();
-	if (duration <= kStageNs || duration > kStageNs * kMaxStages)
+	if (duration > kStageNs * kMaxStages)
+		return fail("stage_limit");
+	if (duration <= kStageNs)
 		return std::nullopt;
 
 	v1::WindowInput merged;
@@ -200,21 +208,34 @@ std::optional<v1::WindowInput> load_collective_stages(std::string_view tenant, c
 	// Probe the target first, so non-collective requests need at most one extra read.
 	for (auto end = request.end_ns(); end > request.begin_ns();) {
 		if (budget.interrupted() || !remaining_events || !remaining_bytes)
-			return std::nullopt;
+			return fail(budget.interrupted() ? "interrupted" : "read_budget");
 		const auto begin = std::max(request.begin_ns(), end - kStageNs);
 		auto part = load(begin, end, remaining_events, remaining_bytes);
 		const auto bytes = part.ByteSizeLong();
 		const auto events = read_units(part);
-		if (budget.interrupted() || part.truncated() || part.targeted_slice() || bytes > remaining_bytes ||
-		    events > remaining_events || part.tenant() != tenant || part.job_id() != request.job_id() ||
-		    part.begin_ns() != begin || part.end_ns() != end || part.revision() != revision ||
-		    part.input_cutoff_ns() < 0 || part.input_cutoff_ns() > cutoff ||
+		if (trace) {
+			auto* slice = trace->add_slices();
+			slice->set_begin_ns(begin);
+			slice->set_end_ns(end);
+			slice->set_events(events);
+			slice->set_bytes(bytes);
+			if (bytes <= remaining_bytes)
+				slice->set_digest(sha256_hex(part.SerializeAsString()));
+		}
+		if (budget.interrupted())
+			return fail("interrupted");
+		if (part.truncated() || part.targeted_slice() || bytes > remaining_bytes || events > remaining_events)
+			return fail("read_budget");
+		if (part.tenant() != tenant || part.job_id() != request.job_id() || part.begin_ns() != begin ||
+		    part.end_ns() != end || part.revision() != revision || part.input_cutoff_ns() < 0 ||
+		    part.input_cutoff_ns() > cutoff ||
 		    part.target().SerializeAsString() != request.target().SerializeAsString() ||
 		    part.has_solver_policy() != part.has_manifest() ||
 		    (part.has_manifest() && (part.manifest().cutoff_ns() != cutoff || !verify_manifest(part) ||
-		                             part.solver_policy().SerializeAsString() != policy)) ||
-		    !valid_events(part, stages.empty() ? std::optional{v1::DEVICE_COMPLETE} : std::nullopt))
-			return std::nullopt;
+		                             part.solver_policy().SerializeAsString() != policy)))
+			return fail("snapshot_conflict");
+		if (!valid_events(part, stages.empty() ? std::optional{v1::DEVICE_COMPLETE} : std::nullopt))
+			return fail(stages.empty() ? "target_unverified" : "invalid_stage_fact");
 		remaining_events -= events;
 		remaining_bytes -= bytes;
 		merged.set_input_cutoff_ns(std::max(merged.input_cutoff_ns(), part.input_cutoff_ns()));
@@ -228,11 +249,11 @@ std::optional<v1::WindowInput> load_collective_stages(std::string_view tenant, c
 	for (auto it = stages.rbegin(); it != stages.rend(); ++it) {
 		for (const auto& event : it->events()) {
 			if (budget.interrupted())
-				return std::nullopt;
+				return fail("interrupted");
 			const auto [prior, fresh] = facts.emplace(key(event.id()), &event);
 			if (!fresh) {
 				if (prior->second->SerializeAsString() != event.SerializeAsString())
-					return std::nullopt;
+					return fail("fact_conflict");
 				continue;
 			}
 			anchors.record(*it, event, slices.size());
@@ -240,18 +261,38 @@ std::optional<v1::WindowInput> load_collective_stages(std::string_view tenant, c
 		}
 		slices.push_back(&*it);
 	}
-	if (anchors.ready.empty() || !merge_context(merged, slices) || budget.interrupted())
-		return std::nullopt;
+	if (anchors.ready.empty())
+		return fail("missing_ready_anchor");
+	if (!merge_context(merged, slices))
+		return fail("context_conflict");
+	if (budget.interrupted())
+		return fail("interrupted");
+	if (trace)
+		*merged.mutable_stage_read() = *trace;
 	seal_snapshot(merged, cutoff);
 	if (merged.ByteSizeLong() > budget.max_input_bytes)
-		return std::nullopt;
+		return fail("merged_budget");
 	const auto proof = solve(merged, budget);
 	const auto& coverage = proof.coverage();
 	if (budget.interrupted() || proof.truncated() || proof.ByteSizeLong() > budget.max_result_bytes ||
-	    static_cast<size_t>(proof.aggregate_nodes_size()) > remaining_events || coverage.rejected_events() ||
-	    coverage.conflicting_ids() || coverage.sources_with_gaps() || !anchors.covers(proof, stages.size()))
-		return std::nullopt;
+	    static_cast<size_t>(proof.aggregate_nodes_size()) > remaining_events)
+		return fail(budget.interrupted() ? "interrupted" : "proof_budget");
+	if (coverage.rejected_events() || coverage.conflicting_ids() || coverage.sources_with_gaps())
+		return fail("incomplete_evidence");
+	if (proof.aggregate_nodes().empty() ||
+	    std::ranges::any_of(proof.aggregate_nodes(), [](const auto& gate) { return !gate.complete(); }))
+		return fail("incomplete_membership");
+	if (!anchors.covers(proof, stages.size()))
+		return fail("unproven_boundary");
 	return merged;
+}
+
+}  // namespace
+
+std::optional<v1::WindowInput> load_collective_stages(std::string_view tenant, const v1::DiagnosisRequest& request,
+                                                      uint64_t revision, int64_t cutoff, const SolveBudget& budget,
+                                                      const StageLoader& load) {
+	return read_stages(tenant, request, revision, cutoff, budget, load, nullptr);
 }
 
 LoadedWindow load_worker_window(std::string_view tenant, const v1::DiagnosisRequest& request, uint64_t revision,
@@ -266,19 +307,30 @@ LoadedWindow load_worker_window(std::string_view tenant, const v1::DiagnosisRequ
 		bytes -= std::min(bytes, part.ByteSizeLong());
 		return part;
 	};
-	auto result = load_collective_stages(tenant, request, revision, cutoff, budget, read);
+	v1::StageRead trace;
+	auto result = read_stages(tenant, request, revision, cutoff, budget, read, &trace);
+	auto exhausted = [&] {
+		LoadedWindow failure{WindowRead::exhausted, {}};
+		*failure.input.mutable_stage_read() = std::move(trace);
+		return failure;
+	};
 	if (budget.interrupted())
 		return {WindowRead::interrupted, {}};
 	if (result)
 		return {WindowRead::staged, std::move(*result)};
 	if (!events || !bytes)
-		return {WindowRead::exhausted, {}};
+		return exhausted();
 	auto input = load(request.begin_ns(), request.end_ns(), events, bytes);
 	if (budget.interrupted())
 		return {WindowRead::interrupted, {}};
 	if (attempted &&
 	    (input.truncated() || input.targeted_slice() || read_units(input) > events || input.ByteSizeLong() > bytes))
-		return {WindowRead::exhausted, {}};
+		return exhausted();
+	if (!trace.fallback_reason().empty()) {
+		*input.mutable_stage_read() = trace;
+		if (input.ByteSizeLong() > budget.max_input_bytes)
+			return exhausted();
+	}
 	return {attempted ? WindowRead::fallback : WindowRead::direct, std::move(input)};
 }
 

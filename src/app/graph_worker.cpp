@@ -49,7 +49,8 @@ void LeaseConfig::validate() const {
 
 void decode_fields(config::Fields& f, Config& c) {
 	decode_common(f, c.common);
-	f("storage", c.storage)("tenant", c.tenant)("worker_pool", c.worker_pool)("shadow_inbox", c.shadow_inbox)(
+	f("storage", c.storage)("tenant", c.tenant)("worker_pool", c.worker_pool)(
+	        "device_inventory_dir", c.device_inventory_dir)("shadow_inbox", c.shadow_inbox)(
 	        "poll_interval", c.poll_interval)("max_events", c.budget.max_events)("max_edges", c.budget.max_edges)(
 	        "max_input_bytes", c.budget.max_input_bytes)("lease", c.lease)("task_timeout", c.task_timeout)(
 	        "max_attempts", c.max_attempts)("batch_limit", c.batch_limit)("references", c.references)(
@@ -126,6 +127,7 @@ void run(std::stop_token stop, const Config& c) {
 
 	telemetry::Registry registry;
 	worker_opts.registry = &registry;
+	worker_opts.device_inventory_dir = c.device_inventory_dir;
 	std::unique_ptr<causality::ShadowInbox> shadow;
 	if (!c.shadow_inbox.empty()) {
 		shadow = std::make_unique<causality::ShadowInbox>(c.shadow_inbox, registry);

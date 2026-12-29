@@ -29,6 +29,7 @@ struct WorkerOptions {
 	std::vector<Reference> references;
 	std::string pool = "default";
 	ShadowInbox* shadow = nullptr;
+	std::string device_inventory_dir;
 };
 
 void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& coordinator, std::string_view tenant,

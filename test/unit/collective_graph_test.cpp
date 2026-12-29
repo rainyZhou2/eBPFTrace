@@ -574,16 +574,20 @@ TEST_F(CollectiveGraphTest, StageFallbackDebitsReadsAndStopsAtLimit) {
 		}
 		return part;
 	};
-	auto attempt = [&] { return load_worker_window("tenant", request, 1, request.end_ns(), budget, load).status; };
-	EXPECT_EQ(attempt(), WindowRead::fallback);
+	auto attempt = [&] { return load_worker_window("tenant", request, 1, request.end_ns(), budget, load); };
+	auto fallback = attempt();
+	EXPECT_EQ(fallback.status, WindowRead::fallback);
+	EXPECT_FALSE(fallback.input.stage_read().fallback_reason().empty());
+	ASSERT_EQ(fallback.input.stage_read().slices_size(), 1);
+	EXPECT_EQ(fallback.input.stage_read().slices(0).digest().size(), 64u);
 	EXPECT_EQ(reads, 2);
 	budget.max_events = 2;
-	EXPECT_EQ(attempt(), WindowRead::exhausted);
+	EXPECT_EQ(attempt().status, WindowRead::exhausted);
 	EXPECT_EQ(reads, 3);
 	std::stop_source cancel;
 	budget.stop = cancel.get_token();
 	cancel.request_stop();
-	EXPECT_EQ(attempt(), WindowRead::interrupted);
+	EXPECT_EQ(attempt().status, WindowRead::interrupted);
 	EXPECT_EQ(reads, 3);
 }
 
@@ -621,6 +625,16 @@ TEST_F(CollectiveGraphTest, WorkerStagesRetainOneReplayableSnapshotAndGlobalLimi
 	};
 	const auto merged = load_collective_stages("tenant", request, 4, input.end_ns(), budget, load);
 	ASSERT_TRUE(merged);
+	EXPECT_EQ(reads, 3);
+	reads = 0;
+	raw_bytes = 0;
+	auto persisted = load_worker_window("tenant", request, 4, input.end_ns(), budget, load);
+	ASSERT_EQ(persisted.status, WindowRead::staged);
+	ASSERT_EQ(persisted.input.stage_read().slices_size(), 3);
+	EXPECT_TRUE(verify_manifest(persisted.input));
+	EXPECT_EQ(solve(persisted.input, budget).stage_read().slices_size(), 3);
+	persisted.input.mutable_stage_read()->mutable_slices(0)->set_events(99);
+	EXPECT_FALSE(verify_manifest(persisted.input));
 	EXPECT_EQ(reads, 3);
 	EXPECT_EQ(merged->revision(), 4u);
 	EXPECT_EQ(merged->manifest().fact_count(), 3u);

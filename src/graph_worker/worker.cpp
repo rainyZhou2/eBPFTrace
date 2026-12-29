@@ -7,6 +7,7 @@
 #include "causality/manifest.h"
 #include "causality/solver_policy.h"
 #include "causality/stage_replay.h"
+#include "graph_worker/device_inventory.h"
 #include "graph_worker/evidence_metrics.h"
 #include "graph_worker/heartbeat.h"
 #include "graph_worker/shadow.h"
@@ -198,6 +199,10 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 		auto input = [&] {
 			if (resuming)
 				return committed_input(repo, tenant, job, budget);
+			if (!opts.device_inventory_dir.empty()) {
+				budget.device_sources = inventory_at(opts.device_inventory_dir, tenant, job.request,
+				                                     job.input_cutoff, budget.device_sources);
+			}
 			auto loaded = load_worker_window(
 			        tenant, job.request, job.revision, job.input_cutoff, budget,
 			        [&](int64_t begin, int64_t end, size_t max_events, size_t max_bytes) {
@@ -215,6 +220,9 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 				metrics.timing("stage_load", status,
 				               std::chrono::duration<double>(Clock::now() - load_start).count());
 			}
+			if (loaded.input.has_stage_read() && !loaded.input.stage_read().fallback_reason().empty())
+				metrics.timing("stage_fallback", loaded.input.stage_read().fallback_reason(),
+				               std::chrono::duration<double>(Clock::now() - load_start).count());
 			if (loaded.status == WindowRead::exhausted)
 				throw PublicationError("window_too_large");
 			return std::move(loaded.input);
@@ -244,6 +252,7 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 					budget.reference_model = ref.model;
 				}
 			pin_solver_policy(input, budget);
+			input.mutable_solver_policy()->set_probe_rotation_seed(job.id);
 			if (job.request.round() && !job.request.parent_id().empty()) {
 				const auto parent =
 				        repo.diagnosis(tenant, job.request.parent_id(), job.request.parent_revision());

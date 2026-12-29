@@ -16,6 +16,8 @@ v1::SnapshotManifest manifest(const v1::WindowInput& input, int64_t cutoff) {
 	m.set_policy_digest(sha256_hex(input.solver_policy().SerializeAsString()));
 	std::set<uint32_t> contracts;
 	std::string clocks, coverage, topology, membership;
+	if (input.has_stage_read())
+		coverage = sha256_hex(input.stage_read().SerializeAsString());
 	uint64_t count = 0;
 	for (const auto* list : {&input.events(), &input.lifecycle_context(), &input.sequence_context()}) {
 		for (const auto& event : *list) {

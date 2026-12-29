@@ -5,6 +5,7 @@
 #include "app/causality.h"
 #include "causality/manifest.h"
 #include "causality/v1/shadow.pb.h"
+#include "graph_worker/device_inventory.h"
 #include "graph_worker/heartbeat.h"
 #include "graph_worker/shadow.h"
 #include "graph_worker/worker.h"
@@ -177,6 +178,31 @@ TEST(WorkerLease, LocalRetryPinsInputAndRejectsExpiredHolder) {
 	EXPECT_FALSE(coord.commit(*retry, {1, 123, std::string(64, 'b')}));
 	EXPECT_TRUE(coord.commit(*retry, record));
 	coord.release(*retry);
+}
+
+TEST(WorkerInventory, PinsOnlyAuthorizedOverlappingFramesAtTheRequestCutoff) {
+	testing::TempDir journal;
+	v1::DiagnosisRequest request;
+	request.set_job_id("job");
+	request.set_begin_ns(40);
+	request.set_end_ns(90);
+	const auto name = journal.path() + "/" + sha256_hex(std::string("tenant") + char(0) + "job") + ".json";
+	const auto frame =
+	        R"({"tenant":"tenant","job":"job","version":1,"frames":[{"begin":10,"end":100,"published_ns":101,"epoch":2,"sources":[{"host":"node","job":"job","device":"gpu","source":"stream","attestor":"owners-)" +
+	        std::string(64, 'a') + "." + std::string(64, 'b') +
+	        R"(","generation":1,"epoch":2,"contexts":[22],"sharing":"mps","heartbeat_ttl_ns":50,"owner_begin_ns":20,"owner_end_ns":80}]}]})";
+	testing::write_file(name, frame);
+	std::filesystem::permissions(name, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+	EXPECT_TRUE(inventory_at(journal.path(), "tenant", request, 100, {}).empty());
+	auto owners = inventory_at(journal.path(), "tenant", request, 101, {});
+	ASSERT_EQ(owners.size(), 1u);
+	EXPECT_EQ(owners.front().owner_end_ns, 80u);
+	EXPECT_THROW(inventory_at(journal.path(), "tenant", request, 101, owners), Error);
+	EXPECT_TRUE(inventory_at(journal.path(), "other", request, 101, {}).empty());
+	request.set_begin_ns(80);
+	EXPECT_TRUE(inventory_at(journal.path(), "tenant", request, 101, {}).empty());
+	std::filesystem::permissions(name, std::filesystem::perms::group_read, std::filesystem::perm_options::add);
+	EXPECT_THROW(inventory_at(journal.path(), "tenant", request, 101, {}), Error);
 }
 
 TEST_F(WorkerRenewal, ShadowOnlyReceivesConfirmedSealedRevisions) {

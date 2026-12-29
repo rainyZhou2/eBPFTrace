@@ -228,6 +228,8 @@ static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budge
 	out.set_graph_revision(input.revision());
 	out.set_tenant(input.tenant());
 	out.set_job_id(input.job_id());
+	if (input.has_stage_read())
+		*out.mutable_stage_read() = input.stage_read();
 	out.set_clock_quality("unknown");
 	*out.mutable_target() = input.target();
 	if (!bounded_scope(input, impact)) {

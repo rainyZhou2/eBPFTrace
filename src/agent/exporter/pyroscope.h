@@ -28,9 +28,6 @@ void decode_fields(config::Fields& f, Options& o);
 class Exporter : public agent::Exporter {
 public:
 	explicit Exporter(Options o);
-	// export_batch sends one series per task identity in a single request.
-	// The push is not idempotent: if the request fails after Pyroscope
-	// stored it, the pipeline's retry stores the window twice.
 	void export_batch(std::stop_token st, const model::Batch& b) override;
 
 	// build_body returns the JSON request, or "" when there is nothing to

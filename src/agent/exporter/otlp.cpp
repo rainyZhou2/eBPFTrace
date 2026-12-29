@@ -1,7 +1,5 @@
 #include "agent/exporter/otlp.h"
 
-#include <httplib.h>
-
 #include <algorithm>
 #include <cctype>
 #include <format>
@@ -28,10 +26,8 @@ namespace resource_v1 = opentelemetry::proto::resource::v1;
 namespace trace_v1 = opentelemetry::proto::trace::v1;
 namespace profiles_v1 = opentelemetry::proto::profiles::v1development;
 using opentelemetry::proto::collector::profiles::v1development::ExportProfilesServiceRequest;
-using opentelemetry::proto::collector::profiles::v1development::ExportProfilesServiceResponse;
 using opentelemetry::proto::collector::profiles::v1development::ProfilesService;
 using opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest;
-using opentelemetry::proto::collector::trace::v1::ExportTraceServiceResponse;
 using opentelemetry::proto::collector::trace::v1::TraceService;
 
 bool has_crlf(std::string_view s) {
@@ -93,6 +89,9 @@ void populate_resource(resource_v1::Resource& out, const Options& opts, const mo
 	add_str_kv(attrs, "service.name", opts.service_name);
 	add_str_kv(attrs, "host.name", res.node);
 	add_str_kv(attrs, "service.instance.id", res.agent_id);
+	add_str_kv(attrs, "etrace.provider", "etrace.offcpu");
+	add_str_kv(attrs, "etrace.conversion.version", "1");
+	add_str_kv(attrs, "etrace.evidence.kind", "observation");
 	add_str_kv(attrs, "telemetry.sdk.name", "etrace");
 	add_str_kv(attrs, "telemetry.sdk.version", res.agent_version);
 	add_str_kv(attrs, "k8s.pod.uid", pk.pod_uid);
@@ -101,7 +100,9 @@ void populate_resource(resource_v1::Resource& out, const Options& opts, const mo
 	add_str_kv(attrs, "k8s.container.name", pk.container);
 	add_str_kv(attrs, "container.id", pk.container_id);
 	for (const auto& [k, v] : res.labels) {
-		add_str_kv(attrs, k, v);
+		if (!k.empty() && !k.starts_with("etrace.") &&
+		    std::ranges::none_of(*attrs, [&](const auto& attr) { return attr.key() == k; }))
+			add_str_kv(attrs, k, v);
 	}
 }
 
@@ -329,8 +330,10 @@ void Options::validate() const {
 	if (service_name.empty()) {
 		throw Error("otlp: service_name is required");
 	}
-	if (timeout <= Duration(0)) {
-		throw Error("otlp: timeout must be positive");
+	if (max_send_msg_bytes <= 0 || max_send_msg_bytes > (256 << 20))
+		throw Error("invalid OTLP request budget");
+	if (timeout < 1ms || timeout > 5min) {
+		throw Error("otlp: timeout must be within 1ms and 5m");
 	}
 	if (min_span_duration < Duration(0)) {
 		throw Error("otlp: min_span_duration must be non-negative");
@@ -342,8 +345,11 @@ void Options::validate() const {
 		throw Error("otlp: credentials or tenant_id contain invalid control characters");
 	}
 	for (const auto& [k, v] : headers) {
-		if (!valid_header_name(k) || has_crlf(v)) {
-			throw Error(std::format("otlp: invalid header \"{}\"", k));
+		const auto name = lower_ascii(k);
+		if (!valid_header_name(k) || has_crlf(v) || name == "authorization" || name == "x-scope-orgid" ||
+		    name == "content-type" || name == "content-length" || name == "host" ||
+		    name == "transfer-encoding") {
+			throw Error("otlp: invalid or reserved header");
 		}
 	}
 	if (protocol == "grpc") {
@@ -353,7 +359,7 @@ void Options::validate() const {
 		grpc_client_config().validate();
 	} else {
 		if (!parse_http_url(url)) {
-			throw Error(std::format("otlp: url \"{}\" must be an absolute http(s) URL", url));
+			throw Error("otlp: expected an absolute http(s) URL");
 		}
 		if (!token.empty() && (!username.empty() || !password.empty())) {
 			throw Error("otlp: token and basic auth cannot both be configured");
@@ -483,6 +489,9 @@ ExportProfilesServiceRequest Exporter::build_profiles(const model::Batch& b) con
 				auto* smp = prof->add_samples();
 				smp->set_stack_index(dict.stack(ev->stack, ev->chain));
 				smp->set_link_index(dict.link(ev->trace));
+				if (!ev->evidence_id.empty())
+					smp->add_attribute_indices(
+					        dict.str_attr("etrace.evidence.ref", ev->evidence_id));
 				if (!ev->task.comm.empty()) {
 					smp->add_attribute_indices(dict.str_attr("thread.name", ev->task.comm));
 				}
@@ -547,12 +556,14 @@ ExportTraceServiceRequest Exporter::build_traces(const model::Batch& b) const {
 			sp->set_end_time_unix_nano(std::max(start_ns, end_ns));
 
 			auto* attrs = sp->mutable_attributes();
+			add_str_kv(attrs, "etrace.evidence.ref", ev->evidence_id);
 			add_str_kv(attrs, "etrace.reason", model::to_string(ev->reason));
 			add_int_kv(attrs, "process.pid", static_cast<int64_t>(ev->task.pid));
 			add_int_kv(attrs, "thread.id", static_cast<int64_t>(ev->task.tid));
 			add_str_kv(attrs, "thread.name", ev->task.comm);
 			if (!ev->stack.empty()) {
-				add_str_kv(attrs, "code.function", query::blocked_frame(model::symbols(ev->stack)));
+				add_str_kv(attrs, "code.function.name",
+				           query::blocked_frame(model::symbols(ev->stack)));
 				add_str_kv(attrs, "etrace.stack", collapse_stack(ev->stack));
 			}
 			if (!ev->chain.empty()) {
@@ -578,129 +589,6 @@ ExportTraceServiceRequest Exporter::build_traces(const model::Batch& b) const {
 		}
 	}
 	return req;
-}
-
-void Exporter::export_grpc(std::stop_token st, const ExportProfilesServiceRequest* profiles,
-                           const ExportTraceServiceRequest* traces) {
-	auto prepare_ctx = [&](grpc::ClientContext& ctx) {
-		ctx.set_deadline(std::chrono::system_clock::now() + opts_.timeout);
-		if (!opts_.token.empty()) {
-			ctx.AddMetadata("authorization", "Bearer " + opts_.token);
-		}
-		if (!opts_.tenant_id.empty()) {
-			ctx.AddMetadata("x-scope-orgid", opts_.tenant_id);
-		}
-		for (const auto& [k, v] : opts_.headers) {
-			ctx.AddMetadata(lower_ascii(k), v);
-		}
-	};
-	auto check_status = [](const grpc::Status& status, std::string_view signal) {
-		if (status.ok()) {
-			return;
-		}
-		auto msg = std::format("otlp {} rpc error: code = {} desc = {}", signal,
-		                       static_cast<int>(status.error_code()), status.error_message());
-		switch (status.error_code()) {
-			case grpc::StatusCode::INVALID_ARGUMENT:
-			case grpc::StatusCode::UNIMPLEMENTED:
-				throw PermanentError(msg);
-			default:
-				throw Error(msg);
-		}
-	};
-
-	if (profiles && profiles->resource_profiles_size() > 0) {
-		grpc::ClientContext ctx;
-		prepare_ctx(ctx);
-		std::stop_callback cancel(st, [&ctx] { ctx.TryCancel(); });
-		ExportProfilesServiceResponse resp;
-		check_status(profiles_stub_->Export(&ctx, *profiles, &resp), "profiles");
-	}
-	if (traces && traces->resource_spans_size() > 0) {
-		grpc::ClientContext ctx;
-		prepare_ctx(ctx);
-		std::stop_callback cancel(st, [&ctx] { ctx.TryCancel(); });
-		ExportTraceServiceResponse resp;
-		check_status(traces_stub_->Export(&ctx, *traces, &resp), "traces");
-	}
-}
-
-void Exporter::export_http(const ExportProfilesServiceRequest* profiles, const ExportTraceServiceRequest* traces) {
-	httplib::Client cli(http_base_->origin());
-	auto usecs = std::chrono::duration_cast<std::chrono::microseconds>(opts_.timeout);
-	cli.set_connection_timeout(usecs);
-	cli.set_read_timeout(usecs);
-	cli.set_write_timeout(usecs);
-	if (!opts_.username.empty()) {
-		cli.set_basic_auth(opts_.username, opts_.password);
-	}
-	httplib::Headers headers;
-	if (!opts_.token.empty()) {
-		headers.emplace("Authorization", "Bearer " + opts_.token);
-	}
-	if (!opts_.tenant_id.empty()) {
-		headers.emplace("X-Scope-OrgID", opts_.tenant_id);
-	}
-	for (const auto& [k, v] : opts_.headers) {
-		headers.emplace(k, v);
-	}
-
-	auto post_proto = [&](std::string_view suffix, const std::string& payload, std::string_view signal) {
-		auto res = cli.Post(http_base_->path + std::string(suffix), headers, payload, "application/x-protobuf");
-		if (!res) {
-			throw Error(std::format("otlp {}: {}", signal, httplib::to_string(res.error())));
-		}
-		if (res->status < 300) {
-			return;
-		}
-		auto err = std::format("otlp {}: {} {}: {}", signal, res->status, httplib::status_message(res->status),
-		                       res->body.substr(0, 1024));
-		if (res->status == 429 || res->status >= 500) {
-			throw Error(err);
-		}
-		throw PermanentError(err);
-	};
-
-	if (profiles && profiles->resource_profiles_size() > 0) {
-		std::string body;
-		if (!profiles->SerializeToString(&body)) {
-			throw PermanentError("otlp profiles: serialize failed");
-		}
-		post_proto("/v1development/profiles", body, "profiles");
-	}
-	if (traces && traces->resource_spans_size() > 0) {
-		std::string body;
-		if (!traces->SerializeToString(&body)) {
-			throw PermanentError("otlp traces: serialize failed");
-		}
-		post_proto("/v1/traces", body, "traces");
-	}
-}
-
-void Exporter::export_batch(std::stop_token st, const model::Batch& b) {
-	if (b.empty()) {
-		return;
-	}
-	ExportProfilesServiceRequest profiles;
-	ExportTraceServiceRequest traces;
-	try {
-		if (opts_.export_profiles) {
-			profiles = build_profiles(b);
-		}
-		if (opts_.export_spans) {
-			traces = build_traces(b);
-		}
-	} catch (const std::exception& e) {
-		throw PermanentError(e.what());
-	}
-	if (profiles.resource_profiles_size() == 0 && traces.resource_spans_size() == 0) {
-		return;
-	}
-	if (opts_.protocol == "grpc") {
-		export_grpc(st, opts_.export_profiles ? &profiles : nullptr, opts_.export_spans ? &traces : nullptr);
-	} else {
-		export_http(opts_.export_profiles ? &profiles : nullptr, opts_.export_spans ? &traces : nullptr);
-	}
 }
 
 }  // namespace etrace::agent::otlp

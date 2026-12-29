@@ -236,7 +236,7 @@ etrace_library(etrace_unwind SOURCES src/unwind/unwind.cpp src/unwind/sframe.cpp
 etrace_library(etrace_agent
   SOURCES src/agent/pipeline.cpp src/agent/plugins.cpp src/agent/policy.cpp
           src/agent/policy/capture.cpp src/agent/source/time_sync.cpp src/agent/policy/cai.cpp src/agent/policy/control_loop.cpp src/agent/policy/cluster_profile.cpp
-          src/agent/exporter/grpc.cpp src/agent/exporter/pyroscope.cpp src/agent/exporter/otlp.cpp
+          src/agent/exporter/grpc.cpp src/agent/exporter/pyroscope.cpp src/agent/exporter/otlp.cpp src/agent/exporter/otlp_delivery.cpp
           src/agent/processor/container.cpp src/agent/processor/symbolize.cpp
           src/agent/source/capability.cpp src/agent/source/fact_pipeline.cpp
           src/agent/fact_runtime.cpp src/agent/control_server.cpp src/agent/freeze_file.cpp

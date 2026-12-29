@@ -351,6 +351,9 @@ TEST(Pyroscope, ExportGroupsSeriesPerTask) {
 	EXPECT_EQ(labels["service_name"], "etrace");
 	EXPECT_EQ(labels["namespace"], "shop");
 	EXPECT_EQ(labels["cluster"], "c1");
+	EXPECT_EQ(labels["etrace_provider"], "etrace.offcpu");
+	EXPECT_EQ(labels["etrace_conversion_version"], "1");
+	EXPECT_EQ(labels["etrace_evidence_kind"], "observation");
 	auto raw = gunzip(base64_decode(got["series"][0]["samples"][0]["rawProfile"]));
 	EXPECT_NE(raw.find("futex_wait"), std::string::npos);
 	EXPECT_NE(raw.find("off_cpu"), std::string::npos);
@@ -389,6 +392,19 @@ TEST(Pyroscope, GpuWaitsSeparateProfile) {
 		}
 	}
 	EXPECT_EQ(gpu, 1);
+}
+
+TEST(Pyroscope, PreservesRetryIdentityAndRejectsMalformedResponses) {
+	TestServer server([](auto& http) {
+		http.Post("/push.v1.PusherService/Push",
+		          [](const auto&, auto& res) { res.set_content("not-json", "application/json"); });
+	});
+	agent::pyroscope::Options o;
+	o.url = server.url();
+	agent::pyroscope::Exporter exp(o);
+	const auto batch = pyro_batch();
+	EXPECT_EQ(exp.build_body(batch), exp.build_body(batch));
+	EXPECT_THROW(exp.export_batch({}, batch), agent::PermanentError);
 }
 
 TEST(Pyroscope, ErrorClasses) {

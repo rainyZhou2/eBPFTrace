@@ -90,6 +90,8 @@ TEST(OtlpExporter, BuildsProfilesWithDictionaryInvariantsAndSpanLinks) {
 
 	agent::otlp::Exporter exp(opts);
 	auto b = sample_otlp_batch();
+	b.resource.labels["service.name"] = "spoof";
+	b.resource.labels["etrace.provider"] = "spoof";
 	auto req = exp.build_profiles(b);
 
 	// Dictionary table[0] zero-value invariants mandated by profiles.proto.
@@ -131,6 +133,10 @@ TEST(OtlpExporter, BuildsProfilesWithDictionaryInvariantsAndSpanLinks) {
 	EXPECT_EQ(res_attrs["k8s.namespace.name"], "ai-train");
 	EXPECT_EQ(res_attrs["k8s.pod.name"], "trainer-0");
 	EXPECT_EQ(res_attrs["cluster"], "h100-east");
+	EXPECT_EQ(res_attrs["etrace.provider"], "etrace.offcpu");
+	EXPECT_EQ(res_attrs["etrace.conversion.version"], "1");
+	EXPECT_EQ(res_attrs["etrace.evidence.kind"], "observation");
+	EXPECT_EQ(res_attrs.size(), static_cast<size_t>(rp.resource().attributes_size()));
 
 	int offcpu_profiles = 0, gpu_profiles = 0, linked_samples = 0;
 	for (const auto& sp : rp.scope_profiles()) {
@@ -208,10 +214,11 @@ public:
 	int trace_calls = 0;
 	std::string seen_auth;
 	std::string seen_org;
+	int rejected = 0;
 	grpc::StatusCode force_code = grpc::StatusCode::OK;
 
 	grpc::Status Export(grpc::ServerContext* ctx, const ExportProfilesServiceRequest* req,
-	                    ExportProfilesServiceResponse*) override {
+	                    ExportProfilesServiceResponse* response) override {
 		std::lock_guard lock(mu);
 		if (force_code != grpc::StatusCode::OK) {
 			return grpc::Status(force_code, "forced");
@@ -225,6 +232,8 @@ public:
 		}
 		EXPECT_GT(req->resource_profiles_size(), 0);
 		profile_calls++;
+		if (rejected)
+			response->mutable_partial_success()->set_rejected_profiles(rejected);
 		return grpc::Status::OK;
 	}
 
@@ -281,6 +290,18 @@ TEST(OtlpExporter, ExportsProfilesAndSpansOverGrpcAndHttp) {
 	EXPECT_THROW(exp->export_batch({}, sample_otlp_batch()), agent::PermanentError);
 	{
 		std::lock_guard lock(svc.mu);
+		svc.force_code = grpc::StatusCode::PERMISSION_DENIED;
+	}
+	EXPECT_THROW(exp->export_batch({}, sample_otlp_batch()), agent::PermanentError);
+	{
+		std::lock_guard lock(svc.mu);
+		svc.force_code = grpc::StatusCode::OK;
+		svc.rejected = 1;
+	}
+	EXPECT_THROW(exp->export_batch({}, sample_otlp_batch()), agent::PermanentError);
+	{
+		std::lock_guard lock(svc.mu);
+		svc.rejected = 0;
 		svc.force_code = grpc::StatusCode::UNAVAILABLE;
 	}
 	try {
@@ -292,7 +313,8 @@ TEST(OtlpExporter, ExportsProfilesAndSpansOverGrpcAndHttp) {
 	}
 
 	// Also test HTTP/protobuf transport.
-	int http_profiles = 0, http_traces = 0;
+	std::atomic<int> http_profiles{0}, http_traces{0}, rejected{0}, trace_status{200};
+	std::atomic<bool> malformed{false};
 	httplib::Server hsrv;
 	hsrv.Post("/v1development/profiles", [&](const httplib::Request& req, httplib::Response& res) {
 		EXPECT_EQ(req.get_header_value("Content-Type"), "application/x-protobuf");
@@ -300,13 +322,16 @@ TEST(OtlpExporter, ExportsProfilesAndSpansOverGrpcAndHttp) {
 		ExportProfilesServiceRequest parsed;
 		ASSERT_TRUE(parsed.ParseFromString(req.body));
 		http_profiles++;
-		res.status = 200;
+		ExportProfilesServiceResponse reply;
+		reply.mutable_partial_success()->set_rejected_profiles(rejected.load());
+		reply.mutable_partial_success()->set_error_message("sensitive details");
+		res.set_content(malformed ? "bad" : reply.SerializeAsString(), "application/x-protobuf");
 	});
 	hsrv.Post("/v1/traces", [&](const httplib::Request& req, httplib::Response& res) {
 		ExportTraceServiceRequest parsed;
 		ASSERT_TRUE(parsed.ParseFromString(req.body));
 		http_traces++;
-		res.status = 200;
+		res.status = trace_status.load();
 	});
 	int hport = hsrv.bind_to_any_port("127.0.0.1");
 	std::thread ht([&] { hsrv.listen_after_bind(); });
@@ -331,6 +356,29 @@ TEST(OtlpExporter, ExportsProfilesAndSpansOverGrpcAndHttp) {
 	EXPECT_NO_THROW(hexp.export_batch({}, sample_otlp_batch()));
 	EXPECT_EQ(http_profiles, 1);
 	EXPECT_EQ(http_traces, 1);
+	rejected = 2;
+	trace_status = 503;
+	try {
+		hexp.export_batch({}, sample_otlp_batch());
+		FAIL();
+	} catch (const agent::PermanentError&) {
+		FAIL() << "retry pending trace only";
+	} catch (const Error&) {
+	}
+	trace_status = 200;
+	EXPECT_THROW(hexp.export_batch({}, sample_otlp_batch()), agent::PermanentError);
+	EXPECT_EQ(http_profiles, 2);
+	EXPECT_EQ(http_traces, 3);
+	malformed = true;
+	EXPECT_THROW(hexp.export_batch({}, sample_otlp_batch()), agent::PermanentError);
+	malformed = false;
+	rejected = 0;
+	EXPECT_NO_THROW(hexp.export_batch({}, sample_otlp_batch()));
+	std::stop_source cancelled;
+	cancelled.request_stop();
+	auto before = http_profiles.load();
+	EXPECT_THROW(hexp.export_batch(cancelled.get_token(), sample_otlp_batch()), Error);
+	EXPECT_EQ(http_profiles, before);
 }
 
 }  // namespace

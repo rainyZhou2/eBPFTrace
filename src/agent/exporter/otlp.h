@@ -2,6 +2,7 @@
 
 #include <map>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include "agent/plugin.h"
@@ -56,14 +57,14 @@ public:
 	opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest build_traces(const model::Batch& b) const;
 
 private:
-	void export_grpc(
-	        std::stop_token st,
-	        const opentelemetry::proto::collector::profiles::v1development::ExportProfilesServiceRequest* profiles,
-	        const opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest* traces);
-	void export_http(
-	        const opentelemetry::proto::collector::profiles::v1development::ExportProfilesServiceRequest* profiles,
-	        const opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest* traces);
-
+	struct Delivery {
+		std::string batch_id;
+		bool profiles_done = false;
+		bool traces_done = false;
+		std::string rejection;
+	};
+	std::mutex pending_mutex_;
+	Delivery pending_;
 	Options opts_;
 	std::optional<HttpUrl> http_base_;
 	std::shared_ptr<grpc::Channel> channel_;

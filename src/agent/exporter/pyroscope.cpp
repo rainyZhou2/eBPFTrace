@@ -7,7 +7,7 @@
 #include <map>
 #include <nlohmann/json.hpp>
 
-#include "platform/hex.h"
+#include "platform/digest.h"
 #include "query/service.h"
 #include "storage/storage.h"
 
@@ -15,8 +15,12 @@ namespace etrace::agent::pyroscope {
 
 namespace {
 
-std::string sample_id() {
-	auto h = random_hex(16);
+std::string sample_id(const model::Batch& batch, std::string_view key) {
+	auto h = sha256_hex(std::format("{}:{}:{}:{}:{}", batch.id, batch.resource.agent_id,
+	                                unix_nano(batch.window_start), unix_nano(batch.window_end), key))
+	                 .substr(0, 32);
+	h[12] = '5';
+	h[16] = '8';
 	return h.substr(0, 8) + "-" + h.substr(8, 4) + "-" + h.substr(12, 4) + "-" + h.substr(16, 4) + "-" +
 	       h.substr(20);
 }
@@ -25,13 +29,15 @@ std::string sample_id() {
 
 void Options::validate() const {
 	if (!parse_http_url(url)) {
-		throw Error(std::format("url \"{}\" must be an absolute http(s) URL", url));
+		throw Error("pyroscope: expected absolute http(s) URL");
 	}
 	if (service_name.empty()) {
 		throw Error("service_name is required");
 	}
-	if (timeout <= Duration(0)) {
-		throw Error("timeout must be positive");
+	if (tenant_id.find_first_of("\r\n") != std::string::npos || (username.empty() && !password.empty()))
+		throw Error("invalid Pyroscope credentials");
+	if (timeout < 1ms || timeout > 5min) {
+		throw Error("timeout must be within 1ms and 5m");
 	}
 }
 
@@ -47,6 +53,9 @@ std::vector<std::pair<std::string, std::string>> Exporter::labels(const model::R
 	std::vector<std::pair<std::string, std::string>> ls{{"__name__", gpu ? "gpu" : "offcpu"},
 	                                                    {"service_name", opts_.service_name},
 	                                                    {"node", r.node},
+	                                                    {"etrace_provider", "etrace.offcpu"},
+	                                                    {"etrace_conversion_version", "1"},
+	                                                    {"etrace_evidence_kind", "observation"},
 	                                                    {"comm", t.comm}};
 	for (const auto& [k, v] : std::map<std::string, std::string>{
 	             {"namespace", t.pod.ns}, {"pod", t.pod.name}, {"container", t.pod.container}}) {
@@ -55,7 +64,9 @@ std::vector<std::pair<std::string, std::string>> Exporter::labels(const model::R
 		}
 	}
 	for (const auto& [k, v] : r.labels) {
-		ls.emplace_back(k, v);
+		if (!k.empty() && !k.starts_with("__") && !k.starts_with("etrace_") &&
+		    std::ranges::none_of(ls, [&](const auto& label) { return label.first == k; }))
+			ls.emplace_back(k, v);
 	}
 	std::stable_sort(ls.begin(), ls.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
 	return ls;
@@ -87,7 +98,7 @@ std::string Exporter::build_body(const model::Batch& b) const {
 			ls.push_back({{"name", n}, {"value", v}});
 		}
 		nlohmann::ordered_json sample;
-		sample["ID"] = sample_id();
+		sample["ID"] = sample_id(b, key);
 		sample["rawProfile"] = base64_encode(raw);
 		nlohmann::ordered_json s;
 		s["labels"] = std::move(ls);
@@ -99,7 +110,7 @@ std::string Exporter::build_body(const model::Batch& b) const {
 	return body.dump(-1, ' ', false, nlohmann::json::error_handler_t::replace);
 }
 
-void Exporter::export_batch(std::stop_token, const model::Batch& b) {
+void Exporter::export_batch(std::stop_token stop, const model::Batch& b) {
 	std::string body;
 	try {
 		body = build_body(b);
@@ -111,6 +122,8 @@ void Exporter::export_batch(std::stop_token, const model::Batch& b) {
 	}
 	httplib::Client cli(base_.origin());
 	auto t = std::chrono::duration_cast<std::chrono::microseconds>(opts_.timeout);
+	cli.set_max_timeout(opts_.timeout);
+	cli.set_payload_max_length(1 << 20);
 	cli.set_connection_timeout(t);
 	cli.set_read_timeout(t);
 	cli.set_write_timeout(t);
@@ -121,17 +134,24 @@ void Exporter::export_batch(std::stop_token, const model::Batch& b) {
 	if (!opts_.username.empty()) {
 		cli.set_basic_auth(opts_.username, opts_.password);
 	}
+	std::stop_callback cancel(stop, [&cli] { cli.stop(); });
+	if (stop.stop_requested())
+		throw Error("Pyroscope export cancelled");
 	auto res = cli.Post(base_.path + "/push.v1.PusherService/Push", headers, body, "application/json");
 	if (!res) {
-		throw Error(std::format("push to pyroscope: {}", httplib::to_string(res.error())));
+		throw Error(std::format("PROFILE_BACKEND_UNAVAILABLE: pyroscope {}", httplib::to_string(res.error())));
 	}
-	auto msg = res->body.substr(0, 4096);
-	if (res->status < 300) {
+	if (res->status == 200) {
+		if (!res->body.empty()) {
+			const auto ack = nlohmann::json::parse(res->body, nullptr, false);
+			if (!ack.is_object() || ack.contains("error") || ack.contains("code"))
+				throw PermanentError("pyroscope: invalid acknowledgement");
+		}
 		return;
 	}
-	auto err = std::format("pyroscope: {} {}: {}", res->status, httplib::status_message(res->status), msg);
+	const auto err = std::format("pyroscope HTTP status {}", res->status);
 	if (res->status == 429 || res->status >= 500) {
-		throw Error(err);
+		throw Error("PROFILE_BACKEND_UNAVAILABLE: " + err);
 	}
 	throw PermanentError(err);
 }

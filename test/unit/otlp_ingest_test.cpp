@@ -77,6 +77,9 @@ TEST(OtlpIngest, GrpcAndHttpIngestAttributeOffCpuWithoutJaeger) {
 	auto* svc_kv = rs->mutable_resource()->add_attributes();
 	svc_kv->set_key("service.name");
 	svc_kv->mutable_value()->set_string_value("pytorch-worker");
+	auto* provider = rs->mutable_resource()->add_attributes();
+	provider->set_key("etrace.provider");
+	provider->mutable_value()->set_string_value("etrace.offcpu");
 	auto* root = rs->add_scope_spans()->add_spans();
 	root->set_trace_id(hex_bytes(trace_hex));
 	root->set_span_id(hex_bytes(root_hex));
@@ -151,6 +154,8 @@ TEST(OtlpIngest, GrpcAndHttpIngestAttributeOffCpuWithoutJaeger) {
 	window.to = t0 + 2s;
 	auto report = qsvc.trace_report(backend.get(), trace_hex, window, 100);
 	EXPECT_TRUE(report.partial.empty());
+	ASSERT_FALSE(report.spans.empty());
+	EXPECT_EQ(report.spans.front().span.attrs.at("resource.etrace.provider"), "etrace.offcpu");
 	EXPECT_EQ(report.offcpu_total_ns, 40'000'000ULL);
 	ASSERT_EQ(report.spans.size(), 2u);
 

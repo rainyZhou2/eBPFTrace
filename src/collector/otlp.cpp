@@ -176,16 +176,34 @@ bool OtlpTraceHandler::authorized_grpc(const grpc::ServerContext& ctx) const {
 	return false;
 }
 
+namespace {
+using ResourceAttributes = std::map<std::string, std::string>;
+void record_resource(ResourceAttributes& attributes, const std::string& name, const std::string& value) {
+	if (name == "service.name" || name == "service.namespace" || name == "service.instance.id" ||
+	    name == "service.version" || name == "host.name" || name == "k8s.pod.uid" || name == "k8s.namespace.name" ||
+	    name == "k8s.pod.name" || name == "k8s.container.name" || name == "container.id" ||
+	    name == "etrace.provider" || name == "etrace.conversion.version" || name == "etrace.evidence.kind") {
+		const auto [entry, inserted] = attributes.emplace("resource." + name, value);
+		if (!inserted && entry->second != value)
+			throw InvalidBatch("conflicting OTLP resource attribute");
+	}
+}
+void attach_resource(storage::TraceSpan& span, const ResourceAttributes& attrs) {
+	if (auto service = attrs.find("resource.service.name"); service != attrs.end())
+		span.service = service->second;
+	for (const auto& [k, v] : attrs)
+		span.attrs.insert_or_assign(k, v);
+}
+}  // namespace
+
 void OtlpTraceHandler::ingest_proto(const opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest& req) {
 	std::vector<storage::TraceSpan> out;
 	for (const auto& rs : req.resource_spans()) {
-		std::string service;
+		ResourceAttributes attributes;
 		if (rs.has_resource()) {
 			for (const auto& attr : rs.resource().attributes()) {
-				if (attr.key() == "service.name" && attr.value().has_string_value()) {
-					service = attr.value().string_value();
-					break;
-				}
+				if (attr.value().has_string_value())
+					record_resource(attributes, attr.key(), attr.value().string_value());
 			}
 		}
 		for (const auto& ss : rs.scope_spans()) {
@@ -207,7 +225,6 @@ void OtlpTraceHandler::ingest_proto(const opentelemetry::proto::collector::trace
 						throw InvalidBatch("invalid parent_span_id length");
 					}
 				}
-				sp.service = service;
 				sp.name = s.name();
 				sp.start = from_unix_nano(static_cast<int64_t>(s.start_time_unix_nano()));
 				sp.end = from_unix_nano(static_cast<int64_t>(
@@ -215,6 +232,7 @@ void OtlpTraceHandler::ingest_proto(const opentelemetry::proto::collector::trace
 				for (const auto& kv : s.attributes()) {
 					sp.attrs[kv.key()] = any_value_to_str(kv.value());
 				}
+				attach_resource(sp, attributes);
 				out.push_back(std::move(sp));
 			}
 		}
@@ -245,13 +263,13 @@ void OtlpTraceHandler::ingest_json(const std::string& body) {
 		if (!rs.is_object()) {
 			continue;
 		}
-		std::string service;
+		ResourceAttributes attributes;
 		if (auto r = rs.find("resource"); r != rs.end() && r->is_object()) {
 			for (const auto& kv : r->value("attributes", nlohmann::json::array())) {
-				if (kv.is_object() && kv.value("key", "") == "service.name" && kv.contains("value")) {
-					service = json_any_str(kv["value"]);
-					break;
-				}
+				if (kv.is_object() && kv.contains("value") && kv["value"].is_object() &&
+				    kv["value"].contains("stringValue"))
+					record_resource(attributes, kv.value("key", ""),
+					                kv["value"].at("stringValue").get<std::string>());
 			}
 		}
 		for (const auto& ss : rs.value("scopeSpans", nlohmann::json::array())) {
@@ -274,7 +292,6 @@ void OtlpTraceHandler::ingest_json(const std::string& body) {
 				sp.trace_id = std::move(tid);
 				sp.span_id = std::move(sid);
 				sp.parent_id = json_id_hex(s.value("parentSpanId", ""), 8);
-				sp.service = service;
 				sp.name = s.value("name", "");
 				const uint64_t start_ns = json_u64(s, "startTimeUnixNano");
 				const uint64_t end_ns = std::max(start_ns, json_u64(s, "endTimeUnixNano"));
@@ -287,6 +304,7 @@ void OtlpTraceHandler::ingest_json(const std::string& body) {
 						                                        : std::string();
 					}
 				}
+				attach_resource(sp, attributes);
 				out.push_back(std::move(sp));
 			}
 		}

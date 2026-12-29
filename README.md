@@ -62,6 +62,8 @@ See the [capability matrix](docs/capabilities.md) for activation requirements, e
 
 ## Quick Start
 
+[Deployment presets and installation checks](scripts/presets/README.md) cover local diagnosis, CPU, GPU training, multi-node NCCL, inference and SDK-only capture.
+
 ### 1. Single-Host Diagnosis (`etrace doctor`)
 
 No collector, ClickHouse, or Jaeger required:

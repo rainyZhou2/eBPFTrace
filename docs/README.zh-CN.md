@@ -59,6 +59,8 @@ api  futex_wait
 
 ## 快速开始
 
+[部署预设与安装验收](../scripts/presets/README.md)涵盖单机诊断、CPU、GPU 训练、多节点 NCCL、在线推理和纯 SDK 采集。
+
 ### 1. 单机即时诊断（`etrace doctor`）
 
 无需部署 Collector、ClickHouse 或 Jaeger：

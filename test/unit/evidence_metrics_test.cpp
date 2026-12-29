@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "agent/source/fact_pipeline.h"
 #include "graph_worker/evidence_metrics.h"
 
 namespace etrace::causality {
@@ -135,6 +136,131 @@ TEST(EvidenceMetrics, ClassProofAndObservedSourceWindowsRemainSeparate) {
 	stamp(io->mutable_end(), 20);
 	evidence.observe(report, input);
 	EXPECT_EQ(coverage.Add({{"activity_class", "storage_request"}, {"state", "CONFLICT"}}).Value(), 1);
+}
+
+TEST(EvidenceMetrics, SourceSealsNeedIndependentPersistenceAndExactProvenance) {
+	auto stamp = [](v1::ClockStamp* c, uint64_t at) {
+		c->set_domain("unix");
+		c->set_calibration_epoch(1);
+		c->set_raw_ns(at);
+		c->set_normalized_ns(at);
+		c->set_uncertainty_ns(0);
+	};
+	for (bool cpu : {true, false}) {
+		const auto source = cpu ? "session-sched_base" : "storage";
+		const auto kind = cpu ? "cpu_scheduler" : "storage_request";
+		auto event = [&](const char* provider, const char* id, int sequence, uint64_t at) {
+			v1::Event e;
+			e.set_schema_version(1);
+			e.set_contract_revision(1);
+			e.set_provider(provider);
+			e.set_host_id("host");
+			e.set_job_id("job");
+			e.mutable_id()->set_source_instance(id);
+			e.mutable_id()->set_sequence(sequence);
+			stamp(e.mutable_stamp(), at);
+			return e;
+		};
+		auto data = event(cpu ? "etrace-linux" : "etrace-storage", source, 1, 20);
+		auto seal = event("etrace-device-coverage", "auditor", 1, 10);
+		auto& m = *seal.mutable_coverage_manifest();
+		m.set_source(source);
+		m.set_epoch(1);
+		m.add_classes(kind);
+		m.set_first_seq(1);
+		m.set_exclusive(true);
+		m.mutable_scope()->set_kind(kind);
+		m.mutable_scope()->set_scope("host");
+		m.mutable_scope()->set_opaque_id(source);
+		m.mutable_scope()->set_generation(1);
+		*seal.add_resources() = m.scope();
+		m.set_close_kind(v1::CoverageManifest::OPEN);
+		auto close = seal;
+		stamp(close.mutable_stamp(), 40);
+		close.mutable_id()->set_sequence(2);
+		auto& tail = *close.mutable_coverage_manifest();
+		tail.set_close_kind(v1::CoverageManifest::NATURAL_COMPLETION);
+		stamp(tail.mutable_watermark(), 35);
+		tail.set_last_seq(1);
+		tail.set_event_count(1);
+		tail.set_agent_received(100);
+		tail.set_agent_persisted(100);
+		tail.set_digest(cpu ? "8885f7d02b79ea58f02265c9c2f3cbbb6c5f5d7f481bc19f8adb1d6bf00612ab"
+		                    : "30401f96938ff9104ed9154f80c863420ef627dbcc938176f2060c4fd9ba3a40");
+		if (cpu) {
+			data.set_probe_source("sched_base");
+			data.mutable_actor()->set_opaque_id("1:1");
+			data.mutable_actor()->set_kind("thread");
+			data.mutable_actor()->set_generation(1);
+			data.mutable_actor()->set_scope("host");
+			data.mutable_execution()->set_kind(v1::CPU_EXECUTION);
+			stamp(data.mutable_execution()->mutable_end(), 30);
+		} else {
+			auto& process = *data.mutable_execution_scope();
+			process.set_host_tgid(1);
+			process.set_namespace_tgid(1);
+			process.set_host_boot_id("boot");
+			process.set_pid_namespace(1);
+			process.mutable_process()->set_kind("process");
+			process.mutable_process()->set_scope("host");
+			process.mutable_process()->set_opaque_id("boot:1");
+			process.mutable_process()->set_generation(1);
+			auto& io = *data.mutable_storage_io();
+			io.set_phase(v1::StorageIO::DEVICE_SERVICE);
+			io.set_request_id("req");
+			io.set_attempt(1);
+			stamp(io.mutable_end(), 30);
+		}
+		agent::FactPipeline pipeline({.host_id = "host", .job_id = "job"});
+		ASSERT_TRUE(pipeline.emit(seal).ok());
+		ASSERT_TRUE(pipeline.emit(data).ok());
+		ASSERT_TRUE(pipeline.emit(close).ok());
+		ASSERT_TRUE(pipeline.flush({}).ok());
+		v1::WindowInput input;
+		input.set_begin_ns(1);
+		input.set_end_ns(50);
+		input.set_job_id("job");
+		for (auto& batch : pipeline.drain_batches(60)) {
+			pipeline.update_persisted_counts(batch);
+			pipeline.persisted(batch);
+			for (const auto& e : batch.events())
+				*input.add_events() = e;
+		}
+		ASSERT_EQ(input.events_size(), 3);
+		auto& end = *input.mutable_events(2)->mutable_coverage_manifest();
+		EXPECT_EQ(end.agent_received(), 1u);
+		EXPECT_EQ(end.agent_persisted(), 1u);
+		auto verified = [&] {
+			telemetry::Registry registry(false);
+			EvidenceMetrics evidence(registry);
+			evidence.observe({}, input);
+			return registry.counter_family("etrace_coverage_windows_total")
+			        .Add({{"activity_class", kind}, {"state", "VERIFIED"}})
+			        .Value();
+		};
+		EXPECT_EQ(verified(), 1);
+		*input.add_events() = data;
+		EXPECT_EQ(verified(), 1);
+		stamp(input.mutable_events(3)->mutable_stamp(), 21);
+		EXPECT_EQ(verified(), 0);
+		input.mutable_events()->RemoveLast();
+		end.clear_agent_persisted();
+		EXPECT_EQ(verified(), 0);
+		end.set_agent_persisted(1);
+		end.set_digest(std::string(64, 'a'));
+		EXPECT_EQ(verified(), 0);
+		end.set_digest(tail.digest());
+		end.set_epoch(2);
+		EXPECT_EQ(verified(), 0);
+		end.set_epoch(1);
+		input.set_truncated(true);
+		EXPECT_EQ(verified(), 0);
+		input.set_truncated(false);
+		auto gap = event("etrace-agent", "gaps", 1, 32);
+		gap.mutable_gap()->set_affected_source(source);
+		*input.add_events() = gap;
+		EXPECT_EQ(verified(), 0);
+	}
 }
 
 TEST(EvidenceMetrics, BoundsLabelsAndRecordsEachRequiredProviderOnce) {

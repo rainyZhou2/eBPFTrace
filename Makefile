@@ -73,6 +73,12 @@ build:
 	docker run --rm -v $(BUILD_VOLUME):/build -v $(CURDIR)/bin:/out $(BUILDER) \
 		cp /build/etrace /out/etrace-linux-$(HOST_ARCH)
 
+.PHONY: test-interop
+test-interop:
+	$(IN_BUILDER) sh -ec '$(CONFIGURE) >/dev/null && ninja -C /build -j3 etrace_tests etrace_interop_tests && \
+		/build/etrace_tests --gtest_filter="Configs.ExternalProfile*:Interop.*:Otlp*.*:Pyroscope.*:Jaeger.*:Tempo.*:Query.Isolates*:QueryHTTP.Downloads*"'
+	BUILDER="$(BUILDER)" BUILD_VOLUME="$(BUILD_VOLUME)" bash test/interop/run.sh
+
 test: scenarios
 	$(IN_BUILDER) sh -c '$(CONFIGURE) >/dev/null && ninja -C /build etrace_tests etrace_causality_tests etrace_replay_tests etrace_truth_benchmark && /build/etrace_tests && /build/etrace_causality_tests && /build/etrace_replay_tests && /build/etrace_truth_benchmark'
 

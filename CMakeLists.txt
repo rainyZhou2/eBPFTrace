@@ -282,6 +282,10 @@ if(ETRACE_BUILD_TESTS)
   include(GoogleTest)
   gtest_discover_tests(etrace_tests DISCOVERY_MODE PRE_TEST)
 
+  add_executable(etrace_interop_tests EXCLUDE_FROM_ALL test/interop/external.cpp)
+  target_link_libraries(etrace_interop_tests PRIVATE etrace_agent GTest::gtest GTest::gtest_main)
+  target_compile_options(etrace_interop_tests PRIVATE ${ETRACE_WARNINGS})
+
   add_executable(etrace_causality_tests test/causality/engine.cpp)
   target_compile_options(etrace_causality_tests PRIVATE ${ETRACE_WARNINGS})
   target_link_libraries(etrace_causality_tests PRIVATE etrace_causality)

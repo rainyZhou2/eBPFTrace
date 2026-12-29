@@ -1,0 +1,45 @@
+node: "${NODE_NAME:?node identity is required}"
+interval: 10s
+log:
+  format: json
+admin:
+  listen: "127.0.0.1:9431"
+spool:
+  dir: /var/lib/etrace/otlp-profiles
+  max_bytes: 536870912
+retry:
+  initial: 200ms
+  max: 30s
+  multiplier: 2
+  jitter: 0.2
+sources:
+  - driver: offcpu
+    options:
+      min_block: 1ms
+      sample_percent: 10
+      user_stacks: true
+      chain_depth: 4
+      slow_event: 50ms
+      max_events_per_interval: 20000
+      trace_context:
+        enabled: true
+        library_patterns: ["libetrace_ctx"]
+        symbol: etrace_register_tls
+        scan_interval: 10s
+processors:
+  - driver: container
+  - driver: symbolize
+exporter:
+  driver: otlp
+  options:
+    protocol: http_protobuf
+    url: "${ETRACE_PROFILES_URL:?HTTPS endpoint required}"
+    tls:
+      enabled: true
+    token: "${ETRACE_PROFILES_TOKEN:?bearer token required}"
+    tenant_id: "${ETRACE_PROFILES_TENANT:?tenant required}"
+    service_name: etrace-offcpu
+    timeout: 5s
+    max_send_msg_bytes: 16777216
+    export_profiles: true
+    export_spans: false

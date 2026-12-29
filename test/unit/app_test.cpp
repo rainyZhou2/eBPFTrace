@@ -2,6 +2,7 @@
 
 #include <sstream>
 
+#include "agent/exporter/otlp.h"
 #include "agent/source/offcpu/options.h"
 #include "app/agent.h"
 #include "app/collector.h"
@@ -285,6 +286,22 @@ TEST(Configs, ShippedConfigsParse) {
 	// Plugin options are decoded by the driver; check the shipped ones too.
 	EXPECT_NO_THROW(a.sources[0].options_as<agent::offcpu::Options>());
 	EXPECT_NO_THROW(q.storage.options_as<storage::clickhouse::Options>());
+}
+
+TEST(Configs, ExternalProfileDeploymentUsesAuthenticatedHttpProtobuf) {
+	setenv("NODE_NAME", "node-1", 1);
+	setenv("ETRACE_PROFILES_URL", "https://profiles.example", 1);
+	setenv("ETRACE_PROFILES_TOKEN", "test-token", 1);
+	setenv("ETRACE_PROFILES_TENANT", "tenant", 1);
+	auto config = config::load<app::agent::Config>(std::string(ETRACE_SOURCE_DIR) + "/deploy/interop/agent.yaml");
+	ASSERT_EQ(config.exporter.driver, "otlp");
+	const auto opts = config.exporter.options_as<agent::otlp::Options>();
+	EXPECT_EQ(opts.protocol, "http_protobuf");
+	EXPECT_TRUE(opts.export_profiles);
+	EXPECT_FALSE(opts.export_spans);
+	EXPECT_TRUE(opts.tls.enabled);
+	EXPECT_FALSE(opts.token.empty());
+	EXPECT_EQ(opts.tenant_id, "tenant");
 }
 
 TEST(Configs, RejectUnknownTopLevelFields) {

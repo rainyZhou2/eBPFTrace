@@ -174,39 +174,81 @@ extern "C" int etrace_qp_connect(etrace_qp* state, const etrace_endpoint* peer, 
 
 extern "C" int etrace_post_segment(etrace_qp* state, ibv_send_wr* wr, ibv_send_wr** bad, const etrace_segment* segment,
                                    etrace_post_receipt* receipt, etrace_transport_fact* post) {
-	if (post)
-		*post = {};
-	if (receipt)
-		*receipt = {};
+	return etrace_post_segments(state, wr, bad, 1, segment, receipt, post);
+}
+
+extern "C" int etrace_post_segments(etrace_qp* state, ibv_send_wr* wr, ibv_send_wr** bad, size_t count,
+                                    const etrace_segment* segments, etrace_post_receipt* receipts,
+                                    etrace_transport_fact* posts) {
+	constexpr size_t limit = 256;
+	if (count <= limit) {
+		if (receipts)
+			std::fill_n(receipts, count, etrace_post_receipt{});
+		if (posts)
+			std::fill_n(posts, count, etrace_transport_fact{});
+	}
 	if (!state || !wr || !bad)
 		return EINVAL;
-	if (!state->epoch || !segment || !receipt || !post || wr->next || !(wr->send_flags & IBV_SEND_SIGNALED))
-		return etrace_post_send(state, wr, bad);
-	auto proof = required_proof(*wr, *segment);
-	const auto when = unix_ns();
-	auto rc = ibv_post_send(state->qp, wr, bad);
-	if (rc)
-		return rc;
-	try {
-		etrace_post_receipt record{};
-		if (!state->tracker.post(wr->wr_id, when, &record.wr_generation) || !proof) {
-			state->lost();
-			return rc;
-		}
-		std::memcpy(record.source, state->local.instance, sizeof(record.source));
-		std::memcpy(record.destination, state->peer.instance, sizeof(record.destination));
-		record.segment = *segment;
-		record.connection_epoch = state->epoch;
-		record.wr_id = wr->wr_id;
-		record.required_proof = proof;
-		if (encode(*state, record, Stage::post, 0, when, *post)) {
-			state->lost();
-			return rc;
-		}
-		record.sequence = post->sequence;
-		*receipt = record;
-	} catch (...) {
+	auto unobserved = [&] {
+		auto rc = etrace_post_send(state, wr, bad);
 		state->lost();
+		return rc;
+	};
+	if (!state->epoch || !segments || !receipts || !posts || !count || count > limit)
+		return unobserved();
+
+	std::array<ibv_send_wr*, limit> entries;
+	auto* cursor = wr;
+	for (size_t i = 0; i < count; ++i) {
+		if (!cursor)
+			return unobserved();
+		entries[i] = cursor;
+		cursor = cursor->next;
+	}
+	if (cursor)
+		return unobserved();
+	const auto when = unix_ns();
+	ibv_send_wr* failed = nullptr;
+	const auto rc = ibv_post_send(state->qp, wr, &failed);
+	if (rc) {
+		*bad = failed;
+		auto stop = std::find(entries.begin(), entries.begin() + count, failed);
+		if (stop == entries.begin() + count) {
+			state->lost();
+			return rc;
+		}
+		count = stop - entries.begin();
+	}
+	// A duplicate in the accepted prefix would make even the first matching receipt ambiguous.
+	std::array<uint64_t, limit> ids;
+	for (size_t i = 0; i < count; ++i)
+		ids[i] = entries[i]->wr_id;
+	std::sort(ids.begin(), ids.begin() + count);
+	const bool unique = std::adjacent_find(ids.begin(), ids.begin() + count) == ids.begin() + count;
+	for (size_t i = 0; i < count; ++i) {
+		try {
+			auto& request = *entries[i];
+			etrace_post_receipt record{};
+			if (!(request.send_flags & IBV_SEND_SIGNALED) ||
+			    !state->tracker.post(request.wr_id, when, &record.wr_generation) || !unique ||
+			    !(record.required_proof = required_proof(request, segments[i]))) {
+				state->lost();
+				continue;
+			}
+			std::memcpy(record.source, state->local.instance, sizeof(record.source));
+			std::memcpy(record.destination, state->peer.instance, sizeof(record.destination));
+			record.segment = segments[i];
+			record.connection_epoch = state->epoch;
+			record.wr_id = request.wr_id;
+			if (encode(*state, record, Stage::post, 0, when, posts[i])) {
+				state->lost();
+				continue;
+			}
+			record.sequence = posts[i].sequence;
+			receipts[i] = record;
+		} catch (...) {
+			state->lost();
+		}
 	}
 	return rc;
 }
@@ -363,4 +405,107 @@ extern "C" int etrace_dispatch_recv(etrace_qp* state, int count, ibv_wc* complet
 		}
 	}
 	return n;
+}
+
+namespace {
+constexpr uint8_t wire_version = 1;
+static_assert(sizeof(etrace_wire_receipt) == 2 + 32 * 2 + 65 + 3 * 4 + 4 * 8);
+
+bool valid_receipt(const etrace_post_receipt& r) {
+	return token(r.source) && std::strlen(r.source) == 32 && token(r.destination) &&
+	       std::strlen(r.destination) == 32 && token(r.segment.transfer_id) && r.segment.bytes &&
+	       r.connection_epoch && r.sequence && r.wr_generation && r.required_proof >= ETRACE_RECV_CQE &&
+	       r.required_proof <= ETRACE_READ_OBSERVED;
+}
+
+struct Dispatch {
+	std::array<const etrace_receive_frame*, 256> frames;
+	size_t count;
+	etrace_consume_receive consume;
+	void* context;
+};
+
+int decode_frame(void* context, const ibv_wc* wc, etrace_segment* expected, etrace_post_receipt* receipt) {
+	const auto& state = *static_cast<Dispatch*>(context);
+	auto end = state.frames.begin() + state.count;
+	auto it = std::lower_bound(state.frames.begin(), end, wc->wr_id,
+	                           [](auto* frame, uint64_t id) { return frame->receive_wr_id < id; });
+	if (it == end || (*it)->receive_wr_id != wc->wr_id)
+		return ENOENT;
+	if (it + 1 != end && (*(it + 1))->receive_wr_id == wc->wr_id)
+		return EEXIST;
+	const auto* frame = *it;
+	auto data = frame->receipt.bytes;
+	if (*data++ != wire_version)
+		return EPROTO;
+	receipt->required_proof = *data++;
+	std::memcpy(receipt->source, data, 32);
+	std::memcpy(receipt->destination, data + 32, 32);
+	std::memcpy(receipt->segment.transfer_id, data + 64, 65);
+	data += 129;
+	auto read = [&data](auto& value) {
+		for (size_t i = 0; i < sizeof(value); ++i)
+			value = (value << 8) | *data++;
+	};
+	read(receipt->segment.channel);
+	read(receipt->segment.segment);
+	read(receipt->segment.bytes);
+	read(receipt->connection_epoch);
+	read(receipt->sequence);
+	read(receipt->wr_id);
+	read(receipt->wr_generation);
+	etrace_wire_receipt canonical{};
+	if (etrace_encode_receipt(receipt, &canonical) ||
+	    std::memcmp(frame->receipt.bytes, canonical.bytes, sizeof(canonical.bytes)))
+		return EPROTO;
+	*expected = frame->expected;
+	return 0;
+}
+}  // namespace
+
+extern "C" int etrace_encode_receipt(const etrace_post_receipt* receipt, etrace_wire_receipt* wire) {
+	if (!wire)
+		return EINVAL;
+	*wire = {};
+	if (!receipt || !valid_receipt(*receipt))
+		return EINVAL;
+	auto data = wire->bytes;
+	*data++ = wire_version;
+	*data++ = static_cast<uint8_t>(receipt->required_proof);
+	std::memcpy(data, receipt->source, 32);
+	std::memcpy(data + 32, receipt->destination, 32);
+	std::memcpy(data + 64, receipt->segment.transfer_id, std::strlen(receipt->segment.transfer_id));
+	data += 129;
+	auto write = [&data](auto value) {
+		for (size_t i = sizeof(value); i; --i)
+			*data++ = static_cast<uint8_t>(value >> ((i - 1) * 8));
+	};
+	write(receipt->segment.channel);
+	write(receipt->segment.segment);
+	write(receipt->segment.bytes);
+	write(receipt->connection_epoch);
+	write(receipt->sequence);
+	write(receipt->wr_id);
+	write(receipt->wr_generation);
+	return 0;
+}
+
+extern "C" int etrace_dispatch_frames(etrace_qp* state, int count, ibv_wc* completions, etrace_receive_result* results,
+                                      const etrace_receive_frame* frames, size_t frame_count,
+                                      etrace_consume_receive consume, void* context) {
+	if (!consume)
+		return -EINVAL;
+	Dispatch dispatch{{}, 0, consume, context};
+	if (frames && frame_count <= dispatch.frames.size()) {
+		dispatch.count = frame_count;
+		for (size_t i = 0; i < frame_count; ++i)
+			dispatch.frames[i] = frames + i;
+		std::sort(dispatch.frames.begin(), dispatch.frames.begin() + frame_count,
+		          [](auto* a, auto* b) { return a->receive_wr_id < b->receive_wr_id; });
+	}
+	auto apply = +[](void* opaque, const ibv_wc* wc) {
+		auto& d = *static_cast<Dispatch*>(opaque);
+		return d.consume(d.context, wc);
+	};
+	return etrace_dispatch_recv(state, count, completions, results, decode_frame, apply, &dispatch);
 }

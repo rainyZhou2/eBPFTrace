@@ -102,17 +102,21 @@ extern "C" int etrace_post_recv(etrace_qp* state, ibv_recv_wr* wr, ibv_recv_wr**
 	auto when = unix_ns();
 	ibv_recv_wr* failed = nullptr;
 	int rc = ibv_post_recv(state->qp, wr, &failed);
-	if (rc)
+	bool rejected = !state->epoch;
+	if (rc) {
 		*bad = failed;
-	bool rejected = !state->epoch || (rc && !failed);
+		auto* cursor = wr;
+		for (size_t i = 0; cursor && cursor != failed && i < etrace_qp::capacity; ++i)
+			cursor = cursor->next;
+		rejected = rejected || !failed || failed != cursor;
+	}
 	if (rejected)
 		state->lost();
 	try {
 		size_t count = 0;
-		bool saw_failure = false;
 		for (; wr && count++ < etrace_qp::capacity; wr = wr->next) {
 			if (rc && wr == failed)
-				saw_failure = rejected = true;
+				rejected = true;
 			// Consume rejected tickets as well so a later retry cannot inherit a stale WR identity.
 			etrace_receive_tag tag{};
 			if (state->probe && (state->probe(state->profile_device, state->local.qp, wr->wr_id, &tag) ||
@@ -131,7 +135,7 @@ extern "C" int etrace_post_recv(etrace_qp* state, ibv_recv_wr* wr, ibv_recv_wr**
 					state->tags.emplace(wr->wr_id, etrace_qp::TaggedPost{accepted, tag});
 			}
 		}
-		if (wr || (rc && !saw_failure))
+		if (wr)
 			state->lost();
 	} catch (...) {
 		state->lost();

@@ -28,6 +28,9 @@ struct Provider {
 	ibv_cq send{}, receive{};
 	ibv_wc wc{};
 	bool rejected = false;
+	ibv_send_wr* reject_at = nullptr;
+	ibv_recv_wr* bad_receive = nullptr;
+	unsigned int submissions = 0;
 	explicit Provider(unsigned number) {
 		std::memcpy(device.name, "mlx5_0", 7);
 		context.device = &device;
@@ -42,13 +45,22 @@ struct Provider {
 		wc.byte_len = 512;
 		receive.cq_context = send.cq_context = &wc;
 		context.ops.post_send = [](ibv_qp* q, ibv_send_wr* wr, ibv_send_wr** bad) {
-			if (static_cast<Provider*>(q->qp_context)->rejected) {
+			auto& device = *static_cast<Provider*>(q->qp_context);
+			++device.submissions;
+			if (device.reject_at) {
+				*bad = device.reject_at;
+				return ENOSPC;
+			}
+			if (device.rejected) {
 				*bad = wr;
 				return EIO;
 			}
 			return 0;
 		};
-		context.ops.post_recv = [](ibv_qp*, ibv_recv_wr*, ibv_recv_wr**) { return 0; };
+		context.ops.post_recv = [](ibv_qp* q, ibv_recv_wr*, ibv_recv_wr** bad) {
+			*bad = static_cast<Provider*>(q->qp_context)->bad_receive;
+			return *bad ? ENOSPC : 0;
+		};
 		context.ops.poll_cq = [](ibv_cq* cq, int, ibv_wc* completion) {
 			*completion = *static_cast<ibv_wc*>(cq->cq_context);
 			return 1;
@@ -240,6 +252,60 @@ int main() {
 		else
 			assert(resumed.contains("gap"));
 	}
+	ibv_send_wr chain[] = {send, send, send};
+	etrace_segment segments[] = {{"one", 0, 1, 512}, {"two", 0, 2, 512}, {"three", 0, 3, 512}};
+	etrace_post_receipt receipts[3]{};
+	etrace_transport_fact posts[3]{};
+	for (unsigned i = 0; i < 3; ++i) {
+		chain[i].wr_id = 20 + i;
+		chain[i].next = i == 2 ? nullptr : &chain[i + 1];
+	}
+	auto calls = sender.submissions;
+	sender.reject_at = &chain[2];
+	receipts[2].sequence = posts[2].sequence = 1;
+	assert(etrace_post_segments(tx.get(), chain, &bad, 3, segments, receipts, posts) == ENOSPC);
+	assert(bad == &chain[2] && sender.submissions == calls + 1);
+	assert(!receipts[2].sequence && !posts[2].sequence);
+	for (unsigned i = 0; i < 2; ++i) {
+		assert(read_local()["rdma"]["action"] == "POST");
+		assert(receipts[i].sequence == posts[i].sequence && receipts[i].wr_id == 20 + i);
+		assert(Json::parse(posts[i].json)["events"][0]["transfer_segment"]["transfer_id"] ==
+		       segments[i].transfer_id);
+	}
+	for (unsigned i = 0; i < 2; ++i) {
+		receiver.wc.wr_id = receive.wr_id = 40 + i;
+		assert(!etrace_post_recv(rx.get(), &receive, &bad_recv));
+		read_local();
+		etrace_receive_frame frame{receive.wr_id, segments[i], {}};
+		assert(!etrace_encode_receipt(&receipts[i], &frame.receipt));
+		if (i)
+			frame.receipt.bytes[0] = 0;
+		dispatch = {};
+		assert(etrace_dispatch_frames(rx.get(), 1, &completion, &result, &frame, 1, consume, &dispatch) == 1);
+		assert(dispatch.called && !result.consumer_status);
+		assert((result.consumed.sequence != 0) == !i && (result.evidence_status == 0) == !i);
+		assert(read_local()["rdma"]["action"] == "COMPLETION");
+		assert(i ? read_local().contains("gap") : read_local()["rdma"]["action"] == "WAITER_RESUME");
+	}
+	sender.reject_at = nullptr;
+	for (unsigned i = 0; i < 3; ++i)
+		chain[i].wr_id += 10;
+	assert(!etrace_post_segments(tx.get(), chain, &bad, 3, segments, receipts, posts));
+	assert(sender.submissions == calls + 2);
+	for (unsigned i = 0; i < 3; ++i)
+		assert(receipts[i].sequence && read_local()["rdma"]["action"] == "POST");
+	sender.reject_at = &send;
+	assert(etrace_post_segments(tx.get(), chain, &bad, 3, segments, receipts, posts) == ENOSPC);
+	assert(bad == &send && !receipts[0].sequence && !posts[1].sequence && read_local().contains("gap"));
+	sender.reject_at = nullptr;
+	ibv_recv_wr foreign{};
+	receiver.bad_receive = &foreign;
+	receive.wr_id = receiver.wc.wr_id = 50;
+	assert(etrace_post_recv(rx.get(), &receive, &bad_recv) == ENOSPC && bad_recv == &foreign);
+	assert(read_local().contains("gap"));
+	assert(etrace_poll_recv(rx.get(), 1, &completion, &generation) == 1 && !generation);
+	assert(read_local().contains("gap"));
+	receiver.bad_receive = nullptr;
 	sender.rejected = true;
 	assert(etrace_post_segment(tx.get(), &send, &bad, &segment, &receipt, &post) == EIO);
 	assert(bad == &send && !post.sequence && !receipt.wr_generation);

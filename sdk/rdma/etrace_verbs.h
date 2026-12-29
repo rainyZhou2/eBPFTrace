@@ -45,6 +45,10 @@ int etrace_qp_profile_device(struct etrace_qp* tracker, int device, etrace_recei
 int etrace_post_segment(struct etrace_qp* tracker, struct ibv_send_wr* wr, struct ibv_send_wr** bad,
                         const struct etrace_segment* segment, struct etrace_post_receipt* receipt,
                         struct etrace_transport_fact* post);
+// One provider call. Arrays have count elements (1..256), in WR order. Zero sequences are not exportable.
+int etrace_post_segments(struct etrace_qp* tracker, struct ibv_send_wr* wr, struct ibv_send_wr** bad, size_t count,
+                         const struct etrace_segment* segments, struct etrace_post_receipt* receipts,
+                         struct etrace_transport_fact* posts);
 // Call only when the waiting application has observed successful local completion.
 int etrace_send_resume(struct etrace_qp* tracker, const struct etrace_post_receipt* receipt);
 int etrace_post_recv(struct etrace_qp* tracker, struct ibv_recv_wr* wr, struct ibv_recv_wr** bad);
@@ -69,6 +73,19 @@ struct etrace_receive_result {
 int etrace_dispatch_recv(struct etrace_qp* tracker, int count, struct ibv_wc* completions,
                          struct etrace_receive_result* results, etrace_decode_receive decode,
                          etrace_consume_receive consume, void* context);
+// Fixed v1 sideband framing requires an authenticated channel. Only the receipt bytes are transmitted.
+struct etrace_wire_receipt {
+	uint8_t bytes[175];
+};
+struct etrace_receive_frame {
+	uint64_t receive_wr_id;
+	struct etrace_segment expected;
+	struct etrace_wire_receipt receipt;
+};
+int etrace_encode_receipt(const struct etrace_post_receipt* receipt, struct etrace_wire_receipt* wire);
+int etrace_dispatch_frames(struct etrace_qp* tracker, int count, struct ibv_wc* completions,
+                           struct etrace_receive_result* results, const struct etrace_receive_frame* frames,
+                           size_t frame_count, etrace_consume_receive consume, void* context);
 #ifdef __cplusplus
 }
 #endif

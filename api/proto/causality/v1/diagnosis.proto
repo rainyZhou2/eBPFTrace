@@ -166,6 +166,7 @@ message GraphNode {
   Identity actor = 11;
   repeated Identity resources = 12;
   string stage_key = 13;
+  string evidence_ref = 14;
 }
 
 message ProbePlan {

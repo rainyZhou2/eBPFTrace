@@ -130,7 +130,7 @@ void run(std::stop_token st, const Config& cfg) {
 	if (!cfg.causality_tenant.empty()) {
 		diagnoses.emplace(dynamic_cast<causality::Repository&>(*store), cfg.causality_tenant, log,
 		                  handler.auth(), cfg.simulation_calibrations, cfg.persist_calibrations, cfg.simulation,
-		                  &reg);
+		                  &reg, &dynamic_cast<storage::EvidenceReader&>(*store));
 		diagnoses->routes(srv.server());
 	}
 	etrace::query::ui::routes(srv.server());

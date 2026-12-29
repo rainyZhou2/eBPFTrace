@@ -223,7 +223,7 @@ etrace_library(etrace_tracing SOURCES src/tracing/tracing.cpp src/tracing/jaeger
 etrace_library(etrace_query
   SOURCES src/query/flame.cpp src/query/pprof.cpp src/query/json.cpp src/query/service.cpp src/query/http.cpp
           src/query/auth.cpp src/query/calibration.cpp src/query/simulation.cpp src/query/impact.cpp
-          src/query/diagnosis.cpp src/query/evidence_health.cpp src/query/ui.cpp ${UI_INDEX} ${UI_JS} ${CAUSE_JS} ${UI_CSS}
+          src/query/diagnosis.cpp src/query/evidence_health.cpp src/query/original_wait.cpp src/query/ui.cpp ${UI_INDEX} ${UI_JS} ${CAUSE_JS} ${UI_CSS}
   DEPS etrace_storage etrace_tracing etrace_causality)
 etrace_library(etrace_collector
   SOURCES src/collector/service.cpp src/collector/grpc.cpp src/collector/otlp.cpp src/collector/auth.cpp src/collector/causality/legacy.cpp src/collector/causality/capture.cpp src/collector/causality/plan_quota.cpp

@@ -788,6 +788,25 @@ export function installCausality({ refresh, saveState }) {
     const details = element("details");
     details.append(element("summary", "Clock stamps & resources"), element("pre", JSON.stringify(node, null, 2)));
     box.append(controls, details, resourceLookup(node));
+    if (node.provider === "etrace.offcpu" && node.evidence_ref) {
+      const output = element("div");
+      const ref = node.evidence_ref, revision = state.report.graph_revision;
+      controls.append(button("Original wait", () => task("detail", async signal => {
+        const data = pinned(await request(signal, state.base + "/evidence", { revision, ref }), revision);
+        if (data.evidence_ref !== ref) throw new Error("Evidence reference mismatch.");
+        if (data.status === "AVAILABLE" && data.event) {
+          output.append(element("h3", "Original wait"), element("pre", JSON.stringify(data.event, null, 2)));
+          return;
+        }
+        const reason = { EXPIRED: "Original wait expired under the storage retention policy.",
+          CONFLICT: "Conflicting original records. The wait stack cannot be verified.",
+          MISSING: "Original wait unavailable. Check delivery, replica lag and retention." };
+        output.append(element("p", reason[data.status] || "Unverified original wait.", "warning"));
+      }, output)));
+      box.append(output);
+    } else if (node.provider === "etrace.offcpu") {
+      box.append(element("p", "No original wait reference was recorded.", "meta"));
+    }
   }
 
   function gateEvidence(id) {

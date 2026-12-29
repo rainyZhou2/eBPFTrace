@@ -1,5 +1,6 @@
 #include "query/diagnosis.h"
 #include "query/evidence_health.h"
+#include "query/original_wait.h"
 
 #include "analysis/chakra.h"
 #include "query/impact.h"
@@ -76,8 +77,10 @@ Json simulation_json(const v1::Simulation& sim) {
 
 DiagnosisRoutes::DiagnosisRoutes(causality::Repository& repo, std::string tenant, log::Logger log, const Auth& auth,
                                  std::vector<Calibration> calibrations, bool persist_calibrations,
-                                 SimulationPolicy policy, telemetry::Registry* registry)
+                                 SimulationPolicy policy, telemetry::Registry* registry,
+                                 storage::EvidenceReader* evidence)
     : repo_(repo),
+      evidence_(evidence),
       tenant_(std::move(tenant)),
       log_(std::move(log)),
       auth_(auth),
@@ -460,6 +463,22 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 			           return;
 		           }
 		           throw ClientError{404, "aggregate not found"};
+	           }));
+	server.Get(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/evidence)",
+	           guarded([this, read](const auto& req, auto& res) {
+		           const auto revision = number<uint64_t>(req, "revision", 0);
+		           const auto ref = req.get_param_value("ref");
+		           if (!revision || !is_lower_hex(ref, 64) || req.get_param_value_count("ref") != 1 ||
+		               req.get_param_value_count("revision") != 1)
+			           throw ClientError{400, "expected evidence reference and revision"};
+		           const auto report = read(req, revision);
+		           if (!evidence_ || report.graph_revision() != revision)
+			           throw ClientError{404, "diagnosis or revision not found"};
+		           const auto body = original_wait(*evidence_, tenant_, report, ref);
+		           if (!body)
+			           throw ClientError{404, "diagnosis or revision not found"};
+		           res.set_header("Cache-Control", "private, no-store");
+		           http::write_json(res, 200, body->dump());
 	           }));
 	server.Get(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/graph)", guarded([read](const auto& req, auto& res) {
 		           auto revision = number<uint64_t>(req, "revision", 0);

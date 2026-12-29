@@ -8,6 +8,7 @@
 #include "causality/engine.h"
 #include "causality/manifest.h"
 #include "causality/solver_policy.h"
+#include "model/offcpu_evidence.h"
 #include "platform/digest.h"
 #include "query/diagnosis.h"
 #include "query/http.h"
@@ -307,6 +308,104 @@ TEST_F(WindowStorage, AcceptedEventsIncludeInWindowCapabilitySnapshots) {
 	const auto result = causality::solve(input);
 	EXPECT_EQ(result.coverage().accepted_events(), 2u);
 	EXPECT_EQ(result.coverage().rejected_events(), 0u);
+}
+
+TEST_F(WindowStorage, ResolvesOriginalWaitOnlyThroughAuthorizedPublishedGraph) {
+	model::Batch raw;
+	raw.id = "raw";
+	raw.resource.node = "node";
+	raw.resource.agent_id = "a";
+	raw.evidence_job = "bounded";
+	raw.evidence_tenant = "tenant";
+	raw.window_start = from_unix_nano(epoch);
+	raw.window_end = raw.window_start + 1ms;
+	auto& row = raw.events.emplace_back();
+	row.start = raw.window_start + 10ns;
+	row.end = row.start + 5ns;
+	row.task.pod.uid = "pod-uid";
+	row.task.pod.name = "trainer";
+	row.stack.push_back({.function = "synchronize"});
+	row.chain.emplace_back().wake_stack.push_back({.function = "notify"});
+	row.reason = model::OffCPUReason::gpu;
+	row.gpu = {42, 3};
+	row.trace.trace_id[0] = 0xff;
+	row.evidence_id = model::offcpu_evidence_id(raw, raw.evidence_job, 0);
+	auto event = make("zz", 1);
+	event.set_provider("etrace.offcpu");
+	event.mutable_stamp()->set_domain("unix");
+	event.mutable_stamp()->set_raw_ns(epoch + 10);
+	auto& obs = *event.mutable_observation();
+	obs.set_kind(v1::ObservedInterval::GPU_HOST_WAIT);
+	obs.set_evidence_ref(row.evidence_id);
+	*obs.mutable_end() = event.stamp();
+	obs.mutable_end()->set_raw_ns(epoch + 15);
+	obs.mutable_end()->set_normalized_ns(epoch + 15);
+	*batch.add_events() = event;
+	store->submit("tenant", job.id, job.request);
+	store->write_facts("tenant", batch);
+	auto input = store->load("tenant", job, 10, 8192);
+	auto report = causality::solve(input);
+	ASSERT_EQ(report.nodes_size(), 1);
+	ASSERT_EQ(report.nodes(0).evidence_ref(), row.evidence_id);
+	input.clear_revision();
+	const auto data = input.SerializeAsString();
+	const auto hash = sha256_hex(data);
+	report.set_snapshot_ref(hash);
+	store->save_artifact("tenant", job.id, 1, job.input_cutoff, causality::ArtifactKind::input, {hash, data});
+	store->publish("tenant", job, report, hash);
+
+	query::Service svc(*store);
+	query::HandlerOptions options;
+	options.auth.scoped_tokens = {{"reader", {"bounded"}, true}, {"other", {"elsewhere"}, true}};
+	query::Handler handler(svc, nullptr, options, log::Logger::discard());
+	httplib::Server server;
+	handler.routes(server);
+	query::DiagnosisRoutes routes(*store, "tenant", log::Logger::discard(), handler.auth(), {}, false, {}, nullptr,
+	                              store.get());
+	routes.routes(server);
+	int port = server.bind_to_any_port("127.0.0.1");
+	ASSERT_GT(port, 0);
+	std::jthread listener([&] { server.listen_after_bind(); });
+	server.wait_until_ready();
+	struct Stop {
+		httplib::Server& server;
+		~Stop() { server.stop(); }
+	} stop{server};
+	httplib::Client client("127.0.0.1", port);
+	client.set_connection_timeout(2, 0);
+	client.set_read_timeout(4, 0);
+	const httplib::Headers reader{{"Authorization", "Bearer reader"}}, other{{"Authorization", "Bearer other"}};
+	const auto path = "/api/v1/diagnoses/" + job.id + "/evidence?ref=";
+	const auto url = path + row.evidence_id + "&revision=1";
+	EXPECT_EQ(client.Get(url, other)->status, 404);
+	EXPECT_EQ(client.Get(path + row.evidence_id, reader)->status, 400);
+	EXPECT_EQ(client.Get(path + std::string(64, 'b') + "&revision=1", reader)->status, 404);
+	auto get = [&] {
+		auto result = client.Get(url, reader);
+		if (!result || result->status != 200)
+			throw Error("raw evidence request failed");
+		return nlohmann::json::parse(result->body);
+	};
+	EXPECT_EQ(get()["status"], "MISSING");
+	store->write_batch(raw);
+	store->write_batch(raw);
+	auto response = get();
+	EXPECT_EQ(response["status"], "AVAILABLE");
+	EXPECT_EQ(response["event"]["stack"][0], "synchronize");
+	EXPECT_EQ(response["event"]["chain"][0]["wake_stack"][0], "notify");
+	EXPECT_EQ(response["event"]["pod_uid"], "pod-uid");
+	EXPECT_EQ(response["event"]["gpu_launches"], 3);
+	EXPECT_EQ(response["event"]["trace_id"], row.trace.trace_id_hex());
+	storage::EvidenceKey key{"tenant", "bounded", "node", row.evidence_id, epoch + 10};
+	auto other_key = key;
+	other_key.tenant = "other";
+	EXPECT_EQ(store->lookup_evidence(other_key).state, storage::EvidenceState::missing);
+	other_key = key;
+	other_key.job = "other";
+	EXPECT_EQ(store->lookup_evidence(other_key).state, storage::EvidenceState::missing);
+	other_key = key;
+	other_key.start_ns = unix_nano(now() - 24h * (settings.ttl_days + 1));
+	EXPECT_EQ(store->lookup_evidence(other_key).state, storage::EvidenceState::expired);
 }
 
 TEST_F(WindowStorage, EvidenceHealthUsesScopedHeartbeatsAndKeepsTimeoutDistinct) {

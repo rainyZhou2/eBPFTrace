@@ -308,6 +308,8 @@ void describe(v1::GraphNode& node, const v1::Event& event) {
 	*node.mutable_event() = event.id();
 	node.set_host(event.host_id());
 	node.set_provider(event.provider());
+	if (event.has_observation())
+		node.set_evidence_ref(event.observation().evidence_ref());
 	if (event.has_actor())
 		*node.mutable_actor() = event.actor();
 	*node.mutable_resources() = event.resources();

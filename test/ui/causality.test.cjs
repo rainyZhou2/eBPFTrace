@@ -740,3 +740,26 @@ test("high-degree dependencies remain reachable without merging disconnected com
   await click("Previous component");
   assert.equal(await map.getByRole("button", { name: "rank#001", exact: true }).count(), 1);
 });
+
+test("raw wait evidence is requested only on demand and pinned to the graph revision", async t => {
+  const ref = "a".repeat(64);
+  let status = "AVAILABLE";
+  const { page, click, requests } = await inspect(t, { respond(r) {
+    if (r.endpoint === "graph" && r.params.type === "nodes")
+      return { json: { graph_revision: revision, nodes: nodes.map(n => n.event === target ?
+        { ...n, provider: "etrace.offcpu", evidence_ref: ref } : n) } };
+    if (r.endpoint === "evidence")
+      return { json: { graph_revision: revision, evidence_ref: ref, status,
+        event: status === "AVAILABLE" ? { stack: ["<img src=x>"], chain: [{ wake_stack: ["wake_here"] }] } : null } };
+  } });
+  assert.equal(requests.some(r => r.endpoint === "evidence"), false);
+  await click("Original wait");
+  const inspector = page.locator("#diag-inspector");
+  await inspector.getByText(/wake_here/).waitFor();
+  assert.deepEqual(requests.find(r => r.endpoint === "evidence").params, { revision, ref });
+  assert.equal(await inspector.locator("img").count(), 0);
+  status = "EXPIRED";
+  await click("Original wait");
+  await inspector.getByText(/expired/i).waitFor();
+  assert.doesNotMatch(await inspector.innerText(), /wake_here/);
+});

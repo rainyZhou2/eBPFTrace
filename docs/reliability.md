@@ -72,6 +72,19 @@ Agent 每五秒上报能力和开销。控制循环发现策略状态变化时�
 
 控制循环取事实队列和计划回执队列中较高的占用率。连续 10 秒超过 80% 或单次超过 90% 时撤回追采。占用率低于 60% 且其他预算持续健康满冷却期后恢复基线。观察 `etrace_agent_probe_queue_limited` 和回执的 `queue_pressure` 原因。动态会话请求的事件率上限不能超过所选集群档位。动态会话内部指标不单独暴露在主 Agent 的 Prometheus 注册表，按作业查看心跳和计划回执。
 
+### 从图节点回查原始等待
+
+Agent 在过滤目标进程后标记原始等待。启用旧版 `job_attempt` 转换时由 Collector 标记，两个入口互斥。标识绑定来源、作业、节点、Agent、原始批次、序号、线程和原始时间区间。拆分 gRPC 请求会保留原批次和序号。Collector 从认证配置写入租户，并核对 `etrace.offcpu` 的作业和节点授权。第三方 SDK 无需产生此字段。
+
+在图节点点击 **Original wait**，或读取 `GET /api/v1/diagnoses/{id}/evidence?revision={revision}&ref={evidence_ref}`。只接受已发布版本中存在的引用，沿用诊断的作业权限。原始事件和事实独立投递，查询不会用相同 Trace 或相近时间代替缺失记录。
+
+- `AVAILABLE` 返回阻塞栈、唤醒链、Pod、Trace 和已记录的 GPU 流与 launch 数。GPU 等待记录不证明设备执行时间。
+- `MISSING` 表示尚未查到记录，检查原始批次投递、分片和副本延迟。旧节点没有引用时保留原有诊断。
+- `EXPIRED` 表示已超过 Query 的事件保留期限，即使合并清理滞后也不再返回原文。`CONFLICT` 表示存在不同版本的原始内容，停止回查。
+- 跨作业、未知引用、未知版本返回 404。存储异常返回 503，不能解释为证据缺失。
+
+先用一次性迁移为事件表和分布式表增加 `evidence_tenant`、`evidence_job`、`evidence_id`，再升级 Collector、Worker、Query 和 Agent。核对各端的 `ttl_days` 与实际事件表 TTL 一致。旧表上线前需单独核查 TTL，新增列迁移不会重写历史数据。旧版本可忽略新增字段。回滚时先停新采集并排空 spool，再回退服务，保留新列。不要在混合版本 Worker 间重算同一已封存修订。
+
 ### 证据健康度
 
 `GET /api/v1/capabilities?node=…&job_id=…` 返回最近五分钟入库的最多 64 条快照，保留原始 `observations`。每条记录新增 `job_id`、`stamp` 和 `health`。令牌授权范围保持不变。纳秒值按十进制字符串传输。`observation_limit_reached` 表示已达到读取上限，不能据此断定更早的记录不存在。

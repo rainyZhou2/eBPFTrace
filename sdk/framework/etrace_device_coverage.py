@@ -219,7 +219,7 @@ def _receipt_time(stamp):
     return ns
 
 
-def attest(policy, receipt, captured, blocked):
+def attest(policy, receipt, captured, blocked, *, segmented=False):
     """Check producer receipts against persisted facts, using an independent per-device policy."""
     for key in ("host_id", "job_id", "source"):
         if receipt[key] != policy[key]:
@@ -233,7 +233,7 @@ def attest(policy, receipt, captured, blocked):
             or (device["kind"] == "gpu_partition" and device["opaque_id"] == parent["opaque_id"])
             or device != _gpu(receipt["device"], host) or parent != _gpu(receipt["physical_device"], host)
             or _integer(receipt["epoch"], minimum=1) != _integer(policy["epoch"], minimum=1)
-            or _integer(receipt["first_seq"]) != 1
+            or (not segmented and _integer(receipt["first_seq"]) != 1)
             or policy.get("sharing", "") not in ("", "mps", "shared")
             or policy["exclusive"] is not (not policy.get("sharing")) or receipt["sampled"] is not False or _integer(receipt["dropped"])
             or sorted(receipt["classes"]) != sorted(classes)):
@@ -340,6 +340,55 @@ def attest(policy, receipt, captured, blocked):
                            job_id=job, host_id=host, id=dict(source_instance=attestor, sequence=len(proofs)+1),
                            stamp=start, capture_ref=evidence, resources=[device], device_stall=stall))
     return proofs
+
+
+def attest_segments(policy, receipts, captured, blocked):
+    if not 1 <= len(receipts) <= 64 or len(captured) > 50000 or len(blocked) > 50000:
+        raise ValueError("invalid coverage frame budget")
+    ordered = sorted(receipts, key=lambda r: _receipt_time(r["opened"]))
+    frames = []
+    last, closed = 0, -1
+    for receipt in ordered:
+        start, stop = _receipt_time(receipt["opened"]), _receipt_time(receipt["closed"])
+        if start <= closed or _integer(receipt["first_seq"], minimum=1) != last + 1:
+            raise ValueError("coverage frames overlap or skip a sequence")
+        last, closed = _integer(receipt["last_seq"]), stop
+        frames.append((start, stop, receipt, [], []))
+    phases = {}
+    for event in captured:
+        if event.get("job_id") != policy["job_id"]:
+            continue
+        key = _event_key(event["id"])
+        if key in phases and phases[key] != event:
+            raise ValueError("conflicting frame event")
+        phases[key] = event
+        if (key[0] != policy["source"] and
+                event.get("activity", {}).get("coverage_heartbeat", {}).get("source") != policy["source"]):
+            continue
+        when = _receipt_time(event["stamp"])
+        for start, stop, receipt, records, _ in frames:
+            if start <= when <= stop:
+                records.append(event)
+                break
+        else:
+            raise ValueError("unassigned frame activity")
+    for interval in blocked:
+        for start, _, receipt, _, intervals in frames:
+            if start <= _receipt_time(interval["begin"]) < _receipt_time(interval["end"]) <= _receipt_time(receipt["watermark"]):
+                intervals.append(interval)
+                break
+        else:
+            raise ValueError("unassigned protocol interval")
+    result = []
+    for _, _, receipt, records, intervals in frames:
+        refs = [_event_key(item["event"]) for item in receipt["sync_contexts"]]
+        refs.extend(_event_key(item[key]) for item in intervals for key in ("upstream_phase", "blocked_phase"))
+        records.extend(phases[key] for key in refs if key in phases)
+        proofs = attest(policy, receipt, records, intervals, segmented=True)
+        for sequence, proof in enumerate(proofs, len(result) + 1):
+            proof["id"]["sequence"] = sequence
+        result.extend(proofs)
+    return result
 
 
 def _owner_id(value):
@@ -461,7 +510,7 @@ def _check_pulses(events, owner, receipt, ttl):
             raise ValueError("missing or conflicting owner heartbeat")
         live |= 0 < now[1] - cursor <= ttl
         cursor, latest_seq, persisted = now[0], seq, saved
-    if not watermark or persisted != _integer(receipt["event_count"]):
+    if not watermark or persisted != _integer(receipt["last_seq"]):
         raise ValueError("incomplete persisted watermark")
     if not pulses or (not live and not 0 < closed - cursor <= ttl):
         raise ValueError("expired owner heartbeat")
@@ -629,9 +678,27 @@ class TrustedStallPublisher:
         return sent
 
 
+def publish_frame(directory, frame, allocator, send):
+    from etrace_inventory_feed import register
+    policy = dict(frame["policy"])
+    if allocator:
+        if "inventory" in frame:
+            raise ValueError("conflicting inventory origins")
+        inventory = fetch_inventory(policy)
+        policy.setdefault("inventory_sha256", inventory_digest(inventory))
+    else:
+        inventory = frame["inventory"]
+    config, proofs = attest_inventory(policy, inventory, frame["receipts"], frame["events"],
+                                      frame.get("intervals", []))
+    register(directory, policy, config)
+    send(proofs)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Publish eTrace peer arrival candidates")
-    parser.add_argument("--input", required=True, help="JSON/JSONL file of captured window events")
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--input", help="JSON/JSONL file of captured window events")
+    mode.add_argument("--follow", help="Private directory of immutable owner frames")
     parser.add_argument("--socket", help="Agent trusted_stall_socket path")
     parser.add_argument("--host-id", default=os.environ.get("ETRACE_HOST_ID", ""))
     parser.add_argument("--job-id", default=os.environ.get("ETRACE_JOB_ID", ""))
@@ -644,7 +711,22 @@ def main(argv: list[str] | None = None) -> int:
     origin.add_argument("--allocator", action="store_true",
                         help="Read a live, sealed owner journal from the Linux allocator peer pinned by --policy")
     parser.add_argument("--device-sources", action="store_true", help="Write validated Worker registrations only")
+    parser.add_argument("--inventory-dir", help="Private shared Worker registration journal")
     args = parser.parse_args(argv)
+    if args.follow:
+        if (not args.inventory_dir or not args.socket or not supports(32, args.socket)
+                or any((args.inventory, args.receipt, args.policy, args.protocol, args.device_sources))
+                or os.path.realpath(args.follow) == os.path.realpath(args.inventory_dir)):
+            parser.error("--follow requires a separate --inventory-dir and supported --socket")
+        from etrace_inventory_feed import follow
+        try:
+            with TrustedStallPublisher(args.socket) as pub:
+                follow(args.follow, lambda frame: publish_frame(args.inventory_dir, frame, args.allocator, pub.publish))
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            parser.error("owner frame publication failed")
+        return 0
+    if args.inventory_dir and not (args.inventory or args.allocator):
+        parser.error("--inventory-dir requires --inventory or --allocator")
     if args.device_sources and (not (args.inventory or args.allocator) or args.socket):
         parser.error("--device-sources requires --inventory or --allocator and no socket")
     if not args.device_sources and not args.socket:
@@ -664,6 +746,9 @@ def main(argv: list[str] | None = None) -> int:
                                               read_document(args.input, 32 << 20)["events"],
                                               read_document(args.protocol, 32 << 20)["intervals"]
                                               if args.protocol else [])
+            if args.inventory_dir:
+                from etrace_inventory_feed import register
+                register(args.inventory_dir, policy, config)
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
             parser.error("incomplete or invalid owner inventory and capture")
         if args.device_sources:
@@ -679,11 +764,12 @@ def main(argv: list[str] | None = None) -> int:
         policy.setdefault("heartbeat_ttl_ns", 15_000_000_000)
         receipts = read_document(args.receipt, 32 << 20)["receipts"]
         matches = [r for r in receipts if r["source"] == policy["source"]]
-        if len(matches) != 1:
-            raise ValueError("missing or duplicate device receipt")
+        if not matches:
+            raise ValueError("missing device receipt")
         blocked = read_document(args.protocol, 32 << 20)["intervals"] if args.protocol else []
         captured = read_document(args.input, 32 << 20)["events"]
-        proofs = attest(policy, matches[0], captured, blocked)
+        proofs = (attest(policy, matches[0], captured, blocked) if len(matches) == 1 else
+                  attest_segments(policy, matches, captured, blocked))
         with TrustedStallPublisher(args.socket) as pub:
             pub.publish(proofs)
         return 0

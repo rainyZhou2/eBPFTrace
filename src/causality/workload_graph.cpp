@@ -138,7 +138,8 @@ bool WorkloadIndex::unique_contribution(const v1::Event& parent, const v1::Event
 		if (!route || route->id().source_instance() != owner.id().source_instance() ||
 		    route->host_id() != owner.host_id() || route->workload_phase().rank() != w.rank() ||
 		    route->workload_phase().result() != v1::SATISFIED || !window_.contains_interval(*route) ||
-		    !training_dependency(*route, parent) ||
+		    route->workload_phase().schedule_id() != w.schedule_id() || !verified_schedule(*route) ||
+		    (!w.schedule_id().empty() && !verified_dispatch(*route)) || !training_dependency(*route, parent) ||
 		    !ordered(*route, route->workload_phase().end(), parent, parent.stamp()))
 			return false;
 	}
@@ -160,12 +161,16 @@ bool WorkloadIndex::verified_schedule(const v1::Event& owner) const {
 	const auto& w = owner.workload_phase();
 	auto it = schedules_.find({training_run(w), w.global_step(), w.rank()});
 	if (it == schedules_.end())
-		return true;
+		return w.schedule_id().empty();
 	const auto* event = it->second;
 	if (!event || event->id().source_instance() != owner.id().source_instance() ||
 	    event->host_id() != owner.host_id() || !window_.contains_interval(*event))
 		return false;
 	const auto& plan = event->workload_phase();
+	if (w.schedule_id() != plan.schedule_id() ||
+	    (!w.schedule_id().empty() &&
+	     (operation(w, w.schedule_id()) != event || plan.operation_id() != w.schedule_id())))
+		return false;
 	const auto count = plan.expected_contributors();
 	const bool terminal = w.phase() == "GRADIENT_ACCUMULATION" || w.phase() == "OPTIMIZER" || w.phase() == "STEP";
 	return plan.result() == v1::SATISFIED && count && count <= 64 && !plan.microbatch() &&
@@ -176,15 +181,42 @@ bool WorkloadIndex::verified_schedule(const v1::Event& owner) const {
 	       plan.branch() == w.branch() && ordered(*event, plan.end(), owner, owner.stamp());
 }
 
+const v1::Event* WorkloadIndex::verified_dispatch(const v1::Event& owner) const {
+	const auto& w = owner.workload_phase();
+	const auto it = dispatches_.find({step_key(w), w.pipeline_stage(), w.rank()});
+	if (it == dispatches_.end() || !it->second)
+		return nullptr;
+	const auto& event = *it->second;
+	const auto& plan = event.workload_phase();
+	const bool route = w.phase() == "MOE_ROUTE";
+	if (event.id().source_instance() != owner.id().source_instance() || event.host_id() != owner.host_id() ||
+	    !window_.contains_interval(event) || plan.schedule_id() != w.schedule_id() || !verified_schedule(event) ||
+	    !plan.required_operations().empty() || plan.result() != v1::SATISFIED || plan.parallel_mode() != "MOE" ||
+	    plan.world_size() != w.world_size() || plan.step_contract() != w.step_contract() ||
+	    plan.rank_set_digest() != w.rank_set_digest() || plan.branch() != w.branch() ||
+	    !ordered(event, plan.end(), owner, route ? w.end() : owner.stamp()))
+		return nullptr;
+	const auto& expected = plan.expected_experts();
+	if (!w.schedule_id().empty() && (expected.empty() || operation(plan, plan.operation_id()) != &event ||
+	                                 static_cast<uint32_t>(expected.size()) != plan.expected_contributors() ||
+	                                 (route && std::ranges::find(expected, w.expert_id()) == expected.end())))
+		return nullptr;
+	return &event;
+}
+
 bool WorkloadIndex::bind_operations(const v1::Event& owner, const v1::Event& target, NodeBindings& out) const {
 	const auto& w = owner.workload_phase();
 	const bool training = w.workload_kind() == "training";
 	const auto count = static_cast<uint32_t>(w.required_operations_size());
+	const bool structured = training && !w.schedule_id().empty();
+	const v1::Event* dispatch_event = nullptr;
 	if (w.expected_contributors() && (!training || count != w.expected_contributors()))
 		return false;
 	if (training) {
 		if (!verified_schedule(owner))
 			return false;
+		if (!structured && count && !schedules_.contains({training_run(w), w.global_step(), w.rank()}))
+			out.reasons.insert("training_schedule_missing");
 		if ((w.phase() == "PIPELINE_BUBBLE" || w.phase() == "MOE_EXPERT" ||
 		     w.phase() == "CHECKPOINT_CONTENTION") &&
 		    count != 1)
@@ -196,19 +228,10 @@ bool WorkloadIndex::bind_operations(const v1::Event& owner, const v1::Event& tar
 			auto it = routes_.find(identity);
 			if (it == routes_.end() || it->second != count)
 				return false;
-			const auto dispatch = dispatches_.find(identity);
-			if (w.expected_contributors() || dispatch != dispatches_.end()) {
-				if (dispatch == dispatches_.end() || !dispatch->second)
-					return false;
-				const auto& event = *dispatch->second;
-				const auto& plan = event.workload_phase();
-				if (event.id().source_instance() != owner.id().source_instance() ||
-				    event.host_id() != owner.host_id() || !window_.contains_interval(event) ||
-				    plan.expected_contributors() != count || !plan.required_operations().empty() ||
-				    plan.result() != v1::SATISFIED || plan.parallel_mode() != "MOE" ||
-				    plan.world_size() != w.world_size() || plan.step_contract() != w.step_contract() ||
-				    plan.rank_set_digest() != w.rank_set_digest() || plan.branch() != w.branch() ||
-				    !ordered(event, plan.end(), owner, owner.stamp()))
+			if (structured || w.expected_contributors() || dispatches_.contains(identity)) {
+				dispatch_event = verified_dispatch(owner);
+				if (!dispatch_event ||
+				    dispatch_event->workload_phase().expected_contributors() != count)
 					return false;
 			}
 		}
@@ -229,7 +252,7 @@ bool WorkloadIndex::bind_operations(const v1::Event& owner, const v1::Event& tar
 			return false;
 		if (training) {
 			if (!training_dependency(parent, owner) || !unique_contribution(parent, owner) ||
-			    !verified_schedule(parent) ||
+			    structured != !p.schedule_id().empty() || !verified_schedule(parent) ||
 			    (p.expected_contributors() &&
 			     p.expected_contributors() != static_cast<uint32_t>(p.required_operations_size())) ||
 			    ((w.phase() == "GRADIENT_ACCUMULATION" ||
@@ -237,6 +260,11 @@ bool WorkloadIndex::bind_operations(const v1::Event& owner, const v1::Event& tar
 			     !contributors.insert(p.microbatch()).second) ||
 			    (w.phase() == "MOE_COMBINE" && !contributors.insert(p.expert_id()).second))
 				return false;
+			if (structured && w.phase() == "MOE_EXPERT") {
+				dispatch_event = verified_dispatch(parent);
+				if (!dispatch_event)
+					return false;
+			}
 			if (p.phase() == "CHECKPOINT_WAIT" || p.phase() == "CHECKPOINT_CONTENTION")
 				++joined;
 		} else if (parent.id().source_instance() != owner.id().source_instance() ||
@@ -253,6 +281,20 @@ bool WorkloadIndex::bind_operations(const v1::Event& owner, const v1::Event& tar
 		*edge.mutable_dependent() = target.id();
 		*edge.add_evidence_refs() = parent.id();
 		*edge.add_evidence_refs() = owner.id();
+		if (structured)
+			*edge.add_evidence_refs() = operation(w, w.schedule_id())->id();
+		if (dispatch_event)
+			*edge.add_evidence_refs() = dispatch_event->id();
+	}
+	if (training && w.phase() == "MOE_COMBINE") {
+		if (!dispatch_event || dispatch_event->workload_phase().expected_experts().empty()) {
+			out.reasons.insert("expert_set_missing");
+		} else {
+			const auto& expected = dispatch_event->workload_phase().expected_experts();
+			if (expected.size() != static_cast<int>(contributors.size()) ||
+			    !std::ranges::all_of(expected, [&](uint32_t id) { return contributors.contains(id); }))
+				return false;
+		}
 	}
 	if (training && w.phase() == "OPTIMIZER" && count &&
 	    (contributors.empty() ? count != 1 : count != contributors.size() || w.microbatch() != count - 1))

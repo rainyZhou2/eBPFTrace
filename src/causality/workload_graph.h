@@ -25,6 +25,7 @@ private:
 	const v1::Event* operation(const v1::WorkloadPhase& w, Text id) const;
 	bool unique_contribution(const v1::Event& parent, const v1::Event& owner) const;
 	bool verified_schedule(const v1::Event& owner) const;
+	const v1::Event* verified_dispatch(const v1::Event& owner) const;
 	NodeBindings cache_branch(const v1::Event& event) const;
 	bool bind_operations(const v1::Event& owner, const v1::Event& target, NodeBindings& output) const;
 	std::map<Operation, const v1::Event*> operations_;

@@ -573,12 +573,21 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 					if (work->activity().activity_kind() == "communication_progress")
 						append(work, r, v1::EXECUTION_ORDER);
 			}
-		} else if (r.kind() == "communication_progress" && e.collective().has_progress_service()) {
-			auto* work = window_.find_event(key(e.collective().progress_service()));
-			if (work)
-				append(work, r, v1::EXECUTION_ORDER);
-			else
+		} else if (r.kind() == "communication_progress" && e.has_collective()) {
+			const auto& c = e.collective();
+			auto service = [&](const v1::EventId& ref) {
+				if (const auto* work = window_.find_event(key(ref)))
+					append(work, r, v1::EXECUTION_ORDER);
+				else
+					reasons.insert("communication_progress_unknown");
+			};
+			if (c.has_progress_service())
+				service(c.progress_service());
+			else if (c.progress_services().empty())
 				reasons.insert("communication_progress_unknown");
+			else
+				for (const auto& ref : c.progress_services())
+					service(ref);
 		} else if ((r.kind() == "rdma_transfer" || r.kind() == "rdma_receive") && e.has_collective()) {
 			auto candidates = window_.events_for_resource(key(r));
 			bool matched = false;
@@ -599,6 +608,10 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 				reasons.insert("transport_unverified");
 		} else if (r.kind() == "collective_transfer" && phase >= v1::TRANSFER) {
 			transfer_declared = true;
+			if (phase == v1::TRANSFER && e.collective().role() == v1::CollectiveActivity::SEND) {
+				peer_binding = true;
+				return;
+			}
 			auto it = transfers_.find({Collectives::key(e.collective()), key(r)});
 			if (it != transfers_.end()) {
 				peer_binding = true;

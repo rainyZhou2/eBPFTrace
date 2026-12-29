@@ -20,6 +20,9 @@ struct CoverageStream {
 	const v1::Event* open = nullptr;
 	const v1::Event* close = nullptr;
 	std::vector<const v1::Event*> pulses;
+	std::vector<const v1::Event*> markers;
+	std::map<std::pair<EventKey, EventKey>, TimeSlice> sealed;
+	bool segmented = false;
 	bool verified = false;
 };
 struct DeviceCoverage {

@@ -240,6 +240,50 @@ class DeviceInventory(unittest.TestCase):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 self.run_inventory()
 
+    def test_private_journal_is_idempotent_and_rejects_overlapping_replacement(self):
+        from etrace_inventory_feed import register
+        with tempfile.TemporaryDirectory() as directory:
+            config, _ = self.run_inventory()
+            register(directory, self.policy, config)
+            register(directory, self.policy, config)
+            path, = Path(directory).glob("*.json")
+            data = json.loads(path.read_bytes())
+            self.assertEqual(len(data["frames"]), 1)
+            self.assertEqual(data["frames"][0]["sources"], config["device_sources"])
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+            config["device_sources"][0]["epoch"] += 1
+            with self.assertRaises(ValueError):
+                register(directory, self.policy, config)
+
+    def test_continuous_registration_does_not_ack_failed_or_conflicting_windows(self):
+        from etrace_device_coverage import publish_frame
+        from etrace_inventory_feed import drain
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            inbox = root / "inbox"
+            inbox.mkdir(mode=0o700)
+            published = []
+            frame = dict(policy=self.policy, inventory=self.inventory, events=self.events, receipts=self.receipts)
+            path = inbox / (pin(frame) + ".json")
+            path.write_text(json.dumps(frame))
+
+            def publish(data):
+                publish_frame(directory, data, False, published.extend)
+
+            with self.assertRaises(OSError):
+                drain(str(inbox), lambda data: (_ for _ in ()).throw(OSError("socket unavailable")))
+            self.assertTrue(path.exists())
+            self.assertEqual(drain(str(inbox), publish), 1)
+            self.assertEqual(len(published), 6)
+            self.assertFalse(path.exists())
+            self.assertEqual(drain(str(inbox), publish), 0)
+            frame["policy"]["inventory_epoch"] += 1
+            path.write_text(json.dumps(frame))
+            with self.assertRaises(ValueError):
+                drain(str(inbox), publish)
+            self.assertEqual(len(published), 6)
+            self.assertTrue(path.exists())
+
     def test_cli_only_writes_valid_worker_config(self):
         sdk = Path(__file__).resolve().parents[2] / "sdk/framework/etrace_device_coverage.py"
         with tempfile.TemporaryDirectory() as directory:

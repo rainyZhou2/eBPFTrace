@@ -286,13 +286,20 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 			return fail("physical_device_conflict", "CONFLICT");
 		if (!valid_device_evidence(*event) || key(s.device()) != key(done.collective().device()) ||
 		    event->id().source_instance() != stream->second.registration->attestor ||
-		    s.coverage_refs_size() != 2 || key(s.coverage_refs(0)) != key(open.id()) ||
-		    key(s.coverage_refs(1)) != key(close.id()))
+		    (!stream->second.segmented &&
+		     (key(s.coverage_refs(0)) != key(open.id()) || key(s.coverage_refs(1)) != key(close.id()))))
 			return fail("invalid_blocker_binding", "CONFLICT");
 		const auto from = time_range(event->stamp());
 		const auto to = time_range(s.end());
 		if (!from || !to || from->earliest > to->latest)
 			return fail("blocker_clock_conflict", "CONFLICT");
+		if (stream->second.segmented) {
+			auto interval = stream->second.sealed.find({key(s.coverage_refs(0)), key(s.coverage_refs(1))});
+			if (interval == stream->second.sealed.end())
+				continue;
+			if (from->earliest < interval->second.first || to->latest > interval->second.second)
+				return fail("blocker_frame_conflict", "CONFLICT");
+		}
 		const auto& registration = *stream->second.registration;
 		if (registration.owner_begin_ns &&
 		    (from->earliest < static_cast<int64_t>(registration.owner_begin_ns) ||
@@ -349,35 +356,65 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 }
 
 void progress_service(v1::Diagnosis& out, const Events& events, std::map<ResourceKey, DeviceCoverage>& devices) {
-	std::set<EventKey> observed;
+	std::map<EventKey, std::set<EventKey>> linked;
+	std::map<EventKey, size_t> uses;
 	for (const auto& edge : out.edges()) {
 		if (edge.grade() != v1::SEMANTIC || edge.relation() != v1::EXECUTION_ORDER)
 			continue;
 		const auto& done = *events.at(key(edge.dependent()));
-		const auto& work = *events.at(key(edge.prerequisite()));
-		if (!done.has_collective() || key(done.collective().progress_service()) != key(work.id()))
+		if (!done.has_collective())
 			continue;
-		auto start = time_range(work.stamp()), end = time_range(work.execution().end()),
-		     finish = time_range(done.stamp());
-		if (!start || !end || !finish || end->earliest > finish->latest ||
-		    !observed.insert(key(work.id())).second)
-			continue;
-		if (auto it = devices.find(key(done.collective().device())); it != devices.end()) {
-			auto& device = it->second;
-			device.proof.push_back(&work);
-			device.work.emplace_back(start->earliest, end->latest);
-			device.inner_work.emplace_back(start->latest, end->earliest);
-		}
-		auto& service = claim(out, done, "communication_service_ns", "L1");
-		*service.add_evidence_refs() = work.id();
-		measure(service, positive(start->latest, end->earliest), positive(start->earliest, end->latest));
+		const auto& collective = done.collective();
+		const auto id = key(edge.prerequisite());
+		if ((key(collective.progress_service()) == id ||
+		     std::ranges::any_of(collective.progress_services(),
+		                         [&](const auto& ref) { return key(ref) == id; })) &&
+		    linked[key(done.id())].insert(id).second)
+			++uses[id];
 	}
-	if (!observed.empty()) {
+	auto duration = [](Intervals& spans) {
+		merge_slices(spans);
+		uint64_t ns = 0;
+		for (auto [a, b] : spans)
+			ns += distance(a, b);
+		return ns;
+	};
+	for (const auto& [id, refs] : linked) {
+		const auto& done = *events.at(id);
+		const auto& c = done.collective();
+		auto finish = time_range(done.stamp());
+		if (!finish ||
+		    refs.size() != static_cast<size_t>(c.has_progress_service() + c.progress_services_size()))
+			continue;
+		Intervals inner, outer;
+		for (const auto& ref : refs) {
+			const auto& work = *events.at(ref);
+			auto start = time_range(work.stamp()), end = time_range(work.execution().end());
+			if (!start || !end || end->earliest > finish->latest || start->earliest > end->latest ||
+			    uses.at(ref) != 1)
+				break;
+			outer.emplace_back(start->earliest, end->latest);
+			inner.emplace_back(start->latest, end->earliest);
+		}
+		if (outer.size() != refs.size())
+			continue;
+		auto& service = claim(out, done, "communication_service_ns", "L1");
+		measure(service, duration(inner), duration(outer));
+		for (const auto& ref : refs)
+			*service.add_evidence_refs() = events.at(ref)->id();
+		if (auto it = devices.find(key(c.device())); it != devices.end()) {
+			auto& device = it->second;
+			for (const auto& ref : refs)
+				device.proof.push_back(events.at(ref));
+			device.work.insert(device.work.end(), outer.begin(), outer.end());
+			device.inner_work.insert(device.inner_work.end(), inner.begin(), inner.end());
+		}
+	}
+	if (!linked.empty())
 		for (auto& [_, device] : devices) {
 			merge_slices(device.work);
 			merge_slices(device.inner_work);
 		}
-	}
 }
 
 void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Window& window, std::set<EventKey>& evidence,

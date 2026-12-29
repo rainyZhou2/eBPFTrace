@@ -25,8 +25,9 @@ const v1::Identity* local_resource(const v1::Event& event, std::string_view kind
 uint64_t peer_copy_bytes(const v1::Event& event, bool sending) {
 	const auto* length = local_resource(event, sending ? "nccl_send_bytes" : "nccl_recv_bytes");
 	if (!length || !stable(*length) || std::ranges::count_if(event.resources(), [](const auto& r) {
-		    return r.kind() == "nccl_send_bytes" || r.kind() == "nccl_recv_bytes";
-	    }) != 1)
+		                                   return r.kind() == "nccl_send_bytes" ||
+		                                          r.kind() == "nccl_recv_bytes";
+	                                   }) != 1)
 		return 0;
 	const auto& value = length->opaque_id();
 	uint64_t moved = 0;
@@ -494,11 +495,12 @@ bool peer_copy_service(const ResourceView& view, const v1::Event& done, const v1
 	const auto records = view.events_for_resource(key(scope));
 	if (records.size() < 2 || records.size() > 65 || done.provider() != "etrace-nccl" ||
 	    done.contract_revision() != 1 || !done.has_execution_scope() || c.phase() != v1::DEVICE_COMPLETE ||
-	    c.outcome() != v1::SATISFIED || c.has_progress_service() || !stable(c.device()) ||
-	    !c.sequence_namespace().starts_with("nccl_v5:p2p:") || !c.has_peer_rank() || c.peer_rank() == c.rank() ||
-	    c.operation().direction() != (send ? "send" : "recv") || c.phase_origin() != "nccl_proxy_callback" ||
-	    c.operation().name() != (send ? "Send" : "Recv") || (!send && c.role() != v1::CollectiveActivity::RECV) ||
-	    !local_resource(done, "nccl_copy_scope") || !c.bytes())
+	    c.outcome() != v1::SATISFIED || c.has_progress_service() || !c.progress_services().empty() ||
+	    !stable(c.device()) || !c.sequence_namespace().starts_with("nccl_v5:p2p:") || !c.has_peer_rank() ||
+	    c.peer_rank() == c.rank() || c.operation().direction() != (send ? "send" : "recv") ||
+	    c.phase_origin() != "nccl_proxy_callback" || c.operation().name() != (send ? "Send" : "Recv") ||
+	    (!send && c.role() != v1::CollectiveActivity::RECV) || !local_resource(done, "nccl_copy_scope") ||
+	    !c.bytes())
 		return false;
 	const v1::Identity* endpoint = nullptr;
 	std::set<uint64_t> commands;
@@ -538,14 +540,18 @@ bool execution_order(const ResourceView& view, const v1::Event& a, const v1::Eve
 		return a.has_activity() && peer_copy_service(view, b, r);
 	if (r.kind() == "communication_progress") {
 		const auto& c = b.collective();
+		const auto count = static_cast<size_t>(c.progress_services_size()) + c.has_progress_service();
+		const auto referenced = [&](const auto& id) { return key(a.id()) == key(id); };
 		return (c.phase() == v1::DEVICE_COMPLETE || c.phase() == v1::TRANSFER) &&
-		       c.outcome() == v1::SATISFIED && valid(c.progress_service()) &&
-		       key(a.id()) == key(c.progress_service()) && a.execution().kind() == v1::RESOURCE_SERVICE &&
-		       a.execution().predecessors_complete() &&
+		       c.outcome() == v1::SATISFIED && stable(c.device()) && count && count <= 64 &&
+		       (c.has_progress_service()
+		                ? count == 1 && referenced(c.progress_service())
+		                : count >= 2 && std::ranges::any_of(c.progress_services(), referenced)) &&
+		       a.execution().kind() == v1::RESOURCE_SERVICE && a.execution().predecessors_complete() &&
 		       elapsed(a.stamp(), a.execution().end()).value_or(0) > 0 && a.provider() == b.provider() &&
 		       a.id().source_instance() == b.id().source_instance() && r.generation() == c.membership_epoch() &&
-		       r.scope() == a.host_id() && has_resource(a, c.device()) &&
-		       view.events_for_resource(key(r)).size() == 2;
+		       r.scope() == a.host_id() && has_resource(a, c.device()) && local_resource(a, r.kind()) &&
+		       local_resource(b, r.kind()) && view.events_for_resource(key(r)).size() == count + 1;
 	}
 	return r.kind() == "execution_fence" && (a.has_execution() || a.has_activity()) &&
 	       (b.has_execution() || b.has_activity() ||

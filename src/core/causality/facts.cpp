@@ -2,6 +2,7 @@
 
 #include <charconv>
 #include <limits>
+#include <set>
 
 #include "core/causality/evidence.h"
 #include "platform/hex.h"
@@ -110,6 +111,22 @@ bool valid_device_evidence(const v1::Event& event) {
 		return false;
 	if (event.has_coverage_manifest()) {
 		const auto& m = event.coverage_manifest();
+		if (m.scope().kind() == "cpu_scheduler" || m.scope().kind() == "storage_request") {
+			if (event.contract_revision() != 1 || !stable(m.scope()) ||
+			    m.scope().scope() != event.host_id() || m.scope().opaque_id() != m.source() ||
+			    m.scope().generation() != m.epoch() || !bounded(m.source()) ||
+			    m.source() == event.id().source_instance() || m.classes_size() != 1 ||
+			    m.classes(0) != m.scope().kind() || m.first_seq() != 1 || !m.sharing().empty() ||
+			    !m.contexts().empty() || !has_resource(event, m.scope()))
+				return false;
+			if (m.close_kind() == v1::CoverageManifest::OPEN)
+				return event.id().sequence() == 1 && !m.has_last_seq() && !m.has_event_count() &&
+				       !m.has_watermark() && m.digest().empty() && !m.has_agent_received() &&
+				       !m.has_agent_persisted();
+			return m.close_kind() == v1::CoverageManifest::NATURAL_COMPLETION &&
+			       event.id().sequence() == 2 && m.has_last_seq() && m.has_event_count() &&
+			       m.event_count() <= 50000 && is_lower_hex(m.digest(), 64) && valid_stamp(m.watermark());
+		}
 		return stable(m.scope()) && (m.scope().kind() == "gpu" || m.scope().kind() == "gpu_partition") &&
 		       m.scope().scope() == event.host_id() && bounded(m.source()) &&
 		       m.source() != event.id().source_instance() && m.epoch() && m.classes_size() <= 32 &&
@@ -247,6 +264,40 @@ bool valid(const v1::Event& event) {
 	    (event.wait().has_replay_gate() && (event.wait().replay_gate().candidates_size() > 64 ||
 	                                        (event.wait().mode() != v1::ANY && event.wait().mode() != v1::QUORUM))))
 		return false;
+	if (event.wait().has_replay_gate() || event.storage_io().has_replay_gate()) {
+		const auto& g = event.has_wait() ? event.wait().replay_gate() : event.storage_io().replay_gate();
+		if (g.has_timeout_exit_ns() && (!event.wait().has_timeout_ns() || g.timeout_exit_ns() > INT64_MAX))
+			return false;
+		if (g.winner_costs_size()) {
+			if (g.winner_costs_size() != g.candidates_size() || !g.has_cancellation_barrier_ns() ||
+			    g.no_cancellation())
+				return false;
+			std::set<EventKey> ids;
+			for (const auto& cost : g.winner_costs())
+				if (!valid(cost.winner()) || cost.cancellation_ns() > INT64_MAX ||
+				    !ids.insert(key(cost.winner())).second)
+					return false;
+			for (const auto& candidate : g.candidates())
+				if (!ids.erase(key(candidate)))
+					return false;
+		}
+	}
+	if (const auto& c = event.collective(); c.progress_services_size()) {
+		if (c.has_progress_service() || c.progress_services_size() > 64 || c.progress_services_size() < 2)
+			return false;
+		std::set<EventKey> unique;
+		for (const auto& ref : c.progress_services())
+			if (!valid(ref) || key(ref) == key(event.id()) || !unique.insert(key(ref)).second)
+				return false;
+	}
+	if (const auto& w = event.workload_phase(); w.expected_experts_size() || !w.schedule_id().empty()) {
+		if (w.workload_kind() != "training" || w.schedule_id().size() > 256 ||
+		    (w.expected_experts_size() &&
+		     (w.phase() != "MOE_DISPATCH" || w.expected_experts_size() > 64 ||
+		      std::set<uint32_t>(w.expected_experts().begin(), w.expected_experts().end()).size() !=
+		              static_cast<size_t>(w.expected_experts_size()))))
+			return false;
+	}
 	if (event.has_delay_controls()) {
 		const auto& c = event.delay_controls();
 		if ((!event.has_execution() && !event.has_activity()) || c.context_digest().size() != 64)

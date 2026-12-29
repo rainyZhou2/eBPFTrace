@@ -80,6 +80,22 @@ class AttestationTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             attest(policy | dict(sharing="unobserved"), self.receipt, self.events, [])
 
+    def test_independent_receipts_do_not_reuse_sequence_or_cross_a_boundary(self):
+        from etrace_device_coverage import attest_segments
+        second = self.receipt | dict(first_seq=3, last_seq=2, event_count=0, opened=stamp(110),
+                                     closed=stamp(135), watermark=stamp(130), records=[],
+                                     sync_contexts=[dict(context=22, completed_ns=130, event=ref("session", 2))])
+        sync = self.events[2] | dict(id=ref("session", 2), stamp=stamp(120),
+                                     activity=dict(activity_kind="cuda_sync", end=stamp(130)))
+        events = self.events + [sync]
+        proofs = attest_segments(self.policy, [second, self.receipt], events, [self.blocked])
+        self.assertEqual([e["id"]["sequence"] for e in proofs], [1, 2, 3, 4, 5])
+        self.assertEqual(proofs[-1]["coverage_manifest"]["first_seq"], 3)
+        with self.assertRaises(ValueError):
+            attest_segments(self.policy, [self.receipt, second | dict(opened=stamp(99))], events, [])
+        with self.assertRaises(ValueError):
+            attest_segments(self.policy, [self.receipt, second], events, [self.blocked | dict(end=stamp(118))])
+
     def test_missing_or_conflicting_terminal_evidence_is_rejected(self):
         from etrace_device_coverage import attest
         for change in (dict(sync_contexts=[]), dict(sync_contexts=[dict(context=22,completed_ns=50)]),

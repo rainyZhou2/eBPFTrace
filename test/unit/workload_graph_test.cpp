@@ -180,6 +180,60 @@ TEST_F(WorkloadGraph, DeclaredScheduleRejectsTruncatedTailEvenWithSelfConsistent
 	EXPECT_TRUE(solve(input).edges().empty());
 }
 
+TEST_F(WorkloadGraph, StructuredOperationsCannotRecoverByDroppingTheSchedule) {
+	auto& plan = train("TRAINING_SCHEDULE", 1, 1, "plan");
+	plan.set_expected_contributors(1);
+	auto& work = train("BACKWARD", 2, 4, "work");
+	auto& opt = train("OPTIMIZER", 5, 6, "opt", {"work"});
+	for (auto* record : {&work, &opt, &plan})
+		record->set_schedule_id("plan");
+	EXPECT_EQ(solve(input).edges_size(), 1);
+	plan.set_operation_id("other");
+	EXPECT_TRUE(solve(input).edges().empty());
+	plan.set_operation_id("plan");
+	plan.set_phase("FORWARD");
+	plan.clear_expected_contributors();
+	EXPECT_TRUE(solve(input).edges().empty());
+	for (auto* record : {&work, &opt, &plan})
+		record->clear_schedule_id();
+	auto legacy = solve(input);
+	EXPECT_EQ(legacy.edges_size(), 1);
+	EXPECT_EQ(legacy.status(), "PARTIAL");
+}
+
+TEST_F(WorkloadGraph, StructuredDispatchRequiresDeclaredExpertIdsAndSchedule) {
+	auto& plan = train("TRAINING_SCHEDULE", 1, 1, "plan");
+	plan.set_expected_contributors(1);
+	auto& dispatch = train("MOE_DISPATCH", 2, 3, "dispatch");
+	dispatch.set_expected_contributors(1);
+	dispatch.add_expected_experts(0);
+	auto& route = train("MOE_ROUTE", 2, 3, "route");
+	auto& work = train("MOE_EXPERT", 4, 5, "work", {"route"});
+	for (auto* item : {&route, &work}) {
+		item->set_expert_id(0);
+		item->set_routed_tokens(1);
+	}
+	auto& combine = train("MOE_COMBINE", 6, 7, "combine", {"work"});
+	combine.set_expected_contributors(1);
+	for (auto* item : {&plan, &dispatch, &route, &work, &combine}) {
+		item->set_parallel_mode("MOE");
+		item->set_schedule_id("plan");
+	}
+	EXPECT_EQ(solve(input).edges_size(), 2);
+	dispatch.set_expected_experts(0, 9);
+	EXPECT_TRUE(solve(input).edges().empty());
+	*input.mutable_target() = input.events(3).id();
+	EXPECT_TRUE(solve(input).edges().empty());
+	dispatch.set_expected_experts(0, 0);
+	EXPECT_EQ(solve(input).edges_size(), 1);
+	*input.mutable_target() = input.events(4).id();
+	dispatch.clear_expected_experts();
+	EXPECT_TRUE(solve(input).edges().empty());
+	dispatch.add_expected_experts(0);
+	dispatch.clear_schedule_id();
+	EXPECT_TRUE(solve(input).edges().empty());
+}
+
 TEST_F(WorkloadGraph, MissingExpertAndRouteCannotShrinkTheObservedDispatch) {
 	auto& plan = train("MOE_DISPATCH", 1, 2, "plan");
 	plan.set_parallel_mode("MOE");

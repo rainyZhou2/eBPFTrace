@@ -90,9 +90,7 @@ std::string_view verify_stream(DeviceCoverage& coverage, CoverageStream& stream,
 		return "manifest_count_conflict";
 
 	const auto ttl = config.heartbeat_ttl_ns;
-	const bool legacy = !stream.open->contract_revision() && !stream.close->contract_revision() &&
-	                    !config.owner_begin_ns && ttl == DeviceSource::default_heartbeat_ttl_ns;
-	if (!ttl || (stream.pulses.empty() && (!legacy || distance(a->earliest, b->latest) > ttl))) {
+	if (!ttl || stream.pulses.empty()) {
 		coverage.conflict = false;
 		return "missing_heartbeat";
 	}
@@ -100,6 +98,8 @@ std::string_view verify_stream(DeviceCoverage& coverage, CoverageStream& stream,
 	    !begin.contexts_size())
 		return "missing_context_completion";
 	const auto first = begin.first_seq() - 1;
+	const auto base = stream.segmented ? 0 : first;
+	const auto expected = end.last_seq() - base;
 	auto cursor = a->earliest;
 	uint64_t reported = first, persisted = 0;
 	const v1::ExecutionScope* owner = nullptr;
@@ -110,7 +110,7 @@ std::string_view verify_stream(DeviceCoverage& coverage, CoverageStream& stream,
 		const auto& pulse = e->activity().coverage_heartbeat();
 		const auto time = time_range(e->stamp());
 		if (!time || pulse.epoch() != config.epoch || pulse.last_seq() < reported ||
-		    pulse.event_count() != pulse.last_seq() - first || pulse.last_seq() > end.last_seq() ||
+		    pulse.event_count() != pulse.last_seq() - base || pulse.last_seq() > end.last_seq() ||
 		    (!session.empty() && session != e->id().source_instance()) || e->host_id() != config.host ||
 		    time->earliest < cursor || time->latest > b->latest)
 			return "heartbeat_conflict";
@@ -150,9 +150,9 @@ std::string_view verify_stream(DeviceCoverage& coverage, CoverageStream& stream,
 		session = e->id().source_instance();
 		coverage.proof.push_back(e);
 	}
-	if (!stream.pulses.empty() && (persisted != end.event_count() || (!watermark && !legacy))) {
+	if (persisted != expected || !watermark) {
 		coverage.conflict = false;
-		return persisted != end.event_count() ? "agent_persistence_incomplete" : "missing_heartbeat_watermark";
+		return persisted != expected ? "agent_persistence_incomplete" : "missing_heartbeat_watermark";
 	}
 	if (distance(cursor, b->latest) > ttl)
 		coverage.expired.emplace_back(cursor, b->latest);
@@ -210,11 +210,13 @@ std::string_view verify_stream(DeviceCoverage& coverage, CoverageStream& stream,
 	coverage.proof.push_back(stream.close);
 	std::string records;
 	uint64_t count = 0;
-	for (auto it = events.lower_bound({begin.source(), 0}); it != events.end() && it->first.first == begin.source();
-	     ++it) {
+	for (auto it = events.lower_bound({begin.source(), stream.segmented ? begin.first_seq() : 0});
+	     it != events.end() && it->first.first == begin.source(); ++it) {
 		if (budget.interrupted())
 			return "coverage_interrupted";
 		const auto& e = *it->second;
+		if (stream.segmented && it->first.second > end.last_seq())
+			break;
 		if (it->first.second < begin.first_seq() || it->first.second > end.last_seq())
 			return "manifest_range_conflict";
 		if (it->first.second != begin.first_seq() + count) {
@@ -303,6 +305,87 @@ bool merge_verified(DeviceCoverage& device, DeviceCoverage& source) {
 	}
 	return true;
 }
+std::string_view verify_segments(DeviceCoverage& coverage, CoverageStream& stream, const Window& window,
+                                 const SolveBudget& budget) {
+	if (stream.markers.size() % 2 || stream.markers.size() > 128)
+		return "manifest_frame_conflict";
+	int64_t cursor = INT64_MIN;
+	uint64_t last = 0;
+	bool had_conflict = false;
+	size_t heartbeat = 0;
+	std::string_view session;
+	const auto& source = stream.registration->source;
+	auto activities = window.events.lower_bound({source, 0});
+	for (size_t i = 0; i < stream.markers.size(); i += 2) {
+		if (budget.interrupted())
+			return "coverage_interrupted";
+		CoverageStream frame;
+		frame.registration = stream.registration;
+		frame.segmented = true;
+		frame.open = stream.markers[i];
+		frame.close = stream.markers[i + 1];
+		const auto& start = frame.open->coverage_manifest();
+		const auto& finish = frame.close->coverage_manifest();
+		auto from = time_range(frame.open->stamp()), to = time_range(frame.close->stamp());
+		if (start.close_kind() != v1::CoverageManifest::OPEN ||
+		    finish.close_kind() != v1::CoverageManifest::NATURAL_COMPLETION || !from || !to ||
+		    from->earliest < cursor || to->earliest <= from->latest || !start.first_seq() ||
+		    start.first_seq() <= last || !finish.has_last_seq() || finish.last_seq() < start.first_seq() - 1)
+			return "manifest_frame_conflict";
+		last = finish.last_seq();
+		cursor = to->latest;
+		while (activities != window.events.end() && activities->first.first == source &&
+		       activities->first.second <= last) {
+			const auto& e = *activities->second;
+			auto begin = time_range(e.stamp()), end = time_range(e.activity().end());
+			if (activities->first.second < start.first_seq() || !begin || !end ||
+			    begin->earliest < from->earliest || end->latest > to->latest)
+				return "activity_frame_conflict";
+			++activities;
+		}
+		while (heartbeat < stream.pulses.size()) {
+			const auto* pulse = stream.pulses[heartbeat];
+			const auto when = time_range(pulse->stamp());
+			if (!when || when->earliest < from->earliest ||
+			    (!session.empty() && session != pulse->id().source_instance()))
+				return "heartbeat_frame_conflict";
+			if (when->earliest > to->latest)
+				break;
+			session = pulse->id().source_instance();
+			frame.pulses.push_back(pulse);
+			++heartbeat;
+		}
+		DeviceCoverage part;
+		auto issue = verify_stream(part, frame, window, budget);
+		if (!issue.empty()) {
+			coverage.partial_issue = issue;
+			had_conflict |= part.conflict;
+			continue;
+		}
+		const auto watermark = time_range(finish.watermark())->earliest;
+		if (watermark <= from->latest)
+			continue;
+		if (stream.sealed.empty())
+			stream.open = frame.open;
+		else
+			coverage.unknown.emplace_back(
+			        time_range(stream.close->coverage_manifest().watermark())->earliest, from->latest);
+		stream.close = frame.close;
+		stream.sealed.emplace(std::make_pair(key(frame.open->id()), key(frame.close->id())),
+		                      TimeSlice{from->latest, watermark});
+		coverage.contexts.merge(part.contexts);
+		part.contexts.clear();
+		merge_verified(coverage, part);
+	}
+	if (heartbeat != stream.pulses.size() ||
+	    (activities != window.events.end() && activities->first.first == source))
+		return "manifest_frame_conflict";
+	if (stream.sealed.empty()) {
+		coverage.conflict = had_conflict;
+		return "missing_verified_frame";
+	}
+	return {};
+}
 }  // namespace
 
 std::map<ResourceKey, DeviceCoverage> verify_device_coverage(const v1::WindowInput& input, const Window& window,
@@ -345,8 +428,12 @@ std::map<ResourceKey, DeviceCoverage> verify_device_coverage(const v1::WindowInp
 			}
 			auto& stream = source->second;
 			auto& marker = manifest.close_kind() == v1::CoverageManifest::OPEN ? stream.open : stream.close;
-			if (marker)
+			if (stream.markers.size() >= 128)
 				d.conflict = true;
+			else
+				stream.markers.push_back(event);
+			if (marker)
+				stream.segmented = true;
 			marker = event;
 		} else if (event->has_activity() || event->has_lifecycle()) {
 			const bool partition = std::ranges::any_of(
@@ -387,15 +474,17 @@ std::map<ResourceKey, DeviceCoverage> verify_device_coverage(const v1::WindowInp
 			if (cfg.owner_begin_ns)
 				demands.emplace_back(begin, stop);
 			DeviceCoverage staged;
-			auto issue = verify_stream(staged, stream, window, budget);
+			auto issue = stream.segmented ? verify_segments(staged, stream, window, budget)
+			                              : verify_stream(staged, stream, window, budget);
 			if (!issue.empty()) {
-				if (staged.conflict || !cfg.owner_begin_ns || budget.interrupted()) {
+				if (!cfg.owner_begin_ns || budget.interrupted()) {
 					d.conflict = staged.conflict;
 					d.issue = issue;
 					break;
 				}
 				d.unknown.emplace_back(begin, stop);
 				d.partial_issue = issue;
+				d.conflict |= staged.conflict;
 				continue;
 			}
 			if (!merge_verified(d, staged)) {
@@ -410,6 +499,12 @@ std::map<ResourceKey, DeviceCoverage> verify_device_coverage(const v1::WindowInp
 				d.unknown.emplace_back(begin, std::min(stop, opened));
 				d.unknown.emplace_back(std::max(begin, closed), stop);
 			}
+		}
+		if (d.conflict && d.issue.empty()) {
+			if (d.proof.empty())
+				d.issue = d.partial_issue;
+			else
+				d.conflict = false;
 		}
 		if (!demands.empty()) {
 			merge_slices(demands);

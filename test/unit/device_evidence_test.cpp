@@ -88,7 +88,7 @@ protected:
 		stamp(e.mutable_activity()->mutable_end(), to);
 		return e;
 	}
-	void attest() {
+	void attest(bool with_pulse = true, int until = 99) {
 		budget.device_sources.push_back({"job", "host", "gpu0", 1, "activities", 3, "proof"});
 		std::string stream;
 		int count = 0;
@@ -115,7 +115,7 @@ protected:
 		end->set_last_seq(count);
 		end->set_event_count(count);
 		end->set_digest(sha256_hex(stream));
-		stamp(end->mutable_watermark(), 99);
+		stamp(end->mutable_watermark(), until);
 		auto& block = add("proof", 3, 20, "etrace-device-coverage");
 		auto* s = block.mutable_device_stall();
 		*s->mutable_device() = gpu;
@@ -127,6 +127,22 @@ protected:
 		s->set_evidence_version(1);
 		s->set_interval_kind(v1::DeviceStall::PROTOCOL_BLOCKED);
 		stamp(s->mutable_end(), 80);
+		if (with_pulse)
+			heartbeat("session", 1, "activities", count, until);
+	}
+	v1::Event& heartbeat(std::string session, int seq, std::string source, int count, int until) {
+		auto& e = add(session, seq, until, "etrace-cupti");
+		*e.add_resources() = gpu;
+		e.mutable_activity()->set_activity_kind("coverage_heartbeat");
+		auto& pulse = *e.mutable_activity()->mutable_coverage_heartbeat();
+		pulse.set_source(source);
+		pulse.set_epoch(3);
+		pulse.set_last_seq(count);
+		pulse.set_event_count(count);
+		pulse.set_agent_received(count);
+		pulse.set_agent_persisted(count);
+		stamp(pulse.mutable_watermark(), until);
+		return e;
 	}
 	static const v1::Claim* lookup(const v1::Diagnosis& d, std::string_view kind) {
 		for (auto& c : d.claims())
@@ -257,6 +273,36 @@ TEST_F(DeviceEvidence, ProgressServiceRequiresUniqueDeviceBoundParent) {
 	EXPECT_FALSE(linked());
 }
 
+TEST_F(DeviceEvidence, MeasuredProgressUnionsIntervalsAndRejectsAnIncompleteSet) {
+	auto& done = *input.mutable_events(2);
+	auto& token = *done.add_resources();
+	token.set_kind("communication_progress");
+	token.set_opaque_id("step");
+	token.set_scope("host");
+	token.set_generation(1);
+	auto interval = [&](int seq, int from, int to) {
+		auto& work = add("local", seq, from, "etrace-pytorch");
+		*work.add_resources() = gpu;
+		*work.add_resources() = token;
+		work.mutable_execution()->set_kind(v1::RESOURCE_SERVICE);
+		work.mutable_execution()->set_predecessors_complete(true);
+		stamp(work.mutable_execution()->mutable_end(), to);
+		*done.mutable_collective()->add_progress_services() = work.id();
+	};
+	interval(3, 30, 40);
+	interval(4, 36, 42);
+	interval(5, 55, 65);
+	auto report = solve(input);
+	const auto* service = lookup(report, "communication_service_ns");
+	ASSERT_NE(service, nullptr);
+	EXPECT_EQ(service->bounds().lower_ns(), 22u);
+	input.mutable_events(4)->mutable_resources(0)->set_generation(2);
+	EXPECT_FALSE(lookup(solve(input), "communication_service_ns"));
+	input.mutable_events(4)->mutable_resources(0)->set_generation(1);
+	done.mutable_collective()->mutable_progress_services(1)->set_sequence(20);
+	EXPECT_FALSE(lookup(solve(input), "communication_service_ns"));
+}
+
 TEST_F(DeviceEvidence, SeparatesElapsedSkewAndLoss) {
 	for (int t : {5, 10, 90}) {
 		stamp(input.mutable_events(1)->mutable_stamp(), t);
@@ -319,8 +365,7 @@ TEST_F(DeviceEvidence, BoundsSubtractInnerAndOuterWorkSeparately) {
 
 TEST_F(DeviceEvidence, PartialProofKeepsOnlyClosedSlicesWithoutPublishingWholeWindow) {
 	activity(1, 30, 50, "cuda_nccl_kernel");
-	attest();
-	stamp(input.mutable_events(5)->mutable_coverage_manifest()->mutable_watermark(), 70);
+	attest(true, 70);
 	auto result = solve(input, budget);
 	EXPECT_FALSE(result.has_peer_gpu_impact_ns());
 	auto* loss = lookup(result, "exposed_wait_ns");
@@ -337,7 +382,7 @@ TEST_F(DeviceEvidence, PartialProofKeepsOnlyClosedSlicesWithoutPublishingWholeWi
 }
 
 TEST_F(DeviceEvidence, HeartbeatRejectsImpossibleAgentWatermarks) {
-	attest();
+	attest(false);
 	auto& e = add("session", 1, 90, "etrace-cupti");
 	*e.add_resources() = gpu;
 	e.mutable_activity()->set_activity_kind("coverage_heartbeat");
@@ -346,13 +391,70 @@ TEST_F(DeviceEvidence, HeartbeatRejectsImpossibleAgentWatermarks) {
 	pulse->set_epoch(3);
 	pulse->set_agent_received(0);
 	pulse->set_agent_persisted(1);
+	stamp(pulse->mutable_watermark(), 89);
 	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
 	pulse->set_agent_persisted(0);
 	EXPECT_TRUE(solve(input, budget).has_peer_gpu_impact_ns());
 }
 
+TEST_F(DeviceEvidence, IndependentClosuresPreserveBothSidesOfConflictingDigest) {
+	attest(true, 30);
+	stamp(input.mutable_events(4)->mutable_stamp(), 31);
+	stamp(input.mutable_events(5)->mutable_device_stall()->mutable_end(), 30);
+	auto frame = [&](int seq, int from, int until, bool corrupt) {
+		auto first = input.events(3), last = input.events(4), stall = input.events(5);
+		first.mutable_id()->set_sequence(seq);
+		last.mutable_id()->set_sequence(seq + 1);
+		stall.mutable_id()->set_sequence(seq + 2);
+		stamp(first.mutable_stamp(), from);
+		stamp(last.mutable_stamp(), until + 1);
+		stamp(last.mutable_coverage_manifest()->mutable_watermark(), until);
+		if (corrupt)
+			last.mutable_coverage_manifest()->set_digest(std::string(64, '0'));
+		stamp(stall.mutable_stamp(), from);
+		stamp(stall.mutable_device_stall()->mutable_end(), until);
+		*stall.mutable_device_stall()->mutable_coverage_refs(0) = first.id();
+		*stall.mutable_device_stall()->mutable_coverage_refs(1) = last.id();
+		for (const auto* event : {&first, &last, &stall})
+			*input.add_events() = *event;
+		heartbeat("session", 1 + (seq - 1) / 3, "activities", 0, until);
+	};
+	frame(4, 32, 50, true);
+	frame(7, 52, 80, false);
+	auto report = solve(input, budget);
+	EXPECT_FALSE(report.has_peer_gpu_impact_ns());
+	auto* loss = lookup(report, "exposed_wait_ns");
+	ASSERT_NE(loss, nullptr) << report.DebugString();
+	EXPECT_EQ(loss->state(), "PARTIAL");
+	EXPECT_EQ(loss->bounds().lower_ns(), 38u);
+	EXPECT_FALSE(loss->bounds().has_upper_ns());
+}
+
+TEST_F(DeviceEvidence, LegacyShortWindowStillRequiresDurableHeartbeat) {
+	attest(false);
+	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
+	auto& event = heartbeat("session", 1, "activities", 0, 99);
+	event.mutable_activity()->mutable_coverage_heartbeat()->clear_watermark();
+	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
+}
+
+TEST_F(DeviceEvidence, FirstCompletionCanFollowAnInitialHeartbeat) {
+	attest(false);
+	heartbeat("session", 1, "activities", 0, 40)
+	        .mutable_activity()
+	        ->mutable_coverage_heartbeat()
+	        ->clear_watermark();
+	heartbeat("session", 2, "activities", 0, 99);
+	EXPECT_TRUE(solve(input, budget).has_peer_gpu_impact_ns());
+	heartbeat("session", 3, "activities", 0, 100)
+	        .mutable_activity()
+	        ->mutable_coverage_heartbeat()
+	        ->clear_watermark();
+	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
+}
+
 TEST_F(DeviceEvidence, HeartbeatCannotReplaceIndependentSealOrHideLoss) {
-	attest();
+	attest(false);
 	auto& e = add("session", 1, 90, "etrace-cupti");
 	*e.add_resources() = gpu;
 	e.mutable_activity()->set_activity_kind("coverage_heartbeat");
@@ -374,7 +476,7 @@ TEST_F(DeviceEvidence, HeartbeatCannotReplaceIndependentSealOrHideLoss) {
 }
 
 TEST_F(DeviceEvidence, MpsRequiresEveryClientCompletionBeforeChargingWholeDevice) {
-	attest();
+	attest(false);
 	budget.device_sources.push_back({"job", "host", "gpu0", 1, "activities2", 3, "proof2"});
 	for (int i = 0; i < 2; ++i) {
 		auto& registration = budget.device_sources[i];
@@ -416,6 +518,11 @@ TEST_F(DeviceEvidence, MpsRequiresEveryClientCompletionBeforeChargingWholeDevice
 			context->set_id(22);
 			*context->mutable_completion() = sync.id();
 		}
+		auto& beat = heartbeat(sync.id().source_instance(), 2, registration.source, 0, 99);
+		*beat.mutable_execution_scope() = *scope;
+		beat.mutable_execution_scope()->clear_context();
+		*beat.mutable_execution_scope()->mutable_physical_device() = gpu;
+		*beat.mutable_execution_scope()->mutable_device() = gpu;
 	}
 	auto report = solve(input, budget);
 	EXPECT_EQ(report.peer_gpu_impact_ns(), 60u) << report.DebugString();
@@ -424,7 +531,7 @@ TEST_F(DeviceEvidence, MpsRequiresEveryClientCompletionBeforeChargingWholeDevice
 }
 
 TEST_F(DeviceEvidence, DynamicOwnerOnlyInvalidatesItsDemandIntervalAndPinsProcessOnReplay) {
-	attest();
+	attest(false);
 	auto& cfg = budget.device_sources.front();
 	cfg.owner_begin_ns = 10;
 	cfg.owner_end_ns = 90;
@@ -587,6 +694,7 @@ TEST_F(DeviceEvidence, UnrelatedRejectionConflictAndGapDoNotErasePhysicalOrParti
 	block->mutable_physical_device()->set_opaque_id("card");
 	budget.device_sources.front().physical_device = "card";
 	budget.device_sources.front().physical_generation = 1;
+	input.mutable_events(6)->mutable_resources(0)->set_kind("gpu_partition");
 	auto mig = solve(input, budget);
 	EXPECT_EQ(mig.peer_partition_impact_ns(), 60u) << mig.DebugString();
 	EXPECT_FALSE(mig.has_peer_gpu_impact_ns());
@@ -594,7 +702,7 @@ TEST_F(DeviceEvidence, UnrelatedRejectionConflictAndGapDoNotErasePhysicalOrParti
 
 TEST_F(DeviceEvidence, ExpiredPulseIntervalIsLocalAndCountsMustCatchUp) {
 	activity(1, 25, 30, "cuda_memcpy");
-	attest();
+	attest(false);
 	budget.device_sources.front().heartbeat_ttl_ns = 20;
 	int seq = 0;
 	for (int ns : {20, 40, 65, 85}) {
@@ -654,11 +762,11 @@ TEST_F(DeviceEvidence, DisplayBudgetDoesNotDropMeasuredIntervals) {
 	stamp(input.mutable_events(2)->mutable_stamp(), 335);
 	for (int i = 0; i < 140; ++i)
 		activity(i + 1, 25 + 2 * i, 26 + 2 * i);
-	attest();
-	auto& close = *input.mutable_events(input.events_size() - 2);
+	attest(true, 339);
+	auto& close = *input.mutable_events(input.events_size() - 3);
 	stamp(close.mutable_stamp(), 340);
 	stamp(close.mutable_coverage_manifest()->mutable_watermark(), 339);
-	stamp(input.mutable_events(input.events_size() - 1)->mutable_device_stall()->mutable_end(), 320);
+	stamp(input.mutable_events(input.events_size() - 2)->mutable_device_stall()->mutable_end(), 320);
 	auto d = solve(input, budget);
 	ASSERT_TRUE(d.has_peer_gpu_impact_ns());
 	EXPECT_EQ(d.peer_gpu_impact_ns(), 160u);
@@ -671,7 +779,7 @@ TEST_F(DeviceEvidence, ComputeIsIndependentButOpaqueCommunicationIsNotOperationS
 	activity(1, 25, 35);
 	activity(2, 30, 45, "communication_progress");
 	attest();
-	input.mutable_events()->RemoveLast();
+	input.mutable_events()->DeleteSubrange(input.events_size() - 2, 1);
 	auto result = solve(input, budget);
 	auto* compute = lookup(result, "overlapped_compute_ns");
 	ASSERT_NE(compute, nullptr);

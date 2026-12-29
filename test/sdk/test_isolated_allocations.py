@@ -148,3 +148,131 @@ class Allocations(unittest.TestCase):
         self.assertEqual(isolated._request(trial)["transport"], "rdma")
         with self.assertRaises(ValueError):
             isolated.validate(dict(trial, attempt="../other"))
+
+    def test_scheduler_sink_and_independent_gateway_telemetry(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        trial = self.trial("vllm", "prefill")
+        request = isolated._request(trial)
+        identity = dict(id=trial["id"], attempt=trial["attempt"], operation_id=trial["id"],
+                        replay_digest=request["replay_digest"], family="T4", profile="vllm", mode="off")
+        feed = reference_observer.Feed(self.root, "workload", "gateway", 1000, identity=identity)
+        probe = reference_observer.EngineEvents(feed, "0.11.0")
+        cb = SimpleNamespace(attach=Mock())
+        scheduler = object()
+        rid = "1"*32
+        plan = dict(id=rid, case="prefill", delay_ms=2, expires_ns=time.time_ns()+1000000000)
+        engine_trial._write(self.root / (rid+".plan"), plan)
+        engine_trial.attach(cb, scheduler, self.root, ingress=lambda key: rid if key == "native" else None,
+                            observed=probe.phase)
+        sink = cb.attach.call_args.kwargs["phase_sink"]
+        probe.start(rid)
+        sink("foreign", "prefill")
+        sink("native", "queue")
+        self.assertFalse((self.root / (rid+".receipt")).exists())
+        sink("native", "prefill")
+        self.assertTrue((self.root / (rid+".receipt")).exists())
+        probe.message(rid, dict(choices=[dict(index=0, text="secret")]))
+        probe.message(rid, dict(choices=[], usage=dict(completion_tokens=8, prompt_tokens=512)))
+        probe.finish(rid)
+        feed.seal(0)
+        data = json.loads(feed.path.read_bytes())
+        self.assertNotIn("secret", str(data))
+        measurements = dict(family="T4")
+        reference_reader.measure(data["records"], measurements)
+        self.assertEqual(measurements["requests"][0]["tokens"], 8)
+        self.assertEqual([x["phase"] for x in measurements["engine_events"]], ["queue", "prefill"])
+        observations = dict(injected_request_id=rid, operations=measurements["requests"])
+        measurements["observed_stages"] = [allocation.read_json(self.root / (rid + ".receipt"))]
+        fault_reference._check_measurements("T4", "prefill", observations, measurements, 1000)
+        measurements["engine_events"][1]["request_id"] = "2"*32
+        with self.assertRaises(ValueError):
+            fault_reference._check_measurements("T4", "prefill", observations, measurements, 1000)
+
+    def test_target_service_correlates_retry_and_separate_feeds(self):
+        import storage_service
+        trial = self.trial("object", "retry")
+        trial["delay_ms"] = 20
+        body = isolated._request(trial)
+        scratch = self.root / "resources"
+        scratch.mkdir(mode=0o700)
+        params = dict(scratch=str(scratch), backend="disposable_object_proxy",
+                      expires_ns=time.time_ns()+10**10)
+        references = self.root / "feed"
+        references.mkdir(mode=0o700)
+        row = storage_service.execute(body, params, references, 2000000, lambda: dict(dedicated=True), lambda: 0)
+        fault_matrix.verify(trial, row)
+        identity = dict(id=trial["id"], attempt=trial["attempt"], operation_id=trial["id"],
+                        replay_digest=body["replay_digest"], family="T5", profile="object", mode="off")
+        reference_observer.Feed(references, "diagnosis", "diagnosis", 0, identity=identity).seal(0)
+        with patch.dict(os.environ, ETRACE_REFERENCE_ROOT=str(references)):
+            ref = reference_reader.observe({k: identity[k] for k in ("id", "attempt")})
+        self.assertEqual(fault_reference.verdict(trial, row, ref), "REFERENCE_MATCH")
+        self.assertFalse(list(scratch.iterdir()))
+        with self.assertRaises(FileExistsError):
+            storage_service.execute(body, params, references, 2000000, lambda: self.fail("replayed"), lambda: 0)
+        with self.assertRaises(ValueError):
+            storage_service.execute(dict(body, payload_bytes=1), params, references, 2000000,
+                                    lambda: dict(dedicated=True), lambda: 0)
+
+    def test_real_scheduler_hook_acquires_only_its_phase_and_restores_methods(self):
+        from types import SimpleNamespace as Obj
+        sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "sdk/framework"))
+        self.addCleanup(sys.path.pop, 0)
+        from test_workload_dag import Capture, Native
+        import inference
+        rid = "1"*32
+        req = Obj(request_id="internal", num_computed_tokens=4, num_prompt_tokens=4)
+        batch = Native(num_scheduled_tokens={"internal": 4}, total_num_scheduled_tokens=4,
+                       scheduled_cached_reqs=Obj(req_ids=[], resumed_from_preemption=[]))
+        scheduler = Obj(add_request=lambda request: None, requests={"internal": req}, schedule=lambda: batch,
+                        finish_requests=lambda *args: None, update_from_output=lambda *args: {})
+        original = scheduler.schedule
+        plan = dict(id=rid, case="prefill", delay_ms=2, expires_ns=time.time_ns()+1000000000)
+        engine_trial._write(self.root / (rid+".plan"), plan)
+        with patch("importlib.metadata.version", return_value="0.11.0"):
+            with inference.SchedulerCallbacks(Capture(), "vllm", engine_version="0.11.0", run_key="run",
+                                              engine_epoch=2, contract_revision=1) as cb:
+                with engine_trial.attach(cb, scheduler, self.root, ingress=lambda name: rid) as hooks:
+                    scheduler.add_request(req)
+                    self.assertFalse((self.root / (rid + ".receipt")).exists())
+                    scheduler.update_from_output(scheduler.schedule(), Obj())
+                    self.assertEqual(hooks.errors, 0)
+        self.assertIs(original, scheduler.schedule)
+        self.assertEqual(allocation.read_json(self.root / (rid + ".receipt"))["stage"], "prefill")
+
+    def test_private_storage_fixture_and_parity_target(self):
+        from concurrent.futures import ThreadPoolExecutor
+        import storage_service
+        trial = self.trial("object", "ec_quorum")
+        trial["delay_ms"] = 100
+        roots = [self.root / str(i) for i in range(4)]
+        for path in roots:
+            path.mkdir(mode=0o700)
+        resources = {"T5/object": dict(scratch=str(roots[0]), backend="disposable_object_proxy",
+                                       target_roots=list(map(str, roots[1:])))}
+        def protected(name, data):
+            path = self.root / name
+            engine_trial._write(path, data)
+            return path
+        config = protected("allocation", dict(version=1, isolated=True, automatic_expiry=True, modes=["off"],
+                           expires_ns=time.time_ns()+10000000000, resources=resources))
+        observer = protected("observer", dict(directory=str(self.root), clock_error_ns=2000000,
+                             settings=str(protected("settings", dict(armed=False))),
+                             counters=str(protected("counters", dict(captured=0)))))
+        with TemporaryDirectory(dir="/tmp") as directory, ThreadPoolExecutor(max_workers=1) as pool:
+            path = Path(directory).resolve() / "test.sock"
+            server = pool.submit(storage_service.serve, path, config, observer, 3)
+            for _ in range(200):
+                if path.exists() and not path.stat().st_mode & 0o077:
+                    break
+                time.sleep(0.005)
+            if server.done():
+                server.result()
+            row = isolated._fixture(trial, path)
+            server.result(timeout=4)
+            self.assertFalse(path.exists())
+        fault_matrix.verify(trial, row)
+        self.assertTrue(all(not list(path.iterdir()) for path in roots))
+        self.assertEqual(row["observations"]["required_acks"], 2)
+        self.assertGreater(row["observations"]["operations"][-1]["ack_ns"], row["observations"]["commit_ns"])

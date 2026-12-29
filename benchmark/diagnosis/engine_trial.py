@@ -25,7 +25,22 @@ def _write(path, value):
         raise
 
 
-def inject(directory, request_id, stage):
+def attach(callbacks, scheduler, directory, *, ingress=None, observed=None, monitor=None, **options):
+    """Attach on the dedicated engine thread. Optional ingress resolves authenticated native ID mappings."""
+    root = private(directory)
+
+    def phase(native_id, stage):
+        rid = ingress(native_id) if ingress else native_id
+        if not isinstance(rid, str) or not re.fullmatch("[a-f0-9]{32}", rid):
+            return
+        if observed:
+            observed(rid, stage)
+        inject(root, rid, stage, monitor=monitor)
+
+    return callbacks.attach(scheduler, phase_sink=phase, **options)
+
+
+def inject(directory, request_id, stage, *, monitor=None):
     """Call at the actual lab scheduler boundary, with the ingress request ID propagated unchanged."""
     if not re.fullmatch("[a-f0-9]{32}", request_id):
         return False
@@ -36,7 +51,9 @@ def inject(directory, request_id, stage):
     except FileNotFoundError:
         return False
     require(plan["id"] == request_id and type(plan["delay_ms"]) is int and 1 <= plan["delay_ms"] <= 2000)
-    if stage != plan["case"] or time.time_ns() >= plan["expires_ns"]:
+    require(type(plan["expires_ns"]) is int)
+    remaining = plan["expires_ns"] - time.time_ns()
+    if stage != plan["case"] or not plan["delay_ms"] * 10**6 < remaining <= 45 * 10**9:
         return False
     # Exclusive acquisition permits only one rank to arm a given stage.
     receipt = root / (request_id + ".receipt")
@@ -46,7 +63,15 @@ def inject(directory, request_id, stage):
         return False
     with os.fdopen(fd, "w") as stream:
         require(path.exists() and time.time_ns() < plan["expires_ns"])
-        json.dump(delay(plan), stream)
+        if monitor:
+            monitor.edge(stage, True)
+        try:
+            result = delay(plan)
+        finally:
+            if monitor:
+                monitor.edge(stage, False)
+        require(result["end_ns"] <= plan["expires_ns"])
+        json.dump(result, stream)
     return True
 
 
@@ -137,4 +162,5 @@ def run(trial, request, params):
                 plan.unlink(missing_ok=True)
                 receipt.unlink(missing_ok=True)
     after = dict(armed=plan.exists() or receipt.exists(), engine=params["engine"])
-    return result(trial, request, before, after, start, end, spans, operations=clients)
+    return result(trial, request, before, after, start, end, spans, operations=clients,
+                  injected_request_id=selected if spans else None)

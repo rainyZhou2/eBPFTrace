@@ -129,3 +129,91 @@ def claims(config_path, directory, identity):
             rows.append(dict(kind="claim", level=claim["level"], stage=stage))
     return dict(identity, source=config["source"], clock_error_ns=0, records=rows,
                 revision=pin["graph_revision"], snapshot=pin["snapshot_ref"], diagnosis_id=pin["diagnosis_id"])
+
+
+class EngineEvents:
+    """Independent callbacks for the trusted gateway's decoded SSE stream and native scheduler."""
+
+    def __init__(self, feed, version, clock=time.time_ns):
+        require(feed.header["family"] == "T4" and isinstance(version, str) and 0 < len(version) <= 64)
+        self.feed, self.clock = feed, clock
+        self.active, self.seen = {}, set()
+        self.lock = threading.Lock()
+        self.feed.record("metadata", engine_version=version)
+
+    def start(self, request_id):
+        with self.lock:
+            require(re.fullmatch("[0-9a-f]{32}", request_id) and request_id not in self.seen and len(self.seen) < 2)
+            self.seen.add(request_id)
+            self.active[request_id] = dict(arrival_ns=self.clock())
+
+    def phase(self, request_id, phase):
+        with self.lock:
+            if request_id in self.active:
+                require(isinstance(phase, str) and re.fullmatch("[a-z_]{1,64}", phase))
+                self.feed.record("engine", request_id=request_id, phase=phase, at_ns=self.clock())
+
+    def message(self, request_id, event):
+        with self.lock:
+            current = self.active[request_id]
+            require("error" not in event and "tokens" not in current)
+            for choice in event["choices"]:
+                require(choice["index"] == 0)
+                if choice.get("text"):
+                    at = self.clock()
+                    current.setdefault("first_ns", at)
+                    current["last_ns"] = at
+            if event.get("usage"):
+                usage = event["usage"]
+                for field in ("prompt_tokens", "completion_tokens"):
+                    require(type(usage[field]) is int and 0 < usage[field] <= 1 << 20)
+                current.update(input_tokens=usage["prompt_tokens"], tokens=usage["completion_tokens"])
+
+    def finish(self, request_id):
+        with self.lock:
+            current = self.active.pop(request_id)
+            require("tokens" in current and "first_ns" in current)
+            self.feed.record("client", request_id=request_id, **current)
+
+
+class TargetEvents:
+    """Observe exclusive file operations at a dedicated test service, independent of driver timings."""
+
+    def __init__(self, feed, monitor, clock=time.time_ns):
+        self.feed, self.monitor, self.clock = feed, monitor, clock
+        self.lock = threading.Lock()
+        self.targets = {}
+        self.commit = self.consumed = None
+
+    def target(self, path, attempt, status):
+        expected = self.feed.header["operation_id"] + "-"
+        require(path.name.startswith(expected) and path.name[len(expected):] in ("0", "1", "2"))
+        key = int(path.name[len(expected):]), attempt
+        with self.lock:
+            require(key not in self.targets and status in ("SATISFIED", "ERROR"))
+            self.targets[key] = dict(io_id=self.feed.header["operation_id"], target=key[0], attempt=attempt,
+                                     ack_ns=self.clock(), status=status)
+
+    def published(self, path):
+        stamp = self.clock()
+        metadata = read_json(path)
+        accepted = metadata["accepted"]
+        with self.lock:
+            available = {key[0] for key, row in self.targets.items()
+                         if row["status"] == "SATISFIED" and row["ack_ns"] <= stamp}
+        require(path.name == self.feed.header["operation_id"] + "-commit" and self.commit is None
+                and 0 < len(accepted) == len(set(accepted)) <= 2 and
+                set(accepted) <= available)
+        self.commit = dict(required_acks=len(accepted), commit_ns=stamp)
+
+    def verified(self):
+        require(self.commit and self.consumed is None)
+        self.consumed = self.clock()
+
+    def publish(self):
+        require(self.consumed and self.targets)
+        self.feed.record("metadata", consumed_ns=self.consumed, **self.commit)
+        for row in sorted(self.targets.values(), key=lambda item: item["ack_ns"]):
+            self.feed.record("target", **row)
+        self.feed.seal(0)
+        self.monitor.feed.seal(0)

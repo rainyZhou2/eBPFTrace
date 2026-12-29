@@ -117,7 +117,18 @@ def _check_measurements(family, case, observations, ref, error):
     elif family == "T4":
         _compare(operations, ref["requests"], ("request_id", "tokens", "input_tokens"),
                  ("arrival_ns", "first_ns", "last_ns"), error)
-        if case in ("queue", "prefill", "decode"):
+        if "injected_request_id" in observations:
+            selected = observations["injected_request_id"]
+            if case == "control":
+                _require(selected is None)
+            else:
+                _require(selected in {item["request_id"] for item in operations})
+                client = next(item for item in ref["requests"] if item["request_id"] == selected)
+                injection = next(item for item in ref["observed_stages"] if item["stage"] == case)
+                _require(any(event["phase"] == case and event["request_id"] == selected and
+                             client["arrival_ns"] - error <= _count(event["at_ns"]) <= injection["begin_ns"] + error
+                             for event in ref["engine_events"]))
+        elif case in ("queue", "prefill", "decode"):
             _require(any(event["phase"] == case for event in ref["engine_events"]))
     elif family == "T5":
         _require(observations["required_acks"] == ref["required_acks"])

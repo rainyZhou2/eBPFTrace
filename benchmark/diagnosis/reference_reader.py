@@ -116,6 +116,8 @@ def measure(rows, result):
         kind = row["kind"]
         bucket = destinations[family][kind]
         item = {key: row[key] for key in columns[kind]}
+        if kind == "engine" and "at_ns" in row:
+            item["at_ns"] = counter(row["at_ns"])
         if kind == "target" and "status" in row:
             require(row["status"] in ("SATISFIED", "ERROR", "TIMED_OUT", "CANCELLED"))
             item["status"] = row["status"]

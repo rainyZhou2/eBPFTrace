@@ -27,3 +27,22 @@ For a non-off attempt, `ETRACE_REFERENCE_QUERY` can point to an owner-only file 
 For native results supply T5 target status, attempt and logical target index, observed T1 transport, and matching T4 client IDs, lengths and timings. Keep timestamps in the driver's domain, Unix nanoseconds for T1/T4/T5 and host monotonic for T0/T2/T3. Compare times using a measured clock error. The collector verifies observations against individual operations, including failed attempts. Omitted hardware, absent observers and synthetic tests cannot satisfy physical acceptance.
 
 Stop scheduling to roll back. Let workers drain, disarm scheduler hooks, inspect delegated children, verify expiry and keep the manifests, results, failed captures and source logs for replay.
+
+## Native T4 injection and reference collection
+
+On a quiescent test scheduler, use the context manager returned by `engine_trial.attach(callbacks, scheduler, plans, ingress=resolve, observed=probe.phase, monitor=monitor)`. Pass the deployment's version-pinned SchedulerCallbacks and existing cache, split or model runner settings. The optional resolver maps the native request ID back to the authenticated 32-hex ingress ID, returning None for unrelated traffic. The default requires identical IDs. Enable cache and transfer instrumentation for those cases. A missing observed phase prevents the plan from issuing a valid receipt. Each plan is private, expires within 45 seconds and must cover the entire requested delay.
+
+Create [EngineEvents](reference_observer.py) on a trusted gateway observer with the measured engine version. For each of the two measured requests, call start on ingress, message on each decoded SSE data object and finish on stream completion. Route authorized scheduler phases to the same observer. It retains timestamps and token counts and discards content. Keep warmup outside this feed. Seal after both requests and require zero drops. Native T4 results carry the exact injected request ID. The independent engine record must identify that request and the matching observed phase, with timestamp at or before injection within measured clock error.
+
+## Dedicated T5 file service
+
+A test operator can run one private [storage fixture](storage_service.py) per scheduled trial. Start it in the dedicated test environment under the same socket owner as the isolated driver, with the reference directory protected separately from driver writes. Use the existing `--builtin --fixture` controller option. Arrange supervised restart between trials.
+
+```sh
+python3 benchmark/diagnosis/storage_service.py --fixture /run/lab/target.sock \
+  --allocation /run/lab/resources.json --observer /run/lab/target-observer.json
+```
+
+The private observer JSON includes `directory`, `clock_error_ns`, `settings` and `counters`. The latter two are owner-only JSON files updated independently by the test supervisor. Supply an actual nonempty settings object and a monotonically increasing captured total under `captured`. The fixture rejects unregistered workload dimensions and expired allocations. Its exclusive, synced target claim prevents reusing an attempt, including after a crash. Retain claims with the observer feeds and issue a fresh attempt for a new run. Optionally set `target_roots` in the resource to two or three distinct private paths, with three required for EC. For 3FS every path must pass the mount check. The service uses exclusive attempt subdirectories, never accepts filenames from the driver and removes its own files on exit.
+
+The slow-target and metadata delays run at the respective fsync boundary. Retry first encounters an exclusive-create collision on the actual target name. The service records separate target completion, metadata publication and verified consumption timestamps. It publishes monitor and workload feeds before replying. Supply separate diagnosis evidence including the empty diagnosis feed for off mode. These observations cover the file service's selected logical targets. A physical 3FS target or disk claim still needs authenticated server mapping and device records. Site isolation, independent counter collection and lease expiry remain deployment responsibilities.

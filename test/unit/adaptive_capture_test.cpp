@@ -571,6 +571,54 @@ TEST(Capture, P99NeedsEnoughObservationsAndHealthGates) {
 	health.max_rss_bytes = 500;
 	EXPECT_FALSE(health.healthy());
 }
+TEST(HostClock, RejectsAmbiguousSyncAndFrozenClocks) {
+	EXPECT_FALSE(
+	        agent::parse_sync(
+	                R"({"source":"ptp","observed_ns":123,"offset_ns":3,"offset_ns":0,"uncertainty_ns":1})", 124)
+	                .synced);
+	causality::ClockCalibrator cal;
+	cal.add_sample("monotonic", {100, base});
+	cal.add_sample("monotonic", {1000100, base});
+	EXPECT_FALSE(cal.calibration("monotonic").calibrated);
+	cal.add_sample("monotonic", {2000100, base + 1000000});
+	cal.add_sample("monotonic", {3000100, base + 2000000});
+	ASSERT_TRUE(cal.calibration("monotonic").calibrated);
+	cal.add_sample("monotonic", {3000100, base + 3000000});
+	EXPECT_FALSE(cal.calibration("monotonic").calibrated);
+}
+
+TEST(HostClock, RawBoundsAccumulateAndSdkWallTimeFollowsHostEpoch) {
+	agent::FactPipeline pipe({.host_id = "node", .job_id = "train", .clock_error_ns = 200});
+	pipe.add_clock_sample("monotonic", {10000, base});
+	auto raw = wait_event();
+	for (auto* stamp : {raw.mutable_stamp(), raw.mutable_wait()->mutable_end()}) {
+		stamp->set_domain("monotonic");
+		stamp->set_raw_ns(stamp->normalized_ns() - base + 10000);
+		stamp->clear_normalized_ns();
+	}
+	pipe.set_sync({"chrony", true, 500, 50});
+	ASSERT_TRUE(pipe.emit(raw).ok());
+	ASSERT_TRUE(pipe.flush({}).ok());
+	auto data = pipe.drain_batches(base);
+	ASSERT_EQ(data.size(), 1u);
+	const auto& first = data[0].events(0);
+	EXPECT_EQ(first.stamp().raw_ns(), 10000u);
+	EXPECT_EQ(first.stamp().normalized_ns(), base + 500);
+	EXPECT_EQ(first.stamp().uncertainty_ns(), 500000 + 200 + 100 + 50);
+	EXPECT_EQ(first.wait().end().uncertainty_ns(), first.stamp().uncertainty_ns());
+	agent::FactPipeline configured({.host_id = "node", .job_id = "train"});
+	configured.add_clock_sample("monotonic", {10000, base});
+	configured.add_clock_sample("monotonic", {20000, base + 2000000});
+	auto sdk = wait_event();
+	for (auto* stamp : {sdk.mutable_stamp(), sdk.mutable_wait()->mutable_end()})
+		stamp->set_domain("monotonic");
+	ASSERT_TRUE(configured.emit(sdk).ok());
+	ASSERT_TRUE(configured.flush({}).ok());
+	const auto sdk_batches = configured.drain_batches(base);
+	ASSERT_EQ(sdk_batches.size(), 1u);
+	EXPECT_EQ(sdk_batches[0].events(0).stamp().calibration_epoch(), configured.epoch());
+}
+
 TEST(HostClock, ExternalOffsetsExpireAndNeverGrantFalseCertainty) {
 	auto raw = R"({"source":"ptp","observed_ns":1700000000000000000,"offset_ns":-1500,"uncertainty_ns":1000})";
 	auto fresh = agent::parse_sync(raw, base + 100);

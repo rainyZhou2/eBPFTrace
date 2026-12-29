@@ -85,10 +85,12 @@ std::vector<v1::CoverageGap> delivery_gaps(const v1::FactBatch& batch, const std
 	}
 	return gaps;
 }
-void FactPipeline::set_sync(TimeSync sync) {
+void FactPipeline::set_sync(TimeSync sync, std::optional<causality::ClockSample> host_sample) {
 	std::lock_guard lock(mu_);
 	if (sync.offset_ns < -60000000000LL || sync.offset_ns > 60000000000LL || sync.error_ns > 120000000000ULL)
 		throw std::invalid_argument("invalid time synchronization bounds");
+	if (host_sample)
+		calibrator_.add_sample("monotonic", *host_sample);
 	if (!sync_.source.empty() &&
 	    (sync.source != sync_.source || sync.synced != sync_.synced ||
 	     static_cast<uint64_t>(std::abs(sync.offset_ns - sync_.offset_ns)) > sync.error_ns + sync_.error_ns))
@@ -142,6 +144,51 @@ void FactPipeline::update_persisted_counts(v1::FactBatch& batch) {
 	}
 }
 
+void FactPipeline::normalize(v1::ClockStamp& stamp) const {
+	auto add_error = [&](uint64_t extra) {
+		if (stamp.has_uncertainty_ns() && stamp.uncertainty_ns() <= UINT64_MAX - extra)
+			stamp.set_uncertainty_ns(stamp.uncertainty_ns() + extra);
+		else
+			stamp.clear_uncertainty_ns();
+	};
+	const bool from_raw = !stamp.has_normalized_ns();
+	if (from_raw) {
+		const auto provider_error = stamp.uncertainty_ns();
+		const auto domain = stamp.domain();
+		calibrator_.apply(domain, stamp.raw_ns(), stamp);
+		if (!stamp.calibration_epoch())
+			stamp.set_calibration_epoch(1);
+		add_error(provider_error);
+		add_error(cfg_.clock_error_ns);
+	}
+	const auto host = calibrator_.calibration("monotonic");
+	// A locally fitted monotonic stamp already carries the host epoch. SDK-normalized stamps do not.
+	const auto bump = sync_epoch_ + (from_raw && stamp.domain() == "monotonic" ? 0 : host.epoch - 1);
+	if (!stamp.calibration_epoch() || stamp.calibration_epoch() > UINT64_MAX - bump)
+		stamp.set_calibration_epoch(0);
+	else
+		stamp.set_calibration_epoch(stamp.calibration_epoch() + bump);
+	if (!stamp.has_normalized_ns())
+		return;
+	if (host.epoch > 1 && !host.calibrated)
+		stamp.clear_uncertainty_ns();
+	if (sync_.source.empty())
+		return;
+	if (!sync_.synced) {
+		stamp.clear_uncertainty_ns();
+		return;
+	}
+	add_error(sync_.error_ns);
+	const auto t = stamp.normalized_ns();
+	if ((sync_.offset_ns > 0 && t > INT64_MAX - sync_.offset_ns) ||
+	    (sync_.offset_ns < 0 && t < INT64_MIN - sync_.offset_ns)) {
+		stamp.clear_normalized_ns();
+		stamp.clear_uncertainty_ns();
+	} else {
+		stamp.set_normalized_ns(t + sync_.offset_ns);
+	}
+}
+
 causality::Status FactPipeline::emit(v1::Event event) {
 	using causality::Status;
 	std::lock_guard lock(mu_);
@@ -166,52 +213,20 @@ causality::Status FactPipeline::emit(v1::Event event) {
 			return Status::Invalid("source sequence exhausted");
 		id->set_sequence(seq + 1);
 	}
-	auto normalize = [&](v1::ClockStamp* stamp) {
-		if (!stamp)
-			return;
-		if (!stamp->has_normalized_ns()) {
-			auto domain = stamp->domain();
-			calibrator_.apply(domain, stamp->raw_ns(), *stamp);
-			// Preserve uncalibrated device time without inventing a wall clock.
-			if (!stamp->calibration_epoch())
-				stamp->set_calibration_epoch(1);
-			if (stamp->has_uncertainty_ns())
-				stamp->set_uncertainty_ns(std::max(stamp->uncertainty_ns(), cfg_.clock_error_ns));
-		}
-		if (sync_.source.empty() || !stamp->has_normalized_ns())
-			return;
-		if (!sync_.synced || !stamp->has_uncertainty_ns() ||
-		    stamp->uncertainty_ns() > UINT64_MAX - sync_.error_ns)
-			stamp->clear_uncertainty_ns();
-		else
-			stamp->set_uncertainty_ns(stamp->uncertainty_ns() + sync_.error_ns);
-		const auto t = stamp->normalized_ns();
-		if ((sync_.offset_ns > 0 && t > INT64_MAX - sync_.offset_ns) ||
-		    (sync_.offset_ns < 0 && t < INT64_MIN - sync_.offset_ns)) {
-			stamp->clear_normalized_ns();
-			stamp->clear_uncertainty_ns();
-		} else
-			stamp->set_normalized_ns(t + sync_.offset_ns);
-		const auto bump = sync_epoch_ +
-		                  (stamp->domain() != "monotonic" ? calibrator_.calibration("monotonic").epoch - 1 : 0);
-		if (stamp->calibration_epoch() > UINT64_MAX - bump)
-			stamp->set_calibration_epoch(0);
-		else
-			stamp->set_calibration_epoch(stamp->calibration_epoch() + bump);
-	};
-	normalize(event.mutable_stamp());
-	normalize(finish(event));
+	normalize(*event.mutable_stamp());
+	if (auto* end = finish(event))
+		normalize(*end);
 	if (event.activity().has_coverage_heartbeat()) {
 		auto& pulse = *event.mutable_activity()->mutable_coverage_heartbeat();
 		if (pulse.has_watermark())
-			normalize(pulse.mutable_watermark());
+			normalize(*pulse.mutable_watermark());
 		const auto it = activity_counts_.find(pulse.source());
 		const auto counts = it == activity_counts_.end() ? DeliveryCounts{} : it->second;
 		pulse.set_agent_received(counts.received);
 		pulse.set_agent_persisted(counts.persisted);
 	}
 	if (event.has_coverage_manifest() && event.coverage_manifest().has_watermark())
-		normalize(event.mutable_coverage_manifest()->mutable_watermark());
+		normalize(*event.mutable_coverage_manifest()->mutable_watermark());
 	if (source_terminal(event)) {
 		auto& m = *event.mutable_coverage_manifest();
 		const auto it = source_counts_.find(m.source());

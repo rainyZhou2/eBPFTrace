@@ -5,13 +5,14 @@
 #include <unistd.h>
 #include <array>
 #include <nlohmann/json.hpp>
+#include "platform/json_record.h"
 
 namespace etrace::agent {
 TimeSync parse_sync(std::string_view payload, int64_t now_ns) {
 	const TimeSync invalid{"file"};
 	if (payload.size() > 4096 || payload.empty())
 		return invalid;
-	auto data = nlohmann::json::parse(payload, nullptr, false);
+	auto data = parse_flat_record(payload);
 	if (!data.is_object() || data.size() != 4 || !data.contains("source") || !data.contains("observed_ns") ||
 	    !data.contains("offset_ns") || !data.contains("uncertainty_ns"))
 		return invalid;

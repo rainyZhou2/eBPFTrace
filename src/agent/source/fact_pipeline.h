@@ -4,6 +4,7 @@
 #include <cstdint>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <unordered_map>
@@ -41,13 +42,14 @@ public:
 
 	void persisted(const causality::v1::FactBatch& batch);
 	void update_persisted_counts(causality::v1::FactBatch& batch);
-	void set_sync(TimeSync sync);
+	void set_sync(TimeSync sync, std::optional<causality::ClockSample> host_sample = {});
 	uint64_t epoch() const;
 	void add_clock_sample(const std::string& domain, causality::ClockSample sample);
 	std::vector<causality::v1::FactBatch> drain_batches(int64_t now_ns);
 	uint64_t dropped_count() const noexcept { return dropped_.load(std::memory_order_relaxed); }
 
 private:
+	void normalize(causality::v1::ClockStamp& stamp) const;
 	FactPipelineConfig cfg_;
 	mutable std::mutex mu_;
 	TimeSync sync_;

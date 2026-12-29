@@ -243,9 +243,8 @@ void FactRuntime::sample_clock() {
 	auto width = std::chrono::duration_cast<Duration>(Clock::now() - start);
 	const auto mono = std::chrono::duration_cast<Duration>(start.time_since_epoch()) + width / 2;
 	sync.error_ns += width.count() / 2;
-	if (options_.clock_mode != "configured")
-		pipeline_.set_sync(sync);
-	pipeline_.add_clock_sample("monotonic", {static_cast<uint64_t>(mono.count()), static_cast<uint64_t>(wall)});
+	pipeline_.set_sync(options_.clock_mode == "configured" ? TimeSync{} : sync,
+	                   causality::ClockSample{static_cast<uint64_t>(mono.count()), static_cast<uint64_t>(wall)});
 	const auto epoch = pipeline_.epoch();
 	synced_.Set(options_.clock_mode == "configured" ? -1 : (sync.synced ? 1 : 0));
 	clock_error_.Set(static_cast<double>(options_.clock_error_ns + sync.error_ns));

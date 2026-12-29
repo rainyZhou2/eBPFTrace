@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -17,6 +18,28 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
+
+func dockerOutput(cmd *exec.Cmd) (string, error) {
+	out, err := cmd.Output()
+	if exit, ok := err.(*exec.ExitError); ok && len(exit.Stderr) > 0 {
+		return "", fmt.Errorf("%w: %s", err, strings.TrimSpace(string(exit.Stderr)))
+	}
+	return strings.TrimSpace(string(out)), err
+}
+
+func TestFleetQueryHTTPSDockerOutput(t *testing.T) {
+	id := strings.Repeat("a1", 32)
+	cmd := exec.CommandContext(t.Context(), "sh", "-c", `echo "Pulling image" >&2; echo "$1"; echo "Image ready" >&2`, "sh", id)
+	got, err := dockerOutput(cmd)
+	if err != nil || got != id {
+		t.Fatalf("detached container ID = %q, error = %v", got, err)
+	}
+
+	cmd = exec.CommandContext(t.Context(), "sh", "-c", `echo "container unavailable" >&2; exit 1`)
+	if _, err := dockerOutput(cmd); err == nil || !strings.Contains(err.Error(), "container unavailable") {
+		t.Fatalf("missing Docker failure diagnostics: %v", err)
+	}
+}
 
 func TestFleetQueryHTTPS(t *testing.T) {
 	if os.Getenv("ETRACE_FLEET_E2E") != "1" {
@@ -62,11 +85,11 @@ func TestFleetQueryHTTPS(t *testing.T) {
 		t.Helper()
 		cmd := exec.CommandContext(ctx, "docker", args...)
 		cmd.Env = append(os.Environ(), "CLICKHOUSE_USER=etrace", "CLICKHOUSE_PASSWORD="+password)
-		out, err := cmd.CombinedOutput()
+		out, err := dockerOutput(cmd)
 		if err != nil {
-			t.Fatalf("Docker test: %v %s", err, out)
+			t.Fatalf("docker %s: %v", args[0], err)
 		}
-		return strings.TrimSpace(string(out))
+		return out
 	}
 	image := os.Getenv("CLICKHOUSE_IMAGE")
 	if image == "" {

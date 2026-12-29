@@ -28,6 +28,16 @@ device_sources:
 
 独立证明进程通过 Agent 的 `trusted_stall_socket` 和 `trusted_stall_pid` 接入，或持专用凭证通过 `etrace causality-push -config <path>` 上报。CLI 的 `input` 可指向文件或标准输入 `-`，`input_format` 支持 `protobuf` 与 `json`。每批只包含同一主机和作业的 `FactBatch`。上传端对证据真实性负责，接入层无法从磁盘拓扑、普通 CUDA 调用或本地完成队列推断远端消费。
 
+CPU 调度和存储窗口使用 [独立来源证明器](../sdk/framework/etrace_source_coverage.py)。配置 Agent 的 `causality.trusted_stall_socket` 和 `trusted_stall_pid`。存储事件经普通 `sdk_socket` 进入，`causality.storage_source_pid` 绑定独立的存储进程，不能与证明器共用 PID。先启动并固定进程身份，待 Agent 发布套接字能力后再发送。
+
+```sh
+python3 sdk/framework/etrace_source_coverage.py --policy /run/etrace/policy.json \
+  --receipt /run/etrace/receipt.json --input /run/etrace/events.json \
+  --socket /run/etrace/trusted.sock
+```
+
+策略和生产者回执必须独立提供相同的主机、作业、来源、证明器、代次及活动类别。类别为 `cpu_scheduler` 或 `storage_request`。输入包含 `events` 数组。仅接受从序号 1 开始的独占、完整、无采样来源。接收与落盘计数由 Agent 填入结束记录。Worker 复核时钟边界、记录摘要及计数。直接上传缺少这些计数的结果不能提升为 `VERIFIED`。来源级覆盖不代表全机覆盖。
+
 调用 [coverage_manifests](../sdk/framework/etrace_device_coverage.py) 时传入采集器在过滤前记录的序号范围、计数、丢失量和刷新后的水位。禁止从收到的数据倒推预期数量。活动流专用于一个设备和一个覆盖窗口，必须覆盖 compute、copy 和 communication 三类活动。换窗口时更新来源和 epoch。证明进程另发 `PROTOCOL_BLOCKED` 区间，绑定首尾清单、上游就绪和本端完成事件。仅有旧版完整标记、来源断档、采样、未验证独占或无法分解的 NCCL 内核时，暴露时间保持未知。检查 `metric_semantics_version`，不得跨版本加总。版本 2 的 `peer_gpu_impact_ns` 为去重下界，不能据此承诺可恢复的 GPU 容量。
 
 ## 值班查询

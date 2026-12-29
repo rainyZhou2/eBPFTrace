@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 #include <httplib.h>
 
+#include <array>
+#include <atomic>
+#include <map>
 #include <nlohmann/json.hpp>
 #include <thread>
 
@@ -10,6 +13,7 @@
 #include "query/http.h"
 #include "query/service.h"
 #include "storage/memory/memory.h"
+#include "tracing/jaeger.h"
 #include "tracing/tempo.h"
 #include "tracing/tracing.h"
 
@@ -241,6 +245,52 @@ TEST(Tempo, TraceQLSearchAndQueryHttpRoute) {
 	EXPECT_EQ(j["traces"][0]["root_name"], "step_42");
 	EXPECT_EQ(j["traces"][0]["duration_ns"], 85'000'000ULL);
 	EXPECT_EQ(j["traces"][0]["span_count"], 2u);
+}
+
+TEST(Interop, DistinguishesTraceStatesAcrossBackendsAndRecoversWithoutLeakingErrors) {
+	const std::string trace = "4bf92f3577b34da6a3ce929d0e0e4736";
+	std::atomic<int> status{503};
+	LoopbackServer server([&](httplib::Server& s) {
+		s.Get(R"(/(tempo|jaeger)/api/(v2/)?traces/(.*))", [&](const auto& req, auto& res) {
+			res.status = status.load();
+			if (res.status != 200) {
+				res.set_content("sensitive diagnostic", "text/plain");
+				return;
+			}
+			if (req.matches[1] == "tempo")
+				res.set_content(
+				        R"({"resourceSpans":[{"scopeSpans":[{"spans":[{"traceId":")" + trace +
+				                R"(","spanId":"bb00000000000001","startTimeUnixNano":"100","endTimeUnixNano":"200"}]}]}]})",
+				        "application/json");
+			else
+				res.set_content(
+				        R"({"data":[{"traceID":")" + trace +
+				                R"(","spans":[{"spanID":"bb00000000000001","startTime":1,"duration":2}]}]})",
+				        "application/json");
+		});
+	});
+	storage::memory::Store store(storage::memory::Options{Duration(0)});
+	query::Service svc(store);
+	tracing::tempo::Backend tempo({server.url() + "/tempo"});
+	tracing::jaeger::Backend jaeger({server.url() + "/jaeger"});
+	for (tracing::Backend* backend : std::array<tracing::Backend*, 2>{&tempo, &jaeger}) {
+		for (const auto& [code, expected] : std::map<int, std::string>{{206, "PARTIAL"},
+		                                                               {401, "PERMISSION_DENIED"},
+		                                                               {403, "PERMISSION_DENIED"},
+		                                                               {404, "NOT_FOUND"},
+		                                                               {503, "TRACE_BACKEND_UNAVAILABLE"}}) {
+			status = code;
+			const auto result = query::to_json(svc.trace_report(backend, trace, {}, 10));
+			EXPECT_EQ(result.value("trace_status", ""), expected);
+			EXPECT_EQ(result.dump().find("sensitive"), std::string::npos);
+		}
+		status = 200;
+		auto ok = query::to_json(svc.trace_report(backend, trace, {}, 10));
+		EXPECT_EQ(ok["trace_status"], "AVAILABLE");
+		auto mismatch = query::to_json(svc.trace_report(backend, std::string(32, '1'), {}, 10));
+		EXPECT_EQ(mismatch["trace_status"], "PARTIAL");
+		EXPECT_FALSE(mismatch.contains("spans"));
+	}
 }
 
 TEST(Tempo, ValidationRejectsInvalidOptions) {

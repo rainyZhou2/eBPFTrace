@@ -20,6 +20,16 @@ public:
 	NotFound() : Error("trace not found") {}
 };
 
+class PermissionDenied : public Error {
+public:
+	PermissionDenied() : Error("trace backend denied access") {}
+};
+
+class PartialResponse : public Error {
+public:
+	PartialResponse() : Error("incomplete or conflicting trace response") {}
+};
+
 class Unsupported : public Error {
 public:
 	explicit Unsupported(const std::string& msg) : Error(msg) {}
@@ -69,6 +79,8 @@ public:
 		throw Unsupported("trace search is not supported by the configured trace backend");
 	}
 };
+
+void check_http_status(int status);
 
 // open returns nullptr when no driver is configured. Supported drivers:
 // "jaeger", "tempo", and "storage" (when reader != nullptr).

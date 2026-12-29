@@ -1,0 +1,10 @@
+syntax = "proto3";
+
+package etrace.interop.tempo;
+
+message TraceResponse {
+  bytes trace = 1;
+  optional bytes metrics = 2;
+  uint32 status = 3;
+  string message = 4;
+}

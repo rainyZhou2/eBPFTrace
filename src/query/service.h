@@ -50,6 +50,10 @@ struct SpanOffCPU {
 	std::vector<storage::Event> events;
 };
 
+enum class TraceStatus { available, not_configured, not_found, denied, partial, unavailable };
+enum class ProfileStatus { available, missing, unavailable };
+enum class CorrelationStatus { linked, unlinked, partial, unknown };
+
 struct TraceReport {
 	std::string trace_id;
 	std::vector<SpanOffCPU> spans;
@@ -57,6 +61,10 @@ struct TraceReport {
 	uint64_t offcpu_total_ns = 0;
 	std::vector<CausePath> causes;
 	std::string partial;
+	TraceStatus trace_status = TraceStatus::not_configured;
+	ProfileStatus profile_status = ProfileStatus::missing;
+	CorrelationStatus correlation = CorrelationStatus::unknown;
+	bool details_truncated = false;
 };
 
 Json to_json(const TraceReport& r);

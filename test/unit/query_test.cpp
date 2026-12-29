@@ -144,6 +144,50 @@ TEST(Query, TraceReportAttributesToSpans) {
 	EXPECT_FALSE(j.contains("spans"));
 }
 
+TEST(Query, IsolatesTraceAndProfileFailuresAndRejectsAmbiguousSpanTrees) {
+	Seeded s;
+	query::Service svc(s.store);
+	const tracing::Span span{"00f067aa0ba902b7", "", "work", "api", s.now - 1s, s.now, {}};
+	FakeBackend good({span});
+	auto report = [&](tracing::Backend* backend) {
+		return query::to_json(svc.trace_report(backend, kTraceID, s.window, 100));
+	};
+	EXPECT_EQ(report(&good)["correlation_status"], "LINKED");
+	EXPECT_EQ(report(nullptr)["trace_status"], "NOT_CONFIGURED");
+	FakeBackend empty({});
+	EXPECT_EQ(report(&empty)["trace_status"], "NOT_FOUND");
+	auto other = span;
+	other.span_id = "0000000000000002";
+	FakeBackend unrelated({other});
+	EXPECT_EQ(report(&unrelated)["correlation_status"], "UNLINKED");
+	FakeBackend duplicates({span, span});
+	EXPECT_EQ(report(&duplicates)["trace_status"], "PARTIAL");
+	auto cyclic = span;
+	cyclic.parent_id = span.span_id;
+	FakeBackend cycle({cyclic});
+	auto rejected = report(&cycle);
+	EXPECT_EQ(rejected["trace_status"], "PARTIAL");
+	EXPECT_FALSE(rejected.contains("spans"));
+	EXPECT_EQ(rejected["unattributed_events"].size(), 1u);
+	struct FailedReader final : storage::Reader {
+		std::vector<storage::ChainValue> offcpu_chains(const storage::ChainQuery&) override {
+			throw Error("fail");
+		}
+		std::vector<storage::Event> events(const storage::EventQuery&) override { throw Error("fail"); }
+		void visit_events(const storage::EventQuery&, const storage::EventVisitor& visit) override {
+			visit(storage::Event{.comm = "incomplete"});
+			throw Error("sensitive downstream diagnostic");
+		}
+	} failed;
+	auto result = query::to_json(query::Service(failed).trace_report(&good, kTraceID, s.window, 10));
+	EXPECT_EQ(result["profile_status"], "PROFILE_BACKEND_UNAVAILABLE");
+	EXPECT_EQ(result["trace_status"], "AVAILABLE");
+	EXPECT_EQ(result["spans"].size(), 1u);
+	EXPECT_FALSE(result.contains("offcpu_total_ns"));
+	EXPECT_EQ(result.dump().find("sensitive"), std::string::npos);
+	EXPECT_EQ(result.dump().find("incomplete"), std::string::npos);
+}
+
 TEST(Query, ProfileMatchesFlamePaths) {
 	Seeded s;
 	query::Service svc(s.store);

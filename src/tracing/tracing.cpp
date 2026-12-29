@@ -7,6 +7,22 @@
 
 namespace etrace::tracing {
 
+void check_http_status(int status) {
+	switch (status) {
+		case 200:
+			return;
+		case 404:
+			throw NotFound();
+		case 401:
+		case 403:
+			throw PermissionDenied();
+		case 206:
+			throw PartialResponse();
+		default:
+			throw Error(std::format("trace backend returned HTTP {}", status));
+	}
+}
+
 std::unique_ptr<Backend> open(const config::Plugin& cfg, storage::Reader* reader) {
 	if (cfg.driver.empty()) {
 		return nullptr;

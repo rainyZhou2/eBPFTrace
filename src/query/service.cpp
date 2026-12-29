@@ -1,8 +1,10 @@
 #include "query/service.h"
 
 #include <algorithm>
+#include <array>
 #include <unordered_map>
 #include <unordered_set>
+#include "platform/hex.h"
 
 namespace etrace::query {
 
@@ -206,6 +208,30 @@ Duration clip(Time s, Time e, Time lo, Time hi) {
 	return e - s;
 }
 
+using SpanIndex = std::unordered_map<std::string, size_t>;
+
+std::vector<size_t> span_order(const std::vector<tracing::Span>& spans, SpanIndex& index) {
+	for (size_t i = 0; i < spans.size(); ++i) {
+		const auto& span = spans[i];
+		if (!is_lower_hex(span.span_id, 16) || span.span_id == "0000000000000000" || span.start < Time{} ||
+		    span.end < span.start || !index.emplace(span.span_id, i).second)
+			throw tracing::PartialResponse();
+	}
+	std::vector<size_t> children(spans.size()), order;
+	for (const auto& span : spans)
+		if (auto parent = index.find(span.parent_id); parent != index.end())
+			++children[parent->second];
+	for (size_t i = 0; i < spans.size(); ++i)
+		if (!children[i])
+			order.push_back(i);
+	for (size_t i = 0; i < order.size(); ++i)
+		if (auto p = index.find(spans[order[i]].parent_id); p != index.end() && !--children[p->second])
+			order.push_back(p->second);
+	if (order.size() != spans.size())
+		throw tracing::PartialResponse();
+	return order;
+}
+
 }  // namespace
 
 TraceReport Service::trace_report(tracing::Backend* backend, const std::string& trace_id, const storage::Filter& f,
@@ -215,55 +241,87 @@ TraceReport Service::trace_report(tracing::Backend* backend, const std::string& 
 	eq.trace_id = trace_id;
 	TraceReport rep;
 	rep.trace_id = trace_id;
-	std::vector<tracing::Span> spans;
-	if (backend == nullptr) {
+	SpanIndex idx;
+	std::vector<size_t> order;
+	if (!backend) {
 		rep.partial = "no trace backend configured";
 	} else {
 		try {
-			spans = backend->trace(trace_id);
-		} catch (const std::exception& e) {
-			rep.partial = std::string("trace backend: ") + e.what();
+			auto spans = backend->trace(trace_id);
+			if (spans.empty())
+				throw tracing::NotFound();
+			order = span_order(spans, idx);
+			rep.spans.reserve(spans.size());
+			for (auto& span : spans) {
+				const auto duration = static_cast<uint64_t>(span.duration().count());
+				rep.spans.push_back({std::move(span), duration});
+			}
+			rep.trace_status = TraceStatus::available;
+		} catch (const tracing::NotFound&) {
+			rep.trace_status = TraceStatus::not_found;
+			rep.partial = "trace not found";
+		} catch (const tracing::PermissionDenied&) {
+			rep.trace_status = TraceStatus::denied;
+			rep.partial = "trace backend denied access";
+		} catch (const tracing::PartialResponse&) {
+			rep.trace_status = TraceStatus::partial;
+			rep.partial = "incomplete or conflicting trace response";
+			idx.clear();
+		} catch (const std::exception&) {
+			rep.trace_status = TraceStatus::unavailable;
+			rep.partial = "trace backend unavailable";
 		}
-	}
-	std::unordered_map<std::string, size_t> idx;
-	rep.spans.reserve(spans.size());
-	for (size_t i = 0; i < spans.size(); i++) {
-		rep.spans.push_back(SpanOffCPU{spans[i], static_cast<uint64_t>(spans[i].duration().count()), 0, 0, {}});
-		idx[spans[i].span_id] = i;
 	}
 	CausePaths causes;
-	size_t detail_count = 0;
-	reader_.visit_events(eq, [&](storage::Event e) {
-		const auto duration = static_cast<uint64_t>((e.end - e.start).count());
-		rep.offcpu_total_ns += duration;
-		causes.add(e.comm, e.stack, e.chain, duration, 1);
-		const bool keep_detail = limit <= 0 || detail_count < static_cast<size_t>(limit);
-		detail_count += keep_detail;
-		auto it = idx.find(e.span_id);
-		if (it == idx.end()) {
-			if (keep_detail) {
-				rep.unattributed.push_back(std::move(e));
+	size_t linked = 0, unmatched = 0;
+	try {
+		reader_.visit_events(eq, [&](storage::Event e) {
+			if (e.end < e.start || e.start < Time{})
+				throw Error("invalid event interval");
+			const auto duration = static_cast<uint64_t>((e.end - e.start).count());
+			rep.offcpu_total_ns += duration;
+			causes.add(e.comm, e.stack, e.chain, duration, 1);
+			const bool keep = limit <= 0 || linked + unmatched < static_cast<size_t>(limit);
+			rep.details_truncated |= !keep;
+			auto it = idx.find(e.span_id);
+			if (it == idx.end()) {
+				++unmatched;
+				if (keep)
+					rep.unattributed.push_back(std::move(e));
+				return;
 			}
-			return;
+			++linked;
+			auto& target = rep.spans[it->second];
+			target.self_offcpu_ns += clip(e.start, e.end, target.span.start, target.span.end).count();
+			if (keep)
+				target.events.push_back(std::move(e));
+		});
+		rep.causes = std::move(causes).finish(0);
+		for (auto i : order) {
+			auto& span = rep.spans[i];
+			span.offcpu_ns += span.self_offcpu_ns;
+			if (auto parent = idx.find(span.span.parent_id); parent != idx.end())
+				rep.spans[parent->second].offcpu_ns += span.offcpu_ns;
 		}
-		size_t i = it->second;
-		auto d = static_cast<uint64_t>(
-		        clip(e.start, e.end, rep.spans[i].span.start, rep.spans[i].span.end).count());
-		rep.spans[i].self_offcpu_ns += d;
-		if (keep_detail) {
-			rep.spans[i].events.push_back(std::move(e));
+		if (linked || unmatched)
+			rep.profile_status = ProfileStatus::available;
+		if (rep.trace_status == TraceStatus::available || rep.trace_status == TraceStatus::not_found)
+			rep.correlation = !linked     ? CorrelationStatus::unlinked
+			                  : unmatched ? CorrelationStatus::partial
+			                              : CorrelationStatus::linked;
+	} catch (const Error&) {
+		rep.profile_status = ProfileStatus::unavailable;
+		rep.unattributed.clear();
+		rep.details_truncated = false;
+		rep.offcpu_total_ns = 0;
+		for (auto& span : rep.spans) {
+			span.events.clear();
+			span.self_offcpu_ns = span.offcpu_ns = 0;
 		}
-		size_t j = i;
-		for (size_t seen = 0; seen <= spans.size(); seen++) {
-			rep.spans[j].offcpu_ns += d;
-			auto p = idx.find(rep.spans[j].span.parent_id);
-			if (p == idx.end()) {
-				break;
-			}
-			j = p->second;
-		}
-	});
-	rep.causes = std::move(causes).finish(0);
+		if (!rep.partial.empty())
+			rep.partial += ", ";
+		rep.partial += "profile backend unavailable";
+	}
 	std::stable_sort(rep.spans.begin(), rep.spans.end(),
 	                 [](const auto& a, const auto& b) { return a.span.start < b.span.start; });
 	return rep;
@@ -310,6 +368,14 @@ Json to_json(const std::vector<CausePath>& cs) {
 Json to_json(const TraceReport& r) {
 	Json j;
 	j["trace_id"] = r.trace_id;
+	static constexpr std::array traces = {"AVAILABLE",         "NOT_CONFIGURED", "NOT_FOUND",
+	                                      "PERMISSION_DENIED", "PARTIAL",        "TRACE_BACKEND_UNAVAILABLE"};
+	static constexpr std::array profiles = {"AVAILABLE", "NOT_FOUND", "PROFILE_BACKEND_UNAVAILABLE"};
+	static constexpr std::array links = {"LINKED", "UNLINKED", "PARTIAL", "UNKNOWN"};
+	j["trace_status"] = traces.at(static_cast<size_t>(r.trace_status));
+	j["profile_status"] = profiles.at(static_cast<size_t>(r.profile_status));
+	j["correlation_status"] = links.at(static_cast<size_t>(r.correlation));
+	j["details_truncated"] = r.details_truncated;
 	if (!r.spans.empty()) {
 		auto& arr = j["spans"] = Json::array();
 		for (const auto& s : r.spans) {
@@ -328,8 +394,10 @@ Json to_json(const TraceReport& r) {
 				sj["attributes"] = s.span.attrs;
 			}
 			sj["duration_ns"] = s.duration_ns;
-			sj["offcpu_ns"] = s.offcpu_ns;
-			sj["self_offcpu_ns"] = s.self_offcpu_ns;
+			if (r.profile_status != ProfileStatus::unavailable) {
+				sj["offcpu_ns"] = s.offcpu_ns;
+				sj["self_offcpu_ns"] = s.self_offcpu_ns;
+			}
 			if (!s.events.empty()) {
 				sj["events"] = to_json(s.events);
 			}
@@ -339,8 +407,10 @@ Json to_json(const TraceReport& r) {
 	if (!r.unattributed.empty()) {
 		j["unattributed_events"] = to_json(r.unattributed);
 	}
-	j["offcpu_total_ns"] = r.offcpu_total_ns;
-	j["causes"] = to_json(r.causes);
+	if (r.profile_status != ProfileStatus::unavailable) {
+		j["offcpu_total_ns"] = r.offcpu_total_ns;
+		j["causes"] = to_json(r.causes);
+	}
 	if (!r.partial.empty()) {
 		j["partial"] = r.partial;
 	}

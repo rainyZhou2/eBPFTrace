@@ -8,6 +8,7 @@
 #include <nlohmann/json.hpp>
 #include <span>
 
+#include "etrace/interop/tempo.pb.h"
 #include "opentelemetry/proto/common/v1/common.pb.h"
 #include "opentelemetry/proto/trace/v1/trace.pb.h"
 #include "platform/hex.h"
@@ -202,7 +203,7 @@ std::string json_any_to_string(const nlohmann::json& v) {
 	return "";
 }
 
-std::vector<Span> convert_proto(const opentelemetry::proto::trace::v1::TracesData& td) {
+std::vector<Span> convert_proto(const opentelemetry::proto::trace::v1::TracesData& td, const std::string& trace_id) {
 	std::vector<Span> out;
 	for (const auto& rs : td.resource_spans()) {
 		std::string service;
@@ -216,10 +217,16 @@ std::vector<Span> convert_proto(const opentelemetry::proto::trace::v1::TracesDat
 		}
 		for (const auto& ss : rs.scope_spans()) {
 			for (const auto& s : ss.spans()) {
+				if (s.trace_id().size() != 16 || bytes_to_id_hex(s.trace_id(), 32) != trace_id ||
+				    s.span_id().size() != 8 ||
+				    (!s.parent_span_id().empty() && s.parent_span_id().size() != 8) ||
+				    s.end_time_unix_nano() > INT64_MAX ||
+				    s.start_time_unix_nano() > s.end_time_unix_nano())
+					throw PartialResponse();
 				Span sp;
 				sp.span_id = bytes_to_id_hex(s.span_id(), 16);
 				if (sp.span_id.empty()) {
-					continue;
+					throw PartialResponse();
 				}
 				sp.parent_id = bytes_to_id_hex(s.parent_span_id(), 16);
 				sp.name = s.name();
@@ -236,8 +243,10 @@ std::vector<Span> convert_proto(const opentelemetry::proto::trace::v1::TracesDat
 	return out;
 }
 
-std::vector<Span> convert_json(const std::string& body) {
+std::vector<Span> convert_json(const std::string& body, const std::string& trace_id) {
 	nlohmann::json root = nlohmann::json::parse(body);
+	if (root.contains("status") && root["status"] != 0 && root["status"] != "COMPLETE")
+		throw PartialResponse();
 	// Tempo v2 JSON sometimes wraps under `trace.resourceSpans`, OTLP uses `resourceSpans`,
 	// and Tempo v1 uses `batches`.
 	const nlohmann::json* batches = nullptr;
@@ -248,16 +257,18 @@ std::vector<Span> convert_json(const std::string& body) {
 	} else if (auto t = root.find("trace"); t != root.end() && t->is_object()) {
 		if (auto trs = t->find("resourceSpans"); trs != t->end() && trs->is_array()) {
 			batches = &(*trs);
+		} else if (auto nested = t->find("batches"); nested != t->end() && nested->is_array()) {
+			batches = &(*nested);
 		}
 	}
 	if (!batches) {
-		return {};
+		throw PartialResponse();
 	}
 
 	std::vector<Span> out;
 	for (const auto& rs : *batches) {
 		if (!rs.is_object()) {
-			continue;
+			throw PartialResponse();
 		}
 		std::string service;
 		if (auto res_it = rs.find("resource"); res_it != rs.end() && res_it->is_object()) {
@@ -276,26 +287,32 @@ std::vector<Span> convert_json(const std::string& body) {
 			scopes = &(*leg);
 		}
 		if (!scopes) {
-			continue;
+			throw PartialResponse();
 		}
 		for (const auto& ss : *scopes) {
-			if (!ss.is_object()) {
-				continue;
+			if (!ss.is_object() || !ss.at("spans").is_array()) {
+				throw PartialResponse();
 			}
 			for (const auto& s : ss.value("spans", nlohmann::json::array())) {
 				if (!s.is_object()) {
-					continue;
+					throw PartialResponse();
 				}
+				if (s.contains("traceId") && json_id_to_hex(s.value("traceId", ""), 16) != trace_id)
+					throw PartialResponse();
 				Span sp;
 				sp.span_id = json_id_to_hex(s.value("spanId", ""), 8);
 				if (sp.span_id.empty()) {
-					continue;
+					throw PartialResponse();
 				}
 				sp.parent_id = json_id_to_hex(s.value("parentSpanId", ""), 8);
 				sp.name = s.value("name", "");
 				sp.service = service;
-				sp.start = from_unix_nano(static_cast<int64_t>(parse_u64_json(s, "startTimeUnixNano")));
-				sp.end = from_unix_nano(static_cast<int64_t>(parse_u64_json(s, "endTimeUnixNano")));
+				const auto start = parse_u64_json(s, "startTimeUnixNano"),
+				           end = parse_u64_json(s, "endTimeUnixNano");
+				if (end > INT64_MAX || end < start)
+					throw PartialResponse();
+				sp.start = from_unix_nano(start);
+				sp.end = from_unix_nano(end);
 				for (const auto& kv : s.value("attributes", nlohmann::json::array())) {
 					if (kv.is_object() && kv.contains("key")) {
 						sp.attrs[kv.value("key", "")] =
@@ -326,20 +343,14 @@ bool looks_like_json(std::string_view content_type, std::string_view body) {
 	return false;
 }
 
-std::string trim_error_body(const std::string& body) {
-	auto msg = body.substr(0, 512);
-	while (!msg.empty() && std::isspace(static_cast<unsigned char>(msg.back()))) {
-		msg.pop_back();
-	}
-	return msg;
-}
-
 }  // namespace
 
 void Options::validate() const {
 	if (!parse_http_url(url)) {
 		throw Error("tempo: url must be an http(s) URL");
 	}
+	if (token.find_first_of("\r\n") != std::string::npos || tenant_id.find_first_of("\r\n") != std::string::npos)
+		throw Error("invalid Tempo header");
 	if (timeout <= Duration(0)) {
 		throw Error("tempo: timeout must be positive");
 	}
@@ -361,6 +372,7 @@ Backend::Backend(Options o) : opts_(std::move(o)), base_(*parse_http_url(opts_.u
 std::vector<Span> Backend::trace(const std::string& trace_id) {
 	httplib::Client cli(base_.origin());
 	auto usecs = std::chrono::duration_cast<std::chrono::microseconds>(opts_.timeout);
+	cli.set_max_timeout(opts_.timeout);
 	cli.set_connection_timeout(usecs);
 	cli.set_read_timeout(usecs);
 	cli.set_write_timeout(usecs);
@@ -409,36 +421,36 @@ std::vector<Span> Backend::trace(const std::string& trace_id) {
 	if (status == 404 || status == 405) {
 		status = fetch(base_.path + "/api/traces/" + escaped, body, content_type);
 	}
-	if (status == 404) {
-		throw NotFound();
-	}
-	if (status != 200) {
-		throw Error(std::format("tempo: status {}: {}", status, trim_error_body(body)));
-	}
-
+	check_http_status(status);
 	std::vector<Span> spans;
 	if (looks_like_json(content_type, body)) {
 		try {
-			spans = convert_json(body);
-		} catch (const nlohmann::json::exception& e) {
-			throw Error(std::format("tempo: decode json: {}", e.what()));
+			spans = convert_json(body, trace_id);
+		} catch (const nlohmann::json::exception&) {
+			throw PartialResponse();
 		}
 	} else {
+		interop::tempo::TraceResponse response;
+		if (!response.ParseFromString(body) || response.status() || !response.message().empty())
+			throw PartialResponse();
 		opentelemetry::proto::trace::v1::TracesData td;
-		if (!td.ParseFromString(body)) {
-			throw Error("tempo: decode protobuf TracesData failed");
+		if (!response.has_metrics() && td.ParseFromString(body))
+			spans = convert_proto(td, trace_id);
+		if (spans.empty()) {
+			if (!td.ParseFromString(response.trace()))
+				throw PartialResponse();
+			spans = convert_proto(td, trace_id);
 		}
-		spans = convert_proto(td);
 	}
-	if (spans.empty()) {
+	if (spans.empty())
 		throw NotFound();
-	}
 	return spans;
 }
 
 std::vector<TraceSummary> Backend::search(const SearchQuery& q) {
 	httplib::Client cli(base_.origin());
 	auto usecs = std::chrono::duration_cast<std::chrono::microseconds>(opts_.timeout);
+	cli.set_max_timeout(opts_.timeout);
 	cli.set_connection_timeout(usecs);
 	cli.set_read_timeout(usecs);
 	cli.set_write_timeout(usecs);
@@ -516,15 +528,13 @@ std::vector<TraceSummary> Backend::search(const SearchQuery& q) {
 	if (!res) {
 		throw Error(std::format("tempo: {}", httplib::to_string(res.error())));
 	}
-	if (res->status != 200) {
-		throw Error(std::format("tempo: status {}: {}", res->status, trim_error_body(body)));
-	}
+	check_http_status(res->status);
 
 	nlohmann::json root;
 	try {
 		root = nlohmann::json::parse(body);
-	} catch (const nlohmann::json::exception& e) {
-		throw Error(std::format("tempo: decode search: {}", e.what()));
+	} catch (const nlohmann::json::exception&) {
+		throw PartialResponse();
 	}
 
 	std::vector<TraceSummary> out;

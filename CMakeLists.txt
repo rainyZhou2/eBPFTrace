@@ -110,6 +110,7 @@ target_include_directories(etrace_proto PUBLIC ${PROTO_OUT})
 target_link_libraries(etrace_proto PUBLIC etrace_causality_proto protobuf::libprotobuf gRPC::grpc++)
 
 set(OTLP_MSG_PROTOS
+  etrace/interop/tempo.proto
   opentelemetry/proto/common/v1/common.proto
   opentelemetry/proto/resource/v1/resource.proto
   opentelemetry/proto/trace/v1/trace.proto

@@ -4,6 +4,7 @@
 
 #include <format>
 #include <nlohmann/json.hpp>
+#include "platform/hex.h"
 
 namespace etrace::tracing::jaeger {
 
@@ -15,6 +16,9 @@ std::string normalize_id(std::string id, size_t width) {
 	for (auto& c : id) {
 		c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
 	}
+	if (id.empty() || id.size() > width || !is_lower_hex(id, id.size()) ||
+	    id.find_first_not_of('0') == std::string::npos)
+		throw PartialResponse();
 	if (id.size() < width) {
 		id.insert(0, width - id.size(), '0');
 	}
@@ -34,9 +38,12 @@ std::string tag_value(const nlohmann::json& v) {
 	return v.dump();
 }
 
-std::vector<Span> convert(const nlohmann::json& data) {
+std::vector<Span> convert(const nlohmann::json& data, const std::string& trace_id) {
 	std::vector<Span> out;
 	for (const auto& t : data) {
+		if (normalize_id(t.value("traceID", ""), 32) != trace_id ||
+		    (t.contains("warnings") && !t.at("warnings").empty()) || !t.at("spans").is_array())
+			throw PartialResponse();
 		std::map<std::string, std::string> services;
 		if (auto it = t.find("processes"); it != t.end() && it->is_object()) {
 			for (const auto& [id, p] : it->items()) {
@@ -44,16 +51,23 @@ std::vector<Span> convert(const nlohmann::json& data) {
 			}
 		}
 		for (const auto& s : t.value("spans", nlohmann::json::array())) {
+			if ((s.contains("traceID") && normalize_id(s.value("traceID", ""), 32) != trace_id) ||
+			    (s.contains("warnings") && !s.at("warnings").empty()))
+				throw PartialResponse();
 			Span sp;
 			sp.span_id = normalize_id(s.value("spanID", ""), 16);
 			sp.name = s.value("operationName", "");
 			sp.service = services[s.value("processID", "")];
 			int64_t start = s.value("startTime", int64_t{0});
 			int64_t dur = s.value("duration", int64_t{0});
+			if (start < 0 || dur < 0 || start > INT64_MAX / 1000 - dur)
+				throw PartialResponse();
 			sp.start = from_unix_micro(start);
 			sp.end = from_unix_micro(start + dur);
 			for (const auto& ref : s.value("references", nlohmann::json::array())) {
-				if (ref.value("refType", "") == "CHILD_OF") {
+				if (ref.value("refType", "") == "CHILD_OF" &&
+				    (!ref.contains("traceID") ||
+				     normalize_id(ref.value("traceID", ""), 32) == trace_id)) {
 					sp.parent_id = normalize_id(ref.value("spanID", ""), 16);
 					break;
 				}
@@ -71,6 +85,8 @@ std::vector<Span> convert(const nlohmann::json& data) {
 }  // namespace
 
 void Options::validate() const {
+	if (timeout <= Duration::zero() || token.find_first_of("\r\n") != std::string::npos)
+		throw Error("invalid Jaeger timeout or credentials");
 	if (!parse_http_url(url)) {
 		throw Error("url must be an http(s) URL");
 	}
@@ -85,6 +101,7 @@ Backend::Backend(Options o) : opts_(std::move(o)), base_(*parse_http_url(opts_.u
 std::vector<Span> Backend::trace(const std::string& trace_id) {
 	httplib::Client cli(base_.origin());
 	auto secs = std::chrono::duration_cast<std::chrono::microseconds>(opts_.timeout);
+	cli.set_max_timeout(opts_.timeout);
 	cli.set_connection_timeout(secs);
 	cli.set_read_timeout(secs);
 	cli.set_write_timeout(secs);
@@ -109,25 +126,20 @@ std::vector<Span> Backend::trace(const std::string& trace_id) {
 	if (!res) {
 		throw Error(std::format("jaeger: {}", httplib::to_string(res.error())));
 	}
-	if (res->status == 404) {
-		throw NotFound();
-	}
-	if (res->status != 200) {
-		auto msg = body.substr(0, 512);
-		while (!msg.empty() && std::isspace(static_cast<unsigned char>(msg.back()))) {
-			msg.pop_back();
-		}
-		throw Error(std::format("jaeger: status {}: {}", res->status, msg));
-	}
-	nlohmann::json data;
+	check_http_status(res->status);
 	try {
-		data = nlohmann::json::parse(body).value("data", nlohmann::json::array());
-		if (data.empty()) {
+		const auto root = nlohmann::json::parse(body);
+		if ((root.contains("errors") && !root.at("errors").empty()) || !root.at("data").is_array())
+			throw PartialResponse();
+		const auto& data = root.at("data");
+		if (data.empty())
 			throw NotFound();
-		}
-		return convert(data);
-	} catch (const nlohmann::json::exception& e) {
-		throw Error(std::format("jaeger: decode: {}", e.what()));
+		auto spans = convert(data, trace_id);
+		if (spans.empty())
+			throw PartialResponse();
+		return spans;
+	} catch (const nlohmann::json::exception&) {
+		throw PartialResponse();
 	}
 }
 

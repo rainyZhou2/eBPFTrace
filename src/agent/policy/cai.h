@@ -2,6 +2,7 @@
 
 #include <chrono>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -66,6 +67,7 @@ public:
 	explicit CaiController(CaiBudget budget = {});
 
 	CaiState state() const noexcept { return state_; }
+	bool queue_limited() const noexcept { return queue_limited_; }
 	const std::vector<std::string>& active_sources() const noexcept { return active_sources_; }
 
 	CaiAction trigger(std::chrono::steady_clock::time_point now, const causality::v1::ProbePlan& plan,
@@ -74,6 +76,7 @@ public:
 	CaiAction cancel(std::chrono::steady_clock::time_point now);
 
 private:
+	bool within_budget(std::chrono::steady_clock::time_point now, const CaiTelemetry& telemetry);
 	CaiAction enter_degraded(std::chrono::steady_clock::time_point now);
 	CaiAction enter_cooldown(std::chrono::steady_clock::time_point now);
 
@@ -81,6 +84,8 @@ private:
 	CaiState state_ = CaiState::baseline;
 	std::chrono::steady_clock::time_point state_entered_{};
 	std::chrono::steady_clock::time_point ttl_deadline_{};
+	std::optional<std::chrono::steady_clock::time_point> high_since_, drained_since_;
+	bool queue_limited_ = false;
 	std::vector<std::string> active_sources_;
 };
 

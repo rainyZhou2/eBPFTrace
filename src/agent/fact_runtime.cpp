@@ -190,7 +190,8 @@ FactRuntime::FactRuntime(FactOptions options, const grpcexp::Options& transport,
       retries_(deps.registry.counter("etrace_agent_fact_retries_total")),
       sent_(deps.registry.counter("etrace_agent_fact_batches_sent_total")),
       state_(deps.registry.gauge("etrace_agent_probe_state")),
-      bpf_known_(deps.registry.gauge("etrace_agent_bpf_runtime_known")) {
+      bpf_known_(deps.registry.gauge("etrace_agent_bpf_runtime_known")),
+      queue_limited_(deps.registry.gauge("etrace_agent_probe_queue_limited")) {
 	telemetry_.set_bpf_cpu_ratio(-1);
 	sample_clock();
 	if (!options_.trusted_stall_socket.empty())
@@ -578,10 +579,6 @@ void FactRuntime::control(std::stop_token stop) {
 	req.set_control_version(2);
 	uint64_t policy_epoch = 0;
 	auto refresh_profile = Clock::time_point::min();
-	auto next_pressure = Clock::time_point::min();
-	unsigned high_pressure = 0;
-	bool blocked = false;
-	auto restored = Clock::time_point{};
 	auto observe_apply = [&](Clock::time_point started, const char* state) {
 		const auto& tier = options_.cluster_tier;
 		apply_latency_
@@ -693,7 +690,7 @@ void FactRuntime::control(std::stop_token stop) {
 			if (action.probes_changed && active.has_plan() && action.state != policy::CaiState::targeted) {
 				audit(active,
 				      action.state == policy::CaiState::cooldown && !cancel ? "EXPIRED" : "REVOKED",
-				      "baseline_restored");
+				      controller_.queue_limited() ? "queue_pressure" : "baseline_restored");
 				policy_epoch = std::max(policy_epoch, active.policy_epoch() + 1);
 				active.Clear();
 			}
@@ -708,23 +705,9 @@ void FactRuntime::control(std::stop_token stop) {
 	};
 	auto sample = [&](Clock::time_point t) {
 		health.kill_switch = freeze_state(options_.kill_file) != FreezeState::active;
-		health.queue_saturation = static_cast<double>(queue_.bytes()) / max_bytes_;
-		if (t >= next_pressure) {
-			next_pressure = t + 5s;
-			high_pressure = health.queue_saturation > .8 ? std::min(3u, high_pressure + 1) : 0;
-			blocked |= high_pressure == 3;
-		}
-		blocked |= health.queue_saturation > health.max_queue_saturation;
-		if (blocked) {
-			if (health.queue_saturation >= .6 || !health.healthy())
-				restored = {};
-			else if (restored == Clock::time_point{})
-				restored = t;
-			else if (t - restored >= options_.probe_cooldown) {
-				blocked = false;
-				restored = {};
-			}
-		}
+		health.queue_saturation =
+		        std::max(static_cast<double>(queue_.bytes()) / max_bytes_,
+		                 static_cast<double>(outcomes_.bytes()) / std::min<int64_t>(max_bytes_, 4 << 20));
 		if (t - last_tick >= 1s) {
 			auto current = std::clock();
 			auto interval = std::chrono::duration<double>(t - last_tick).count();
@@ -766,6 +749,7 @@ void FactRuntime::control(std::stop_token stop) {
 		sample(t);
 		auto action = update(false);
 		const auto current_state = controller_.state();
+		queue_limited_.Set(controller_.queue_limited() ? 1 : 0);
 		if (current_state != policy::CaiState::targeted && current_state != policy::CaiState::baseline)
 			capture_.cancel();
 		capture_allowed_ = health.healthy() && (current_state == policy::CaiState::baseline ||
@@ -862,10 +846,6 @@ void FactRuntime::control(std::stop_token stop) {
 		const auto& plan = assigned.plan();
 		if (plan.host() != host_ || plan.provider() != "etrace-linux" || plan.sources_size() > 8)
 			continue;
-		if (blocked) {
-			audit(assigned, "REJECTED", "queue_pressure");
-			continue;
-		}
 		auto capabilities = catalog(source_->capabilities(), options_);
 		auto remaining = (assigned.expires_ns() - unix_nano(now())) / 1000000000;
 		if (remaining <= 0 || remaining > 300)

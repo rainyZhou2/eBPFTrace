@@ -45,6 +45,7 @@ public:
 
 	const HistoryRing& history() const noexcept { return history_; }
 	CaiState state() const noexcept { return cai_.state(); }
+	bool queue_limited() const noexcept { return cai_.queue_limited(); }
 
 private:
 	void push_policy(const CaiAction& action, std::chrono::steady_clock::time_point now, uint32_t ttl = 0);

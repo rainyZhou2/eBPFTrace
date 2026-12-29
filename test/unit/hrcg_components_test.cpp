@@ -138,6 +138,27 @@ TEST(SchedulerStateMachine, ConservesWallTimeAndDegradesOnGap) {
 	EXPECT_EQ(acc.total_ns(), 2000u);
 }
 
+TEST(CaiController, SustainedBacklogRetractsProbesUntilStableDrain) {
+	using namespace agent::policy;
+	const auto start = std::chrono::steady_clock::now();
+	CaiController cai({.cooldown = 5s});
+	causality::v1::ProbePlan plan;
+	plan.add_sources("sched_detail");
+	plan.set_ttl_seconds(60);
+	ASSERT_EQ(cai.trigger(start, plan, {}).state, CaiState::targeted);
+	CaiTelemetry pressure{.queue_saturation = .85};
+	EXPECT_EQ(cai.tick(start + 1s, pressure).state, CaiState::targeted);
+	EXPECT_EQ(cai.tick(start + 6s, pressure).state, CaiState::targeted);
+	auto dropped = cai.tick(start + 11s, pressure);
+	EXPECT_EQ(dropped.state, CaiState::degraded);
+	EXPECT_TRUE(dropped.probes_changed);
+	EXPECT_EQ(cai.tick(start + 20s, {.queue_saturation = .65}).state, CaiState::degraded);
+	EXPECT_EQ(cai.tick(start + 21s, {}).state, CaiState::degraded);
+	EXPECT_EQ(cai.tick(start + 25s, {.queue_saturation = .65}).state, CaiState::degraded);
+	EXPECT_EQ(cai.tick(start + 26s, {}).state, CaiState::degraded);
+	EXPECT_EQ(cai.tick(start + 31s, {}).state, CaiState::baseline);
+}
+
 TEST(CaiController, TransitionsThroughTargetedCooldownAndDegraded) {
 	agent::policy::CaiBudget budget{
 	        .max_events_per_second = 1000,

@@ -104,6 +104,7 @@ private:
 	prometheus::Counter& sent_;
 	prometheus::Gauge& state_;
 	prometheus::Gauge& bpf_known_;
+	prometheus::Gauge& queue_limited_;
 	std::unique_ptr<SdkSocket> socket_, coverage_;
 	std::unique_ptr<linux_source::Source> source_;
 };

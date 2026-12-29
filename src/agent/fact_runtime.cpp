@@ -14,6 +14,7 @@
 #include <set>
 #include "analysis/probe_cost.h"
 
+#include "agent/freeze_file.h"
 #include "agent/policy/cluster_profile.h"
 #include "agent/source/linux/catalog.h"
 #include "agent/source/process_scope.h"
@@ -376,7 +377,7 @@ void FactRuntime::heartbeat() {
 			stats->add_active_probes(probe.name());
 	stats->set_history_events(static_cast<uint32_t>(controller_.history().size()));
 	stats->set_total_gaps(gaps_.load());
-	stats->set_spool_bytes(queue_.bytes());
+	stats->set_spool_bytes(spool_bytes());
 	stats->set_lost_records(queue_.corrupted() + queue_.evicted() + pipeline_.dropped_count());
 	if (!options_.adaptive)
 		stats->set_policy_state("STATIC");
@@ -428,8 +429,14 @@ void FactRuntime::persist() {
 		write_error_ = failed;
 }
 
+uint64_t FactRuntime::spool_bytes() const noexcept {
+	return static_cast<uint64_t>(std::max<int64_t>(0, queue_.bytes())) +
+	       static_cast<uint64_t>(std::max<int64_t>(0, outcomes_.bytes()));
+}
+
 bool FactRuntime::saturated() const {
-	return write_error_.load() || queue_.bytes() >= max_bytes_;
+	return write_error_.load() || queue_.bytes() >= max_bytes_ ||
+	       outcomes_.bytes() >= std::min<int64_t>(max_bytes_, 4 << 20);
 }
 
 void FactRuntime::collect(std::stop_token stop) {
@@ -700,9 +707,7 @@ void FactRuntime::control(std::stop_token stop) {
 		}
 	};
 	auto sample = [&](Clock::time_point t) {
-		std::error_code ec;
-		health.kill_switch =
-		        !options_.kill_file.empty() && (std::filesystem::exists(options_.kill_file, ec) || ec);
+		health.kill_switch = freeze_state(options_.kill_file) != FreezeState::active;
 		health.queue_saturation = static_cast<double>(queue_.bytes()) / max_bytes_;
 		if (t >= next_pressure) {
 			next_pressure = t + 5s;

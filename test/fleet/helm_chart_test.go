@@ -241,6 +241,17 @@ func TestHelmChartSecurityBaselineAndFailClosed(t *testing.T) {
 	}
 }
 
+func TestFleetRejectsExporterWithoutFactTransport(t *testing.T) {
+	agent := map[string]interface{}{"exporter": map[string]interface{}{"driver": "otlp"}}
+	if _, err := renderChart(t, map[string]interface{}{"agent": agent}); err == nil {
+		t.Fatal("dynamic sessions require the fact transport")
+	}
+	agent["control"] = map[string]interface{}{"enabled": false}
+	if _, err := renderChart(t, map[string]interface{}{"agent": agent}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHelmChartTiersLeaseAutoWiringAndObservability(t *testing.T) {
 	// 1. Small tier: graphWorker replicas=1 -> no Lease Role, lease.k8s_enabled: false, no HPA/PDB.
 	smallObjs, err := renderChart(t, map[string]interface{}{

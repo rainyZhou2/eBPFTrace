@@ -168,6 +168,26 @@ exporter:
 	EXPECT_THROW(config::parse<app::agent::Config>(cfg), Error);
 }
 
+TEST(FactDelivery, DynamicSessionsRequireIndependentAuthenticatedFactTransport) {
+	const std::string cfg = R"(
+node: host1
+sources: [{driver: offcpu}]
+control:
+  http: {listen: "127.0.0.1:9435", tls: {enabled: true, cert_file: /cert, key_file: /key}}
+  tokens: [control]
+  require_pod_identity: true
+  allowed_probes: [sched_detail]
+exporter:
+  driver: grpc
+  options:
+    target: collector:4317
+)";
+	for (const auto* invalid : {"    token: ingest\n    tls: {enabled: false, allow_insecure: true}",
+	                            "    token: control\n    tls: {enabled: true}", "    tls: {enabled: true}"})
+		EXPECT_THROW(config::parse<app::agent::Config>(cfg + invalid), Error);
+	EXPECT_NO_THROW(config::parse<app::agent::Config>(cfg + "    token: ingest\n    tls: {enabled: true}"));
+}
+
 TEST(WorkerLease, DoesNotReviveAnExpiredLease) {
 	causality::LocalLeaseCoordinator c;
 	auto lease = c.acquire("tenant:job", "worker", 0s);

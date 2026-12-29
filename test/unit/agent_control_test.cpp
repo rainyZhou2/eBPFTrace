@@ -6,6 +6,7 @@
 #include <future>
 #include <mutex>
 #include <nlohmann/json.hpp>
+#include <sstream>
 #include <thread>
 
 #include "agent/control_server.h"
@@ -20,6 +21,8 @@ public:
 	    : opts_(std::move(opts)), stops_(stops), backlog_(backlog) {}
 
 	uint64_t backlog_bytes() const override { return backlog_; }
+	bool healthy() const override { return !unhealthy_; }
+	std::atomic_bool unhealthy_{false};
 	void stop() noexcept override {
 		if (!stopped_.exchange(true)) {
 			stops_.fetch_add(1);
@@ -49,6 +52,8 @@ TEST(AgentControl, EnforcesAuthAndManagesDynamicJobSessions) {
 	cfg.validate();
 
 	std::atomic<int> stops{0};
+	std::ostringstream audit;
+	FakeDynamicSession* active = nullptr;
 	std::atomic<uint64_t> base_spool{1024};
 	std::mutex opts_mutex;
 	agent::FactOptions last_opts;
@@ -57,9 +62,11 @@ TEST(AgentControl, EnforcesAuthAndManagesDynamicJobSessions) {
 	        [&](const agent::FactOptions& fo) -> std::unique_ptr<agent::DynamicSession> {
 		        std::lock_guard lock(opts_mutex);
 		        last_opts = fo;
-		        return std::make_unique<FakeDynamicSession>(fo, stops, 2048);
+		        auto session = std::make_unique<FakeDynamicSession>(fo, stops, 2048);
+		        active = session.get();
+		        return session;
 	        },
-	        log::Logger::discard());
+	        log::make(audit, log::Format::json, log::Level::info));
 
 	httplib::Server srv;
 	ctrl.routes(srv);
@@ -99,12 +106,21 @@ TEST(AgentControl, EnforcesAuthAndManagesDynamicJobSessions) {
 	auto put1 = cli.Put("/api/v1/control/sessions/pytorch-job-1", auth, body.dump(), "application/json");
 	ASSERT_TRUE(put1);
 	ASSERT_EQ(put1->status, 200) << put1->body;
+	auto duplicate =
+	        cli.Put("/api/v1/control/sessions/pytorch-job-1", auth,
+	                R"({"target_pid":42,"target_pid":42,"allowed_probes":["sched_detail"]})", "application/json");
+	ASSERT_TRUE(duplicate);
+	EXPECT_EQ(duplicate->status, 400);
 	{
 		std::lock_guard lock(opts_mutex);
 		EXPECT_EQ(last_opts.job_id, "pytorch-job-1");
 		EXPECT_EQ(last_opts.target_pid, 4242u);
 		EXPECT_EQ(last_opts.slo.step_ns, 200'000'000ULL);
 		EXPECT_EQ(last_opts.kill_file, ctrl.kill_file_path());
+		ASSERT_NE(active, nullptr);
+		active->unhealthy_ = true;
+		EXPECT_EQ(cli.Get("/api/v1/control/status", auth)->status, 503);
+		active->unhealthy_ = false;
 	}
 	ASSERT_EQ(cli.Put("/api/v1/control/sessions/pytorch-job-1", auth, body.dump(), "application/json")->status,
 	          200);
@@ -161,6 +177,24 @@ TEST(AgentControl, EnforcesAuthAndManagesDynamicJobSessions) {
 	ASSERT_EQ(unfreeze->status, 200);
 	EXPECT_FALSE(ctrl.adaptive_frozen());
 	EXPECT_FALSE(std::filesystem::exists(ctrl.kill_file_path()));
+	auto malformed = cli.Post("/api/v1/control/cai", auth, R"({"adaptive_frozen":true,"adaptive_frozen":false})",
+	                          "application/json");
+	ASSERT_TRUE(malformed);
+	EXPECT_EQ(malformed->status, 400);
+	const auto protected_file = tmp / "unrelated";
+	testing::write_file(protected_file, "intact");
+	std::filesystem::create_symlink(protected_file, ctrl.kill_file_path());
+	auto unsafe = cli.Post("/api/v1/control/cai", auth, R"({"adaptive_frozen":true})", "application/json");
+	ASSERT_TRUE(unsafe);
+	EXPECT_EQ(unsafe->status, 500);
+	EXPECT_EQ(testing::read_file(protected_file), "intact");
+	std::filesystem::remove(ctrl.kill_file_path());
+	std::filesystem::create_hard_link(protected_file, ctrl.kill_file_path());
+	auto linked = cli.Post("/api/v1/control/cai", auth, R"({"adaptive_frozen":true})", "application/json");
+	ASSERT_TRUE(linked);
+	EXPECT_EQ(linked->status, 500);
+	EXPECT_EQ(testing::read_file(protected_file), "intact");
+	std::filesystem::remove(ctrl.kill_file_path());
 
 	// 7. Unbind session on Job completion -> stops session cleanly.
 	auto del1 = cli.Delete("/api/v1/control/sessions/pytorch-job-1", auth);
@@ -171,6 +205,15 @@ TEST(AgentControl, EnforcesAuthAndManagesDynamicJobSessions) {
 
 	ctrl.close();
 	EXPECT_EQ(stops.load(), 2);
+	auto closed = cli.Post("/api/v1/control/cai", auth, R"({"adaptive_frozen":true})", "application/json");
+	ASSERT_TRUE(closed);
+	EXPECT_EQ(closed->status, 503);
+	EXPECT_FALSE(std::filesystem::exists(ctrl.kill_file_path()));
+	EXPECT_NE(audit.str().find("cai_freeze"), std::string::npos);
+	EXPECT_NE(audit.str().find("session_bind"), std::string::npos);
+	EXPECT_NE(audit.str().find("session_unbind"), std::string::npos);
+	for (const auto* value : {"operator-secret", "pytorch-job-1", "gpu-node-1"})
+		EXPECT_EQ(audit.str().find(value), std::string::npos);
 }
 
 TEST(AgentControl, ConcurrentReservationAndShutdownFenceLateStartup) {
@@ -221,6 +264,17 @@ TEST(AgentControl, ConcurrentReservationAndShutdownFenceLateStartup) {
 	serving.join();
 	EXPECT_EQ(stops.load(), 1);
 	EXPECT_EQ(ctrl.active_session_count(), 0u);
+}
+
+TEST(AgentControl, DynamicBudgetCannotExceedTier) {
+	agent::DynamicSessionSpec spec{.job_id = "job",
+	                               .cluster_tier = "large",
+	                               .target_pid = 42,
+	                               .allowed_probes = {"sched_detail"},
+	                               .events_per_second = 90000};
+	EXPECT_EQ(spec.to_fact_options("/tmp/freeze").events_per_second, 2500u);
+	spec.events_per_second = 500;
+	EXPECT_EQ(spec.to_fact_options("/tmp/freeze").events_per_second, 500u);
 }
 
 TEST(AgentControl, ConfigFailsClosedWithoutAuth) {

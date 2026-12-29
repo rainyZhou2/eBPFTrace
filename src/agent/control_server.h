@@ -2,6 +2,7 @@
 
 #include <httplib.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -11,6 +12,7 @@
 #include <set>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "agent/fact_runtime.h"
@@ -66,6 +68,7 @@ public:
 	virtual ~DynamicSession() = default;
 	virtual uint64_t backlog_bytes() const = 0;
 	virtual bool healthy() const { return true; }
+	virtual bool ready() const { return healthy(); }
 	virtual void stop() noexcept = 0;
 };
 
@@ -87,6 +90,7 @@ public:
 
 	std::string kill_file_path() const { return kill_file_; }
 	bool adaptive_frozen() const;
+	bool ready() const;
 	size_t active_session_count() const;
 
 	static SessionFactory make_runtime_factory(grpcexp::Options transport, std::string host, std::string spool_dir,
@@ -100,6 +104,7 @@ private:
 	};
 
 	void expire_sessions();
+	void audit(std::string_view operation, int status, std::string_view job = {}) const;
 	bool check_auth(const httplib::Request& req, httplib::Response& res) const;
 	void validate_socket_path(const std::string& path) const;
 
@@ -120,7 +125,7 @@ private:
 	std::unique_ptr<http::Server> srv_;
 
 	mutable std::mutex mu_;
-	bool frozen_ = false;
+	std::atomic_flag freeze_changing_{};
 	bool closed_ = false;
 	std::map<std::string, Entry> sessions_;
 	std::set<std::string> changing_;

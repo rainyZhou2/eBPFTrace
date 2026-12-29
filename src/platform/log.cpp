@@ -3,7 +3,9 @@
 #include <cctype>
 #include <format>
 #include <iostream>
+#include <optional>
 
+#include "platform/digest.h"
 #include "platform/error.h"
 
 namespace etrace::log {
@@ -74,6 +76,21 @@ void text_value(std::string& out, std::string_view s) {
 	}
 }
 
+std::optional<std::string> protected_value(const Attr& attr) {
+	auto key = attr.key;
+	for (auto& c : key)
+		c = c == '-' ? '_' : static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+	if (key == "authorization" || key == "cookie" || key == "cmdline" || key == "command" || key == "argv" ||
+	    key == "api_key" || key == "private_key" || key == "credentials" || key == "token" || key == "tokens" ||
+	    key.ends_with("_token") || key.ends_with("_tokens") || key == "password" || key.ends_with("_password") ||
+	    key == "secret" || key.ends_with("_secret"))
+		return "[redacted]";
+	if (key == "node" || key == "host" || key == "host_id" || key == "job" || key == "job_id" ||
+	    key == "provider" || key == "digest" || key.ends_with("_digest") || key == "plan_id")
+		return attr.value.empty() ? std::string{} : sha256_hex(attr.value).substr(0, 16);
+	return {};
+}
+
 }  // namespace
 
 void Sink::write(Level l, std::string_view msg, const std::vector<Attr>& base, Attrs attrs) {
@@ -91,7 +108,9 @@ void Sink::write(Level l, std::string_view msg, const std::vector<Attr>& base, A
 			line += ',';
 			json_string(line, a.key);
 			line += ':';
-			if (a.quoted) {
+			if (auto masked = protected_value(a)) {
+				json_string(line, *masked);
+			} else if (a.quoted) {
 				json_string(line, a.value);
 			} else {
 				line += a.value;
@@ -115,7 +134,8 @@ void Sink::write(Level l, std::string_view msg, const std::vector<Attr>& base, A
 			line += ' ';
 			line += a.key;
 			line += '=';
-			text_value(line, a.value);
+			auto masked = protected_value(a);
+			text_value(line, masked ? *masked : a.value);
 		};
 		for (const auto& a : base) {
 			add(a);

@@ -6,7 +6,9 @@
 #include "platform/auth.h"
 #include "platform/compress.h"
 #include "platform/config.h"
+#include "platform/digest.h"
 #include "platform/flags.h"
+#include "platform/log.h"
 #include "platform/lru.h"
 #include "platform/ratelimit.h"
 #include "platform/spool.h"
@@ -16,6 +18,31 @@
 
 namespace etrace {
 namespace {
+
+TEST(LogPrivacy, ProtectsMetadataAndCredentialsInBothFormats) {
+	for (const auto format : {log::Format::json, log::Format::text}) {
+		std::ostringstream out;
+		auto logger = log::make(out, format, log::Level::info)
+		                      .with({{"node", "internal-node"}, {"Authorization", "Bearer raw-secret"}});
+		logger.info("session", {{"job", "private-job"},
+		                        {"provider", "provider-name"},
+		                        {"artifact_digest", "original-digest"},
+		                        {"cmdline", "workload args"},
+		                        {"tokens", "credential-list"},
+		                        {"control_token", "private-token"},
+		                        {"password", 1234567891234567LL},
+		                        {"reason", "clock_unknown"}});
+		auto line = out.str();
+		for (auto value : {"internal-node", "private-job", "provider-name", "original-digest"}) {
+			EXPECT_EQ(line.find(value), std::string::npos);
+			EXPECT_NE(line.find(sha256_hex(value).substr(0, 16)), std::string::npos);
+		}
+		for (auto value :
+		     {"raw-secret", "workload args", "private-token", "credential-list", "1234567891234567"})
+			EXPECT_EQ(line.find(value), std::string::npos);
+		EXPECT_NE(line.find("clock_unknown"), std::string::npos);
+	}
+}
 
 TEST(Lru, EvictionAndTTL) {
 	auto now = std::chrono::steady_clock::time_point{};

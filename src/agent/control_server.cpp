@@ -9,7 +9,9 @@
 #include "agent/source/linux/catalog.h"
 #include "agent/source/process_scope.h"
 
+#include "agent/freeze_file.h"
 #include "agent/policy/cluster_profile.h"
+#include "platform/json_record.h"
 
 namespace etrace::agent {
 
@@ -39,6 +41,7 @@ public:
 	~FactRuntimeSession() override { stop(); }
 	uint64_t backlog_bytes() const override { return runtime_.spool_bytes(); }
 	bool healthy() const override { return !stop_.stop_requested(); }
+	bool ready() const override { return healthy() && !runtime_.saturated(); }
 
 	void stop() noexcept override {
 		if (stopped_.exchange(true))
@@ -153,7 +156,7 @@ FactOptions DynamicSessionSpec::to_fact_options(const std::string& kill_file) co
 	if (!binding_id.empty())
 		fo.sdk_peer_pid = target_pid;
 	if (events_per_second > 0) {
-		fo.events_per_second = events_per_second;
+		fo.events_per_second = std::min(fo.events_per_second, events_per_second);
 	}
 	fo.trigger_wait_ns = trigger_wait_ns;
 	fo.trigger_p99_ns = trigger_p99_ns;
@@ -170,15 +173,12 @@ ControlServer::ControlServer(ControlConfig cfg, std::string node, std::string sp
     : cfg_(std::move(cfg)),
       node_(std::move(node)),
       spool_dir_(std::move(spool_dir)),
-      kill_file_((std::filesystem::path(spool_dir_) / "cai-freeze.sentinel").lexically_normal().string()),
+      kill_file_(freeze_path(spool_dir_)),
       tokens_(cfg_.tokens),
       allow_mtls_(cfg_.http.tls.enabled && cfg_.http.tls.require_client_cert),
       base_spool_bytes_(std::move(base_spool_bytes)),
       factory_(std::move(factory)),
-      log_(std::move(log)) {
-	std::error_code ec;
-	frozen_ = std::filesystem::exists(kill_file_, ec) && !ec;
-}
+      log_(std::move(log)) {}
 
 ControlServer::~ControlServer() {
 	close();
@@ -226,6 +226,10 @@ void ControlServer::validate_socket_path(const std::string& path) const {
 	}
 }
 
+void ControlServer::audit(std::string_view operation, int status, std::string_view job) const {
+	log_.info("agent control", {{"operation", operation}, {"status", status}, {"node", node_}, {"job_id", job}});
+}
+
 void ControlServer::routes(httplib::Server& srv) {
 	srv.Get("/api/v1/control/status", [this](const auto& req, auto& res) {
 		if (check_auth(req, res)) {
@@ -233,19 +237,22 @@ void ControlServer::routes(httplib::Server& srv) {
 		}
 	});
 	srv.Put(R"(/api/v1/control/sessions/([A-Za-z0-9._-]+))", [this](const auto& req, auto& res) {
-		if (check_auth(req, res)) {
-			handle_put_session(req, res, req.matches[1].str());
-		}
+		const auto job = req.matches[1].str();
+		if (check_auth(req, res))
+			handle_put_session(req, res, job);
+		audit("session_bind", res.status, job);
 	});
 	srv.Delete(R"(/api/v1/control/sessions/([A-Za-z0-9._-]+))", [this](const auto& req, auto& res) {
-		if (check_auth(req, res)) {
-			handle_delete_session(req, res, req.matches[1].str());
-		}
+		const auto job = req.matches[1].str();
+		if (check_auth(req, res))
+			handle_delete_session(req, res, job);
+		audit("session_unbind", res.status, job);
 	});
 	srv.Post("/api/v1/control/cai", [this](const auto& req, auto& res) {
-		if (check_auth(req, res)) {
+		if (check_auth(req, res))
 			handle_cai(req, res);
-		}
+		else
+			audit("cai_freeze", res.status);
 	});
 }
 
@@ -296,7 +303,7 @@ void ControlServer::expire_sessions() {
 		SessionChange change{mu_, changing_, id};
 		entry.session->stop();
 		entry.session.reset();
-		log_.warn("dynamic session expired");
+		audit("session_expire", 200, id);
 	}
 }
 
@@ -315,8 +322,15 @@ void ControlServer::close() noexcept {
 }
 
 bool ControlServer::adaptive_frozen() const {
+	return freeze_state(kill_file_) != FreezeState::active;
+}
+
+bool ControlServer::ready() const {
+	if (freeze_state(kill_file_) == FreezeState::unavailable)
+		return false;
 	std::lock_guard lock(mu_);
-	return frozen_;
+	return !closed_ &&
+	       std::ranges::all_of(sessions_, [](const auto& entry) { return entry.second.session->ready(); });
 }
 
 size_t ControlServer::active_session_count() const {
@@ -327,12 +341,18 @@ size_t ControlServer::active_session_count() const {
 void ControlServer::handle_status(const httplib::Request&, httplib::Response& res) {
 	uint64_t total_spool = base_spool_bytes_ ? base_spool_bytes_() : 0;
 	nlohmann::json active = nlohmann::json::array();
-	bool frozen = false;
+	const auto state = freeze_state(kill_file_);
+	if (state == FreezeState::unavailable || freeze_changing_.test())
+		return http::write_json(res, 503, R"({"error":"freeze state unavailable"})");
+	const bool frozen = state == FreezeState::frozen;
 	{
 		std::lock_guard lock(mu_);
-		frozen = frozen_;
+		if (closed_ || !changing_.empty())
+			return http::write_json(res, 503, R"({"error":"sessions changing"})");
 		for (const auto& [id, e] : sessions_) {
-			const uint64_t sb = e.session ? e.session->backlog_bytes() : 0;
+			if (!e.session->ready())
+				return http::write_json(res, 503, R"({"error":"session unavailable"})");
+			const uint64_t sb = e.session->backlog_bytes();
 			total_spool += sb;
 			active.push_back({
 			        {"job_id", id},
@@ -364,7 +384,7 @@ void ControlServer::handle_put_session(const httplib::Request& req, httplib::Res
 	try {
 		if (req.body.size() > 16384 || job_id == "." || job_id == ".." || job_id.size() > 128)
 			throw Error("invalid session request");
-		auto j = nlohmann::json::parse(req.body);
+		auto j = parse_flat_record(req.body);
 		if (!j.is_object())
 			throw Error("expected session object");
 		for (const auto* key : {"target_pid", "events_per_second", "trigger_wait_ns", "trigger_p99_ns",
@@ -399,8 +419,7 @@ void ControlServer::handle_put_session(const httplib::Request& req, httplib::Res
 			throw Error("invalid job socket");
 		for (const auto* probes : {&spec.allowed_probes, &spec.startup_probes})
 			for (const auto& name : *probes)
-				if (!cfg_.allowed_probes.empty() &&
-				    std::ranges::find(cfg_.allowed_probes, name) == cfg_.allowed_probes.end())
+				if (std::ranges::find(cfg_.allowed_probes, name) == cfg_.allowed_probes.end())
 					throw Error("probe denied by local allowlist");
 		fo = spec.to_fact_options(kill_file_);
 		if (cfg_.require_pod_identity || !spec.binding_id.empty() || !spec.pod_uid.empty() ||
@@ -470,7 +489,6 @@ void ControlServer::handle_put_session(const httplib::Request& req, httplib::Res
 		log_.error("dynamic session startup failed");
 		return http::write_json(res, 500, R"({"error":"session startup failed"})");
 	}
-	log_.info("dynamic session bound");
 	http::write_json(res, 200, accepted);
 }
 
@@ -494,55 +512,47 @@ void ControlServer::handle_delete_session(const httplib::Request& req, httplib::
 	SessionChange change{mu_, changing_, job_id};
 	victim->stop();
 	victim.reset();
-	log_.info("dynamic session unbound");
 	http::write_json(res, 200, nlohmann::json{{"job_id", job_id}, {"unbound", true}}.dump());
 }
 
 void ControlServer::handle_cai(const httplib::Request& req, httplib::Response& res) {
-	bool want_frozen = false;
-	try {
-		auto j = nlohmann::json::parse(req.body);
-		if (!j.contains("adaptive_frozen") || !j["adaptive_frozen"].is_boolean()) {
-			throw Error("adaptive_frozen boolean is required");
-		}
-		want_frozen = j["adaptive_frozen"].get<bool>();
-	} catch (const std::exception& e) {
-		http::write_json(res, 400, nlohmann::json{{"error", e.what()}}.dump());
-		return;
+	const auto body = req.body.size() <= 256 ? parse_flat_record(req.body) : nlohmann::json{};
+	if (body.size() != 1 || !body.contains("adaptive_frozen") || !body["adaptive_frozen"].is_boolean()) {
+		audit("cai_freeze", 400);
+		return http::write_json(res, 400, R"({"error":"expected adaptive_frozen boolean"})");
 	}
-
-	uint64_t total_spool = base_spool_bytes_ ? base_spool_bytes_() : 0;
-	size_t count = 0;
-	{
-		std::lock_guard lock(mu_);
-		std::error_code ec;
-		if (want_frozen) {
-			std::filesystem::create_directories(std::filesystem::path(kill_file_).parent_path(), ec);
-			std::ofstream out(kill_file_, std::ios::binary | std::ios::trunc);
-			out << "frozen\n";
-			out.flush();
-			if (!out) {
-				http::write_json(res, 500, R"({"error":"failed to write cai freeze sentinel"})");
-				return;
-			}
-		} else {
-			std::filesystem::remove(kill_file_, ec);
-			if (ec)
-				return http::write_json(res, 500, R"({"error":"cannot remove freeze sentinel"})");
+	const bool frozen = body["adaptive_frozen"].get<bool>();
+	const auto operation = frozen ? "cai_freeze" : "cai_unfreeze";
+	auto update = [&] {
+		if (freeze_changing_.test_and_set())
+			return http::write_json(res, 409, R"({"error":"freeze change in progress"})");
+		struct Reservation {
+			std::atomic_flag& flag;
+			~Reservation() { flag.clear(); }
+		} reservation{freeze_changing_};
+		{
+			std::lock_guard lock(mu_);
+			if (closed_)
+				return http::write_json(res, 503, R"({"error":"shutting down"})");
 		}
-		frozen_ = want_frozen;
-		count = sessions_.size();
-		for (const auto& [_, e] : sessions_) {
-			if (e.session) {
-				total_spool += e.session->backlog_bytes();
-			}
+		if (!persist_freeze(spool_dir_, frozen))
+			return http::write_json(res, 500, R"({"error":"cannot persist freeze state"})");
+		uint64_t total_spool = base_spool_bytes_ ? base_spool_bytes_() : 0;
+		size_t count;
+		{
+			std::lock_guard lock(mu_);
+			count = sessions_.size();
+			for (const auto& [_, entry] : sessions_)
+				total_spool += entry.session->backlog_bytes();
 		}
-	}
-	http::write_json(
-	        res, 200,
-	        nlohmann::json{
-	                {"adaptive_frozen", want_frozen}, {"active_session_count", count}, {"spool_bytes", total_spool}}
-	                .dump());
+		http::write_json(res, 200,
+		                 nlohmann::json{{"adaptive_frozen", frozen},
+		                                {"active_session_count", count},
+		                                {"spool_bytes", total_spool}}
+		                         .dump());
+	};
+	update();
+	audit(operation, res.status);
 }
 
 }  // namespace etrace::agent

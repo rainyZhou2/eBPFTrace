@@ -25,6 +25,10 @@
 - `CausalityPolicy.spec.allowedProbes` 只能使用 `agent.control.allowedProbes` 授权的探针。Agent 依赖宿主 PID 命名空间和可见的 cgroup v2 路径，核对 Pod UID、完整容器 ID、进程出生时间和 Socket 对端。查看 `status.bindingErrors`、`status.activeBindings` 和 Agent 的 `/api/v1/control/status` 确认结果。需要完整收流时，在业务采集开始前确认 Socket 与能力文件已经可读。
 - 每 30 秒续约，Agent 对 90 秒未续约的 Fleet 会话执行回收。绑定变化时先按原绑定标识解绑。节点失联时检查本地 spool 积压和恢复情况。会话已释放并不能证明最后一批数据已被存储接受。
 
+启用 Agent 控制面需要 gRPC 事实出口、经验证的 TLS、独立的控制和摄取凭据，以及绝对路径的 spool 目录。仅导出 OTLP 时将 `agent.control.enabled` 设为 `false`。控制面和静态会话共用 spool 下的 `cai-freeze.sentinel`。遇到链接、异常权限或无法检查文件时，先检查目录属主和文件类型，禁止靠强制解冻推进回滚。
+
+动态会话异常或积压达到上限时就绪检查失败。会话变更期间或冻结状态不确定时，控制状态接口返回 503，Operator 应等待再次核对。spool 字节数包括待送达的计划回执。控制面审计记录操作和 HTTP 状态，节点、作业和来源标识使用 SHA-256 的前 16 个十六进制字符用于关联。短摘要不能作为授权依据。
+
 ## ClickHouse 迁移
 
 `clickhouse.migrationJob.managedByOperator=true` 时，Chart 生成 `etrace-migrate` ConfigMap，Collector 关闭自动迁移。配置示例如下。替换镜像、地址和预创建的 Secret 名。
@@ -61,6 +65,8 @@ spec:
 - 超时、失败、输入漂移或 Job 消失时，检查状态、数据库 DDL 日志及迁移进度。等待旧 Job 终止，确认可安全重入后再增加 `spec.migration.attempt`。镜像回滚设置 `spec.rollback.targetVersion`。先冻结追采，等待 Agent 排空，再缩容并恢复工作负载。排空超时会阻止继续回滚。回滚后核对副本数、Lease 和冻结状态。镜像回滚不会撤销 DDL，需事先确认旧版兼容性。
 
 ## 上线检查
+
+升级前先核对控制面出口和凭据，重建未启用 ClickHouse OpenSSL 的旧构建镜像。先在一个节点验证绑定、冻结、排空、解冻和心跳，再扩大范围。若就绪探针持续失败，暂停发布，保留 spool 与 Worker Lease，恢复上一版镜像及对应配置。此次健康度和控制逻辑变更无需变更表结构。
 
 `make check-capabilities` 校验文档和代码引用。`make test-fleet` 编译、静态检查并运行控制器和 Chart 测试。`make test-fleet-query` 使用 Docker 内的真实 Query 和 ClickHouse TLS，Kubernetes 对象由测试客户端承载。
 

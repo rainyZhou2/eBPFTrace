@@ -3,9 +3,11 @@
 #include <openssl/evp.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <filesystem>
 #include <format>
 
+#include "agent/freeze_file.h"
 #include "agent/pipeline.h"
 #include "agent/plugin.h"
 #include "platform/hex.h"
@@ -55,9 +57,20 @@ void Config::validate() {
 	    causality.triggers() || causality.adaptive || !causality.startup_probes.empty() ||
 	    !causality.allowed_probes.empty()) {
 		causality.validate();
+	}
+	if (!causality.job_id.empty() || control.enabled()) {
 		if (exporter.driver != "grpc" || node.size() > 256 || spool.max_bytes < (8 << 20))
 			throw Error("facts require grpc, bounded node ID and at least 8 MiB spool");
 		auto opts = exporter.options_as<etrace::agent::grpcexp::Options>();
+		if (control.enabled()) {
+			if (!opts.token.empty() &&
+			    std::ranges::find(control.tokens, opts.token) != control.tokens.end())
+				throw Error("control and fact transport must use separate tokens");
+			if (!std::filesystem::path(spool.dir).is_absolute() ||
+			    (!causality.kill_file.empty() &&
+			     causality.kill_file != etrace::agent::freeze_path(spool.dir)))
+				throw Error("control requires an absolute spool directory and a shared freeze file");
+		}
 		if (!opts.tls.enabled || opts.tls.insecure_skip_verify ||
 		    (opts.token.empty() && opts.tls.cert_file.empty()) ||
 		    opts.max_send_msg_bytes < static_cast<int>(65600 + causality.trigger_reserve()))
@@ -104,9 +117,7 @@ void run(std::stop_token st, const Config& cfg) {
 	if (!cfg.causality.job_id.empty()) {
 		auto causal_cfg = cfg.causality;
 		if (causal_cfg.kill_file.empty() && cfg.control.enabled()) {
-			causal_cfg.kill_file = (std::filesystem::path(cfg.spool.dir) / "cai-freeze.sentinel")
-			                               .lexically_normal()
-			                               .string();
+			causal_cfg.kill_file = etrace::agent::freeze_path(cfg.spool.dir);
 		}
 		facts = std::make_unique<etrace::agent::FactRuntime>(
 		        causal_cfg, cfg.exporter.options_as<etrace::agent::grpcexp::Options>(), cfg.node, cfg.spool.dir,
@@ -135,6 +146,10 @@ void run(std::stop_token st, const Config& cfg) {
 			        return total;
 		        },
 		        std::move(factory), log);
+		admin.add_readiness_check("dynamic-sessions", [&control_srv](Duration) {
+			if (!control_srv->ready())
+				throw Error("dynamic session unavailable or spool saturated");
+		});
 	}
 	etrace::agent::Pipeline pipe(std::move(pc), reg);
 

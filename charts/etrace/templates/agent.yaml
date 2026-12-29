@@ -1,6 +1,6 @@
 {{- if .Values.agent.enabled }}
-{{- if and .Values.agent.control.enabled (or (not .Values.tls.enabled) (empty .Values.agent.control.allowedProbes)) }}
-{{- fail "Fleet control requires TLS and a non-empty local probe allowlist" }}
+{{- if and .Values.agent.control.enabled (or (not .Values.tls.enabled) (empty .Values.agent.control.allowedProbes) (ne .Values.agent.exporter.driver "grpc")) }}
+{{- fail "Fleet control requires the gRPC exporter, TLS and a non-empty local probe allowlist" }}
 {{- end }}
 {{- $fullname := include "etrace.fullname" . -}}
 {{- $ns := .Release.Namespace -}}

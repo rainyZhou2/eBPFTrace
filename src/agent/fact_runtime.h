@@ -62,7 +62,7 @@ public:
 	void finish();
 	void observe(const model::Batch& batch);
 	bool saturated() const;
-	uint64_t spool_bytes() const noexcept { return static_cast<uint64_t>(std::max<int64_t>(0, queue_.bytes())); }
+	uint64_t spool_bytes() const noexcept;
 
 private:
 	causality::Status emit(causality::v1::Event event) override;

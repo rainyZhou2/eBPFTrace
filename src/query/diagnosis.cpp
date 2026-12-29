@@ -1,4 +1,5 @@
 #include "query/diagnosis.h"
+#include "query/evidence_health.h"
 
 #include "analysis/chakra.h"
 #include "query/impact.h"
@@ -56,6 +57,10 @@ std::string encode(const google::protobuf::Message& message) {
 		throw Error("failed to encode diagnosis");
 	}
 	return result;
+}
+
+Json advice(EvidenceHealth health) {
+	return {{"state", health.state}, {"summary", health.summary}, {"action", health.action}};
 }
 
 Json simulation_json(const v1::Simulation& sim) {
@@ -136,13 +141,24 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		           if (!job.empty() && !valid_query_token(job))
 			           throw ClientError{400, "invalid job"};
 		           auto observations = repo_.capabilities(tenant_, node, job);
+		           const auto at = unix_nano(now());
 		           Json body{{"node", node},
+		                     {"checked_at_ns", std::to_string(at)},
+		                     {"observation_limit_reached", observations.size() >= kCapabilityHistoryLimit},
 		                     {"read_only", access && access->read_only},
 		                     {"status", observations.empty() ? "UNKNOWN" : "OBSERVED"},
 		                     {"observations", Json::array()}};
+		           if (observations.empty())
+			           body["health"] = advice(missing_heartbeat());
 		           for (const auto& event : observations) {
+			           if (event.host_id() != node || (!job.empty() && event.job_id() != job) ||
+			               !event.has_capabilities())
+				           throw Error("unexpected capability scope");
 			           body["observations"].push_back(
 			                   {{"provider", event.provider()},
+			                    {"job_id", event.job_id()},
+			                    {"stamp", Json::parse(encode(event.stamp()))},
+			                    {"health", advice(heartbeat_health(event, at))},
 			                    {"event", Json::parse(encode(event.id()))},
 			                    {"capabilities", Json::parse(encode(event.capabilities()))}});
 		           }
@@ -337,6 +353,7 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		        if (legacy)
 			        report.clear_amplification();
 		        auto body = Json::parse(encode(report));
+		        body["evidence_health"] = advice(diagnosis_health(report));
 		        auto* access = scope(req, report.job_id(), 404);
 		        body["read_only"] = access && access->read_only;
 		        if (legacy && report.has_peer_gpu_impact_ns())

@@ -520,9 +520,13 @@ function edgeChange({change, before, after}) {
 function telemetry(data) {
   const box = diag("telemetry");
   box.replaceChildren(element("p", data.node + " · " + data.status));
+  if (data.health) box.append(element("p", data.health.summary, "warning"), element("p", data.health.action));
+  if (data.observation_limit_reached) box.append(element("p", "Heartbeat history reached the retrieval limit. Earlier observations may be missing.", "warning"));
   box.append(limited(data.observations, row => {
     const section = element("div"), t = row.capabilities?.telemetry;
     section.append(element("h3", row.provider + " · " + eventName(row.event)));
+    if (row.health) section.append(element("strong", row.health.summary),
+      facts([["Job", row.job_id], ["Heartbeat", stamp(row.stamp)], ["Next check", row.health.action]]));
     if (t) section.append(facts([["Policy", t.policy_state], ["Active probes", t.active_probes?.join(", ") || "None reported"],
       ["CPU", percentage(t.cpu_ratio)], ["BPF CPU", t.bpf_cpu_ratio < 0 ? unknown : percentage(t.bpf_cpu_ratio)], ["Queue", percentage(t.queue_saturation)],
       ["RSS bytes", t.rss_bytes], ["BPF map bytes", t.map_bytes], ["Spool bytes", t.spool_bytes],
@@ -533,7 +537,7 @@ function telemetry(data) {
     section.append(table(["Source", "Version", "State", "Reason"], (row.capabilities?.sources || []).map(source =>
       [source.name, source.version, source.active ? "Active" : "Inactive", source.unavailable_reason || "—"])));
     return section;
-  }, "No observations for this job and node.", 8));
+  }, data.health ? "" : "No observations for this job and node.", 8));
 }
 
 function offlineReport(data) {
@@ -891,6 +895,7 @@ export function installCausality({ refresh, saveState }) {
     }, "No root cause reported."));
     const gaps = diag("unknowns");
     gaps.replaceChildren(limited(report.unknown_reasons, reason => element("span", reason, "badge candidate")));
+    if (report.evidence_health?.action) gaps.prepend(element("p", report.evidence_health.action));
     if (report.evidence_gaps?.length) gaps.append(limited(report.evidence_gaps, gap => facts([
       ["Evidence gap", gap.code], ["Recovery", gap.recoverability],
       ["Providers", gap.required_providers?.join(", ") || unknown]
@@ -1279,7 +1284,8 @@ export function installCausality({ refresh, saveState }) {
       diag("simulation-history").replaceChildren();
       diag("scenario-key").value = "";
       diag("summary").textContent = [report.status, report.snapshot_state, report.job_id, rev === "0" ? "" : "Revision " + rev,
-        report.clock_quality && "Clock " + report.clock_quality, report.truncated && "Truncated"].filter(Boolean).join(" · ");
+        report.clock_quality && "Clock " + report.clock_quality, report.truncated && "Truncated",
+        report.evidence_health?.summary].filter(Boolean).join(" · ");
       state = { id, base: reportURL(id), report, pages: [], changes: new Map(), ranks: new Map(),
         gates: new Map((report.aggregate_nodes || []).map(gate => [gate.aggregate_id, gate])),
         critical: new Set((report.critical_path?.critical_nodes || []).map(eventName)) };
@@ -1288,7 +1294,11 @@ export function installCausality({ refresh, saveState }) {
         if (attempt < 20) timer = setTimeout(() => load(attempt + 1), 1000);
         else diag("summary").append(" · Auto-refresh paused. Load to check again.");
       }
-      if (rev === "0" || report.status === "CANCELLED") return;
+      if (rev === "0" || ["CANCELLED", "FAILED", "QUEUED", "RUNNING", "RETRYING"].includes(report.status)) {
+        const reason = report.unknown_reasons?.join(", ");
+        for (const part of [reason, report.evidence_health?.action]) if (part) diag("summary").append(" · " + part);
+        return;
+      }
       const data = pinned(await request(signal, state.base + "/collectives", { revision: rev }), rev);
       state.collectives = data.collectives || [];
       for (const group of state.collectives) {

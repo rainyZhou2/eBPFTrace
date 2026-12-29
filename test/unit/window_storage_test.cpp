@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 #include <algorithm>
 #include <cstdlib>
+#include <map>
 #include <thread>
 
 #include <nlohmann/json.hpp>
@@ -306,6 +307,70 @@ TEST_F(WindowStorage, AcceptedEventsIncludeInWindowCapabilitySnapshots) {
 	const auto result = causality::solve(input);
 	EXPECT_EQ(result.coverage().accepted_events(), 2u);
 	EXPECT_EQ(result.coverage().rejected_events(), 0u);
+}
+
+TEST_F(WindowStorage, EvidenceHealthUsesScopedHeartbeatsAndKeepsTimeoutDistinct) {
+	auto heartbeat = [&](std::string id, int64_t delta) -> v1::CaptureTelemetry* {
+		auto* event = batch.add_events();
+		*event = make(id, 1, delta);
+		auto* stats = event->mutable_capabilities()->mutable_telemetry();
+		stats->set_clock_source("ptp");
+		stats->set_clock_synced(true);
+		return stats;
+	};
+	heartbeat("delayed", -60000000000)->set_total_gaps(1);
+	heartbeat("conflict", 5)->set_clock_synced(false);
+	heartbeat("lost", 10)->set_lost_records(4);
+	heartbeat("limited", 15)->set_policy_state("DEGRADED");
+	store->write_facts("tenant", batch);
+	store->submit("tenant", job.id, job.request);
+	query::Service svc(*store);
+	query::HandlerOptions options;
+	options.auth.scoped_tokens = {{"reader", {"bounded"}, true}, {"other", {"elsewhere"}, true}};
+	query::Handler handler(svc, nullptr, options, log::Logger::discard());
+	httplib::Server server;
+	handler.routes(server);
+	query::DiagnosisRoutes diagnoses(*store, "tenant", log::Logger::discard(), handler.auth(), {}, false);
+	diagnoses.routes(server);
+	int port = server.bind_to_any_port("127.0.0.1");
+	ASSERT_GT(port, 0);
+	std::jthread listener([&] { server.listen_after_bind(); });
+	server.wait_until_ready();
+	struct Stop {
+		httplib::Server& server;
+		~Stop() { server.stop(); }
+	} stop{server};
+	httplib::Client client("127.0.0.1", port);
+	client.set_connection_timeout(2, 0);
+	client.set_read_timeout(4, 0);
+	const httplib::Headers reader{{"Authorization", "Bearer reader"}}, other{{"Authorization", "Bearer other"}};
+	const auto path = "/api/v1/diagnoses/" + job.id;
+	const auto caps = "/api/v1/capabilities?node=node&job_id=bounded";
+	EXPECT_EQ(client.Get(caps, other)->status, 403);
+	EXPECT_EQ(client.Get(path, other)->status, 404);
+	auto get = [&](const std::string& url) {
+		auto result = client.Get(url, reader);
+		if (!result || result->status != 200)
+			throw Error("health request failed");
+		return nlohmann::json::parse(result->body);
+	};
+	auto response = get(caps);
+	ASSERT_EQ(response["observations"].size(), 4u);
+	std::map<std::string, std::string> expected{{"delayed", "STALE"},
+	                                            {"lost", "LOSS_REPORTED"},
+	                                            {"limited", "DEGRADED"},
+	                                            {"conflict", "CLOCK_UNKNOWN"}};
+	for (auto& row : response["observations"]) {
+		EXPECT_EQ(row["job_id"], "bounded");
+		EXPECT_EQ(row["health"]["state"], expected.at(row["event"]["source_instance"].get<std::string>()));
+		EXPECT_TRUE(row["stamp"]["normalized_ns"].is_string());
+	}
+	EXPECT_EQ(get("/api/v1/capabilities?node=absent&job_id=bounded")["health"]["state"], "NO_OBSERVATION");
+	EXPECT_EQ(get(path)["evidence_health"]["state"], "QUEUED");
+	store->fail_job("tenant", job, "diagnosis_timeout", 0);
+	const auto failed = get(path + "?revision=1");
+	EXPECT_EQ(failed["status"], "FAILED");
+	EXPECT_EQ(failed["evidence_health"]["state"], "TIMED_OUT");
 }
 
 TEST_F(WindowStorage, TenantBacklogCannotStarveOrPopulateAnotherTenantsWindow) {

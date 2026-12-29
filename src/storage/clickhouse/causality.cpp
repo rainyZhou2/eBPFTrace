@@ -583,11 +583,11 @@ std::vector<causality::v1::Event> Store::capabilities(std::string_view tenant, s
 	const auto t = w.param("String", std::string(tenant));
 	const auto host = w.param("String", std::string(node));
 	const auto scope = job.empty() ? std::string{} : " AND job=" + w.param("String", std::string(job));
-	ch::Query query(
-	        std::format("SELECT data FROM {} WHERE tenant = {} AND host = {}{} AND capability = 1 "
-	                    "AND stored_at >= now() - INTERVAL 5 MINUTE GROUP BY data "
-	                    "ORDER BY min(received_ns) DESC LIMIT 64{}",
-	                    qualified(kFactsTable), t, host, scope, query_settings()));
+	ch::Query query(std::format(
+	        "SELECT data FROM {} WHERE tenant = {} AND host = {}{} AND capability = 1 "
+	        "AND stored_at >= now() - INTERVAL 5 MINUTE GROUP BY data "
+	        "ORDER BY min(received_ns) DESC, data LIMIT {}{}",
+	        qualified(kFactsTable), t, host, scope, causality::kCapabilityHistoryLimit, query_settings()));
 	query.SetParams(w.params);
 	std::vector<causality::v1::Event> events;
 	query.OnData([&](const ch::Block& b) {

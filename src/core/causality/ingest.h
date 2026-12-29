@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <string_view>
 
@@ -9,6 +10,8 @@ namespace etrace::causality {
 
 inline constexpr size_t kFactBatchLimit = 4096;
 inline constexpr size_t kFactBatchBytes = 8 * 1024 * 1024;
+inline constexpr auto kCapabilityInterval = std::chrono::seconds(5);
+inline constexpr size_t kCapabilityHistoryLimit = 64;
 
 class FactWriter {
 public:

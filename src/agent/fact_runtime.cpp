@@ -444,7 +444,7 @@ void FactRuntime::collect(std::stop_token stop) {
 	auto next = Clock::now();
 	heartbeat();
 	do {
-		const bool periodic = Clock::now() >= next + 5s;
+		const bool periodic = Clock::now() >= next + causality::kCapabilityInterval;
 		if (periodic) {
 			next = Clock::now();
 			sample_clock();

@@ -230,6 +230,24 @@ test("comparison retains exact revision, missing values and signed differences; 
   assert.match(await content("followups"), /child/);
 });
 
+test("diagnosis and heartbeat guidance preserve exact timestamps and remain read-only", async t => {
+  const { page, click, content, requests } = await inspect(t, {
+    report: { evidence_health: { state: "TARGET_MISSING", summary: "Target was not observed.", action: "Review the time window." } },
+    respond: r => r.endpoint === "capabilities" && { json: { node: "a", status: "OBSERVED",
+      observations: [{ job_id: "job-a", event, provider: "scheduler", stamp: stamp(0),
+        health: { state: "STALE", summary: "Heartbeat is stale.", action: "Check delivery." } }] } }
+  });
+  assert.match(await content("summary"), /Target was not observed/);
+  assert.match(await content("unknowns"), /Review the time window/);
+  await click("Collection");
+  await click("Check node");
+  await page.getByText(/scheduler · node-A#/).first().waitFor();
+  assert.match(await content("telemetry"), /Heartbeat is stale/);
+  assert.match(await content("telemetry"), /1723000000000000009/);
+  assert.match(await content("telemetry"), /Check delivery/);
+  assert.ok(requests.every(r => r.method === "GET"));
+});
+
 test("JSON and offline HTML downloads retain evidence without executable trace markup", async t => {
   const { page, click } = await inspect(t);
   for (const type of ["JSON", "HTML"]) {

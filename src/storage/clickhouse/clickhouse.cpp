@@ -573,8 +573,13 @@ void Store::read_events(const EventQuery& q, const EventVisitor& visit, const Ev
 		w.conds.push_back("evidence_tenant = " + w.param("String", std::string(evidence_key->tenant)));
 		w.conds.push_back("evidence_job = " + w.param("String", std::string(evidence_key->job)));
 		w.conds.push_back("evidence_id = " + w.param("String", std::string(evidence_key->id)));
-		w.conds.push_back("start_time = fromUnixTimestamp64Nano(" +
-		                  w.param("Int64", std::to_string(evidence_key->start_ns)) + ", 'UTC')");
+	}
+	if (q.tid)
+		w.conds.push_back("tid = " + w.param("UInt32", std::to_string(q.tid)));
+	if (evidence_key || q.start_ns) {
+		const auto start = evidence_key ? evidence_key->start_ns : q.start_ns;
+		w.conds.push_back("start_time = fromUnixTimestamp64Nano(" + w.param("Int64", std::to_string(start)) +
+		                  ", 'UTC')");
 	}
 	if (!q.trace_id.empty()) {
 		w.conds.push_back("trace_id = " + w.param("String", q.trace_id));
@@ -591,7 +596,7 @@ void Store::read_events(const EventQuery& q, const EventVisitor& visit, const Ev
 	chain_wait_ns, chain_trace_id, chain_span_id, toUnixTimestamp64Nano(start_time), toUnixTimestamp64Nano(end_time),
 	toString(reason), trace_id, span_id, gpu_stream, gpu_launches, chain_wake_evidence, chain_wait_evidence, pod_uid
 FROM {} {} ORDER BY start_time)",
-	        evidence_key ? "DISTINCT " : "", events_, w.sql());
+	        (evidence_key || q.start_ns) ? "DISTINCT " : "", events_, w.sql());
 	if (q.limit > 0) {
 		sql += std::format(" LIMIT {}", q.limit);
 	}

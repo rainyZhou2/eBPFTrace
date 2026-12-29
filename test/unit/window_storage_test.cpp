@@ -13,6 +13,7 @@
 #include "query/diagnosis.h"
 #include "query/http.h"
 #include "query/impact.h"
+#include "query/original_wait.h"
 #include "simulation_fixture.h"
 #include "storage/clickhouse/clickhouse.h"
 
@@ -330,6 +331,8 @@ TEST_F(WindowStorage, ResolvesOriginalWaitOnlyThroughAuthorizedPublishedGraph) {
 	auto& row = raw.events.emplace_back();
 	row.start = raw.window_start + 10ns;
 	row.end = row.start + 5ns;
+	row.task.pid = 17;
+	row.task.tid = 18;
 	row.task.pod.uid = "pod-uid";
 	row.task.pod.name = "trainer";
 	row.stack.push_back({.function = "synchronize"});
@@ -337,9 +340,12 @@ TEST_F(WindowStorage, ResolvesOriginalWaitOnlyThroughAuthorizedPublishedGraph) {
 	row.reason = model::OffCPUReason::gpu;
 	row.gpu = {42, 3};
 	row.trace.trace_id[0] = 0xff;
+	row.trace.span_id[0] = 0xa1;
 	row.evidence_id = model::offcpu_evidence_id(raw, raw.evidence_job, 0);
 	auto event = make("zz", 1);
 	event.set_provider("etrace.offcpu");
+	event.set_trace_id(row.trace.trace_id.data(), 16);
+	event.set_span_id(row.trace.span_id.data(), 8);
 	event.mutable_stamp()->set_domain("unix");
 	event.mutable_stamp()->set_raw_ns(epoch + 10);
 	auto& obs = *event.mutable_observation();
@@ -394,6 +400,14 @@ TEST_F(WindowStorage, ResolvesOriginalWaitOnlyThroughAuthorizedPublishedGraph) {
 			throw Error("raw evidence request failed");
 		return nlohmann::json::parse(result->body);
 	};
+	const auto profile = url + "&format=pprof";
+	EXPECT_EQ(client.Get(profile, other)->status, 404);
+	EXPECT_EQ(client.Get(profile, reader)->status, 404);
+	auto page = client.Get("/api/v1/diagnoses/" + job.id + "/graph?type=nodes&revision=1", reader);
+	ASSERT_TRUE(page);
+	auto graph = nlohmann::json::parse(page->body);
+	EXPECT_EQ(graph["nodes"][0]["trace_id"], row.trace.trace_id_hex());
+	EXPECT_EQ(graph["nodes"][0]["span_id"], row.trace.span_id_hex());
 	EXPECT_EQ(get()["status"], "MISSING");
 	store->write_batch(raw);
 	store->write_batch(raw);
@@ -403,6 +417,17 @@ TEST_F(WindowStorage, ResolvesOriginalWaitOnlyThroughAuthorizedPublishedGraph) {
 	EXPECT_EQ(response["event"]["chain"][0]["wake_stack"][0], "notify");
 	EXPECT_EQ(response["event"]["pod_uid"], "pod-uid");
 	EXPECT_EQ(response["event"]["gpu_launches"], 3);
+	EXPECT_EQ(
+	        client.Get("/api/v1/offcpu/profile?node=node&pid=17&tid=18&at_ns=" + std::to_string(epoch + 10), reader)
+	                ->status,
+	        403);
+	EXPECT_EQ(query::find_wait(*store, "node", 17, 18, epoch + 10).state, storage::EvidenceState::available);
+	EXPECT_EQ(query::find_wait(*store, "node", 17, 19, epoch + 10).state, storage::EvidenceState::missing);
+	auto download = client.Get(profile, reader);
+	ASSERT_TRUE(download);
+	EXPECT_EQ(download->status, 200);
+	EXPECT_EQ(download->get_header_value("Content-Type"), "application/octet-stream");
+	EXPECT_TRUE(download->body.starts_with("\x1f\x8b"));
 	EXPECT_EQ(response["event"]["trace_id"], row.trace.trace_id_hex());
 	storage::EvidenceKey key{"tenant", "bounded", "node", row.evidence_id, epoch + 10};
 	auto other_key = key;

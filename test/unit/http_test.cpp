@@ -326,6 +326,44 @@ std::string base64_decode(const std::string& in) {
 	return out;
 }
 
+TEST(QueryHTTP, DownloadsOnlyTheRecordedWaitWithReversibleLabels) {
+	storage::memory::Store store(storage::memory::Options{Duration(0)});
+	model::Batch b;
+	b.id = "profile";
+	b.resource.node = "worker";
+	b.window_start = now() - 1s;
+	b.window_end = now();
+	auto& event = b.events.emplace_back();
+	event.task.pid = 13;
+	event.task.tid = 17;
+	event.stack = testing::frames({"blocked_here"});
+	event.start = b.window_start + 17ns;
+	event.end = event.start + 8ms;
+	event.reason = model::OffCPUReason::blocked;
+	event.trace = *model::parse_trace_context("4bf92f3577b34da6a3ce929d0e0e4736", "00f067aa0ba902b7");
+	store.write_batch(b);
+	query::Service svc(store);
+	query::HandlerOptions opts;
+	opts.auth.allow_unauthenticated = true;
+	query::Handler handler(svc, nullptr, opts, log::Logger::discard());
+	TestServer server([&](auto& http) { handler.routes(http); });
+	httplib::Client client(server.url());
+	const auto path = "/api/v1/offcpu/profile?node=worker&pid=13&at_ns=" + std::to_string(unix_nano(event.start));
+	EXPECT_EQ(client.Get(path)->status, 400);
+	EXPECT_EQ(client.Get(path + "&tid=88")->status, 404);
+	auto result = client.Get(path + "&tid=17");
+	ASSERT_TRUE(result);
+	ASSERT_EQ(result->status, 200);
+	auto profile = gunzip(result->body);
+	for (auto field :
+	     {"blocked_here", "etrace.provider", "etrace.conversion.version", "etrace.origin", "00f067aa0ba902b7"})
+		EXPECT_NE(profile.find(field), std::string::npos);
+	b.id = "different";
+	event.stack = testing::frames({"changed"});
+	store.write_batch(b);
+	EXPECT_EQ(client.Get(path + "&tid=17")->status, 409);
+}
+
 TEST(Pyroscope, ExportGroupsSeriesPerTask) {
 	nlohmann::json got;
 	TestServer r([&](httplib::Server& s) {

@@ -167,6 +167,8 @@ message GraphNode {
   repeated Identity resources = 12;
   string stage_key = 13;
   string evidence_ref = 14;
+  string trace_id = 15;
+  string span_id = 16;
 }
 
 message ProbePlan {

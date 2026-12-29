@@ -31,6 +31,8 @@ model::Batch waits() {
 	b.window_end = b.window_start + 1s;
 	model::OffCPUEvent e;
 	e.reason = model::OffCPUReason::blocked;
+	e.trace.trace_id[0] = 33;
+	e.trace.span_id[0] = 41;
 	e.start = b.window_start;
 	e.end = b.window_end;
 	e.stack.push_back({.function = "secret_symbol"});
@@ -45,6 +47,8 @@ TEST(OffcpuEvidence, LegacyConversionPinsDistinctReferencesAcrossRetries) {
 	collector::write_legacy_observations(writer, "tenant", batch);
 	ASSERT_EQ(writer.events.size(), 4u);
 	const auto& interval = writer.events.front().observation();
+	EXPECT_EQ(writer.events.front().trace_id().size(), 16u);
+	EXPECT_EQ(writer.events.front().span_id().size(), 8u);
 	ASSERT_EQ(interval.evidence_ref().size(), 64u);
 	EXPECT_EQ(interval.evidence_ref(), model::offcpu_evidence_id(batch, "job", 0));
 	EXPECT_NE(interval.evidence_ref(), model::offcpu_evidence_id(batch, "other", 0));

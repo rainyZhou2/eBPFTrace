@@ -48,6 +48,7 @@ public:
 	void trace(const httplib::Request& req, httplib::Response& res, const std::string& trace_id);
 
 private:
+	void event_profile(const httplib::Request& req, httplib::Response& res);
 	storage::Filter parse_filter(const httplib::Request& req, Duration span) const;
 	int depth(const httplib::Request& req) const;
 	int event_limit(const httplib::Request& req) const;

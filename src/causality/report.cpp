@@ -8,6 +8,7 @@
 #include "analysis/probe_plan.h"
 #include "causality/collective_graph.h"
 #include "platform/digest.h"
+#include "platform/hex.h"
 
 namespace etrace::causality::detail {
 namespace {
@@ -308,6 +309,14 @@ void describe(v1::GraphNode& node, const v1::Event& event) {
 	*node.mutable_event() = event.id();
 	node.set_host(event.host_id());
 	node.set_provider(event.provider());
+	auto identity_hex = [](const std::string& bytes) {
+		return hex_encode(std::span(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()));
+	};
+	if (event.trace_id().size() == 16 && event.trace_id().find_first_not_of('\0') != std::string::npos) {
+		node.set_trace_id(identity_hex(event.trace_id()));
+		if (event.span_id().size() == 8 && event.span_id().find_first_not_of('\0') != std::string::npos)
+			node.set_span_id(identity_hex(event.span_id()));
+	}
 	if (event.has_observation())
 		node.set_evidence_ref(event.observation().evidence_ref());
 	if (event.has_actor())

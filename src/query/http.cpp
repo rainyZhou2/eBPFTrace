@@ -10,6 +10,9 @@
 #include "platform/compress.h"
 #include "platform/hex.h"
 #include "platform/http.h"
+#include "platform/url.h"
+#include "query/original_wait.h"
+#include "query/profile_http.h"
 
 namespace etrace::query {
 
@@ -152,6 +155,7 @@ void Handler::routes(httplib::Server& srv) {
 	});
 	srv.Get("/api/v1/offcpu/flamegraph", [this](const auto& req, auto& res) { flamegraph(req, res); });
 	srv.Get("/api/v1/offcpu/causes", [this](const auto& req, auto& res) { causes(req, res); });
+	srv.Get("/api/v1/offcpu/profile", [this](const auto& req, auto& res) { event_profile(req, res); });
 	srv.Get("/api/v1/offcpu/events", [this](const auto& req, auto& res) { events(req, res); });
 	srv.Get("/api/v1/traces/search", [this](const auto& req, auto& res) { search_traces(req, res); });
 	srv.Get(R"(/api/v1/traces/([^/]+)/offcpu)",
@@ -243,6 +247,9 @@ void Handler::flamegraph(const httplib::Request& req, httplib::Response& res) {
 		} else {
 			write_json(req, res, 200, flame::to_json(*svc_.tree(fr)));
 		}
+	} catch (const Error& e) {
+		log_.error("profile query failed", {{"err", e}});
+		write_error(req, res, 503, "PROFILE_BACKEND_UNAVAILABLE");
 	} catch (const std::exception& e) {
 		internal(req, res, e);
 	}
@@ -261,6 +268,52 @@ void Handler::causes(const httplib::Request& req, httplib::Response& res) {
 		write_json(req, res, 200, j);
 	} catch (const std::exception& e) {
 		internal(req, res, e);
+	}
+}
+
+void send_wait_profile(httplib::Response& res, const storage::EvidenceLookup& result, std::string origin) {
+	res.set_header("Cache-Control", "private, no-store");
+	if (result.state == storage::EvidenceState::conflict)
+		return http::write_json(res, 409, R"({"error":"ambiguous wait"})");
+	if (result.state == storage::EvidenceState::expired)
+		return http::write_json(res, 410, R"({"error":"wait expired"})");
+	auto profile = result.event ? wait_profile(*result.event, std::move(origin)) : std::nullopt;
+	if (!profile)
+		return http::write_json(res, 404, R"({"error":"recorded stack unavailable"})");
+	res.set_header("Content-Disposition", "attachment; filename=\"wait.pb.gz\"");
+	res.set_content(profile->gzip(), "application/octet-stream");
+}
+
+void Handler::event_profile(const httplib::Request& req, httplib::Response& res) {
+	const auto node = req.get_param_value("node");
+	const auto format = req.get_param_value("format");
+	const auto positive = [&](const char* name) -> int64_t {
+		const auto text = req.get_param_value(name);
+		int64_t value = 0;
+		auto [p, ec] = std::from_chars(text.data(), text.data() + text.size(), value);
+		return req.get_param_value_count(name) == 1 && ec == std::errc() && p == text.data() + text.size() &&
+		                       value > 0
+		               ? value
+		               : 0;
+	};
+	const auto pid = positive("pid"), tid = positive("tid"), at = positive("at_ns");
+	if (node.empty() || node.size() > 256 || node.find('\0') != std::string::npos ||
+	    req.get_param_value_count("node") != 1 || !pid || pid > INT32_MAX || !tid || tid > INT32_MAX || !at ||
+	    req.get_param_value_count("format") > 1 || (!format.empty() && format != "json" && format != "pprof"))
+		return write_error(req, res, 400, "expected node, pid, tid, at_ns and optional format");
+	try {
+		const auto result =
+		        find_wait(svc_.reader(), node, static_cast<uint32_t>(pid), static_cast<uint32_t>(tid), at);
+		if (format == "json" && result.event) {
+			res.set_header("Cache-Control", "private, no-store");
+			return write_json(req, res, 200, Json{{"events", Json::array({to_json(*result.event)})}});
+		}
+		send_wait_profile(
+		        res, result,
+		        std::format("#tab=events&node={}&pid={}&tid={}&at_ns={}", path_escape(node), pid, tid, at));
+	} catch (const Error& e) {
+		log_.error("wait lookup failed", {{"err", e}});
+		write_error(req, res, 503, "PROFILE_BACKEND_UNAVAILABLE");
 	}
 }
 
@@ -296,6 +349,9 @@ void Handler::events(const httplib::Request& req, httplib::Response& res) {
 		Json j;
 		j["events"] = to_json(svc_.reader().events(eq));
 		write_json(req, res, 200, j);
+	} catch (const Error& e) {
+		log_.error("profile query failed", {{"err", e}});
+		write_error(req, res, 503, "PROFILE_BACKEND_UNAVAILABLE");
 	} catch (const std::exception& e) {
 		internal(req, res, e);
 	}

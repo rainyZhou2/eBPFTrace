@@ -69,6 +69,7 @@ Json to_json(const storage::Event& e) {
 			c.push_back(std::move(hop));
 		}
 	}
+	j["start_ns"] = std::to_string(unix_nano(e.start));
 	j["start"] = format_rfc3339nano(e.start);
 	j["end"] = format_rfc3339nano(e.end);
 	j["reason"] = e.reason;

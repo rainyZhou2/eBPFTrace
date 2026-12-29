@@ -1,5 +1,7 @@
 #include "query/diagnosis.h"
+#include "platform/url.h"
 #include "query/evidence_health.h"
+#include "query/profile_http.h"
 #include "query/original_wait.h"
 
 #include "analysis/chakra.h"
@@ -361,6 +363,7 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		        body["evidence_health"] = advice(diagnosis_health(report));
 		        auto* access = scope(req, report.job_id(), 404);
 		        body["read_only"] = access && access->read_only;
+		        body["trace_access"] = access == nullptr;
 		        if (legacy && report.has_peer_gpu_impact_ns())
 			        body["legacy_candidate"] = body["peer_gpu_impact_ns"];
 		        if (legacy || !report.has_peer_gpu_impact_ns()) {
@@ -476,11 +479,20 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		           const auto report = read(req, revision);
 		           if (!evidence_ || report.graph_revision() != revision)
 			           throw ClientError{404, "diagnosis or revision not found"};
-		           const auto body = original_wait(*evidence_, tenant_, report, ref);
-		           if (!body)
+		           const auto format = req.get_param_value("format");
+		           if (req.get_param_value_count("format") > 1 ||
+		               (!format.empty() && format != "json" && format != "pprof"))
+			           throw ClientError{400, "invalid evidence format"};
+		           const auto result = original_wait(*evidence_, tenant_, report, ref);
+		           if (!result)
 			           throw ClientError{404, "diagnosis or revision not found"};
+		           if (format == "pprof")
+			           return send_wait_profile(
+			                   res, *result,
+			                   "#tab=causality&diagnosis=" + path_escape(req.matches[1].str()) +
+			                           "&revision=" + std::to_string(revision) + "&ref=" + ref);
 		           res.set_header("Cache-Control", "private, no-store");
-		           http::write_json(res, 200, body->dump());
+		           http::write_json(res, 200, wait_json(*result, revision, ref).dump());
 	           }));
 	server.Get(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/graph)", guarded([read](const auto& req, auto& res) {
 		           auto revision = number<uint64_t>(req, "revision", 0);

@@ -133,6 +133,8 @@ struct EventQuery {
 	std::string span_id;
 	Duration min_duration{0};
 	int limit = 0;
+	uint32_t tid = 0;
+	int64_t start_ns = 0;
 };
 
 using EventVisitor = std::function<void(Event)>;

@@ -52,6 +52,10 @@ void write_legacy_observations(causality::FactWriter& writer, std::string_view t
 		auto* event = facts.add_events();
 		event->set_schema_version(1);
 		event->set_provider("etrace.offcpu");
+		if (legacy.trace.valid()) {
+			event->set_trace_id(legacy.trace.trace_id.data(), legacy.trace.trace_id.size());
+			event->set_span_id(legacy.trace.span_id.data(), legacy.trace.span_id.size());
+		}
 		event->set_host_id(batch.resource.node);
 		event->set_job_id(job->second);
 		event->mutable_id()->set_source_instance(source);

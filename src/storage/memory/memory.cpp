@@ -157,6 +157,8 @@ std::vector<Event> Store::events(const EventQuery& q) {
 			if (!is_zero(q.filter.to) && e.start > q.filter.to) {
 				continue;
 			}
+			if ((q.tid && e.task.tid != q.tid) || (q.start_ns && unix_nano(e.start) != q.start_ns))
+				continue;
 			if (!q.trace_id.empty() && e.trace.trace_id_hex() != q.trace_id) {
 				continue;
 			}

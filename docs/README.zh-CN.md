@@ -51,7 +51,7 @@ api  futex_wait
 - **内核态实时唤醒链（`sched_waking`）**：直接在内核上下文构建最多 4 跳的唤醒链路，`[hardirq]`、`[softirq]`、`[idle]` 与 `[gpu]` 作为链路终点，无需在用户态事后拼接海量事件流。
 - **DWARF `.eh_frame` 无帧指针栈回溯**：Linux 5.17+ 上支持对已 `strip` 的二进制文件进行 `.eh_frame` 栈回溯（老内核或 JIT/Go 自动回退到帧指针），支持 `.symtab`、`.build-id` 调试文件及有界后台 `debuginfod` 下载。
 - **GPU 与集合通信等待追踪**：动态挂载 `libcuda.so`、`libcudart.so` 与 `libnccl.so` uprobe/uretprobe；将 CUDA 调用内的真实睡眠自动折叠进 GPU 等待避免重复计数，并追踪 Stream/Event/Graph 语义与 Kernel Launch。
-- **OpenTelemetry Span 归属**：通过无锁 TLS SDK（`libetrace_ctx` / Python `etrace-otel`）发布当前 `trace_id`/`span_id`，Query 服务联合 Jaeger Trace 按区间裁剪并逐级向上汇总。
+- **OpenTelemetry Profile 与 Span 归属**。上下文 SDK 发布 Trace 和 Span ID，Query 可关联 Jaeger、Tempo 或已存储的 Span。Collector 支持 OTLP Trace 接入。OTLP Profiles 采用[外部 Pyroscope 部署与互操作验证](../deploy/interop/README.md)。
 - **证据约束因果分析（HRCG / ECS / DSE / CPA）**：将 Resource Graph 死锁环检测与无环 Execution DAG 分离，对边进行 `SEMANTIC`/`OBSERVED`/`INFERRED`/`CONFLICT` 分级，计算关键路径松弛时间（`slack_ns`）与跨 Rank 偏斜，支持资源受限的反事实离散事件仿真。
 - **单机与集群一体**：单机 `etrace doctor` 无需任何后端即可输出自包含交互式 HTML 报告与 `pprof`；集群模式支持 Kubernetes + ClickHouse 水平扩展与 HA 租约调度。
 

@@ -59,6 +59,12 @@ func (in *CausalityPolicy) DeepCopyInto(out *CausalityPolicy) {
 	if in.Spec.AllowedProbes != nil {
 		out.Spec.AllowedProbes = append([]string(nil), in.Spec.AllowedProbes...)
 	}
+	if in.Status.BindingErrors != nil {
+		out.Status.BindingErrors = make(map[string]string, len(in.Status.BindingErrors))
+		for k, v := range in.Status.BindingErrors {
+			out.Status.BindingErrors[k] = v
+		}
+	}
 	if in.Status.ActiveBindings != nil {
 		out.Status.ActiveBindings = make([]ActiveProbeBinding, len(in.Status.ActiveBindings))
 		copy(out.Status.ActiveBindings, in.Status.ActiveBindings)

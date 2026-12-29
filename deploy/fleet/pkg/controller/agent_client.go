@@ -19,6 +19,9 @@ import (
 type PIDResolver func(ctx context.Context, nodeName, podUID, containerID string) (uint32, error)
 
 type SessionBindRequest struct {
+	PodUID          string   `json:"pod_uid,omitempty"`
+	ContainerID     string   `json:"container_id,omitempty"`
+	BindingID       string   `json:"binding_id,omitempty"`
 	ClusterTier     string   `json:"cluster_tier"`
 	TargetPID       uint32   `json:"target_pid"`
 	LinuxEvents     bool     `json:"linux_events"`
@@ -67,17 +70,29 @@ func bindAgentSession(ctx context.Context, hc *http.Client, baseURL, token, jobI
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode >= 300 {
-		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-		return fmt.Errorf("agent bind session %s: status %d: %s", jobID, resp.StatusCode, strings.TrimSpace(string(msg)))
+		return fmt.Errorf("agent bind: status %d", resp.StatusCode)
+	}
+	var receipt struct {
+		Bound   bool
+		Job     string `json:"job_id"`
+		Binding string `json:"binding_id"`
+		PID     uint32 `json:"target_pid"`
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&receipt); err != nil ||
+		!receipt.Bound || receipt.Job != jobID || receipt.Binding != payload.BindingID || receipt.PID != payload.TargetPID {
+		return fmt.Errorf("agent binding receipt mismatch")
 	}
 	return nil
 }
 
-func unbindAgentSession(ctx context.Context, hc *http.Client, baseURL, token, jobID string) error {
+func unbindAgentSession(ctx context.Context, hc *http.Client, baseURL, token, jobID, bindingID string) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodDelete,
 		strings.TrimRight(baseURL, "/")+"/api/v1/control/sessions/"+jobID, nil)
 	if err != nil {
 		return err
+	}
+	if bindingID != "" {
+		req.Header.Set("If-Match", bindingID)
 	}
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -87,11 +102,10 @@ func unbindAgentSession(ctx context.Context, hc *http.Client, baseURL, token, jo
 		return err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode == http.StatusNotFound || resp.StatusCode < 300 {
+	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusPreconditionFailed || resp.StatusCode < 300 {
 		return nil
 	}
-	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
-	return fmt.Errorf("agent unbind session %s: status %d: %s", jobID, resp.StatusCode, strings.TrimSpace(string(msg)))
+	return fmt.Errorf("agent unbind: status %d", resp.StatusCode)
 }
 
 func setAgentCAIFrozen(ctx context.Context, hc *http.Client, baseURL, token string, frozen bool) error {
@@ -142,73 +156,19 @@ func fetchAgentStatus(ctx context.Context, hc *http.Client, baseURL, token strin
 	return st, nil
 }
 
-func archiveTerminalDiagnosis(ctx context.Context, hc *http.Client, queryURL, token, jobID string, beginNs, endNs int64) (string, string, error) {
-	body, _ := json.Marshal(map[string]interface{}{
-		"job_id":   jobID,
-		"begin_ns": strconv.FormatInt(beginNs, 10),
-		"end_ns":   strconv.FormatInt(endNs, 10),
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		strings.TrimRight(queryURL, "/")+"/api/v1/diagnoses", bytes.NewReader(body))
-	if err != nil {
-		return "", "", err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Idempotency-Key", "terminal-"+jobID)
-	if token != "" {
-		req.Header.Set("Authorization", "Bearer "+token)
-	}
-	resp, err := defaultHTTPClient(hc).Do(req)
-	if err != nil {
-		return "", "", err
-	}
-	rawSubmit, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	_ = resp.Body.Close()
-	if resp.StatusCode >= 300 {
-		return "", "", fmt.Errorf("submit terminal diagnosis: status %d: %s", resp.StatusCode, strings.TrimSpace(string(rawSubmit)))
-	}
-	var submitObj map[string]interface{}
-	_ = json.Unmarshal(rawSubmit, &submitObj)
-	diagID, _ := submitObj["diagnosis_id"].(string)
-	if diagID == "" {
-		diagID, _ = submitObj["id"].(string)
-	}
-	if diagID == "" {
-		return "", string(rawSubmit), fmt.Errorf("query response missing diagnosis_id")
-	}
-
-	getReq, err := http.NewRequestWithContext(ctx, http.MethodGet,
-		strings.TrimRight(queryURL, "/")+"/api/v1/diagnoses/"+diagID, nil)
-	if err != nil {
-		return diagID, string(rawSubmit), nil
-	}
-	if token != "" {
-		getReq.Header.Set("Authorization", "Bearer "+token)
-	}
-	getResp, err := defaultHTTPClient(hc).Do(getReq)
-	if err != nil {
-		return diagID, string(rawSubmit), nil
-	}
-	defer getResp.Body.Close()
-	if getResp.StatusCode == http.StatusOK {
-		snapBytes, _ := io.ReadAll(io.LimitReader(getResp.Body, 2<<20))
-		if len(snapBytes) > 0 {
-			return diagID, string(snapBytes), nil
-		}
-	}
-	return diagID, string(rawSubmit), nil
-}
-
 // HostProcPIDResolver resolves a container's host root TGID by scanning <procRoot>/<pid>/cgroup
-// for the container runtime ID or Pod UID.
+// for both the Pod UID and the full container runtime ID.
 func HostProcPIDResolver(procRoot string) PIDResolver {
 	if procRoot == "" {
 		procRoot = "/proc"
 	}
-	return func(_ context.Context, _, podUID, containerID string) (uint32, error) {
+	return func(ctx context.Context, _, podUID, containerID string) (uint32, error) {
 		cid := containerID
 		if idx := strings.Index(cid, "://"); idx >= 0 {
 			cid = cid[idx+3:]
+		}
+		if cid == "" || podUID == "" || strings.ContainsAny(podUID+cid, "/\n\x00") {
+			return 0, fmt.Errorf("missing process identity")
 		}
 		entries, err := os.ReadDir(procRoot)
 		if err != nil {
@@ -216,6 +176,9 @@ func HostProcPIDResolver(procRoot string) PIDResolver {
 		}
 		var best uint32
 		for _, ent := range entries {
+			if err := ctx.Err(); err != nil {
+				return 0, err
+			}
 			if !ent.IsDir() {
 				continue
 			}
@@ -228,12 +191,15 @@ func HostProcPIDResolver(procRoot string) PIDResolver {
 				continue
 			}
 			text := string(cg)
-			if (cid != "" && strings.Contains(text, cid)) || (podUID != "" && strings.Contains(text, podUID)) {
+			if matchesContainer(text, podUID, cid) {
 				p := uint32(pid64)
 				if best == 0 || p < best {
 					best = p
 				}
 			}
+		}
+		if best == 0 {
+			return 0, fmt.Errorf("no matching container")
 		}
 		return best, nil
 	}
@@ -242,4 +208,19 @@ func HostProcPIDResolver(procRoot string) PIDResolver {
 func shortDigest(s string) string {
 	sum := sha256.Sum256([]byte(s))
 	return hex.EncodeToString(sum[:6])
+}
+
+func matchesContainer(text, uid, cid string) bool {
+	for _, line := range strings.Split(text, "\n") {
+		if !strings.HasPrefix(line, "0::/") {
+			continue
+		}
+		dir, leaf := filepath.Split(line)
+		parent := filepath.Base(dir)
+		if parent != "pod"+uid && !strings.HasSuffix(parent, "-pod"+strings.ReplaceAll(uid, "-", "_")+".slice") {
+			continue
+		}
+		return leaf == cid || leaf == "cri-containerd-"+cid+".scope" || leaf == "crio-"+cid+".scope" || leaf == "docker-"+cid+".scope"
+	}
+	return false
 }

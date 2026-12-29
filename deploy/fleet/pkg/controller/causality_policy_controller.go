@@ -3,9 +3,13 @@ package controller
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"path"
+	"reflect"
+	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	fleetv1alpha1 "github.com/rainyZhou2/eBPFTrace/deploy/fleet/api/v1alpha1"
@@ -22,9 +26,11 @@ import (
 
 type CausalityPolicyReconciler struct {
 	Client          client.Client
+	AgentNamespace  string
 	HTTPClient      *http.Client
+	QueryClient     *http.Client
 	ControlToken    string
-	QueryToken      string
+	Tenant          string
 	QueryBaseURL    string
 	SocketBaseDir   string
 	ControlPort     int
@@ -42,6 +48,9 @@ func (r *CausalityPolicyReconciler) agentURL(ctx context.Context, ns, nodeName s
 	if port <= 0 {
 		port = 9435
 	}
+	if r.AgentNamespace != "" {
+		ns = r.AgentNamespace
+	}
 	var pods corev1.PodList
 	if err := r.Client.List(ctx, &pods, client.InNamespace(ns), client.MatchingLabels{
 		"app.kubernetes.io/component": "agent",
@@ -50,8 +59,8 @@ func (r *CausalityPolicyReconciler) agentURL(ctx context.Context, ns, nodeName s
 	}
 	for i := range pods.Items {
 		p := &pods.Items[i]
-		if p.Spec.NodeName == nodeName && p.Status.PodIP != "" {
-			return fmt.Sprintf("https://%s:%d", p.Status.PodIP, port), nil
+		if p.Spec.NodeName == nodeName && p.Status.Phase == corev1.PodRunning && p.DeletionTimestamp.IsZero() && net.ParseIP(p.Status.PodIP) != nil {
+			return "https://" + net.JoinHostPort(p.Status.PodIP, strconv.Itoa(port)), nil
 		}
 	}
 	return "", fmt.Errorf("no running etrace-agent pod found on node %q", nodeName)
@@ -64,24 +73,43 @@ func jobIDForPod(pod *corev1.Pod) string {
 	return fmt.Sprintf("pod-%s-%s", pod.Name, shortDigest(string(pod.UID)+":"+pod.Name))
 }
 
-func (r *CausalityPolicyReconciler) resolveTargetPID(ctx context.Context, pod *corev1.Pod) (uint32, error) {
-	if raw := pod.Annotations["etrace.io/target-pid"]; raw != "" {
-		if v, err := strconv.ParseUint(raw, 10, 32); err == nil && v > 0 {
-			return uint32(v), nil
+func (r *CausalityPolicyReconciler) resolveTargetPID(ctx context.Context, pod *corev1.Pod, cid string) (uint32, error) {
+	if raw, ok := pod.Annotations["etrace.io/target-pid"]; ok {
+		v, err := strconv.ParseUint(raw, 10, 31)
+		if err != nil || v == 0 {
+			return 0, fmt.Errorf("invalid etrace.io/target-pid")
+		}
+		return uint32(v), nil
+	}
+	if r.ResolvePID == nil {
+		return 0, fmt.Errorf("missing etrace.io/target-pid (host PID)")
+	}
+	pid, err := r.ResolvePID(ctx, pod.Spec.NodeName, string(pod.UID), cid)
+	if err != nil || pid == 0 || pid > 1<<31-1 {
+		return 0, fmt.Errorf("host PID unavailable")
+	}
+	return pid, nil
+}
+
+func targetContainer(p *corev1.Pod) string {
+	name := p.Annotations["etrace.io/target-container"]
+	if name == "" && len(p.Spec.Containers) > 0 {
+		name = p.Spec.Containers[0].Name
+	}
+	for _, c := range p.Status.ContainerStatuses {
+		if (name == "" || name == c.Name) && c.State.Terminated == nil && c.State.Waiting == nil {
+			return c.ContainerID
 		}
 	}
-	var cid string
-	for _, cs := range pod.Status.ContainerStatuses {
-		if cs.ContainerID != "" {
-			cid = cs.ContainerID
-			break
-		}
+	return ""
+}
+
+func (r *CausalityPolicyReconciler) unbind(ctx context.Context, ns string, b fleetv1alpha1.ActiveProbeBinding) error {
+	u, err := r.agentURL(ctx, ns, b.NodeName)
+	if err != nil {
+		return err
 	}
-	resolver := r.ResolvePID
-	if resolver == nil {
-		resolver = HostProcPIDResolver("/host/proc")
-	}
-	return resolver(ctx, pod.Spec.NodeName, string(pod.UID), cid)
+	return unbindAgentSession(ctx, r.HTTPClient, u, r.ControlToken, b.JobID, b.BindingID)
 }
 
 func (r *CausalityPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
@@ -106,10 +134,44 @@ func (r *CausalityPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	}
 	archivedSet := make(map[string]bool, len(policy.Status.ArchivedDiagnoses))
 	for _, a := range policy.Status.ArchivedDiagnoses {
-		archivedSet[a.PodName+":"+a.JobID] = true
+		archivedSet[a.PodName+":"+a.JobID+":"+a.PodUID] = true
 	}
 
-	seenPods := make(map[string]bool, len(pods.Items))
+	failures := map[string]string{}
+	sort.Slice(pods.Items, func(i, j int) bool { return pods.Items[i].Name < pods.Items[j].Name })
+	desired := map[string]fleetv1alpha1.ActiveProbeBinding{}
+	owners := map[string]string{}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if pod.Status.Phase != corev1.PodRunning || !pod.DeletionTimestamp.IsZero() || !policy.DeletionTimestamp.IsZero() {
+			continue
+		}
+		jobID := jobIDForPod(pod)
+		if !webhook.ValidJobID(jobID) || pod.Spec.NodeName == "" || pod.UID == "" {
+			failures[pod.Name] = "missing or invalid job, node or Pod identity"
+			continue
+		}
+		cid := targetContainer(pod)
+		if cid == "" {
+			failures[pod.Name] = "target container unavailable"
+			continue
+		}
+		pid, err := r.resolveTargetPID(ctx, pod, cid)
+		if err != nil {
+			failures[pod.Name] = err.Error()
+			continue
+		}
+		key := pod.Spec.NodeName + "/" + jobID
+		if other, ok := owners[key]; ok {
+			failures[pod.Name] = "multiple target pods for the same job on one node"
+			failures[other] = failures[pod.Name]
+			delete(desired, other)
+			continue
+		}
+		owners[key] = pod.Name
+		id := shortDigest(strings.Join([]string{string(policy.UID), policy.Namespace, policy.Name, string(pod.UID), cid, jobID, pod.Spec.NodeName, fmt.Sprint(pid)}, "/"))
+		desired[pod.Name] = fleetv1alpha1.ActiveProbeBinding{PodName: pod.Name, PodUID: string(pod.UID), ContainerID: cid, NodeName: pod.Spec.NodeName, JobID: jobID, TargetPID: int32(pid), BindingID: id}
+	}
 	var nextActive []fleetv1alpha1.ActiveProbeBinding
 	nextArchived := append([]fleetv1alpha1.ArchivedDiagnosis(nil), policy.Status.ArchivedDiagnoses...)
 
@@ -122,31 +184,44 @@ func (r *CausalityPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		tier = "medium"
 	}
 
+	for _, prev := range policy.Status.ActiveBindings {
+		if d, ok := desired[prev.PodName]; ok && d.BindingID == prev.BindingID {
+			continue
+		}
+		if err := r.unbind(ctx, policy.Namespace, prev); err != nil {
+			nextActive = append(nextActive, prev)
+			failures[prev.PodName] = "Agent unbind pending"
+			delete(desired, prev.PodName)
+		}
+	}
 	for i := range pods.Items {
 		pod := &pods.Items[i]
-		seenPods[pod.Name] = true
 		jobID := jobIDForPod(pod)
-
+		if !webhook.ValidJobID(jobID) || !policy.DeletionTimestamp.IsZero() {
+			continue
+		}
 		switch pod.Status.Phase {
 		case corev1.PodRunning:
-			if pod.Spec.NodeName == "" {
+			binding, ok := desired[pod.Name]
+			if !ok {
 				continue
 			}
-			pid, err := r.resolveTargetPID(ctx, pod)
-			if err != nil || pid == 0 {
-				continue
-			}
+			prev, wasBound := prevByPod[pod.Name]
 			agentURL, err := r.agentURL(ctx, policy.Namespace, pod.Spec.NodeName)
 			if err != nil {
-				return ctrl.Result{RequeueAfter: 5 * time.Second}, err
+				if wasBound && prev.BindingID == binding.BindingID {
+					nextActive = append(nextActive, prev)
+				}
+				failures[pod.Name] = "same-node Agent unavailable"
+				continue
 			}
 			sdkSock := ""
 			if pod.Annotations[webhook.AnnotationInjected] == "true" {
 				sdkSock = path.Join(sockRoot, jobID, "events.sock")
 			}
 			bindReq := SessionBindRequest{
-				ClusterTier:     tier,
-				TargetPID:       pid,
+				ClusterTier: tier,
+				TargetPID:   uint32(binding.TargetPID), PodUID: binding.PodUID, ContainerID: binding.ContainerID, BindingID: binding.BindingID,
 				LinuxEvents:     true,
 				Adaptive:        true,
 				AutoFollowups:   policy.Spec.AutoFollowups,
@@ -160,45 +235,44 @@ func (r *CausalityPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				TriggerTpotNs:   uint64(max(int64(0), policy.Spec.TriggerTpotNs)),
 			}
 			if err := bindAgentSession(ctx, r.HTTPClient, agentURL, r.ControlToken, jobID, bindReq); err != nil {
-				return ctrl.Result{RequeueAfter: 5 * time.Second}, err
-			}
-			boundAt := metav1.Now()
-			if prev, ok := prevByPod[pod.Name]; ok && prev.TargetPID == int32(pid) && prev.JobID == jobID {
-				boundAt = prev.BoundAt
-			}
-			nextActive = append(nextActive, fleetv1alpha1.ActiveProbeBinding{
-				PodName:   pod.Name,
-				NodeName:  pod.Spec.NodeName,
-				JobID:     jobID,
-				TargetPID: int32(pid),
-				BoundAt:   boundAt,
-			})
-
-		case corev1.PodSucceeded, corev1.PodFailed:
-			nodeName := pod.Spec.NodeName
-			if prev, ok := prevByPod[pod.Name]; ok && nodeName == "" {
-				nodeName = prev.NodeName
-			}
-			if nodeName != "" {
-				if agentURL, err := r.agentURL(ctx, policy.Namespace, nodeName); err == nil {
-					if err := unbindAgentSession(ctx, r.HTTPClient, agentURL, r.ControlToken, jobID); err != nil {
-						return ctrl.Result{RequeueAfter: 5 * time.Second}, err
-					}
+				if wasBound && prev.BindingID == binding.BindingID {
+					nextActive = append(nextActive, prev)
 				}
+				failures[pod.Name] = "Agent bind failed, check PID, container, TLS and local probe policy"
+				continue
 			}
-			archKey := pod.Name + ":" + jobID
+			binding.BoundAt = metav1.Now()
+			if wasBound && prev.BindingID == binding.BindingID {
+				binding.BoundAt = prev.BoundAt
+			}
+			nextActive = append(nextActive, binding)
+		case corev1.PodSucceeded, corev1.PodFailed:
+			if failures[pod.Name] != "" {
+				continue
+			}
+			archKey := pod.Name + ":" + jobID + ":" + string(pod.UID)
 			if policy.Spec.ArchiveOnTerminal && r.QueryBaseURL != "" && !archivedSet[archKey] {
-				endTime := time.Now()
+				endTime := terminalTime(pod)
+				if endTime.IsZero() || time.Since(endTime) > 15*time.Minute {
+					failures[pod.Name] = "missing or expired terminal time"
+					continue
+				}
 				startTime := endTime.Add(-15 * time.Minute)
-				if !pod.CreationTimestamp.IsZero() {
+				if pod.CreationTimestamp.Time.After(startTime) {
 					startTime = pod.CreationTimestamp.Time
 				}
+				writer, err := webhook.JobWriter(ctx, r.Client, policy.Namespace, r.Tenant, jobID)
+				if err != nil {
+					failures[pod.Name] = "terminal archive requires a valid local job Secret"
+					continue
+				}
 				diagID, snapJSON, err := archiveTerminalDiagnosis(
-					ctx, r.HTTPClient, r.QueryBaseURL, r.QueryToken, jobID,
+					ctx, r.QueryClient, r.QueryBaseURL, writer, jobID, string(pod.UID), pod.Spec.NodeName,
 					startTime.UnixNano(), endTime.UnixNano(),
 				)
 				if err != nil {
-					return ctrl.Result{RequeueAfter: 5 * time.Second}, err
+					failures[pod.Name] = "terminal diagnosis pending or unavailable"
+					continue
 				}
 				cmName := "etrace-diag-" + shortDigest(policy.Name+":"+archKey)
 				snapCM := corev1.ConfigMap{
@@ -228,12 +302,23 @@ func (r *CausalityPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 						},
 					}
 				}
-				if err := r.Client.Create(ctx, &snapCM); err != nil && !apierrors.IsAlreadyExists(err) {
-					return ctrl.Result{}, err
+				if err := r.Client.Create(ctx, &snapCM); err != nil {
+					if !apierrors.IsAlreadyExists(err) {
+						return ctrl.Result{}, err
+					}
+					var found corev1.ConfigMap
+					if err := r.Client.Get(ctx, client.ObjectKeyFromObject(&snapCM), &found); err != nil {
+						return ctrl.Result{}, err
+					}
+					if !reflect.DeepEqual(found.Data, snapCM.Data) || !reflect.DeepEqual(found.OwnerReferences, snapCM.OwnerReferences) {
+						failures[pod.Name] = "terminal snapshot name conflict"
+						continue
+					}
 				}
 				archivedSet[archKey] = true
 				nextArchived = append(nextArchived, fleetv1alpha1.ArchivedDiagnosis{
 					PodName:           pod.Name,
+					PodUID:            string(pod.UID),
 					JobID:             jobID,
 					PodPhase:          string(pod.Status.Phase),
 					DiagnosisID:       diagID,
@@ -244,19 +329,22 @@ func (r *CausalityPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 
-	// Unbind any previously bound pods that were deleted from the namespace.
-	for podName, prev := range prevByPod {
-		if !seenPods[podName] && prev.NodeName != "" {
-			if agentURL, err := r.agentURL(ctx, policy.Namespace, prev.NodeName); err == nil {
-				_ = unbindAgentSession(ctx, r.HTTPClient, agentURL, r.ControlToken, prev.JobID)
-			}
+	sort.Slice(nextActive, func(i, j int) bool { return nextActive[i].PodName < nextActive[j].PodName })
+	if len(failures) == 0 {
+		failures = nil
+	}
+	status := fleetv1alpha1.CausalityPolicyStatus{ActiveBindings: nextActive, ArchivedDiagnoses: nextArchived, BindingErrors: failures}
+	if !reflect.DeepEqual(status, policy.Status) {
+		policy.Status = status
+		if err := r.Client.Status().Update(ctx, &policy); err != nil {
+			return ctrl.Result{}, err
 		}
 	}
-
-	policy.Status.ActiveBindings = nextActive
-	policy.Status.ArchivedDiagnoses = nextArchived
-	if err := r.Client.Status().Update(ctx, &policy); err != nil {
-		return ctrl.Result{}, err
+	if len(failures) > 0 {
+		return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+	}
+	if len(nextActive) > 0 {
+		return ctrl.Result{RequeueAfter: 30 * time.Second}, nil
 	}
 	return ctrl.Result{}, nil
 }

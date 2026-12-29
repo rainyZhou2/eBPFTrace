@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	fleetv1alpha1 "github.com/rainyZhou2/eBPFTrace/deploy/fleet/api/v1alpha1"
 	"github.com/rainyZhou2/eBPFTrace/deploy/fleet/pkg/controller"
@@ -135,7 +136,6 @@ func TestWebhookInjectsPyTorchJobAndIncrementsEpochOnRestart(t *testing.T) {
 		t.Fatalf("expected ETRACE_CLOCK_ERROR_NS=500000, got %q", env0["ETRACE_CLOCK_ERROR_NS"])
 	}
 
-	// Verify InitContainer copies CUDA 13.0 SDK and prepares UID 1000 socket directory.
 	hasSDKInit := false
 	for _, ic := range w0.Spec.InitContainers {
 		if ic.Name == "etrace-sdk-init" {
@@ -144,8 +144,8 @@ func TestWebhookInjectsPyTorchJobAndIncrementsEpochOnRestart(t *testing.T) {
 			if !strings.Contains(joined, "13.0") {
 				t.Fatalf("expected CUDA 13.0 SDK path in initContainer, got: %s", joined)
 			}
-			if !strings.Contains(joined, "1000") {
-				t.Fatalf("expected UID 1000 socket ownership setup in initContainer, got: %s", joined)
+			if ic.SecurityContext == nil || ic.SecurityContext.RunAsUser == nil || *ic.SecurityContext.RunAsUser != 1000 || strings.Contains(joined, "chown") || len(ic.VolumeMounts) != 1 {
+				t.Fatal("SDK init must run as UID 1000 without access to the host socket directory")
 			}
 		}
 	}
@@ -163,10 +163,12 @@ func TestWebhookInjectsPyTorchJobAndIncrementsEpochOnRestart(t *testing.T) {
 		t.Fatalf("fetch scoped token Secret %s: %v", secName, err)
 	}
 	if len(tokSec.Data["read-only-token"]) == 0 || len(tokSec.Data["read-write-token"]) == 0 {
-		t.Fatalf("scoped token Secret missing tokens: %v", tokSec.Data)
+		t.Fatal("scoped token Secret missing tokens")
 	}
-	if !strings.Contains(string(tokSec.Data["scoped-tokens.yaml"]), jobID) {
-		t.Fatalf("scoped-tokens.yaml does not bind jobID %s: %s", jobID, string(tokSec.Data["scoped-tokens.yaml"]))
+	policy := string(tokSec.Data["scoped-tokens.yaml"])
+	if string(tokSec.Data["tenant"]) != "default" || strings.Count(policy, "jobs: [\""+jobID+"\"]") != 2 ||
+		strings.Contains(policy, "authorized_jobs") || strings.Count(policy, "tenant: \"default\"") != 2 {
+		t.Fatal("missing tenant or scoped jobs in generated policy")
 	}
 
 	// 2. Elastic restart: worker-0 crashes and is recreated with a new Pod UID -> epoch MUST advance to "2"!
@@ -205,7 +207,7 @@ func TestCausalityPolicyBindsRunningPodAndArchivesOnCompletion(t *testing.T) {
 			_ = json.NewDecoder(r.Body).Decode(&body)
 			boundSessions[jobID] = body
 			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write([]byte(`{"bound":true}`))
+			_ = json.NewEncoder(w).Encode(map[string]any{"bound": true, "job_id": jobID, "target_pid": body["target_pid"], "binding_id": body["binding_id"]})
 			return
 		}
 		if r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/v1/control/sessions/") {
@@ -220,12 +222,22 @@ func TestCausalityPolicyBindsRunningPodAndArchivesOnCompletion(t *testing.T) {
 	}))
 	defer agentSrv.Close()
 
-	querySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Header.Get("Authorization") != "Bearer query-secret" {
+	var queryToken string
+	querySrv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer "+queryToken {
 			w.WriteHeader(http.StatusUnauthorized)
 			return
 		}
+		if r.Method == http.MethodGet && r.URL.Path == "/api/v1/targets" {
+			_, _ = w.Write([]byte(`{"targets":[{"host":"gpu-node-a","event":{"source_instance":"test","sequence":"1"}}]}`))
+			return
+		}
 		if r.Method == http.MethodPost && r.URL.Path == "/api/v1/diagnoses" {
+			var cmd map[string]any
+			if err := json.NewDecoder(r.Body).Decode(&cmd); err != nil || cmd["target"] == nil {
+				w.WriteHeader(400)
+				return
+			}
 			if r.Header.Get("Idempotency-Key") == "" {
 				w.WriteHeader(http.StatusBadRequest)
 				return
@@ -284,11 +296,26 @@ func TestCausalityPolicyBindsRunningPodAndArchivesOnCompletion(t *testing.T) {
 		WithObjects(policy, pod).
 		Build()
 
+	podCopy := pod.DeepCopy()
+	podCopy.Annotations[webhook.AnnotationInstrument] = "otel"
+	if err := (&webhook.PodMutator{Client: cli}).MutatePod(ctx, podCopy); err != nil {
+		t.Fatal(err)
+	}
+	jobID := podCopy.Annotations[webhook.AnnotationJobID]
+	pod.Annotations[webhook.AnnotationJobID] = jobID
+	if err := cli.Update(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	var tokenErr error
+	queryToken, tokenErr = webhook.JobWriter(ctx, cli, pod.Namespace, "default", jobID)
+	if tokenErr != nil {
+		t.Fatal(tokenErr)
+	}
 	rec := &controller.CausalityPolicyReconciler{
 		Client:          cli,
 		HTTPClient:      agentSrv.Client(),
 		ControlToken:    "ctrl-secret",
-		QueryToken:      "query-secret",
+		QueryClient:     querySrv.Client(),
 		QueryBaseURL:    querySrv.URL,
 		AgentURLForNode: func(string) string { return agentSrv.URL },
 		ResolvePID: func(_ context.Context, node, _, cid string) (uint32, error) {
@@ -304,10 +331,10 @@ func TestCausalityPolicyBindsRunningPodAndArchivesOnCompletion(t *testing.T) {
 		t.Fatalf("reconcile running pod: %v", err)
 	}
 	mu.Lock()
-	sess, ok := boundSessions["pytorchjob-llama3-1"]
+	sess, ok := boundSessions[jobID]
 	mu.Unlock()
 	if !ok {
-		t.Fatalf("expected session pytorchjob-llama3-1 to be bound on agent")
+		t.Fatalf("expected session to be bound on agent")
 	}
 	if uint32(sess["target_pid"].(float64)) != 54321 {
 		t.Fatalf("expected target_pid=54321, got %v", sess["target_pid"])
@@ -325,6 +352,7 @@ func TestCausalityPolicyBindsRunningPodAndArchivesOnCompletion(t *testing.T) {
 	var currentPod corev1.Pod
 	_ = cli.Get(ctx, types.NamespacedName{Namespace: "ai-train", Name: "trainer-0"}, &currentPod)
 	currentPod.Status.Phase = corev1.PodSucceeded
+	currentPod.Status.ContainerStatuses[0].State.Terminated = &corev1.ContainerStateTerminated{FinishedAt: metav1.NewTime(time.Now().Add(-time.Second))}
 	if err := cli.Status().Update(ctx, &currentPod); err != nil {
 		t.Fatalf("update pod phase: %v", err)
 	}
@@ -336,7 +364,7 @@ func TestCausalityPolicyBindsRunningPodAndArchivesOnCompletion(t *testing.T) {
 	mu.Lock()
 	unbounds := append([]string(nil), unboundJobs...)
 	mu.Unlock()
-	if len(unbounds) != 1 || unbounds[0] != "pytorchjob-llama3-1" {
+	if len(unbounds) != 1 || unbounds[0] != jobID {
 		t.Fatalf("expected session pytorchjob-llama3-1 to be unbound, got %v", unbounds)
 	}
 

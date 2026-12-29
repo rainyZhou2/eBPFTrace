@@ -91,10 +91,15 @@ spec:
                 triggerStepNs: {type: integer, minimum: 0}
                 triggerTtftNs: {type: integer, minimum: 0}
                 triggerTpotNs: {type: integer, minimum: 0}
-                archiveOnTerminal: {type: boolean}
+                archiveOnTerminal:
+                  type: boolean
+                  description: Requires a job-scoped write token from a Secret with tenant, jobs and read_only mounted in Query.
             status:
               type: object
               properties:
+                bindingErrors:
+                  type: object
+                  additionalProperties: {type: string}
                 activeBindings:
                   type: array
                   items:
@@ -103,6 +108,9 @@ spec:
                       podName: {type: string}
                       nodeName: {type: string}
                       jobId: {type: string}
+                      bindingId: {type: string}
+                      podUid: {type: string}
+                      containerId: {type: string}
                       targetPid: {type: integer}
                       boundAt: {type: string, format: date-time}
                 archivedDiagnoses:
@@ -112,6 +120,7 @@ spec:
                     properties:
                       podName: {type: string}
                       jobId: {type: string}
+                      podUid: {type: string}
                       podPhase: {type: string}
                       diagnosisId: {type: string}
                       snapshotConfigMap: {type: string}

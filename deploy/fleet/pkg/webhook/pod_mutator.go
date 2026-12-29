@@ -38,6 +38,7 @@ var nonJobIDChars = regexp.MustCompile(`[^A-Za-z0-9._-]+`)
 
 type PodMutator struct {
 	Client            client.Client
+	Tenant            string
 	DefaultSDKImage   string
 	DefaultCudaVer    string
 	DefaultSocketRoot string
@@ -47,7 +48,14 @@ type PodMutator struct {
 var _ admission.Defaulter[*corev1.Pod] = (*PodMutator)(nil)
 
 func (m *PodMutator) Default(ctx context.Context, pod *corev1.Pod) error {
-	return m.MutatePod(ctx, pod)
+	req, err := admission.RequestFromContext(ctx)
+	if err != nil {
+		return err
+	}
+	if pod.Namespace == "" {
+		pod.Namespace = req.Namespace
+	}
+	return m.mutate(ctx, pod, req.DryRun != nil && *req.DryRun)
 }
 
 type capabilities struct {
@@ -69,6 +77,10 @@ func parseCapabilities(raw string) (capabilities, bool) {
 		}
 	}
 	return c, c.nccl || c.cupti || c.otel
+}
+
+func ValidJobID(job string) bool {
+	return job != "" && job != "." && job != ".." && len(job) <= 128 && !nonJobIDChars.MatchString(job)
 }
 
 func sanitizeIdent(s string, maxLen int) string {
@@ -96,7 +108,7 @@ func randomTokenHex(nBytes int) (string, error) {
 	return hex.EncodeToString(buf), nil
 }
 
-func (m *PodMutator) resolveSpec(ctx context.Context, pod *corev1.Pod) fleetv1alpha1.ETraceInstrumentationSpec {
+func (m *PodMutator) resolveSpec(ctx context.Context, pod *corev1.Pod) (fleetv1alpha1.ETraceInstrumentationSpec, error) {
 	out := fleetv1alpha1.ETraceInstrumentationSpec{
 		SDKImage:           m.DefaultSDKImage,
 		DefaultCudaVersion: m.DefaultCudaVer,
@@ -116,7 +128,7 @@ func (m *PodMutator) resolveSpec(ctx context.Context, pod *corev1.Pod) fleetv1al
 		out.ClockErrorNs = 1_000_000
 	}
 	if m.Client == nil || pod.Namespace == "" {
-		return out
+		return out, nil
 	}
 	crName := pod.Annotations[AnnotationInstrumentation]
 	if crName == "" {
@@ -136,8 +148,10 @@ func (m *PodMutator) resolveSpec(ctx context.Context, pod *corev1.Pod) fleetv1al
 		if cr.Spec.ClockErrorNs > 0 {
 			out.ClockErrorNs = cr.Spec.ClockErrorNs
 		}
+	} else if !apierrors.IsNotFound(err) || pod.Annotations[AnnotationInstrumentation] != "" {
+		return out, fmt.Errorf("resolve instrumentation %q: %w", crName, err)
 	}
-	return out
+	return out, nil
 }
 
 func deriveJobIDAndOwner(pod *corev1.Pod) (string, *metav1.OwnerReference) {
@@ -163,7 +177,7 @@ func deriveJobIDAndOwner(pod *corev1.Pod) (string, *metav1.OwnerReference) {
 		baseName = pod.GenerateName
 	}
 	prefix := sanitizeIdent("pod-"+baseName, 96)
-	uidPart := shortHash(string(pod.UID) + ":" + baseName)
+	uidPart := shortHash(pod.Namespace + ":" + string(pod.UID) + ":" + baseName)
 	return fmt.Sprintf("%s-%s", prefix, uidPart), nil
 }
 
@@ -227,13 +241,13 @@ func (m *PodMutator) allocateMembershipEpoch(ctx context.Context, ns, jobID stri
 			return err
 		}
 
-		curEpoch, _ := strconv.ParseUint(cm.Data["epoch"], 10, 64)
-		if curEpoch == 0 {
-			curEpoch = 1
+		curEpoch, parseErr := strconv.ParseUint(cm.Data["epoch"], 10, 64)
+		if parseErr != nil || curEpoch == 0 || curEpoch == ^uint64(0) || cm.Data["job_id"] != jobID {
+			return fmt.Errorf("invalid membership epoch or job")
 		}
 		members := map[string]string{}
-		if raw := cm.Data["members"]; raw != "" {
-			_ = json.Unmarshal([]byte(raw), &members)
+		if err := json.Unmarshal([]byte(cm.Data["members"]), &members); err != nil || members == nil {
+			return fmt.Errorf("invalid membership record")
 		}
 
 		if prevToken, exists := members[memberKey]; exists && prevToken != memberToken {
@@ -256,53 +270,6 @@ func (m *PodMutator) allocateMembershipEpoch(ctx context.Context, ns, jobID stri
 		return nil
 	})
 	return allocated, err
-}
-
-func (m *PodMutator) ensureScopedTokenSecret(ctx context.Context, ns, jobID string, owner *metav1.OwnerReference) (string, error) {
-	secName := "etrace-token-" + shortHash(jobID)
-	if m.Client == nil || ns == "" {
-		return secName, nil
-	}
-	var existing corev1.Secret
-	if err := m.Client.Get(ctx, types.NamespacedName{Namespace: ns, Name: secName}, &existing); err == nil {
-		return secName, nil
-	}
-	roTok, err := randomTokenHex(24)
-	if err != nil {
-		return "", err
-	}
-	rwTok, err := randomTokenHex(24)
-	if err != nil {
-		return "", err
-	}
-	scopedYAML := fmt.Sprintf(
-		"scoped_tokens:\n  - token: %q\n    read_only: true\n    authorized_jobs: [%q]\n  - token: %q\n    read_only: false\n    authorized_jobs: [%q]\n",
-		roTok, jobID, rwTok, jobID,
-	)
-	sec := corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      secName,
-			Namespace: ns,
-			Labels: map[string]string{
-				"app.kubernetes.io/managed-by": "etrace-operator",
-				"etrace.io/job-hash":           shortHash(jobID),
-			},
-		},
-		Type: corev1.SecretTypeOpaque,
-		Data: map[string][]byte{
-			"job-id":             []byte(jobID),
-			"read-only-token":    []byte(roTok),
-			"read-write-token":   []byte(rwTok),
-			"scoped-tokens.yaml": []byte(scopedYAML),
-		},
-	}
-	if owner != nil && owner.UID != "" {
-		sec.OwnerReferences = []metav1.OwnerReference{*owner}
-	}
-	if err := m.Client.Create(ctx, &sec); err != nil && !apierrors.IsAlreadyExists(err) {
-		return "", err
-	}
-	return secName, nil
 }
 
 func effectiveRunAsUser(pod *corev1.Pod) int64 {
@@ -343,6 +310,10 @@ func prependPathEnv(envs []corev1.EnvVar, name, prefix string) []corev1.EnvVar {
 }
 
 func (m *PodMutator) MutatePod(ctx context.Context, pod *corev1.Pod) error {
+	return m.mutate(ctx, pod, false)
+}
+
+func (m *PodMutator) mutate(ctx context.Context, pod *corev1.Pod, dryRun bool) error {
 	if pod == nil || len(pod.Annotations) == 0 {
 		return nil
 	}
@@ -354,7 +325,15 @@ func (m *PodMutator) MutatePod(ctx context.Context, pod *corev1.Pod) error {
 		return nil
 	}
 
-	spec := m.resolveSpec(ctx, pod)
+	spec, err := m.resolveSpec(ctx, pod)
+	if err != nil {
+		return err
+	}
+	if dryRun {
+		preview := *m
+		preview.Client = nil
+		m = &preview
+	}
 	cudaVer := strings.TrimSpace(pod.Annotations[AnnotationCudaVersion])
 	if cudaVer == "" {
 		cudaVer = spec.DefaultCudaVersion
@@ -362,6 +341,23 @@ func (m *PodMutator) MutatePod(ctx context.Context, pod *corev1.Pod) error {
 	cudaVer = sanitizeIdent(cudaVer, 16)
 
 	jobID, owner := deriveJobIDAndOwner(pod)
+	if owner != nil {
+		owner.Controller = nil
+		owner.BlockOwnerDeletion = nil
+	}
+	root := m.DefaultSocketRoot
+	if root == "" {
+		root = "/var/run/etrace/jobs"
+	}
+	if spec.HostSocketBaseDir != root || !path.IsAbs(root) || path.Clean(root) != root {
+		return fmt.Errorf("invalid socket root")
+	}
+	if len(path.Join(root, jobID, "events.sock")) >= 108 {
+		jobID = sanitizeIdent(jobID, 40) + "-" + shortHash(jobID)
+	}
+	if len(path.Join(root, jobID, "events.sock")) >= 108 {
+		return fmt.Errorf("socket root too long")
+	}
 	epoch, err := m.allocateMembershipEpoch(ctx, pod.Namespace, jobID, pod, owner)
 	if err != nil {
 		return fmt.Errorf("allocate membership epoch: %w", err)
@@ -396,21 +392,22 @@ func (m *PodMutator) MutatePod(ctx context.Context, pod *corev1.Pod) error {
 		"mkdir -p %[1]s/lib %[1]s/python && "+
 			"if [ -d /opt/etrace-sdk/cuda-%[2]s ]; then cp -a /opt/etrace-sdk/cuda-%[2]s/. %[1]s/lib/; "+
 			"elif [ -d /opt/etrace-sdk/lib ]; then cp -a /opt/etrace-sdk/lib/. %[1]s/lib/; fi && "+
-			"if [ -d /opt/etrace-sdk/python ]; then cp -a /opt/etrace-sdk/python/. %[1]s/python/; fi && "+
-			"chmod 0700 %[3]s && if [ \"$(id -u)\" = \"0\" ] && [ %[4]d -gt 0 ]; then chown %[4]d %[3]s; fi",
-		sdkMountPath, cudaVer, jobSocketDir, uid,
+			"if [ -d /opt/etrace-sdk/python ]; then cp -a /opt/etrace-sdk/python/. %[1]s/python/; fi",
+		sdkMountPath, cudaVer,
 	)
-
+	if caps.nccl {
+		initScript += " && test -r " + sdkMountPath + "/lib/libnccl-profiler-etrace.so"
+	}
+	if caps.cupti {
+		initScript += " && test -r " + sdkMountPath + "/lib/libetrace-cupti.so"
+	}
+	if caps.otel {
+		initScript += " && test -n \"$(ls -A " + sdkMountPath + "/python)\""
+	}
 	allowPrivEsc := false
-	initRunAsUser := uid
-	var initSecCtx *corev1.SecurityContext
+	initSecCtx := &corev1.SecurityContext{AllowPrivilegeEscalation: &allowPrivEsc, Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}}
 	if uid > 0 {
-		// Run initContainer as root if permitted only when chown is needed, or as workload UID directly
-		// when HostPath DirectoryOrCreate allows owner write. Running as workload UID avoids root requirement!
-		initSecCtx = &corev1.SecurityContext{
-			RunAsUser:                &initRunAsUser,
-			AllowPrivilegeEscalation: &allowPrivEsc,
-		}
+		initSecCtx.RunAsUser = &uid
 	}
 
 	pod.Spec.InitContainers = append(pod.Spec.InitContainers, corev1.Container{
@@ -421,7 +418,6 @@ func (m *PodMutator) MutatePod(ctx context.Context, pod *corev1.Pod) error {
 		SecurityContext: initSecCtx,
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: "etrace-sdk", MountPath: sdkMountPath},
-			{Name: "etrace-job-socket", MountPath: jobSocketDir},
 		},
 	})
 
@@ -431,9 +427,15 @@ func (m *PodMutator) MutatePod(ctx context.Context, pod *corev1.Pod) error {
 		c := &pod.Spec.Containers[i]
 		c.VolumeMounts = append(c.VolumeMounts,
 			corev1.VolumeMount{Name: "etrace-sdk", MountPath: sdkMountPath, ReadOnly: true},
-			corev1.VolumeMount{Name: "etrace-job-socket", MountPath: jobSocketDir},
+			corev1.VolumeMount{Name: "etrace-job-socket", MountPath: jobSocketDir, ReadOnly: true},
 		)
 		c.Env = upsertEnv(c.Env, "ETRACE_JOB_ID", jobID)
+		c.Env = upsertEnv(c.Env, "ETRACE_HOST_ID", "")
+		for j := range c.Env {
+			if c.Env[j].Name == "ETRACE_HOST_ID" {
+				c.Env[j].ValueFrom = &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "spec.nodeName"}}
+			}
+		}
 		c.Env = upsertEnv(c.Env, "ETRACE_MEMBERSHIP_EPOCH", epochStr)
 		c.Env = upsertEnv(c.Env, "ETRACE_FACT_SOCKET", factSocket)
 		c.Env = upsertEnv(c.Env, "ETRACE_CLOCK_ERROR_NS", clockErrStr)
@@ -450,9 +452,6 @@ func (m *PodMutator) MutatePod(ctx context.Context, pod *corev1.Pod) error {
 		}
 	}
 
-	if pod.Annotations == nil {
-		pod.Annotations = map[string]string{}
-	}
 	pod.Annotations[AnnotationInjected] = "true"
 	pod.Annotations[AnnotationJobID] = jobID
 	pod.Annotations[AnnotationMembershipEpoch] = epochStr

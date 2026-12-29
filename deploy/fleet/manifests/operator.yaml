@@ -19,7 +19,10 @@ rules:
     resources: ["pods"]
     verbs: ["get", "list", "watch"]
   - apiGroups: [""]
-    resources: ["configmaps", "secrets", "events"]
+    resources: ["secrets"]
+    verbs: ["get", "create"]
+  - apiGroups: [""]
+    resources: ["configmaps", "events"]
     verbs: ["get", "list", "watch", "create", "update", "patch"]
   - apiGroups: ["apps"]
     resources: ["deployments", "statefulsets", "daemonsets"]
@@ -43,6 +46,19 @@ subjects:
   - kind: ServiceAccount
     name: etrace-operator
     namespace: etrace
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: etrace-operator-client
+  namespace: etrace
+spec:
+  secretName: etrace-operator-client-tls
+  commonName: etrace-operator
+  usages: ["client auth", "digital signature"]
+  issuerRef:
+    name: etrace-ca-issuer
+    kind: Issuer
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate
@@ -101,6 +117,7 @@ spec:
           args:
             - --leader-elect=true
             - --enable-webhook=true
+            - --agent-namespace=etrace
             - --webhook-port=9443
             - --query-url=https://etrace-query.etrace.svc.cluster.local:8443
           ports:
@@ -111,16 +128,13 @@ spec:
             - name: health
               containerPort: 8081
           env:
+            - name: ETRACE_CAUSALITY_TENANT
+              value: default
             - name: ETRACE_CONTROL_TOKEN
               valueFrom:
                 secretKeyRef:
                   name: etrace-auth
                   key: control-token
-            - name: ETRACE_QUERY_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: etrace-auth
-                  key: query-token
           livenessProbe:
             httpGet:
               path: /healthz
@@ -142,10 +156,16 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            - name: client-tls
+              mountPath: /etc/etrace/operator-tls
+              readOnly: true
             - name: webhook-tls
               mountPath: /tmp/k8s-webhook-server/serving-certs
               readOnly: true
       volumes:
+        - name: client-tls
+          secret:
+            secretName: etrace-operator-client-tls
         - name: webhook-tls
           secret:
             secretName: etrace-operator-webhook-tls
@@ -159,8 +179,11 @@ metadata:
 webhooks:
   - name: mpod.fleet.etrace.io
     admissionReviewVersions: ["v1"]
-    sideEffects: None
-    failurePolicy: Ignore
+    sideEffects: NoneOnDryRun
+    failurePolicy: Fail
+    matchConditions:
+      - name: requested-instrumentation
+        expression: "has(object.metadata.annotations) && 'etrace.io/instrument' in object.metadata.annotations"
     reinvocationPolicy: Never
     objectSelector:
       matchExpressions:

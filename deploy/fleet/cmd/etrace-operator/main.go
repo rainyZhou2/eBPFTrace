@@ -2,6 +2,7 @@ package main
 
 import (
 	"flag"
+	"net/url"
 	"os"
 
 	fleetv1alpha1 "github.com/rainyZhou2/eBPFTrace/deploy/fleet/api/v1alpha1"
@@ -14,6 +15,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
@@ -32,14 +34,15 @@ func init() {
 
 func main() {
 	var (
-		metricsAddr   string
-		probeAddr     string
-		leaderElect   bool
-		enableWebhook bool
-		webhookPort   int
-		sdkImage      string
-		queryURL      string
-		releasePrefix string
+		metricsAddr               string
+		probeAddr                 string
+		leaderElect               bool
+		enableWebhook             bool
+		webhookPort               int
+		sdkImage                  string
+		queryURL                  string
+		releasePrefix             string
+		agentNamespace, clientTLS string
 	)
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "Address the metrics endpoint binds to.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "Address the health probe endpoint binds to.")
@@ -48,6 +51,8 @@ func main() {
 	flag.IntVar(&webhookPort, "webhook-port", 9443, "Port for the admission webhook server.")
 	flag.StringVar(&sdkImage, "sdk-image", "ghcr.io/rainyzhou2/etrace-sdk:0.2.0", "Default eTrace SDK init image.")
 	flag.StringVar(&queryURL, "query-url", "", "Base URL of etrace-query for terminal diagnosis archiving.")
+	flag.StringVar(&agentNamespace, "agent-namespace", "etrace", "Namespace running the Agent DaemonSet.")
+	flag.StringVar(&clientTLS, "client-tls", "/etc/etrace/operator-tls", "Directory with client TLS certificate, key and CA.")
 	flag.StringVar(&releasePrefix, "release-prefix", "etrace", "Workload name prefix managed by ETraceCluster.")
 	opts := zap.Options{Development: false}
 	opts.BindFlags(flag.CommandLine)
@@ -58,6 +63,7 @@ func main() {
 
 	mgrOpts := ctrl.Options{
 		Scheme:                 scheme,
+		Client:                 client.Options{Cache: &client.CacheOptions{DisableFor: []client.Object{&corev1.Secret{}}}},
 		Metrics:                metricsserver.Options{BindAddress: metricsAddr},
 		HealthProbeBindAddress: probeAddr,
 		LeaderElection:         leaderElect,
@@ -74,19 +80,44 @@ func main() {
 	}
 
 	controlToken := os.Getenv("ETRACE_CONTROL_TOKEN")
-	queryToken := os.Getenv("ETRACE_QUERY_TOKEN")
+	tenant := os.Getenv("ETRACE_CAUSALITY_TENANT")
 
+	if agentNamespace == "" || releasePrefix == "" || controlToken == "" {
+		setupLog.Error(nil, "missing Agent namespace, release prefix or control credential")
+		os.Exit(1)
+	}
+	if queryURL != "" {
+		u, err := url.Parse(queryURL)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+			setupLog.Error(nil, "Query requires an HTTPS base URL without credentials")
+			os.Exit(1)
+		}
+	}
+	agentClient, err := fleetClient(clientTLS, releasePrefix+"-agent")
+	if err != nil {
+		setupLog.Error(err, "load Agent transport")
+		os.Exit(1)
+	}
+	queryClient, err := fleetClient(clientTLS, "")
+	if err != nil {
+		setupLog.Error(err, "load Query transport")
+		os.Exit(1)
+	}
 	if err := (&controller.CausalityPolicyReconciler{
-		Client:       mgr.GetClient(),
-		ControlToken: controlToken,
-		QueryToken:   queryToken,
-		QueryBaseURL: queryURL,
+		AgentNamespace: agentNamespace,
+		HTTPClient:     agentClient,
+		QueryClient:    queryClient,
+		Client:         mgr.GetClient(),
+		ControlToken:   controlToken,
+		Tenant:         tenant,
+		QueryBaseURL:   queryURL,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to register CausalityPolicy controller")
 		os.Exit(1)
 	}
 
 	if err := (&controller.ETraceClusterReconciler{
+		HTTPClient:    agentClient,
 		Client:        mgr.GetClient(),
 		ControlToken:  controlToken,
 		ReleasePrefix: releasePrefix,
@@ -98,6 +129,7 @@ func main() {
 	if enableWebhook {
 		mutator := &webhook.PodMutator{
 			Client:            mgr.GetClient(),
+			Tenant:            tenant,
 			DefaultSDKImage:   sdkImage,
 			DefaultCudaVer:    "12.8",
 			DefaultSocketRoot: "/var/run/etrace/jobs",

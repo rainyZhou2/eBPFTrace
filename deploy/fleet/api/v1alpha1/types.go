@@ -57,14 +57,18 @@ type CausalityPolicySpec struct {
 }
 
 type ActiveProbeBinding struct {
-	PodName   string      `json:"podName"`
-	NodeName  string      `json:"nodeName"`
-	JobID     string      `json:"jobId"`
-	TargetPID int32       `json:"targetPid"`
-	BoundAt   metav1.Time `json:"boundAt"`
+	BindingID   string      `json:"bindingId,omitempty"`
+	PodUID      string      `json:"podUid,omitempty"`
+	ContainerID string      `json:"containerId,omitempty"`
+	PodName     string      `json:"podName"`
+	NodeName    string      `json:"nodeName"`
+	JobID       string      `json:"jobId"`
+	TargetPID   int32       `json:"targetPid"`
+	BoundAt     metav1.Time `json:"boundAt"`
 }
 
 type ArchivedDiagnosis struct {
+	PodUID            string      `json:"podUid,omitempty"`
 	PodName           string      `json:"podName"`
 	JobID             string      `json:"jobId"`
 	PodPhase          string      `json:"podPhase"`
@@ -74,6 +78,7 @@ type ArchivedDiagnosis struct {
 }
 
 type CausalityPolicyStatus struct {
+	BindingErrors     map[string]string    `json:"bindingErrors,omitempty"`
 	ActiveBindings    []ActiveProbeBinding `json:"activeBindings,omitempty"`
 	ArchivedDiagnoses []ArchivedDiagnosis  `json:"archivedDiagnoses,omitempty"`
 }

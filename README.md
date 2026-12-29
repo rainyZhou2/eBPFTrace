@@ -48,6 +48,8 @@ api  futex_wait
 
 ## Key Capabilities
 
+See the [capability matrix](docs/capabilities.md) for activation requirements, evidence limits and test references.
+
 - **In-Kernel Wakeup Chains (`sched_waking`)**: Reconstructs up to 4 wakeup hops directly inside kernel context with `[hardirq]`, `[softirq]`, `[idle]`, and `[gpu]` terminal hops—no post-hoc event-stream stitching required.
 - **DWARF `.eh_frame` Stack Unwinding**: Unwinds stripped user-space binaries on Linux 5.17+ without frame pointers (falling back to frame pointers on older kernels or JIT/Go code), with `.symtab`, `.build-id`, and bounded `debuginfod` symbolization.
 - **GPU & Collective Wait Attribution**: Probes `libcuda.so`, `libcudart.so`, and `libnccl.so` via uprobes/uretprobes; folds off-CPU sleeps inside CUDA calls into GPU waits without double-counting, and tracks stream/event/graph semantics plus kernel launches.
@@ -138,6 +140,8 @@ The embedded Web UI (`/`) includes both the **Off-CPU / Trace** views (`Flame gr
 - **Build Host**: Docker with Buildx (`make builder` pins C++20 toolchain, clang, and gRPC 1.81+ via vcpkg).
 
 ### Kubernetes
+
+For the Helm and Operator path, follow the [Fleet deployment and rollback guide](docs/fleet.md).
 
 ```sh
 make image

@@ -152,7 +152,11 @@ operator-build:
 operator-image:
 	docker buildx build --platform linux/$(HOST_ARCH) --load -f deploy/fleet/Dockerfile -t $(IMAGE)-operator:$(VERSION) deploy/fleet
 
-.PHONY: test-fleet-query
+.PHONY: test-fleet-query check-capabilities
+
+check-capabilities:
+	python3 scripts/capabilities.py --check
+
 test-fleet-query:
 	$(IN_BUILDER) sh -c '$(CONFIGURE) >/dev/null && ninja -C /build etrace'
 	cd test/fleet && ETRACE_FLEET_E2E=1 BUILD_VOLUME="$(BUILD_VOLUME)" BUILDER="$(BUILDER)" CLICKHOUSE_IMAGE="$(CLICKHOUSE_IMAGE)" go test -count=1 -timeout 3m -v -run TestFleetQueryHTTPS ./...

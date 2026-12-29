@@ -38,6 +38,8 @@ etrace-report*.html
 /docs/*
 !/docs/README.zh-CN.md
 !/docs/causality.md
+!/docs/capabilities.md
+!/docs/fleet.md
 !/docs/evidence.md
 !/docs/linux*.md
 !/docs/gpu*.md

@@ -1,0 +1,236 @@
+{
+  "version": 1,
+  "capabilities": [
+    {
+      "area": "Linux",
+      "provider": "etrace-linux",
+      "probes": [
+        "sched_base",
+        "sched_detail",
+        "cgroup_quota",
+        "futex_sync",
+        "pthread_lock",
+        "pthread_rwlock",
+        "pthread_spin",
+        "pthread_cond",
+        "vm_reclaim",
+        "vm_fault",
+        "vm_compaction",
+        "vm_numa",
+        "vm_memcg",
+        "block_io",
+        "bio_wait",
+        "irq_activity",
+        "tcp_socket",
+        "nvidia_driver",
+        "gpu_uvm",
+        "kernel_lock",
+        "page_cache",
+        "io_uring",
+        "net_epoll",
+        "rdma_verbs"
+      ],
+      "abi": "CO-RE core/2",
+      "minimum": "Linux 5.8 baseline, probe-specific BTF checks",
+      "activation": "sched_base in a targeted Linux session",
+      "setup": "Host TGID, cgroup v2, BTF, BPF and perf permissions",
+      "evidence": "Observed waits, wakeups and dispatch with scoped handoff rules",
+      "limits": "A missing generation or unavailable hook limits attribution. Check runtime capabilities per group.",
+      "source": "src/agent/source/linux/source.cpp#capabilities_for",
+      "tests": [
+        "test/unit/linux_source_test.cpp#MissingWakeBeforeDispatchChargesUnknown",
+        "test/unit/linux_probe_contract_test.cpp#ManualSourcesDoNotClaimUnobservableGaps"
+      ],
+      "validation": "contract",
+      "deployment": "unverified"
+    },
+    {
+      "area": "GPU Host",
+      "provider": "offcpu",
+      "probes": [
+        "CUDA driver/runtime",
+        "NCCL uprobes"
+      ],
+      "abi": "ELF symbol and attach cookie",
+      "minimum": "Linux 5.15, compatible dynamic symbols",
+      "activation": "Helm agent.gpu.enabled",
+      "setup": "Host probes, matching libraries",
+      "evidence": "Host API time, launch and stream correlation",
+      "limits": "Host latency cannot establish device execution or a stall.",
+      "source": "src/agent/source/offcpu/gpu.cpp#kEventRecords",
+      "tests": [
+        "test/unit/agent_test.cpp#ProbesFromDynamicSymbols"
+      ],
+      "validation": "contract",
+      "deployment": "unverified"
+    },
+    {
+      "area": "GPU Device",
+      "provider": "etrace-cupti",
+      "probes": [
+        "activity",
+        "synchronization",
+        "coverage"
+      ],
+      "abi": "CUPTI 26 or 130001",
+      "minimum": "CUDA 12.8 or 13.0 matching headers and runtime",
+      "activation": "Opt-in",
+      "setup": "CUDA_INJECTION64_PATH or ActivitySession, device ownership and independent verifier for closure",
+      "evidence": "Kernel and copy intervals, event gates and sealed activity watermarks",
+      "limits": "Dropped buffers, a missing owner or an incomplete flush leave coverage open.",
+      "source": "sdk/cupti/cupti_session.cpp#CUPTI_API_VERSION != 26 && CUPTI_API_VERSION != 130001",
+      "tests": [
+        "test/sdk/coverage_test.cpp#watermark",
+        "test/unit/device_evidence_test.cpp#EmptyStreamNeedsExplicitClosureAndClockContradictionsAreIsolated"
+      ],
+      "validation": "contract",
+      "deployment": "unverified"
+    },
+    {
+      "area": "NCCL Protocol",
+      "provider": "etrace-nccl",
+      "probes": [
+        "HOST_ARRIVAL",
+        "ENQUEUED",
+        "DEVICE_READY",
+        "TRANSFER",
+        "DEVICE_COMPLETE"
+      ],
+      "abi": "ncclProfiler_v5",
+      "minimum": "2.29.3-1 headers, other combinations unverified",
+      "activation": "Opt-in",
+      "setup": "NCCL_PROFILER_PLUGIN, communicator membership epoch and compatible callbacks",
+      "evidence": "Bounded task, channel and proxy phase observations",
+      "limits": "Missing callbacks or channels prevent complete phase claims. Callback time cannot establish the exact GPU time.",
+      "source": "sdk/nccl/plugin.cpp#ncclProfiler_v5_t ncclProfiler_v5",
+      "tests": [
+        "test/sdk/nccl_test.cpp#test_callbacks",
+        "test/sdk/native_test.cpp#DEVICE_READY"
+      ],
+      "validation": "contract",
+      "deployment": "unverified"
+    },
+    {
+      "area": "RDMA",
+      "provider": "etrace-rdma",
+      "probes": [
+        "etrace_post_send",
+        "etrace_poll_send"
+      ],
+      "abi": "libibverbs send CQ, eTrace C API",
+      "minimum": "Driver and provider floor unverified",
+      "activation": "Opt-in",
+      "setup": "Link verbs wrapper, dedicated QP lifetime and CQ, signaled sends",
+      "evidence": "Posted operations and local completions",
+      "limits": "Peer causality requires authorized evidence from both ends. Shared CQs and untracked sends are outside coverage.",
+      "source": "sdk/rdma/queue_pair.h#etrace-rdma",
+      "tests": [
+        "test/sdk/verbs_test.cpp#etrace_poll_send"
+      ],
+      "validation": "contract",
+      "deployment": "unverified"
+    },
+    {
+      "area": "Framework",
+      "provider": "etrace-pytorch / etrace-pytorch-fr",
+      "probes": [
+        "live markers",
+        "Flight Recorder"
+      ],
+      "abi": "Event v1, runtime-specific snapshot",
+      "minimum": "Python 3.10+, PyTorch snapshot compatibility must be tested",
+      "activation": "Opt-in",
+      "setup": "EventSender and ProcessGroupTrace or trusted snapshot",
+      "evidence": "Collective arrival, enqueue and completion observations",
+      "limits": "Unsupported records, mismatched rank maps and late polling reduce precision.",
+      "source": "sdk/framework/etrace_flight_recorder.py#etrace-pytorch-fr",
+      "tests": [
+        "test/sdk/test_framework.py#test_flight_recorder_real_shape_and_redaction"
+      ],
+      "validation": "contract",
+      "deployment": "unverified"
+    },
+    {
+      "area": "Framework",
+      "provider": "etrace-workload",
+      "probes": [
+        "batch membership",
+        "TTFT",
+        "TPOT"
+      ],
+      "abi": "Inference callbacks revision 1",
+      "minimum": "Python 3.10+, engine versions unverified",
+      "activation": "Opt-in",
+      "setup": "Wire callbacks to application lifecycle and token timestamps",
+      "evidence": "Request and batch timings with measurement scope",
+      "limits": "A server timestamp cannot prove client latency. Callback fixtures leave live engine behavior unverified.",
+      "source": "sdk/framework/inference/_publisher.py#etrace-workload",
+      "tests": [
+        "test/sdk/test_inference.py#test_both_engines_share_one_batch_and_measure_distinct_ttft"
+      ],
+      "validation": "contract",
+      "deployment": "unverified"
+    },
+    {
+      "area": "Storage",
+      "provider": "etrace-storage",
+      "probes": [
+        "storage_io",
+        "topology_binding"
+      ],
+      "abi": "FactBatch v1",
+      "minimum": "Exporter compatibility requires a deployment test",
+      "activation": "Opt-in",
+      "setup": "Authorized capture, per-host and per-job Collector grant",
+      "evidence": "Request, target I/O and historical topology observations",
+      "limits": "Missing pages, replacement or incomplete journals limit claims.",
+      "source": "sdk/storage/_records.py#etrace-storage",
+      "tests": [
+        "test/sdk/test_storage_topology.py#test_pagination_and_change_gaps_fail_closed"
+      ],
+      "validation": "contract",
+      "deployment": "unverified"
+    },
+    {
+      "area": "Simulation",
+      "provider": "query",
+      "probes": [
+        "simulation",
+        "validation"
+      ],
+      "abi": "simulation:v2",
+      "minimum": "Matching execution rules and pinned revision",
+      "activation": "By request",
+      "setup": "Immutable inputs, independent controls and approval for calibrated publication",
+      "evidence": "Model estimates with validation evidence",
+      "limits": "Calibration drift or leaked holdouts block publication. Estimates require workload validation.",
+      "source": "src/query/simulation.cpp#simulation:v2",
+      "tests": [
+        "test/unit/simulation_validation_test.cpp#V02DriftRevocationAndLeakedRunsBlockPublication"
+      ],
+      "validation": "contract",
+      "deployment": "unverified"
+    },
+    {
+      "area": "Transport",
+      "provider": "etrace-agent",
+      "probes": [
+        "stream_receipts",
+        "sdk_sequence_gap"
+      ],
+      "abi": "ETRACE/1",
+      "minimum": "Agent and sender both negotiate revision 1",
+      "activation": "Negotiated per job",
+      "setup": "Async native publisher or Python EventSender over a private socket",
+      "evidence": "Sequence bounds, heartbeat and close counts",
+      "limits": "Missing open or close leaves range unknown. A fully invisible stream cannot prove absence.",
+      "source": "src/agent/source/sdk_socket.cpp#stream_receipts",
+      "tests": [
+        "test/unit/sdk_stream_test.cpp#MissingFinalDataAndLostCloseHaveDifferentBounds",
+        "test/sdk/publisher_test.cpp#watermark"
+      ],
+      "validation": "contract",
+      "deployment": "unverified"
+    }
+  ]
+}

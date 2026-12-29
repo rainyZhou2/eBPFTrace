@@ -138,6 +138,8 @@ Web UI 地址：`http://127.0.0.1:18080`（Basic 认证 `e2e`/`e2e`）· Jaeger 
 
 ### Kubernetes 部署
 
+[能力矩阵](capabilities.md)列出了启用条件、证据边界与对应测试。使用 Helm 和 Operator 部署时请先核对 [Fleet 授权、迁移和回滚步骤](fleet.md)。
+
 ```sh
 make image
 kubectl apply -f deploy/k8s/namespace.yaml

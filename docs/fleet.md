@@ -1,0 +1,67 @@
+# Fleet 部署、验收与回滚
+
+本页使用发行名和命名空间 `etrace`。[能力矩阵](capabilities.md)记录各类证据的边界。生产发布需保留目标环境的测试报告。
+
+## 部署前提
+
+1. 用当前源码构建 Agent、Collector、Graph Worker、Query 和 Operator 镜像。更新 [Operator 清单](../deploy/fleet/manifests/operator.yaml) 的镜像和 SDK 镜像参数，使用经过验证的版本。ClickHouse 原生 TLS 需要按当前 `vcpkg.json` 重新构建 builder。
+2. 先部署 [CRD](../deploy/fleet/manifests/crds.yaml)、cert-manager 和 [Helm Chart](../charts/etrace/README.md)。准入配置使用 `matchConditions`，要求集群支持该字段。Webhook 只匹配请求注入的 Pod，dry-run 不创建 Secret 或成员记录。启用准入前确认服务端证书有效。
+3. 限制控制命名空间写权限。Operator 在 `--agent-namespace` 查找同节点 Agent，使用该命名空间的 `ETraceCluster` 管理一个发行实例。每个发行实例只配置一个升级控制器和一个集群资源。默认的 Issuer 为 `etrace-ca-issuer`，客户端 Secret 为 `etrace-operator-client-tls`。自定义发行名、CA、Secret 或 Query 地址时同步修改清单。Operator 重启时重新加载根 CA。
+4. 设置 `auth.existingSecret`，使 Operator、Agent 的 `control-token` 一致，并为摄取和 Query 分配独立凭据。启用 Agent TLS 和客户端证书校验。配置 `causality.evidenceGrants` 授权实际的 Job、Host、provider 和对应发送凭据。Linux 追采需要共享的 `causality.planServiceAccount`。独立的设备覆盖证明使用单独的可信凭据。
+5. 按下文选择迁移所有者。确认控制服务、证书、探针白名单和存储输入就绪后启用 Operator。多个 Graph Worker 必须使用 Kubernetes Lease，单进程 LocalLease 不能协调多个副本。
+
+## Job 授权
+
+令 `ETRACE_CAUSALITY_TENANT` 与 Query、Collector 和 Worker 使用的租户一致，默认 `default`。Webhook 在工作负载命名空间生成 `etrace-token-<摘要>`，Secret 名见 `etrace.io/token-secret`。每个 Secret 包含 `tenant`、`job-id`、`read-only-token`、`read-write-token` 和 `scoped-tokens.yaml`。最后一个文件的顶层是 `scoped_tokens` 数组，每项包括 `token`、`tenant`、单元素 `jobs` 和布尔 `read_only`。
+
+将审核过的 Secret 名列入 `query.scopedTokenSecrets`。Chart 只投影授权文件，Query 按 `scoped_token_files` 中的绝对路径读取。最多 128 个文件，每个文件最多 64 KiB。跨命名空间时，通过受控 Secret 分发流程将授权文件同步到 Query 所在命名空间。禁止自动信任工作负载提交的任意授权文件。原始 Secret 同时包含读写令牌，不能直接分发给只读用户。限制管理令牌和 Basic Auth 凭据的访问范围。
+
+旧版 `authorized_jobs` 会触发拒绝。升级前备份旧策略，按新格式重新签发 Job Secret，并滚动更新全部 Query 副本。更新同名 Secret 后也需滚动重启。确认旧令牌已失效，再恢复准入。终态归档需要有效的本地 Job 写令牌和 Query 端对应策略。只在作业结束后 15 分钟内尝试归档，限制归档 ConfigMap 的读取权限。
+
+## 目标进程和回收
+
+- Pod 使用 `etrace.io/instrument` 指定 `nccl`、`cupti`、`otel` 或组合。注入容器将选中的库复制到独立卷。SDK 镜像需提供对应版本的文件。应用只读挂载 Job Socket 目录。
+- 由可信的节点进程管理方在容器启动后填写 `etrace.io/target-pid`，值为宿主机 TGID。多容器 Pod 可用 `etrace.io/target-container` 选择容器，默认第一个。容器重启后更新 PID。同一个 Job 在一个节点只允许一个目标 Pod 和一个发送进程。多进程启动器要选择实际发布数据的进程。
+- `CausalityPolicy.spec.allowedProbes` 只能使用 `agent.control.allowedProbes` 授权的探针。Agent 依赖宿主 PID 命名空间和可见的 cgroup v2 路径，核对 Pod UID、完整容器 ID、进程出生时间和 Socket 对端。查看 `status.bindingErrors`、`status.activeBindings` 和 Agent 的 `/api/v1/control/status` 确认结果。需要完整收流时，在业务采集开始前确认 Socket 与能力文件已经可读。
+- 每 30 秒续约，Agent 对 90 秒未续约的 Fleet 会话执行回收。绑定变化时先按原绑定标识解绑。节点失联时检查本地 spool 积压和恢复情况。会话已释放并不能证明最后一批数据已被存储接受。
+
+## ClickHouse 迁移
+
+`clickhouse.migrationJob.managedByOperator=true` 时，Chart 生成 `etrace-migrate` ConfigMap，Collector 关闭自动迁移。配置示例如下。替换镜像、地址和预创建的 Secret 名。
+
+```yaml
+clickhouse:
+  addresses: ["clickhouse.etrace.svc.cluster.local:9440"]
+  existingSecret: etrace-clickhouse
+  tlsCASecret: etrace-clickhouse-ca
+  migrationJob:
+    managedByOperator: true
+```
+
+```yaml
+apiVersion: fleet.etrace.io/v1alpha1
+kind: ETraceCluster
+metadata:
+  name: etrace
+  namespace: etrace
+spec:
+  imageRepository: registry.example.org/etrace
+  version: "release-1"
+  migration:
+    configMap: etrace-migrate
+    credentialsSecret: etrace-clickhouse
+    caSecret: etrace-clickhouse-ca
+    timeoutSeconds: 600
+    attempt: 0
+```
+
+- 凭据键为 `clickhouse-user` 与 `clickhouse-password`，CA 键为 `ca.crt`。ConfigMap 中的 `migrate.yaml` 通过 `${CLICKHOUSE_USER}` 和 `${CLICKHOUSE_PASSWORD}` 引用凭据。使用与证书 SAN 匹配的原生 TLS 地址。未设置 CA Secret 时仍使用原生明文协议。对外部数据库应显式开启 TLS。
+- 如选择 Helm 执行迁移，单独启用 `clickhouse.migrationJob.enabled`，预先准备 `clickhouse.existingSecret` 和所需 CA。不要再为同一发行实例启用 Operator 升级。两者均禁用时沿用 Collector 的自动迁移行为。
+- `etrace migrate -config /etc/etrace/migrate.yaml` 执行后退出。Operator 还会传递配置文件摘要。查看 Job 日志里的用户、数据库、版本、语句数、DDL 摘要与结果。摘要标识计划中的语句，不代表对线上表结构做过完整比对。DDL 可部分成功。启用 `update_causal_ttl` 时还需要顶层 `backup_ref`，程序只检查引用非空，发布方需验证备份可恢复。
+- 超时、失败、输入漂移或 Job 消失时，检查状态、数据库 DDL 日志及迁移进度。等待旧 Job 终止，确认可安全重入后再增加 `spec.migration.attempt`。镜像回滚设置 `spec.rollback.targetVersion`。先冻结追采，等待 Agent 排空，再缩容并恢复工作负载。排空超时会阻止继续回滚。回滚后核对副本数、Lease 和冻结状态。镜像回滚不会撤销 DDL，需事先确认旧版兼容性。
+
+## 上线检查
+
+`make check-capabilities` 校验文档和代码引用。`make test-fleet` 编译、静态检查并运行控制器和 Chart 测试。`make test-fleet-query` 使用 Docker 内的真实 Query 和 ClickHouse TLS，Kubernetes 对象由测试客户端承载。
+
+目标集群还需实际验证注入和目标进程绑定、进程重启和节点替换、旧绑定回收、Operator 主从切换、Worker 租约丢失、存储副本与 Keeper 故障、证书轮转和恢复。记录队列、丢失范围、Agent CPU/RSS、磁盘写入、业务 p99 和最终 revision 可见延迟。多 GPU、MIG、NCCL 与双端 RDMA 应分别保留真实工作负载和负向证据。

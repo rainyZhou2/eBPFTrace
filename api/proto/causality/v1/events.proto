@@ -364,6 +364,7 @@ message SourceCapability {
   repeated string prerequisites = 7;
   repeated string resolves = 8;
   string exclusivity_group = 9;
+  optional bool authorized = 10;
 }
 
 message CaptureTelemetry {

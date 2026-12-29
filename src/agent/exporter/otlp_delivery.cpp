@@ -53,7 +53,9 @@ void send(std::stop_token stop, const Options& opts, const std::optional<HttpUrl
 	std::string body;
 	if (!request.SerializeToString(&body))
 		throw PermanentError("OTLP serialization failed");
-	httplib::Client cli(base.value().origin());
+	httplib::Client cli(base.value().origin(), opts.tls.cert_file, opts.tls.key_file);
+	if (!opts.tls.ca_file.empty())
+		cli.set_ca_cert_path(opts.tls.ca_file);
 	cli.set_max_timeout(opts.timeout);
 	cli.set_connection_timeout(opts.timeout);
 	cli.set_read_timeout(opts.timeout);

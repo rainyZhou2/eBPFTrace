@@ -470,6 +470,7 @@ TEST(Pyroscope, ErrorClasses) {
 	        << "empty batch must not be sent";
 	o.url = "ftp://x";
 	EXPECT_THROW(o.validate(), Error);
+	EXPECT_THROW((void)agent::pyroscope::Exporter{o}, Error);
 }
 
 const std::vector<uint8_t> kTestID = {0xab, 0xcd, 0xef, 0x01, 0x23, 0x45, 0x67, 0x89};

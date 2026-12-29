@@ -2,6 +2,7 @@
 #include <httplib.h>
 
 #include <mutex>
+#include <set>
 #include <thread>
 
 #include "agent/exporter/otlp.h"
@@ -160,6 +161,49 @@ TEST(OtlpExporter, BuildsProfilesWithDictionaryInvariantsAndSpanLinks) {
 	EXPECT_GE(offcpu_profiles, 1);
 	EXPECT_GE(gpu_profiles, 1);
 	EXPECT_EQ(linked_samples, 2);
+}
+
+TEST(OtlpExporter, KeepsDistinctFramesAndEventAttributesInOneResource) {
+	agent::otlp::Options opts;
+	opts.protocol = "http_protobuf";
+	opts.url = "https://profiles.example";
+	agent::otlp::Exporter exporter(opts);
+	auto batch = sample_otlp_batch();
+	batch.events.resize(2);
+	for (size_t i = 0; i < batch.events.size(); ++i) {
+		auto& event = batch.events[i];
+		event.evidence_id = std::string(64, static_cast<char>('a' + i));
+		event.stack = {{0, i == 0 ? "first" : "second", "libworker.so", model::FrameKind::user}};
+		event.task.tid = static_cast<uint32_t>(41 + i);
+	}
+	const auto request = exporter.build_profiles(batch);
+	const auto& dict = request.dictionary();
+	std::set<std::string> functions, refs;
+	std::set<int64_t> tids;
+	for (const auto& fn : dict.function_table())
+		functions.insert(dict.string_table(fn.name_strindex()));
+	for (const auto& attr : dict.attribute_table()) {
+		auto& key = dict.string_table(attr.key_strindex());
+		if (key == "etrace.evidence.ref")
+			refs.insert(attr.value().string_value());
+		if (key == "thread.id")
+			tids.insert(attr.value().int_value());
+	}
+	EXPECT_TRUE(functions.contains("first") && functions.contains("second"));
+	EXPECT_EQ(refs.size(), 2u);
+	EXPECT_EQ(tids.size(), 2u);
+}
+
+TEST(OtlpExporter, RejectsInconsistentHttpCredentialsAndTlsSettings) {
+	agent::otlp::Options opts;
+	opts.protocol = "http_protobuf";
+	opts.url = "http://profiles.example";
+	opts.token = "test-token";
+	EXPECT_THROW(opts.validate(), Error);
+	opts.url = "https://profiles.example";
+	EXPECT_NO_THROW(opts.validate());
+	opts.tls.insecure_skip_verify = true;
+	EXPECT_THROW(opts.validate(), Error);
 }
 
 TEST(OtlpExporter, BuildsDeterministicChildSpansWithThresholdAndWakerLink) {

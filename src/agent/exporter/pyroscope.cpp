@@ -19,7 +19,7 @@ std::string sample_id(const model::Batch& batch, std::string_view key) {
 	auto h = sha256_hex(std::format("{}:{}:{}:{}:{}", batch.id, batch.resource.agent_id,
 	                                unix_nano(batch.window_start), unix_nano(batch.window_end), key))
 	                 .substr(0, 32);
-	h[12] = '5';
+	h[12] = '8';
 	h[16] = '8';
 	return h.substr(0, 8) + "-" + h.substr(8, 4) + "-" + h.substr(12, 4) + "-" + h.substr(16, 4) + "-" +
 	       h.substr(20);
@@ -28,7 +28,7 @@ std::string sample_id(const model::Batch& batch, std::string_view key) {
 }  // namespace
 
 void Options::validate() const {
-	if (!parse_http_url(url)) {
+	if (!parse_http_url(url) || url.find_first_of("\r\n?#") != std::string::npos) {
 		throw Error("pyroscope: expected absolute http(s) URL");
 	}
 	if (service_name.empty()) {
@@ -46,7 +46,10 @@ void decode_fields(config::Fields& f, Options& o) {
 	        "password", o.password)("timeout", o.timeout);
 }
 
-Exporter::Exporter(Options o) : opts_(std::move(o)), base_(*parse_http_url(opts_.url)) {}
+Exporter::Exporter(Options o) : opts_(std::move(o)) {
+	opts_.validate();
+	base_ = parse_http_url(opts_.url).value();
+}
 
 std::vector<std::pair<std::string, std::string>> Exporter::labels(const model::Resource& r, const model::Task& t,
                                                                   bool gpu) const {

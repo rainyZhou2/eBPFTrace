@@ -162,7 +162,7 @@ public:
 
 	int32_t function(std::string_view name, std::string_view module) {
 		const auto fn = name.empty() ? std::string_view("[unknown]") : name;
-		std::string key = std::string(module) + '\0' + std::string(fn);
+		std::string key = std::format("{}:{}{}", module.size(), module, fn);
 		auto [it, inserted] = functions_.try_emplace(std::move(key), dict_.function_table_size());
 		if (inserted) {
 			auto* f = dict_.add_function_table();
@@ -177,7 +177,7 @@ public:
 	}
 
 	int32_t location(std::string_view symbol_or_fn, std::string_view module, uint64_t addr) {
-		std::string key = std::format("{}\0{}\0{:x}", module, symbol_or_fn, addr);
+		std::string key = std::format("{:x}:{}:{}{}", addr, module.size(), module, symbol_or_fn);
 		auto [it, inserted] = locations_.try_emplace(std::move(key), dict_.location_table_size());
 		if (inserted) {
 			const int32_t map_idx = mapping(module);
@@ -224,7 +224,7 @@ public:
 	}
 
 	int32_t str_attr(std::string_view k, std::string_view v) {
-		std::string key = std::format("s:{}\0{}", k, v);
+		std::string key = std::format("s:{}:{}{}", k.size(), k, v);
 		auto [it, inserted] = attrs_.try_emplace(std::move(key), dict_.attribute_table_size());
 		if (inserted) {
 			const int32_t k_idx = str(k);
@@ -236,7 +236,7 @@ public:
 	}
 
 	int32_t int_attr(std::string_view k, int64_t v) {
-		std::string key = std::format("i:{}\0{}", k, v);
+		std::string key = std::format("i:{}:{}", v, k);
 		auto [it, inserted] = attrs_.try_emplace(std::move(key), dict_.attribute_table_size());
 		if (inserted) {
 			const int32_t k_idx = str(k);
@@ -358,9 +358,19 @@ void Options::validate() const {
 		}
 		grpc_client_config().validate();
 	} else {
-		if (!parse_http_url(url)) {
-			throw Error("otlp: expected an absolute http(s) URL");
-		}
+		const auto base = parse_http_url(url);
+		if (!base || has_crlf(url) || url.find_first_of("?#") != std::string::npos)
+			throw Error("otlp: expected an absolute http(s) base URL");
+		const bool https = base->scheme == "https";
+		if (tls.insecure_skip_verify || !tls.server_name.empty() || tls.require_client_cert ||
+		    (!https &&
+		     (tls.enabled || !tls.ca_file.empty() || !tls.cert_file.empty() || !tls.key_file.empty())))
+			throw Error("otlp: incompatible HTTP TLS settings");
+		auto client = tls;
+		client.enabled = https;
+		tls::validate_client(client, !token.empty() || !username.empty() || !headers.empty());
+		if (https)
+			(void)tls::client_material(client);
 		if (!token.empty() && (!username.empty() || !password.empty())) {
 			throw Error("otlp: token and basic auth cannot both be configured");
 		}

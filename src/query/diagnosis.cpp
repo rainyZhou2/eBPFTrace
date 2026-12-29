@@ -9,6 +9,7 @@
 #include <algorithm>
 #include <charconv>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <ranges>
 #include <string_view>
@@ -348,59 +349,70 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		        }
 		        http::write_json(res, 200, body.dump());
 	        }));
-	server.Get(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/(claims|coverage|plans))",
-	           guarded([this, read](const auto& req, auto& res) {
-		           const auto revision = number<uint64_t>(req, "revision", 0);
-		           const auto offset = number<int>(req, "offset", 0);
-		           const auto limit = number<int>(req, "limit", 100);
-		           if (!revision || offset < 0 || limit < 1 || limit > 500)
-			           throw ClientError{400, "invalid page or missing snapshot revision"};
-		           auto report = read(req, revision);
-		           Json body{{"graph_revision", std::to_string(report.graph_revision())},
-		                     {"snapshot_ref", report.snapshot_ref()},
-		                     {"status", report.status()},
-		                     {"metric_semantics_version", report.metric_semantics_version()},
-		                     {"truncated", report.truncated()},
-		                     {"next_offset", nullptr}};
-		           auto page = [&](const char* name, const auto& items) {
-			           if (offset > items.size())
-				           throw ClientError{400, "offset exceeds snapshot size"};
-			           body[name] = Json::array();
-			           const int count = std::min(limit, items.size() - offset);
-			           for (int i = 0; i < count; ++i)
-				           body[name].push_back(Json::parse(encode(items.Get(offset + i))));
-			           if (offset + count < items.size())
-				           body["next_offset"] = offset + count;
-		           };
-		           const auto kind = req.matches[2].str();
-		           if (kind == "claims")
-			           page("claims", report.claims());
-		           else if (kind == "coverage") {
-			           body["coverage"] = Json::parse(encode(report.coverage()));
-			           page("coverage_assessments", report.coverage_assessments());
-		           } else {
-			           page("probe_plans", report.probe_plans());
-			           body["outcomes"] = Json::array();
-			           auto rows = repo_.artifacts(tenant_, req.matches[1].str(), revision, 0,
-			                                       ArtifactKind::plan_outcome, 129);
-			           body["outcomes_truncated"] = rows.size() > 128;
-			           std::vector<v1::PlanOutcome> audit;
-			           for (const auto& row : rows) {
-				           v1::PlanOutcome receipt;
-				           if (sha256_hex(row.data) != row.digest ||
-				               !receipt.ParseFromString(row.data) ||
-				               receipt.job_id() != report.job_id() || receipt.revision() != revision ||
-				               receipt.diagnosis_id() != req.matches[1].str())
-					           throw Error("invalid plan audit");
-				           audit.push_back(std::move(receipt));
-			           }
-			           std::ranges::stable_sort(audit, {}, &v1::PlanOutcome::observed_ns);
-			           for (const auto& receipt : audit)
-				           if (body["outcomes"].size() < 128)
-					           body["outcomes"].push_back(Json::parse(encode(receipt)));
-		           }
-		           http::write_json(res, 200, body.dump());
-	           }));
+	server.Get(
+	        R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/(claims|coverage|plans))",
+	        guarded([this, read](const auto& req, auto& res) {
+		        const auto revision = number<uint64_t>(req, "revision", 0);
+		        const auto offset = number<int>(req, "offset", 0);
+		        const auto limit = number<int>(req, "limit", 100);
+		        if (!revision || offset < 0 || limit < 1 || limit > 500)
+			        throw ClientError{400, "invalid page or missing snapshot revision"};
+		        auto report = read(req, revision);
+		        Json body{{"graph_revision", std::to_string(report.graph_revision())},
+		                  {"snapshot_ref", report.snapshot_ref()},
+		                  {"status", report.status()},
+		                  {"metric_semantics_version", report.metric_semantics_version()},
+		                  {"truncated", report.truncated()},
+		                  {"next_offset", nullptr}};
+		        auto page = [&](const char* name, const auto& items) {
+			        if (offset > items.size())
+				        throw ClientError{400, "offset exceeds snapshot size"};
+			        body[name] = Json::array();
+			        const int count = std::min(limit, items.size() - offset);
+			        for (int i = 0; i < count; ++i)
+				        body[name].push_back(Json::parse(encode(items.Get(offset + i))));
+			        if (offset + count < items.size())
+				        body["next_offset"] = offset + count;
+		        };
+		        const auto kind = req.matches[2].str();
+		        if (kind == "claims")
+			        page("claims", report.claims());
+		        else if (kind == "coverage") {
+			        body["coverage"] = Json::parse(encode(report.coverage()));
+			        page("coverage_assessments", report.coverage_assessments());
+		        } else {
+			        page("probe_plans", report.probe_plans());
+			        body["outcomes"] = Json::array();
+			        auto rows = repo_.artifacts(tenant_, req.matches[1].str(), revision, 0,
+			                                    ArtifactKind::plan_outcome, 256);
+			        std::map<std::string, size_t> terminals;
+			        std::vector<v1::PlanOutcome> audit;
+			        for (const auto& row : rows) {
+				        v1::PlanOutcome receipt;
+				        if (sha256_hex(row.data) != row.digest || !receipt.ParseFromString(row.data) ||
+				            receipt.job_id() != report.job_id() || receipt.revision() != revision ||
+				            receipt.diagnosis_id() != req.matches[1].str())
+					        throw Error("invalid plan audit");
+				        if (receipt.delivery_revision()) {
+					        auto [slot, first] =
+					                terminals.try_emplace(receipt.plan_id(), audit.size());
+					        if (!first) {
+						        auto& existing = audit.at(slot->second);
+						        if (existing.delivery_revision() < receipt.delivery_revision())
+							        existing = std::move(receipt);
+						        continue;
+					        }
+				        }
+				        audit.push_back(std::move(receipt));
+			        }
+			        body["outcomes_truncated"] = rows.size() == 256 || audit.size() > 128;
+			        std::ranges::stable_sort(audit, {}, &v1::PlanOutcome::observed_ns);
+			        for (const auto& receipt : audit)
+				        if (body["outcomes"].size() < 128)
+					        body["outcomes"].push_back(Json::parse(encode(receipt)));
+		        }
+		        http::write_json(res, 200, body.dump());
+	        }));
 	server.Get(R"(/api/v1/diagnoses/([A-Za-z0-9_-]{1,128})/aggregates/([a-f0-9]{64}))",
 	           guarded([read](const auto& req, auto& res) {
 		           const auto revision = number<uint64_t>(req, "revision", 0);

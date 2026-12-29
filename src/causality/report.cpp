@@ -154,7 +154,7 @@ void rank_causes(Solved& result, const Window& window, const Path& path, bool co
 }
 
 void attach_plans(Solved& result, const Window& window, const std::set<std::string>& reasons,
-                  std::set<EventKey>& evidence) {
+                  std::set<EventKey>& evidence, size_t plan_bytes) {
 	auto& out = result.diagnosis;
 	if (reasons.empty())
 		return;
@@ -209,14 +209,15 @@ void attach_plans(Solved& result, const Window& window, const std::set<std::stri
 	std::vector<v1::ProbePlan*> eligible;
 	const auto comparison = comparison_key(target);
 	std::set<std::string_view> comparable;
-	if (!comparison.empty())
+	if (!comparison.empty() && comparable_workload(target))
 		for (const auto& id : evidence) {
 			const auto& candidate = *window.events.at(id);
-			if (comparison_key(candidate) == comparison)
+			if (comparable_workload(candidate) && comparison_key(candidate) == comparison)
 				comparable.insert(candidate.host_id());
 		}
 	for (auto& [host, plan] : selected) {
-		if (host != target_host && !comparison.empty() && !comparable.contains(host))
+		if (host != target_host && (!comparison.empty() || plan.provider() == "etrace-linux") &&
+		    !comparable.contains(host))
 			continue;
 		if (!target.workload_class().empty() && !plan.workload_class().empty() &&
 		    plan.workload_class() != target.workload_class())
@@ -239,26 +240,22 @@ void attach_plans(Solved& result, const Window& window, const std::set<std::stri
 			plan.set_workload_class(target.workload_class());
 		eligible.push_back(&plan);
 	}
-	auto priority = [](const v1::ProbePlan* plan) {
-		const auto& role = plan->host_role();
-		return role == "late_member" ? 0 : role == "healthy_control" ? 1 : role == "critical_resource" ? 2 : 3;
-	};
-	std::ranges::stable_sort(eligible, {}, priority);
-	if (eligible.size() > 64) {
-		for (auto first = eligible.begin(); first != eligible.end();) {
-			auto next = std::find_if(first, eligible.end(),
-			                         [&](auto* p) { return priority(p) != priority(*first); });
-			const auto size = static_cast<size_t>(next - first);
-			std::rotate(first, first + (out.graph_revision() ? out.graph_revision() - 1 : 0) % size, next);
-			first = next;
-		}
-		mark_boundary(out, eligible[64]->capability_evidence(), "probe_plan_budget_exhausted");
-		eligible.resize(64);
-	}
+	const auto seed = window.probe_rotation_seed.empty() ? target.id().SerializeAsString()
+	                                                     : std::string(window.probe_rotation_seed);
+	prioritize_probe_hosts(eligible, seed, out.graph_revision());
 	for (auto* candidate : eligible) {
+		const auto required = candidate->ByteSizeLong() + comparison.size() + 96;
+		if (static_cast<size_t>(out.probe_plans_size()) >= kMaxProbeHosts || required > plan_bytes) {
+			mark_boundary(out, candidate->capability_evidence(), "probe_plan_budget_exhausted");
+			break;
+		}
+		plan_bytes -= required;
 		auto& plan = *candidate;
 		const auto& host = plan.host();
-		plan.set_comparison(comparison);
+		if (comparable_workload(target))
+			plan.set_comparison(comparison);
+		else
+			plan.add_decision_reasons("missing_workload_cohort");
 		if (auto finish = end(target); finish && finish->has_normalized_ns())
 			plan.set_target_end_ns(finish->normalized_ns());
 		else if (target.stamp().has_normalized_ns())
@@ -270,14 +267,40 @@ void attach_plans(Solved& result, const Window& window, const std::set<std::stri
 			*out.mutable_suggested_probe_plan() = plan;
 		*out.add_probe_plans() = std::move(plan);
 	}
-	std::vector<const v1::CapabilitySnapshot*> inventories;
-	for (const auto& [scope, event] : latest)
-		if (scope.first == target_host || comparable.contains(scope.first))
-			inventories.push_back(&event->capabilities());
+	std::map<Scope, const v1::ProbePlan*> scheduled;
+	for (const auto& plan : out.probe_plans())
+		scheduled.emplace(Scope{plan.host(), plan.provider()}, &plan);
+	for (const auto& [scope, event] : latest) {
+		if (window.interrupted() || out.probe_recommendations_size() >= 64)
+			return;
+		if (scope.first != target_host && !comparable.contains(scope.first))
+			continue;
+		const auto planned = scheduled.find(scope);
+		const auto local = result.probe_gaps.find(event->host_id());
+		std::set<std::string> candidates;
+		for (const auto& source : event->capabilities().sources())
+			for (const auto& gap : source.resolves())
+				if (gap.size() <= 128 && (reasons.contains(gap) || (local != result.probe_gaps.end() &&
+				                                                    local->second.contains(gap))))
+					candidates.insert(gap);
+		for (const auto& gap : candidates) {
+			auto options = probe_recommendations(gap, *event,
+			                                     planned == scheduled.end() ? nullptr : planned->second);
+			for (auto& option : options) {
+				if (out.probe_recommendations_size() >= 64)
+					return;
+				evidence.insert(key(event->id()));
+				uncovered.erase(gap);
+				*out.add_probe_recommendations() = std::move(option);
+			}
+		}
+	}
 	for (const auto& gap : uncovered) {
 		if (out.probe_recommendations_size() >= 64)
 			break;
-		*out.add_probe_recommendations() = probe_recommendation(gap, inventories);
+		auto suggestion = probe_recommendation(gap);
+		suggestion.set_host(target_host);
+		*out.add_probe_recommendations() = std::move(suggestion);
 	}
 }
 
@@ -309,11 +332,18 @@ void describe(v1::GraphNode& node, const v1::Event& event) {
 	} else if (event.has_workload_phase()) {
 		const auto& phase = event.workload_phase();
 		node.set_operation(phase.phase());
-		node.set_stage_key(
-		        sha256_hex(std::format("{}/{}/{}/{}/{}/{}/{}/{}", workload_shape(phase), phase.attempt(),
-		                               phase.microbatch(), phase.pipeline_stage(), phase.has_token_index(),
-		                               phase.token_index(), phase.batch_generation(), phase.branch()))
-		                .substr(0, 24));
+		v1::WorkloadPhase stage;
+		stage.set_attempt(phase.attempt());
+		stage.set_microbatch(phase.microbatch());
+		stage.set_pipeline_stage(phase.pipeline_stage());
+		stage.set_batch_generation(phase.batch_generation());
+		stage.set_branch(phase.branch());
+		stage.set_unit_key(phase.unit_key());
+		stage.set_batch_id(phase.batch_id());
+		stage.set_operation_id(phase.operation_id());
+		if (phase.has_global_step())
+			stage.set_global_step(phase.global_step());
+		node.set_stage_key(sha256_hex(workload_shape(phase) + stage.SerializeAsString()).substr(0, 24));
 		if (event.workload_phase().has_rank())
 			node.set_rank(event.workload_phase().rank());
 	} else if (event.has_transition()) {
@@ -412,7 +442,7 @@ void interrupt_report(v1::Diagnosis& out, const SolveBudget& budget) {
 void finish_report(Solved& result, const Window& window, const Path& path, std::set<EventKey>& evidence,
                    const std::set<std::string>& reasons, const SolveBudget& budget) {
 	auto& out = result.diagnosis;
-	attach_plans(result, window, reasons, evidence);
+	attach_plans(result, window, reasons, evidence, budget.max_result_bytes / 2);
 	const bool complete = reasons.empty() && !out.truncated();
 	if (!out.truncated()) {
 		append_branches(result, path, budget);

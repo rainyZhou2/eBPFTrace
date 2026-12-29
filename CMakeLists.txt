@@ -209,7 +209,8 @@ etrace_library(etrace_causality
           src/causality/workload_graph.cpp src/causality/solver_policy.cpp src/causality/incremental.cpp src/causality/report.cpp src/causality/replay.cpp src/causality/replay_evidence.cpp src/causality/window.cpp src/causality/rules.cpp src/causality/discovery.cpp src/causality/collective_graph.cpp src/causality/resource_graph.cpp
           src/causality/manifest.cpp src/causality/stage_replay.cpp src/causality/interval_bounds.cpp src/causality/engine.cpp src/causality/impact.cpp src/causality/impact_delay.cpp
           src/analysis/collective.cpp src/analysis/membership.cpp src/analysis/critical_path.cpp src/analysis/stall.cpp src/analysis/device_coverage.cpp src/analysis/workload.cpp src/analysis/transfer.cpp src/analysis/storage_io.cpp src/analysis/topology.cpp
-          src/analysis/probe_plan.cpp src/analysis/probe_cost.cpp src/analysis/counterfactual.cpp src/analysis/chakra.cpp
+          src/analysis/probe_plan.cpp src/analysis/probe_plan_feedback.cpp
+          src/analysis/probe_cost.cpp src/analysis/counterfactual.cpp src/analysis/chakra.cpp
   DEPS etrace_digest etrace_causality_proto absl::flat_hash_map absl::flat_hash_set)
 etrace_library(etrace_model SOURCES src/model/model.cpp DEPS etrace_platform)
 etrace_library(etrace_wire SOURCES src/wire/wire.cpp DEPS etrace_model etrace_proto)
@@ -252,7 +253,7 @@ etrace_library(etrace_doctor
   SOURCES src/doctor/checks.cpp src/doctor/session.cpp src/doctor/report.cpp src/doctor/render.cpp
   DEPS etrace_agent etrace_query)
 etrace_library(etrace_graph_worker
-  SOURCES src/graph_worker/worker.cpp src/graph_worker/shadow.cpp src/graph_worker/evidence_metrics.cpp src/graph_worker/lease.cpp src/graph_worker/heartbeat.cpp src/graph_worker/k8s_lease.cpp
+  SOURCES src/graph_worker/device_inventory.cpp src/graph_worker/worker.cpp src/graph_worker/shadow.cpp src/graph_worker/evidence_metrics.cpp src/graph_worker/lease.cpp src/graph_worker/heartbeat.cpp src/graph_worker/k8s_lease.cpp
   DEPS etrace_causality etrace_platform)
 etrace_library(etrace_app
   SOURCES src/app/common.cpp src/app/agent.cpp src/app/collector.cpp src/app/query.cpp src/app/doctor.cpp src/app/graph_worker.cpp src/app/causality.cpp

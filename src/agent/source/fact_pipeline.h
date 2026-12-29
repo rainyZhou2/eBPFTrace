@@ -57,7 +57,7 @@ private:
 	struct DeliveryCounts {
 		uint64_t received = 0, persisted = 0;
 	};
-	std::unordered_map<std::string, DeliveryCounts> activity_counts_;
+	std::unordered_map<std::string, DeliveryCounts> activity_counts_, source_counts_;
 	std::unordered_map<std::string, uint64_t> seq_by_source_;
 	std::atomic<uint64_t> dropped_{0};
 	std::map<std::string, causality::v1::Event> gaps_;

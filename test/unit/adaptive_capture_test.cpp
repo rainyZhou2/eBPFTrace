@@ -33,12 +33,75 @@ v1::Event wait_event(int64_t t = base, uint64_t sequence = 1) {
 	e.mutable_wait()->mutable_end()->set_normalized_ns(t + 1000);
 	return e;
 }
+v1::Event classified_wait(int64_t time, uint64_t sequence = 1) {
+	auto event = wait_event(time, sequence);
+	event.set_workload_cohort(std::string(64, 'b'));
+	return event;
+}
+
+TEST(Capture, PendingRequestsAndBatchCountsAloneCannotFormACohort) {
+	agent::policy::HistoryRing history(8);
+	agent::policy::Capture session(0, 999, false, {}, "inference");
+	v1::FactBatch batch;
+	for (unsigned i = 1; i <= 100; ++i) {
+		auto& event = *batch.add_events();
+		event = wait_event(base, i);
+		event.set_trace_id(std::string(16, static_cast<char>(i)));
+		auto& membership = *batch.add_events()->mutable_batch_membership();
+		*membership.mutable_boundary_ref() = event.id();
+		membership.add_members()->set_unit_key("r");
+	}
+	EXPECT_FALSE(session.detect(batch, history, base + 2000));
+	EXPECT_TRUE(batch.events(0).workload_cohort().empty());
+	auto& phase = *batch.add_events()->mutable_workload_phase();
+	*phase.mutable_boundary_ref() = batch.events(0).id();
+	phase.set_input_tokens(56);
+	EXPECT_FALSE(session.detect(batch, history, base + 2500));
+	EXPECT_EQ(batch.events(0).workload_cohort().size(), 64u);
+	EXPECT_TRUE(batch.events(2).workload_cohort().empty());
+}
+
+TEST(Capture, PartialSamplesAndUnknownFollowupDoNotMatchByFamilyAlone) {
+	agent::policy::Capture session(0, 999, true);
+	agent::policy::HistoryRing history(8);
+	v1::FactBatch batch;
+	for (unsigned i = 1; i <= 99; ++i)
+		*batch.add_events() = classified_wait(base, i);
+	*batch.add_events() = wait_event(base, 100);
+	EXPECT_FALSE(session.detect(batch, history, base + 2000));
+	*batch.mutable_events(99) = classified_wait(base, 100);
+	EXPECT_TRUE(session.detect(batch, history, base + 2000));
+	v1::WindowInput input;
+	*input.mutable_events() = batch.events();
+	ASSERT_TRUE(collector::verify_samples(input, batch.trigger(), batch.events(99)));
+	for (auto& event : *input.mutable_events())
+		event.clear_workload_cohort();
+	batch.mutable_trigger()->set_comparison(causality::comparison_key(input.events(99)));
+	EXPECT_FALSE(collector::verify_samples(input, batch.trigger(), input.events(99)));
+	v1::PlanAssignment grant;
+	grant.set_plan_id("capture");
+	grant.set_diagnosis_id("parent");
+	grant.set_revision(1);
+	grant.set_expires_ns(base + 4000);
+	grant.mutable_plan()->set_comparison(causality::comparison_key(input.events(99)));
+	session.arm(grant, base, history);
+	batch.Clear();
+	*batch.add_events() = input.events(99);
+	EXPECT_FALSE(session.detect(batch, history, base + 3000));
+}
+
 TEST(Capture, ProbeAccountingAndFeedbackExcludeBaselineAndUnrelatedEdges) {
 	agent::policy::ProbeAccounting meter;
 	v1::PlanAssignment grant;
 	grant.set_plan_id(std::string(64, 'a'));
 	grant.mutable_plan()->add_sources("block_io");
-	meter.start(grant);
+	v1::CapabilitySnapshot inventory;
+	auto& source = *inventory.add_sources();
+	source.set_name("block_io");
+	source.set_version("core/2");
+	source.set_active(true);
+	source.add_resolves("missing_block_service");
+	meter.start(grant, inventory);
 	auto target = wait_event();
 	auto proof = wait_event(base, 2);
 	proof.set_probe_source("block_io");
@@ -58,16 +121,26 @@ TEST(Capture, ProbeAccountingAndFeedbackExcludeBaselineAndUnrelatedEdges) {
 	v1::DiagnosisRequest command;
 	command.set_capture_ref(grant.plan_id());
 	auto* trial = command.add_trials();
-	trial->set_gap("block");
+	trial->set_gap("missing_block_service");
+	trial->set_host("node");
+	trial->set_version("core/2");
 	trial->set_source("block_io");
 	v1::WindowInput input;
 	input.mutable_solver_policy()->set_feedback_available(true);
-	input.mutable_solver_policy()->add_previous_gaps("block");
+	input.mutable_solver_policy()->add_previous_gaps(trial->gap());
+	auto& caps = *input.add_events();
+	caps.set_provider("etrace-linux");
+	caps.set_host_id("node");
+	*caps.mutable_capabilities() = inventory;
+	*input.add_events() = target;
 	*input.add_events() = proof;
 	v1::Diagnosis result;
 	*result.mutable_target() = target.id();
 	auto& edge = *result.add_edges();
-	edge.set_grade(v1::SEMANTIC);
+	edge.set_grade(v1::OBSERVED);
+	edge.set_rule("R-BIO-01/1");
+	edge.set_relation(v1::OBSERVED_ASSOCIATION);
+	edge.set_reason("verified_bio_overlap");
 	*edge.mutable_prerequisite() = proof.id();
 	*edge.mutable_dependent() = wait_event(base, 3).id();
 	causality::resolve_probe_trials(result, input, command);
@@ -76,7 +149,9 @@ TEST(Capture, ProbeAccountingAndFeedbackExcludeBaselineAndUnrelatedEdges) {
 	causality::resolve_probe_trials(result, input, command);
 	EXPECT_EQ(result.closed_gaps(), 1u);
 	ASSERT_EQ(result.resolved_trials_size(), 1);
-	result.add_unknown_reasons("block");
+	EXPECT_EQ(result.resolved_trials(0).evidence().sequence(), proof.id().sequence());
+	EXPECT_EQ(result.resolved_trials(0).dependent().sequence(), target.id().sequence());
+	result.add_unknown_reasons(trial->gap());
 	causality::resolve_probe_trials(result, input, command);
 	EXPECT_EQ(result.closed_gaps(), 0u);
 }
@@ -146,21 +221,22 @@ TEST(Capture, AggregateFeedbackRequiresTheActualSourceVersionAndAdvertisedGap) {
 	command.set_capture_ref("plan");
 	auto* trial = command.add_trials();
 	trial->set_gap("missing_block_service");
-	trial->set_source("block");
+	trial->set_source("block_io");
+	trial->set_host("node");
 	trial->set_version("core/2");
 	v1::WindowInput input;
 	input.mutable_solver_policy()->set_feedback_available(true);
 	input.mutable_solver_policy()->add_previous_gaps(trial->gap());
 	auto& proof = *input.add_events();
 	proof = wait_event(base, 2);
-	proof.set_probe_source("block");
+	proof.set_probe_source("block_io");
 	proof.set_capture_ref("plan");
 	proof.set_probe_version("core/2");
 	auto& caps = *input.add_events();
 	caps.set_host_id(proof.host_id());
 	caps.set_provider("etrace-linux");
 	auto* source = caps.mutable_capabilities()->add_sources();
-	source->set_name("block");
+	source->set_name("block_io");
 	source->set_active(true);
 	source->set_version("core/1");
 	source->add_resolves(trial->gap());
@@ -178,10 +254,145 @@ TEST(Capture, AggregateFeedbackRequiresTheActualSourceVersionAndAdvertisedGap) {
 	EXPECT_EQ(result.closed_gaps(), 0u);
 	source->set_version("core/2");
 	causality::resolve_probe_trials(result, input, command);
+	EXPECT_EQ(result.closed_gaps(), 0u);
+	auto& target = *input.add_events();
+	target = wait_event();
+	auto& edge = *result.add_edges();
+	*edge.mutable_prerequisite() = proof.id();
+	*edge.mutable_dependent() = target.id();
+	edge.set_grade(v1::SEMANTIC);
+	edge.set_rule("R-SCHED-03/1");
+	edge.set_relation(v1::THREAD_ORDER);
+	causality::resolve_probe_trials(result, input, command);
+	EXPECT_EQ(result.closed_gaps(), 0u);
+	edge.set_grade(v1::OBSERVED);
+	edge.set_rule("R-BIO-01/1");
+	edge.set_relation(v1::OBSERVED_ASSOCIATION);
+	edge.set_reason("verified_bio_overlap");
+	trial->set_host("other");
+	causality::resolve_probe_trials(result, input, command);
+	EXPECT_EQ(result.closed_gaps(), 0u);
+	trial->set_host("node");
+	causality::resolve_probe_trials(result, input, command);
 	EXPECT_EQ(result.closed_gaps(), 1u);
+	auto& aggregate = *result.add_aggregate_nodes();
+	aggregate.set_aggregate_id("gate");
+	aggregate.set_complete(true);
+	auto& ancestor = *input.add_events();
+	ancestor = wait_event(base, 3);
+	*edge.mutable_dependent() = ancestor.id();
+	*a->mutable_prerequisite()->mutable_event() = ancestor.id();
+	causality::resolve_probe_trials(result, input, command);
+	EXPECT_EQ(result.closed_gaps(), 1u);
+	aggregate.set_complete(false);
+	causality::resolve_probe_trials(result, input, command);
+	EXPECT_EQ(result.closed_gaps(), 0u);
+	aggregate.set_complete(true);
+	target.set_host_id("other");
+	causality::resolve_probe_trials(result, input, command);
+	EXPECT_EQ(result.closed_gaps(), 0u);
+	target.set_host_id("node");
 	source->clear_resolves();
 	causality::resolve_probe_trials(result, input, command);
 	EXPECT_EQ(result.closed_gaps(), 0u);
+}
+
+TEST(Capture, LateDeliveryAmendsOnlyPendingCountersAndKeepsCpuScope) {
+	agent::policy::ProbeAccounting meter;
+	v1::PlanAssignment grant;
+	grant.set_plan_id("first");
+	grant.mutable_plan()->add_sources("block_io");
+	grant.mutable_plan()->add_sources("sched_detail");
+	meter.start(grant);
+	v1::FactBatch batch;
+	auto& event = *batch.add_events();
+	event.set_probe_source("block_io");
+	meter.bind(event);
+	meter.record_cpu(event.capture_ref(), event.probe_source(), 5000u);
+	meter.record(batch, agent::policy::Delivery::persisted);
+	v1::PlanOutcome receipt;
+	receipt.set_plan_id(grant.plan_id());
+	receipt.set_duration_ns(1000000);
+	receipt.set_state("EXPIRED");
+	receipt.mutable_incremental_cost()->set_rss_bytes(500);
+	receipt.set_shared_cost_measurement(true);
+	ASSERT_TRUE(meter.finalize(receipt, 0ms));
+	meter.published("first");
+	ASSERT_EQ(receipt.deliveries_size(), 2);
+	EXPECT_EQ(receipt.delivery_revision(), 1u);
+	EXPECT_EQ(receipt.deliveries(0).pending(), 1u);
+	EXPECT_FALSE(receipt.deliveries(0).incremental_cost().has_export_bytes_per_second());
+	EXPECT_EQ(receipt.deliveries(0).incremental_cost().user_cpu_ppm(), 5000u);
+	EXPECT_FALSE(receipt.deliveries(0).incremental_cost().has_rss_bytes());
+	EXPECT_FALSE(receipt.deliveries(1).incremental_cost().has_user_cpu_ppm());
+	EXPECT_FALSE(meter.correction());
+	grant.set_plan_id("second");
+	meter.start(grant);
+	meter.record(batch, agent::policy::Delivery::exported);
+	auto correction = meter.correction();
+	ASSERT_TRUE(correction);
+	EXPECT_EQ(correction->delivery_revision(), 2u);
+	EXPECT_EQ(correction->exported_bytes(), event.ByteSizeLong());
+	EXPECT_EQ(correction->deliveries(0).pending(), 0u);
+	EXPECT_EQ(correction->deliveries(0).incremental_cost().export_bytes_per_second(), event.ByteSizeLong() * 1000);
+	EXPECT_TRUE(collector::valid_delivery_correction(receipt, *correction));
+	auto empty = receipt;
+	empty.set_delivery_revision(2);
+	empty.mutable_deliveries(0)->clear_pending();
+	empty.mutable_deliveries(0)->mutable_incremental_cost()->set_export_bytes_per_second(0);
+	EXPECT_FALSE(collector::valid_delivery_correction(receipt, empty));
+	correction->set_state("REVOKED");
+	EXPECT_FALSE(collector::valid_delivery_correction(receipt, *correction));
+	correction->set_state("EXPIRED");
+	correction->mutable_deliveries(0)->mutable_incremental_cost()->set_user_cpu_ppm(5);
+	EXPECT_FALSE(collector::valid_delivery_correction(receipt, *correction));
+	meter.ack_correction("first");
+	EXPECT_FALSE(meter.correction());
+	EXPECT_EQ(meter.finish("second").events, 0u);
+}
+
+TEST(Capture, ManualRecommendationsBindHostAndCheckTransitivePermissionsAndConflicts) {
+	auto caps = wait_event();
+	auto add = [&](const char* name) {
+		auto* source = caps.mutable_capabilities()->add_sources();
+		source->set_name(name);
+		source->set_version("2");
+		return source;
+	};
+	auto* base_source = add("base");
+	base_source->set_active(true);
+	base_source->set_exclusivity_group("sampling");
+	auto* dep = add("adapter");
+	dep->add_prerequisites("base");
+	auto* source = add("driver");
+	source->add_resolves("gap");
+	source->add_prerequisites("adapter");
+	auto* forbidden = add("privileged");
+	forbidden->add_resolves("gap");
+	forbidden->set_unavailable_reason("permission_denied");
+	auto result = causality::probe_recommendations("gap", caps);
+	ASSERT_EQ(result.size(), 2u);
+	EXPECT_EQ(result[0].host(), "node");
+	EXPECT_EQ(result[0].source(), "driver");
+	EXPECT_EQ(result[0].action(), "MANUAL_NEXT_RUN");
+	ASSERT_EQ(result[0].prerequisites_size(), 2);
+	EXPECT_EQ(result[0].prerequisites(0), "base");
+	EXPECT_EQ(result[0].prerequisites(1), "adapter");
+	EXPECT_EQ(result[1].action(), "UNSUPPORTED");
+	EXPECT_EQ(result[1].permission(), "denied");
+	dep->set_exclusivity_group("sampling");
+	result = causality::probe_recommendations("gap", caps);
+	EXPECT_EQ(result[0].action(), "UNSUPPORTED");
+	EXPECT_FALSE(result[0].conflicts().empty());
+	dep->clear_exclusivity_group();
+	dep->set_authorized(false);
+	result = causality::probe_recommendations("gap", caps);
+	EXPECT_EQ(result[0].permission(), "denied");
+	EXPECT_EQ(result[0].action(), "UNSUPPORTED");
+	dep->clear_authorized();
+	dep->add_prerequisites("driver");
+	result = causality::probe_recommendations("gap", caps);
+	EXPECT_EQ(result[0].reason(), "dependency_cycle");
 }
 
 TEST(Capture, TrustedCoverageAndBackpressureOverGrpc) {
@@ -341,10 +552,10 @@ TEST(Capture, P99NeedsEnoughObservationsAndHealthGates) {
 	agent::policy::Capture session(0, 999, false);
 	v1::FactBatch b;
 	for (size_t i = 0; i < 99; ++i)
-		*b.add_events() = wait_event(base, i + 1);
+		*b.add_events() = classified_wait(base, i + 1);
 	EXPECT_FALSE(session.detect(b, history, base + 2000));
 	b.clear_events();
-	*b.add_events() = wait_event(base, 100);
+	*b.add_events() = classified_wait(base, 100);
 	ASSERT_TRUE(session.detect(b, history, base + 2000));
 	EXPECT_EQ(b.trigger().reason(), "p99");
 	agent::policy::CaiTelemetry health;
@@ -401,14 +612,14 @@ TEST(Capture, PercentileSeparatesWaitFamiliesAndDeduplicatesFacts) {
 	agent::policy::Capture session(0, 999, false);
 	v1::FactBatch b;
 	for (unsigned i = 1; i < 100; ++i)
-		*b.add_events() = wait_event(base, i);
-	*b.add_events() = wait_event(base, 99);
+		*b.add_events() = classified_wait(base, i);
+	*b.add_events() = classified_wait(base, 99);
 	auto& other = *b.add_events();
-	other = wait_event(base, 100);
+	other = classified_wait(base, 100);
 	other.mutable_wait()->set_completion_relation(v1::LOCK_RELEASE);
 	EXPECT_FALSE(session.detect(b, history, base + 2000));
 	b.clear_events();
-	*b.add_events() = wait_event(base, 101);
+	*b.add_events() = classified_wait(base, 101);
 	ASSERT_TRUE(session.detect(b, history, base + 2000));
 	for (auto& id : b.trigger().samples())
 		EXPECT_NE(id.sequence(), 100u);
@@ -418,7 +629,7 @@ TEST(Capture, PercentileUsesTheLastSampleInTheWholeBatch) {
 	agent::policy::Capture session(0, 999, false);
 	v1::FactBatch batch;
 	for (size_t i = 1; i <= 101; ++i)
-		*batch.add_events() = wait_event(base + i, i);
+		*batch.add_events() = classified_wait(base + i, i);
 	ASSERT_TRUE(session.detect(batch, history, base + 2000));
 	EXPECT_EQ(batch.trigger().samples(0).sequence(), 2u);
 	EXPECT_EQ(batch.trigger().target().sequence(), 101u);
@@ -429,22 +640,22 @@ TEST(Capture, P99RetainsNewestByEventTimeAndBindsWorkload) {
 	agent::policy::Capture session(0, 999, false, {}, "decode-short");
 	v1::FactBatch batch;
 	for (size_t i = 100; i > 1; --i)
-		*batch.add_events() = wait_event(base + i, i);
+		*batch.add_events() = classified_wait(base + i, i);
 	EXPECT_FALSE(session.detect(batch, history, base + 2000));
 	batch.Clear();
-	*batch.add_events() = wait_event(base + 101, 101);
+	*batch.add_events() = classified_wait(base + 101, 101);
 	ASSERT_TRUE(session.detect(batch, history, base + 2001));
 	EXPECT_EQ(batch.trigger().samples(0).sequence(), 2u);
 	EXPECT_EQ(batch.trigger().samples(99).sequence(), 101u);
 	v1::WindowInput input;
 	for (size_t i = 1; i <= 101; ++i) {
 		auto& event = *input.add_events();
-		event = wait_event(base + i, i);
+		event = classified_wait(base + i, i);
 		event.set_workload_class("decode-short");
 	}
 	EXPECT_TRUE(collector::verify_samples(input, batch.trigger(), batch.events(0)));
 	auto& inserted = *input.add_events();
-	inserted = wait_event(base + 88, 200);
+	inserted = classified_wait(base + 88, 200);
 	inserted.set_workload_class("decode-short");
 	EXPECT_FALSE(collector::verify_samples(input, batch.trigger(), batch.events(0)));
 	inserted.set_workload_class("decode-long");
@@ -458,7 +669,7 @@ TEST(Capture, PercentileCarriesReproducibleWindowAndCollectorFloor) {
 	agent::policy::Capture session(0, 999, false);
 	v1::FactBatch batch;
 	for (size_t i = 1; i <= 100; ++i)
-		*batch.add_events() = wait_event(base, i);
+		*batch.add_events() = classified_wait(base, i);
 	ASSERT_TRUE(session.detect(batch, history, base + 2000));
 	const auto& t = batch.trigger();
 	EXPECT_EQ(t.sample_count(), 100u);
@@ -506,12 +717,12 @@ TEST(Capture, ComparableReproductionBoundToGrantAndWaitFamily) {
 	plan.set_grant_start_ns(base);
 	plan.set_expires_ns(base + 200000);
 	plan.mutable_plan()->set_host("node");
-	auto parent = wait_event(base - 5000);
+	auto parent = classified_wait(base - 5000);
 	parent.add_resources()->set_kind("lock");
 	plan.mutable_plan()->set_comparison(causality::comparison_key(parent));
 	session.arm(plan, base, history);
 	v1::FactBatch b;
-	*b.add_events() = wait_event(base + 50, 2);
+	*b.add_events() = classified_wait(base + 50, 2);
 	EXPECT_FALSE(session.detect(b, history, base + 2000));
 	b.mutable_events(0)->add_resources()->set_kind("lock");
 	ASSERT_TRUE(session.detect(b, history, base + 2000));
@@ -590,7 +801,11 @@ TEST(Capture, OnlineProfileRequiresSameKernelGapAndVersion) {
 	trial.set_version(source.version());
 	trial.set_attempts(31);
 	trial.set_resolved(11);
-	causality::apply_probe_feedback(profile, plan);
+	trial.set_host("other");
+	causality::apply_probe_feedback(profile, plan, "node");
+	EXPECT_EQ(source.attempts(), 0u);
+	trial.set_host("node");
+	causality::apply_probe_feedback(profile, plan, "node");
 	EXPECT_EQ(source.attempts(), 31u);
 	EXPECT_EQ(source.resolved(), 11u);
 	profile.set_kernel("other");

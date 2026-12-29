@@ -2,9 +2,11 @@
 #include "analysis/probe_cost.h"
 
 #include <algorithm>
+#include <charconv>
 #include <map>
 #include <optional>
 #include <string_view>
+#include <tuple>
 #include <vector>
 
 #include "causality/v1/service.pb.h"
@@ -25,8 +27,8 @@ bool closure(const Catalog& catalog, const v1::SourceCapability& source, Choices
 	if (choices.contains(source.name())) {
 		return true;
 	}
-	if (!source.active() && (!source.configurable() || source.estimated_events_per_second() == 0 ||
-	                         !source.unavailable_reason().empty())) {
+	if (!source.active() && ((source.has_authorized() && !source.authorized()) || !source.configurable() ||
+	                         source.estimated_events_per_second() == 0 || !source.unavailable_reason().empty())) {
 		return false;
 	}
 	visiting.insert(source.name());
@@ -123,7 +125,58 @@ std::string workload_shape(const v1::WorkloadPhase& w) {
 	shape.set_reused_tokens(w.reused_tokens());
 	shape.set_draft_tokens(w.draft_tokens());
 	shape.set_accepted_tokens(w.accepted_tokens());
+	shape.set_routed_tokens(w.routed_tokens());
+	shape.set_pipeline_stage(w.pipeline_stage());
+	if (w.has_token_index())
+		shape.set_token_index(w.token_index());
 	return sha256_hex(shape.SerializeAsString());
+}
+
+void prioritize_probe_hosts(std::vector<v1::ProbePlan*>& plans, std::string_view seed, uint64_t revision) {
+	auto priority = [](const v1::ProbePlan* plan) {
+		const auto& role = plan->host_role();
+		return role == "late_member" ? 0 : role == "healthy_control" ? 1 : role == "critical_resource" ? 2 : 3;
+	};
+	std::ranges::stable_sort(plans, {}, priority);
+	if (plans.size() <= 64)
+		return;
+	const auto digest = sha256_hex(seed);
+	uint64_t offset = 0;
+	std::from_chars(digest.data(), digest.data() + 16, offset, 16);
+	offset += revision ? revision - 1 : 0;
+	std::vector<v1::ProbePlan*> ordered, rest;
+	for (auto first = plans.begin(); first != plans.end();) {
+		auto next = std::find_if(first, plans.end(), [&](auto* p) { return priority(p) != priority(*first); });
+		const auto count = static_cast<size_t>(next - first);
+		if (priority(*first) < 3) {
+			auto chosen = first + offset % count;
+			ordered.push_back(*chosen);
+			rest.insert(rest.end(), first, chosen);
+			rest.insert(rest.end(), chosen + 1, next);
+		} else
+			rest.insert(rest.end(), first, next);
+		first = next;
+	}
+	std::rotate(rest.begin(), rest.begin() + offset % rest.size(), rest.end());
+	ordered.insert(ordered.end(), rest.begin(), rest.end());
+	plans.swap(ordered);
+}
+
+void set_delivery_rate(v1::ProbeDelivery& delivery, uint64_t duration_ns) {
+	if (delivery.pending() || !duration_ns)
+		return;
+	const auto rate = static_cast<__uint128_t>(delivery.exported_bytes()) * 1000000000 / duration_ns;
+	if (rate <= UINT64_MAX)
+		delivery.mutable_incremental_cost()->set_export_bytes_per_second(static_cast<uint64_t>(rate));
+}
+
+bool comparable_workload(const v1::Event& event) {
+	if (!event.workload_cohort().empty())
+		return event.workload_cohort().size() == 64;
+	if (!event.has_workload_phase())
+		return false;
+	const auto& w = event.workload_phase();
+	return w.input_tokens() || (w.workload_kind() == "training" && !w.step_contract().empty());
 }
 
 std::string comparison_key(const v1::Event& e) {
@@ -183,116 +236,134 @@ std::string comparison_key(const v1::Event& e) {
 	return sha256_hex(key);
 }
 
-std::string profile_key(const v1::ProbeProfile& profile) {
-	auto key = profile;
-	for (auto& source : *key.mutable_sources()) {
-		source.clear_attempts();
-		source.clear_resolved();
-	}
-	return sha256_hex(key.SerializeAsString());
+namespace {
+bool forbidden(const v1::SourceCapability& source) {
+	return (source.has_authorized() && !source.authorized()) || source.unavailable_reason() == "permission_denied";
 }
 
-void resolve_probe_trials(v1::Diagnosis& result, const v1::WindowInput& input, const v1::DiagnosisRequest& request) {
-	const auto& prior = input.solver_policy();
-	if (!prior.feedback_available())
-		return;
-	result.clear_closed_gaps();
-	result.clear_resolved_trials();
-	std::set<std::string_view> resolved;
-	if (!result.truncated() && !request.capture_ref().empty() && request.trials_size() <= 64) {
-		std::map<EventKey, std::vector<EventKey>> parents;
-		std::map<std::string_view, std::vector<EventKey>> members;
-		std::map<EventKey, std::vector<std::string_view>> gates;
-		for (const auto& edge : result.aggregate_edges()) {
-			if (edge.grade() != v1::SEMANTIC)
-				continue;
-			const auto& a = edge.prerequisite();
-			const auto& b = edge.dependent();
-			if (a.has_event() && b.has_aggregate_id())
-				members[b.aggregate_id()].push_back(key(a.event()));
-			else if (a.has_aggregate_id() && b.has_event())
-				gates[key(b.event())].push_back(a.aggregate_id());
+v1::ProbeRecommendation describe_candidate(const v1::SourceCapability& source, const Catalog& catalog,
+                                           const v1::CapabilitySnapshot& inventory, const std::string& gap,
+                                           const v1::ProbePlan* plan) {
+	v1::ProbeRecommendation result;
+	result.set_gap(gap.substr(0, 128));
+	result.set_source(source.name());
+	result.set_version(source.version());
+	result.set_action("UNSUPPORTED");
+	result.set_permission("local_validation_required");
+	std::set<std::string_view> visiting, seen;
+	std::vector<const v1::SourceCapability*> order;
+	auto reject = [&](const char* reason) {
+		if (result.reason().empty())
+			result.set_reason(reason);
+	};
+	auto visit = [&](auto& self, const v1::SourceCapability& entry) -> void {
+		if (seen.contains(entry.name()))
+			return;
+		if (!visiting.insert(entry.name()).second) {
+			reject("dependency_cycle");
+			return;
 		}
-		for (const auto& edge : result.edges())
-			if (edge.grade() == v1::SEMANTIC)
-				parents[key(edge.dependent())].push_back(key(edge.prerequisite()));
-		std::vector<EventKey> queue{key(result.target())};
-		std::set<EventKey> visited;
-		for (size_t i = 0; i < queue.size(); ++i) {
-			auto links = gates.find(queue[i]);
-			if (links != gates.end())
-				for (const auto& gate : links->second) {
-					auto candidates = members.extract(gate);
-					if (!candidates.empty())
-						for (auto id : candidates.mapped())
-							if (visited.insert(id).second)
-								queue.push_back(id);
-				}
-			auto it = parents.find(queue[i]);
-			if (it == parents.end())
-				continue;
-			for (auto id : it->second)
-				if (visited.insert(id).second)
-					queue.push_back(id);
+		for (const auto& name : entry.prerequisites()) {
+			const auto dependency = catalog.find(name);
+			if (dependency == catalog.end()) {
+				reject("missing_prerequisite");
+				if (seen.insert(name).second)
+					result.add_prerequisites(name.substr(0, 64));
+			} else
+				self(self, *dependency->second);
 		}
-		using Witness = std::tuple<std::string_view, std::string_view, std::string_view>;
-		std::set<Witness> witnesses;
-		std::map<Witness, std::set<std::string_view>> advertised;
-		for (const auto& caps : input.events()) {
-			if (caps.provider() != "etrace-linux" || !caps.has_capabilities())
-				continue;
-			for (const auto& source : caps.capabilities().sources())
-				if (source.active() && source.unavailable_reason().empty())
-					for (const auto& gap : source.resolves())
-						if (resolves(source, gap) && !source.version().empty())
-							advertised[{caps.host_id(), source.name(), source.version()}]
-							        .insert(gap);
+		visiting.erase(entry.name());
+		seen.insert(entry.name());
+		if (&entry != &source)
+			result.add_prerequisites(entry.name());
+		order.push_back(&entry);
+	};
+	visit(visit, source);
+	std::map<std::string_view, std::string_view> groups;
+	auto check_group = [&](const v1::SourceCapability& entry) {
+		if (entry.exclusivity_group().empty())
+			return;
+		auto [it, inserted] = groups.emplace(entry.exclusivity_group(), entry.name());
+		if (!inserted && it->second != entry.name()) {
+			result.add_conflicts(entry.exclusivity_group() + ":" + std::string(it->second) + "/" +
+			                     entry.name());
+			reject("mutually_exclusive_sources");
 		}
-		for (const auto& event : input.events())
-			if (event.capture_ref() == request.capture_ref() && event.provider() == "etrace-linux" &&
-			    !event.has_gap() && visited.contains(key(event.id()))) {
-				if (event.probe_version().empty())
-					witnesses.emplace(event.probe_source(), "", "");
-				else
-					for (auto gap :
-					     advertised[{event.host_id(), event.probe_source(), event.probe_version()}])
-						witnesses.emplace(event.probe_source(), event.probe_version(), gap);
-			}
-		for (const auto& trial : request.trials()) {
-			const auto& gap = trial.gap();
-			if (!witnesses.contains(
-			            {trial.source(), trial.version(),
-			             trial.version().empty() ? std::string_view{} : std::string_view(gap)}) ||
-			    trial.source().empty() ||
-			    std::ranges::find(prior.previous_gaps(), gap) == prior.previous_gaps().end() ||
-			    std::ranges::find(result.unknown_reasons(), gap) != result.unknown_reasons().end())
-				continue;
-			*result.add_resolved_trials() = trial;
-			resolved.insert(gap);
-		}
+	};
+	ProbeBudget budget(inventory);
+	std::set<std::string_view> enabled;
+	for (const auto& [name, entry] : catalog) {
+		if (!entry->active() && (!plan || std::ranges::find(plan->sources(), name) == plan->sources().end()))
+			continue;
+		check_group(*entry);
+		enabled.insert(name);
+		if (!entry->active() && !budget.charge(*entry))
+			reject("incomplete_or_exceeded_cost_budget");
 	}
-	result.set_closed_gaps(static_cast<uint32_t>(resolved.size()));
-	result.set_unproductive_rounds(!resolved.empty() || result.status() == "COMPLETE"
-	                                       ? 0
-	                                       : std::min(2u, prior.previous_unproductive_rounds() + 1));
+	bool manual = false, unknown_cost = false;
+	uint64_t events = 0;
+	size_t additions = 0;
+	for (const auto* entry : order) {
+		if (forbidden(*entry)) {
+			result.set_permission("denied");
+			reject("permission_denied");
+		}
+		if (entry->version().empty() || !entry->unavailable_reason().empty())
+			reject("unavailable_or_unversioned_source");
+		if (enabled.contains(entry->name()))
+			continue;
+		check_group(*entry);
+		manual |= !entry->configurable();
+		unknown_cost |= !entry->estimated_events_per_second() || !budget.charge(*entry);
+		events += entry->estimated_events_per_second();
+		++additions;
+	}
+	if (!resolves(source, gap))
+		reject("incompatible_source_family");
+	if (source.active())
+		reject("active_source_insufficient");
+	if (!result.reason().empty())
+		return result;
+	if (manual) {
+		result.set_action("MANUAL_NEXT_RUN");
+		result.set_permission("operator_approval_required");
+		result.set_reason("restart_required:" + source.name() + "@" + source.version());
+	} else if (!budget.valid() || unknown_cost)
+		reject("incomplete_or_exceeded_cost_budget");
+	else if (events > (plan ? plan->remaining_events_per_second() : 1000))
+		reject("event_budget_exhausted");
+	else if (additions + (plan ? plan->sources_size() : 0) > 8)
+		reject("source_budget_exhausted");
+	else if (!budget.resolution_ppm(source, gap))
+		reject("no_observed_resolution");
+	else if (plan && std::ranges::find(plan->covered_gaps(), gap) != plan->covered_gaps().end())
+		reject("covered_by_selected_source");
+	else
+		reject("live_plan_ineligible");
+	return result;
 }
+}  // namespace
 
-void apply_probe_feedback(v1::ProbeProfile& profile, const v1::PlanAssignment& assignment) {
-	const auto key = profile_key(profile);
-	if (assignment.feedback_profile() != key || assignment.feedback_size() > 32)
-		return;
-	for (auto& source : *profile.mutable_sources()) {
-		for (const auto& trial : assignment.feedback()) {
-			if (trial.profile() != key || trial.source() != source.name() ||
-			    trial.version() != source.version() || trial.gap() != source.gap() ||
-			    trial.resolved() > trial.attempts() || trial.attempts() > 256 ||
-			    UINT32_MAX - source.attempts() < trial.attempts())
-				continue;
-			source.set_attempts(source.attempts() + trial.attempts());
-			source.set_resolved(source.resolved() + trial.resolved());
-			break;
-		}
+std::vector<v1::ProbeRecommendation> probe_recommendations(const std::string& gap, const v1::Event& inventory,
+                                                           const v1::ProbePlan* selected) {
+	std::vector<v1::ProbeRecommendation> results;
+	const auto& caps = inventory.capabilities();
+	if (caps.sources_size() > 32)
+		return results;
+	Catalog catalog;
+	for (const auto& source : caps.sources())
+		if (source.name().empty() || !catalog.emplace(source.name(), &source).second)
+			return results;
+	for (const auto& [name, source] : catalog) {
+		if (std::ranges::find(source->resolves(), gap) == source->resolves().end() ||
+		    (selected && std::ranges::find(selected->sources(), name) != selected->sources().end()))
+			continue;
+		auto& candidate = results.emplace_back(describe_candidate(*source, catalog, caps, gap, selected));
+		candidate.set_host(inventory.host_id());
+		if (inventory.has_id())
+			*candidate.mutable_capability_evidence() = inventory.id();
 	}
+	return results;
 }
 
 v1::ProbeRecommendation probe_recommendation(const std::string& gap,
@@ -300,39 +371,17 @@ v1::ProbeRecommendation probe_recommendation(const std::string& gap,
 	v1::ProbeRecommendation result;
 	result.set_gap(gap.substr(0, 128));
 	result.set_action("UNSUPPORTED");
-	result.set_reason("no_eligible_live_source");
-	bool listed = false;
-	for (const auto* inventory : inventories) {
-		for (const auto& source : inventory->sources()) {
-			if (std::ranges::find(source.resolves(), gap) == source.resolves().end() ||
-			    !resolves(source, gap))
-				continue;
-			listed = true;
-			if (source.version().empty() || !source.unavailable_reason().empty()) {
-				result.set_reason("unavailable_or_unversioned_source");
-				continue;
-			}
-			if (!std::ranges::all_of(source.prerequisites(), [&](const auto& dependency) {
-				    return std::ranges::any_of(inventory->sources(), [&](const auto& entry) {
-					    return entry.name() == dependency && !entry.version().empty() &&
-					           entry.unavailable_reason().empty() && entry.active();
-				    });
-			    })) {
-				result.set_reason("missing_active_prerequisite");
-				continue;
-			}
-			if (source.active() || source.configurable()) {
-				result.set_reason(source.active() ? "active_source_insufficient"
-				                                  : "live_plan_ineligible");
-				continue;
-			}
-			result.set_action("MANUAL_NEXT_RUN");
-			result.set_reason("restart_required:" + source.name() + "@" + source.version());
-			return result;
+	result.set_permission("unknown");
+	result.set_reason("missing_versioned_capability");
+	for (const auto* snapshot : inventories) {
+		v1::Event inventory;
+		*inventory.mutable_capabilities() = *snapshot;
+		for (auto& recommendation : probe_recommendations(gap, inventory)) {
+			result = std::move(recommendation);
+			if (result.action() == "MANUAL_NEXT_RUN")
+				return result;
 		}
 	}
-	if (!listed)
-		result.set_reason("missing_versioned_capability");
 	return result;
 }
 
@@ -457,11 +506,26 @@ v1::ProbePlan plan_probes(const v1::Event& observation, const std::set<std::stri
 					continue;
 				auto& trial = *plan.add_trials();
 				trial.set_profile(key);
+				trial.set_host(observation.host_id());
 				trial.set_source(estimate.name());
 				trial.set_version(estimate.version());
 				trial.set_gap(estimate.gap());
 				trial.set_attempts(estimate.attempts());
 				trial.set_resolved(estimate.resolved());
+			}
+		} else {
+			for (const auto& name : plan.sources()) {
+				const auto& source = *selected.at(name);
+				for (const auto& gap : source.resolves()) {
+					if (source.version().empty() || !covered.contains(gap) ||
+					    !resolves(source, gap) || plan.trials_size() >= 64)
+						continue;
+					auto& trial = *plan.add_trials();
+					trial.set_host(observation.host_id());
+					trial.set_source(name);
+					trial.set_version(source.version());
+					trial.set_gap(gap);
+				}
 			}
 		}
 		plan.set_remaining_events_per_second(event_budget);
@@ -516,8 +580,8 @@ std::optional<v1::ProbePlan> authorized_plan(const v1::ProbePlan& assigned, cons
 			if (match == catalog.end() || selected.contains(name))
 				return {};
 			const auto& source = *match->second;
-			if (!budget.charge(source) || !source.configurable() || !source.estimated_events_per_second() ||
-			    !source.unavailable_reason().empty())
+			if (!budget.charge(source) || forbidden(source) || !source.configurable() ||
+			    !source.estimated_events_per_second() || !source.unavailable_reason().empty())
 				return {};
 			for (const auto& dependency : source.prerequisites())
 				if (!selected.contains(dependency))

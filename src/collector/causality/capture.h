@@ -2,6 +2,7 @@
 #include "storage/causality.h"
 
 namespace etrace::collector {
+bool valid_delivery_correction(const causality::v1::PlanOutcome& original, const causality::v1::PlanOutcome& update);
 bool verify_samples(const causality::v1::WindowInput& input, const causality::v1::CaptureTrigger& trigger,
                     const causality::v1::Event& scope);
 struct TriggerThresholds {

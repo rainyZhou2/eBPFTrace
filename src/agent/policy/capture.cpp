@@ -22,6 +22,7 @@ void ProbeAccounting::start(const v1::PlanAssignment& grant, const v1::Capabilit
 	id_ = grant.plan_id();
 	closing_ = false;
 	versions_.clear();
+	cpu_ns_.clear();
 	for (const auto& source : catalog.sources())
 		versions_.emplace(source.name(), source.version());
 	counts_ = {};
@@ -41,12 +42,33 @@ void ProbeAccounting::bind(v1::Event& event) {
 	}
 }
 
+ProbeCounts* ProbeAccounting::lookup(const std::string& id) {
+	if (id.empty())
+		return nullptr;
+	if (id == id_)
+		return &counts_;
+	const auto previous = pending_.find(id);
+	return previous == pending_.end() ? nullptr : &previous->second.counts;
+}
+
+void ProbeAccounting::record_cpu(const std::string& id, const std::string& source, std::optional<uint64_t> cpu_ns) {
+	std::lock_guard lock(mutex_);
+	if (id != id_ || !counts_.deliveries.contains(source))
+		return;
+	auto& total = cpu_ns_.try_emplace(source, 0).first->second;
+	if (!cpu_ns || !total || *cpu_ns > UINT64_MAX - *total)
+		total.reset();
+	else
+		*total += *cpu_ns;
+}
+
 void ProbeAccounting::reject(const std::string& id, const std::string& source) {
 	std::lock_guard lock(mutex_);
-	if (id != id_)
+	auto* counts = lookup(id);
+	if (!counts)
 		return;
-	auto it = counts_.deliveries.find(source);
-	if (it == counts_.deliveries.end() || !it->second.pending())
+	auto it = counts->deliveries.find(source);
+	if (it == counts->deliveries.end() || !it->second.pending())
 		return;
 	auto& delivery = it->second;
 	delivery.set_pending(delivery.pending() - 1);
@@ -58,14 +80,19 @@ void ProbeAccounting::reject(const std::string& id, const std::string& source) {
 
 void ProbeAccounting::record(const v1::FactBatch& batch, Delivery stage) {
 	std::lock_guard lock(mutex_);
-	if (id_.empty())
+	if (id_.empty() && pending_.empty())
 		return;
 	for (const auto& e : batch.events()) {
-		auto it = counts_.deliveries.find(e.probe_source());
-		if (e.capture_ref() != id_ || it == counts_.deliveries.end())
+		auto* counts = lookup(e.capture_ref());
+		if (!counts)
+			continue;
+		auto it = counts->deliveries.find(e.probe_source());
+		if (it == counts->deliveries.end())
 			continue;
 		auto& delivery = it->second;
-		if (stage != Delivery::persisted && delivery.pending())
+		if (stage != Delivery::persisted && !delivery.pending())
+			continue;
+		if (stage != Delivery::persisted)
 			delivery.set_pending(delivery.pending() - 1);
 		if (stage == Delivery::exported) {
 			delivery.set_exported_bytes(delivery.exported_bytes() + e.ByteSizeLong());
@@ -84,21 +111,97 @@ void ProbeAccounting::record(const v1::FactBatch& batch, Delivery stage) {
 		drained_.notify_all();
 }
 
-ProbeCounts ProbeAccounting::finish(const std::string& id) {
-	std::unique_lock lock(mutex_);
-	if (id_ != id || closing_)
+namespace {
+bool settled(const ProbeCounts& counts) {
+	return std::ranges::all_of(counts.deliveries, [](const auto& entry) { return !entry.second.pending(); });
+}
+
+void summarize(ProbeCounts& counts) {
+	counts.events = counts.losses = counts.bytes = 0;
+	for (const auto& [_, delivery] : counts.deliveries) {
+		counts.events += delivery.events();
+		counts.losses += std::min(UINT64_MAX - counts.losses, delivery.losses());
+		counts.bytes += delivery.exported_bytes();
+	}
+}
+
+void write_delivery(v1::PlanOutcome& receipt, const ProbeCounts& counters) {
+	receipt.set_losses(counters.losses);
+	receipt.set_event_count(counters.events);
+	receipt.set_exported_bytes(counters.bytes);
+	receipt.clear_deliveries();
+	for (const auto& [_, delivery] : counters.deliveries) {
+		auto& row = *receipt.add_deliveries();
+		row = delivery;
+		causality::set_delivery_rate(row, receipt.duration_ns());
+	}
+}
+}  // namespace
+
+ProbeCounts ProbeAccounting::close(std::unique_lock<std::mutex>& lock, const std::string& id,
+                                   std::chrono::milliseconds timeout) {
+	if (id_.empty() || id_ != id || closing_)
 		return {};
 	closing_ = true;
-	drained_.wait_for(lock, std::chrono::milliseconds(750), [&] {
-		return std::ranges::all_of(counts_.deliveries, [](const auto& item) { return !item.second.pending(); });
-	});
-	for (const auto& [_, delivery] : counts_.deliveries) {
-		counts_.events += delivery.events();
-		counts_.losses += std::min(UINT64_MAX - counts_.losses, delivery.losses());
-		counts_.bytes += delivery.exported_bytes();
-	}
+	drained_.wait_for(lock, timeout, [&] { return settled(counts_); });
+	summarize(counts_);
 	id_.clear();
 	return std::exchange(counts_, {});
+}
+
+ProbeCounts ProbeAccounting::finish(const std::string& id) {
+	std::unique_lock lock(mutex_);
+	return close(lock, id, 750ms);
+}
+
+bool ProbeAccounting::finalize(v1::PlanOutcome& receipt, std::chrono::milliseconds timeout) {
+	std::unique_lock lock(mutex_);
+	auto counts = close(lock, receipt.plan_id(), timeout);
+	if (counts.deliveries.empty())
+		return false;
+	for (auto& [source, delivery] : counts.deliveries) {
+		delivery.set_cost_scope(receipt.shared_cost_measurement() ? "shared_process" : "unknown");
+		const auto cpu = cpu_ns_.find(source);
+		if (!receipt.duration_ns() || cpu == cpu_ns_.end() || !cpu->second)
+			continue;
+		const auto ppm = static_cast<__uint128_t>(*cpu->second) * 1000000 / receipt.duration_ns();
+		if (ppm <= UINT64_MAX) {
+			delivery.mutable_incremental_cost()->set_user_cpu_ppm(static_cast<uint64_t>(ppm));
+			delivery.set_cost_scope("ingest_thread");
+		}
+	}
+	write_delivery(receipt, counts);
+	receipt.set_delivery_revision(1);
+	if (settled(counts))
+		return true;
+	if (pending_.size() >= 64)
+		return false;
+	return pending_.try_emplace(receipt.plan_id(), Pending{receipt, std::move(counts)}).second;
+}
+
+void ProbeAccounting::published(const std::string& id) {
+	std::lock_guard lock(mutex_);
+	if (auto it = pending_.find(id); it != pending_.end())
+		it->second.published = true;
+}
+
+std::optional<v1::PlanOutcome> ProbeAccounting::correction() {
+	std::lock_guard lock(mutex_);
+	for (auto& [_, entry] : pending_) {
+		if (!entry.published || !settled(entry.counts))
+			continue;
+		auto updated = entry.receipt;
+		summarize(entry.counts);
+		write_delivery(updated, entry.counts);
+		updated.set_delivery_revision(2);
+		return updated;
+	}
+	return {};
+}
+
+void ProbeAccounting::ack_correction(const std::string& id) {
+	std::lock_guard lock(mutex_);
+	pending_.erase(id);
 }
 
 Capture::Capture(uint64_t wait_ns, uint64_t p99_ns, bool followups, SloThresholds slo, std::string workload)
@@ -133,20 +236,24 @@ void Capture::classify(v1::FactBatch& batch, int64_t now) {
 		auto [it, fresh] = cohorts_.try_emplace(key, Cohort{digest, now + ttl});
 		if (!fresh && it->second.expires <= now)
 			it->second = {digest, now + ttl};
-		else if (!fresh && it->second.digest != digest)
+		else if (!fresh && it->second.digest != digest) {
 			it->second.digest.clear();
+			samples_.clear();
+		}
 	};
 	for (const auto& event : batch.events()) {
 		if (event.has_workload_phase()) {
 			const auto& w = event.workload_phase();
-			const auto cohort = causality::workload_shape(w);
+			const auto cohort =
+			        causality::comparable_workload(event) ? causality::workload_shape(w) : std::string{};
 			remember(trace(event), cohort);
 			if (w.has_boundary_ref())
 				remember("b" + w.boundary_ref().SerializeAsString(), cohort);
 		} else if (event.has_batch_membership() && event.batch_membership().has_boundary_ref()) {
 			const auto& m = event.batch_membership();
 			remember("m" + m.boundary_ref().SerializeAsString(),
-			         sha256_hex(m.phase() + "/" + std::to_string(m.members_size())));
+			         sha256_hex(m.engine_version() + "/" + m.phase() + "/" +
+			                    std::to_string(m.members_size())));
 		}
 	}
 	for (auto& event : *batch.mutable_events()) {
@@ -164,13 +271,15 @@ void Capture::classify(v1::FactBatch& batch, int64_t now) {
 			if (it == cohorts_.end() || it->second.expires <= now)
 				continue;
 			const auto& value = it->second.digest;
+			if (key.starts_with("m") && shape.empty())
+				continue;
 			if (value.empty() || (key.starts_with("t") && !shape.empty() && shape != value))
 				ambiguous = true;
 			else if (value != shape)
 				shape += value;
 		}
 		if (ambiguous)
-			event.set_workload_cohort(sha256_hex("ambiguous/" + id));
+			event.clear_workload_cohort();
 		else if (!shape.empty())
 			event.set_workload_cohort(sha256_hex(shape));
 	}
@@ -202,7 +311,8 @@ bool Capture::detect(v1::FactBatch& batch, const HistoryRing& history, int64_t n
 	if (!active_ && p99_ns_) {
 		for (const auto& event : batch.events()) {
 			auto duration = eligible(event);
-			if (!duration || !causality::latency_kind(event).empty())
+			if (!duration || !causality::latency_kind(event).empty() ||
+			    !causality::comparable_workload(event))
 				continue;
 			const auto t = event.stamp().normalized_ns();
 			const auto group = causality::comparison_key(event);
@@ -236,6 +346,7 @@ bool Capture::detect(v1::FactBatch& batch, const HistoryRing& history, int64_t n
 		const std::deque<Sample>* selected = nullptr;
 		if (active_) {
 			if (t < active_->start || event.ByteSizeLong() > 65536 - 68 ||
+			    (!active_->ref.empty() && !causality::comparable_workload(event)) ||
 			    (active_->comparison.empty() ? !latency.empty()
 			                                 : causality::comparison_key(event) != active_->comparison))
 				continue;
@@ -248,7 +359,7 @@ bool Capture::detect(v1::FactBatch& batch, const HistoryRing& history, int64_t n
 		} else if (wait_ns_ && *duration >= wait_ns_) {
 			threshold = wait_ns_;
 			reason = "wait";
-		} else if (p99_ns_) {
+		} else if (p99_ns_ && causality::comparable_workload(event)) {
 			const auto group = samples_.find(causality::comparison_key(event));
 			if (group == samples_.end() || group->second.size() != 100 || *duration < p99_ns_)
 				continue;

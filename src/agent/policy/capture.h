@@ -1,4 +1,5 @@
 #pragma once
+#include <chrono>
 #include <condition_variable>
 #include <deque>
 #include <map>
@@ -26,6 +27,11 @@ public:
 	void reject(const std::string& id, const std::string& source);
 	void record(const causality::v1::FactBatch& batch, Delivery stage);
 	ProbeCounts finish(const std::string& id);
+	void record_cpu(const std::string& id, const std::string& source, std::optional<uint64_t> cpu_ns);
+	bool finalize(causality::v1::PlanOutcome& receipt, std::chrono::milliseconds timeout = 750ms);
+	void published(const std::string& id);
+	std::optional<causality::v1::PlanOutcome> correction();
+	void ack_correction(const std::string& id);
 
 private:
 	std::mutex mutex_;
@@ -34,6 +40,15 @@ private:
 	bool closing_ = false;
 	std::condition_variable drained_;
 	ProbeCounts counts_;
+	std::map<std::string, std::optional<uint64_t>> cpu_ns_;
+	struct Pending {
+		causality::v1::PlanOutcome receipt;
+		ProbeCounts counts;
+		bool published = false;
+	};
+	std::map<std::string, Pending> pending_;
+	ProbeCounts close(std::unique_lock<std::mutex>& lock, const std::string& id, std::chrono::milliseconds timeout);
+	ProbeCounts* lookup(const std::string& id);
 };
 
 class Capture {

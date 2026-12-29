@@ -217,10 +217,33 @@ grpc::Status GrpcHandler::ReportPlanOutcome(grpc::ServerContext* ctx, const caus
 			return {grpc::StatusCode::UNAVAILABLE, "assignment audit not yet visible"};
 		const auto terminal = state == "EXPIRED" || state == "REVOKED";
 		const auto& plan = grant->plan();
+		if (receipt->delivery_revision() > 2 ||
+		    (receipt->delivery_revision() &&
+		     (receipt->deliveries().empty() || (!terminal && state != "FAILED"))))
+			return {grpc::StatusCode::INVALID_ARGUMENT, "invalid delivery revision"};
 		if (!receipt->deliveries().empty()) {
 			std::set<std::string> missing(plan.sources().begin(), plan.sources().end());
 			uint64_t events = 0, bytes = 0, losses = 0;
 			for (const auto& row : receipt->deliveries()) {
+				if (receipt->delivery_revision()) {
+					auto extra = row.incremental_cost();
+					extra.clear_user_cpu_ppm();
+					extra.clear_export_bytes_per_second();
+					auto measured = row;
+					if (measured.has_incremental_cost())
+						measured.mutable_incremental_cost()->clear_export_bytes_per_second();
+					causality::set_delivery_rate(measured, receipt->duration_ns());
+					if (extra.ByteSizeLong() ||
+					    measured.SerializeAsString() != row.SerializeAsString() ||
+					    (row.cost_scope() == "ingest_thread") !=
+					            row.incremental_cost().has_user_cpu_ppm() ||
+					    (row.cost_scope() != "ingest_thread" &&
+					     row.cost_scope() != "shared_process" && row.cost_scope() != "unknown") ||
+					    (row.cost_scope() == "shared_process" &&
+					     !receipt->shared_cost_measurement()))
+						return {grpc::StatusCode::INVALID_ARGUMENT,
+						        "inconsistent source cost scope"};
+				}
 				if (!missing.erase(row.source()) || events > UINT64_MAX - row.events() ||
 				    bytes > UINT64_MAX - row.exported_bytes())
 					return {grpc::StatusCode::INVALID_ARGUMENT, "invalid delivery source"};
@@ -252,6 +275,7 @@ grpc::Status GrpcHandler::ReportPlanOutcome(grpc::ServerContext* ctx, const caus
 		auto history = repo->artifacts(tenant_, receipt->diagnosis_id(), receipt->revision(), 0,
 		                               causality::ArtifactKind::plan_outcome, 256);
 		bool accepted = false, applied = false, finished = false;
+		const bool correction = receipt->delivery_revision() == 2;
 		for (const auto& row : history) {
 			v1::PlanOutcome previous;
 			if (!previous.ParseFromString(row.data) || previous.plan_id() != receipt->plan_id())
@@ -260,9 +284,15 @@ grpc::Status GrpcHandler::ReportPlanOutcome(grpc::ServerContext* ctx, const caus
 				return grpc::Status::OK;
 			accepted |= previous.state() == "ACCEPTED";
 			applied |= previous.state() == "APPLIED";
-			finished |= previous.state() != "ACCEPTED" && previous.state() != "APPLIED";
+			if (previous.state() != "ACCEPTED" && previous.state() != "APPLIED") {
+				finished = true;
+				if (correction && !valid_delivery_correction(previous, *receipt))
+					return {grpc::StatusCode::INVALID_ARGUMENT, "invalid delivery correction"};
+			}
 		}
-		if (finished || (state == "ACCEPTED" && accepted) || (state == "APPLIED" && applied) ||
+		if (correction && !finished)
+			return {grpc::StatusCode::UNAVAILABLE, "terminal outcome not yet visible"};
+		if ((finished && !correction) || (state == "ACCEPTED" && accepted) || (state == "APPLIED" && applied) ||
 		    (applied && (state == "FAILED" || state == "REJECTED")))
 			return {grpc::StatusCode::INVALID_ARGUMENT, "invalid receipt transition"};
 		if ((state == "APPLIED" && !accepted) || (terminal && !applied))
@@ -270,7 +300,7 @@ grpc::Status GrpcHandler::ReportPlanOutcome(grpc::ServerContext* ctx, const caus
 		const auto bytes = receipt->SerializeAsString();
 		repo->save_artifact(tenant_, receipt->diagnosis_id(), receipt->revision(), 0,
 		                    causality::ArtifactKind::plan_outcome, {sha256_hex(bytes), bytes});
-		if (decisions_)
+		if (decisions_ && !correction)
 			decisions_
 			        ->Add({{"planner_version", plan.planner_version().empty() ? "v1"
 			                                   : plan.has_incremental_cost()  ? "v3"

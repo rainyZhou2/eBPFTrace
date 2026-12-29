@@ -49,13 +49,21 @@ struct SdkSocket::Peer {
 };
 
 SdkSocket::SdkSocket(std::string path, std::string host, causality::IEventSink& sink, telemetry::Registry& reg,
-                     uint32_t coverage_pid)
+                     uint32_t coverage_pid, uint32_t storage_pid)
     : path_(std::move(path)),
       host_(std::move(host)),
       sink_(sink),
       rejected_(reg.counter(coverage_pid ? "etrace_agent_coverage_rejected_total" : "etrace_agent_sdk_rejected_total")),
       received_(reg.counter(coverage_pid ? "etrace_agent_coverage_received_total" : "etrace_agent_sdk_received_total")),
-      coverage_pid_(coverage_pid) {
+      coverage_pid_(coverage_pid),
+      storage_pid_(storage_pid) {
+	if (storage_pid_) {
+		if (coverage_pid_ || storage_pid_ > INT32_MAX)
+			throw Error("storage producer requires a separate SDK socket and valid PID");
+		storage_peer_ = std::make_unique<Peer>(static_cast<int>(storage_pid_));
+		if (!storage_peer_->active())
+			throw Error("cannot pin active storage producer");
+	}
 	std::ifstream("/proc/sys/kernel/random/boot_id") >> boot_;
 	sockaddr_un addr{};
 	addr.sun_family = AF_UNIX;
@@ -120,8 +128,10 @@ SdkSocket::SdkSocket(std::string path, std::string host, causality::IEventSink& 
 void SdkSocket::advertise(const causality::v1::ContractCapabilities& remote) {
 	using Event = causality::v1::Event;
 	std::vector<int> tags;
-	for (auto tag :
-	     {Event::kCoverageManifest, Event::kGroupMembership, Event::kWorkloadPhase, Event::kBatchMembership}) {
+	for (auto tag : {Event::kCoverageManifest, Event::kGroupMembership, Event::kStorageIo, Event::kWorkloadPhase,
+	                 Event::kBatchMembership}) {
+		if (tag == Event::kStorageIo && (!storage_peer_ || !storage_peer_->active()))
+			continue;
 		if ((tag == Event::kCoverageManifest) == (coverage_pid_ != 0) && remote.contract_revision() &&
 		    std::ranges::find(remote.payload_tags(), static_cast<uint32_t>(tag)) != remote.payload_tags().end())
 			tags.push_back(tag);
@@ -253,6 +263,13 @@ bool SdkSocket::process(std::string_view bytes, int pid) {
 		if (e.host_id().empty())
 			e.set_host_id(host_);
 		return e.host_id() == host_ && causality::valid_device_evidence(e) && sink_.emit(std::move(e)).ok();
+	}
+	if (e.provider() == "etrace-storage" || e.has_storage_io()) {
+		if (!storage_peer_ || static_cast<uint32_t>(pid) != storage_pid_ || !storage_peer_->active() ||
+		    !e.has_storage_io() || e.host_id() != host_ || e.job_id().empty() ||
+		    !causality::valid_storage_io(e) || !assign_scope(e, pid) || !storage_peer_->active())
+			return false;
+		return sink_.emit(std::move(e)).ok();
 	}
 	static const std::set<std::string> providers = {"etrace-cupti",      "etrace-nccl", "etrace-pytorch",
 	                                                "etrace-pytorch-fr", "etrace-rdma", "etrace-workload"};

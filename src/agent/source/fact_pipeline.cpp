@@ -12,6 +12,17 @@ namespace {
 namespace v1 = causality::v1;
 constexpr size_t kMaxSources = 1024;
 
+bool source_terminal(const v1::Event& event) {
+	const auto& m = event.coverage_manifest();
+	return m.close_kind() == v1::CoverageManifest::NATURAL_COMPLETION &&
+	       (m.scope().kind() == "cpu_scheduler" || m.scope().kind() == "storage_request");
+}
+
+bool source_record(const v1::Event& event) {
+	return (event.provider() == "etrace-linux" && event.probe_source() == "sched_base" && !event.has_gap()) ||
+	       (event.provider() == "etrace-storage" && event.has_storage_io() && event.has_execution_scope());
+}
+
 v1::ClockStamp* finish(v1::Event& e) {
 	if (!causality::end(e))
 		return nullptr;
@@ -97,6 +108,11 @@ void FactPipeline::add_clock_sample(const std::string& domain, causality::ClockS
 void FactPipeline::persisted(const v1::FactBatch& batch) {
 	std::lock_guard lock(mu_);
 	for (const auto& event : batch.events()) {
+		if (source_record(event)) {
+			if (auto it = source_counts_.find(event.id().source_instance()); it != source_counts_.end())
+				++it->second.persisted;
+			continue;
+		}
 		if (!event.has_activity() || event.activity().has_coverage_heartbeat())
 			continue;
 		auto it = activity_counts_.find(event.id().source_instance());
@@ -106,10 +122,17 @@ void FactPipeline::persisted(const v1::FactBatch& batch) {
 }
 
 void FactPipeline::update_persisted_counts(v1::FactBatch& batch) {
-	if (!batch.events_size() || !batch.events(0).activity().has_coverage_heartbeat())
+	if (!batch.events_size() ||
+	    (!batch.events(0).activity().has_coverage_heartbeat() && !source_terminal(batch.events(0))))
 		return;
 	std::lock_guard lock(mu_);
 	for (auto& event : *batch.mutable_events()) {
+		if (source_terminal(event)) {
+			auto& m = *event.mutable_coverage_manifest();
+			const auto it = source_counts_.find(m.source());
+			m.set_agent_persisted(it == source_counts_.end() ? 0 : it->second.persisted);
+			continue;
+		}
 		if (!event.activity().has_coverage_heartbeat())
 			continue;
 		auto& pulse = *event.mutable_activity()->mutable_coverage_heartbeat();
@@ -189,11 +212,20 @@ causality::Status FactPipeline::emit(v1::Event event) {
 	}
 	if (event.has_coverage_manifest() && event.coverage_manifest().has_watermark())
 		normalize(event.mutable_coverage_manifest()->mutable_watermark());
+	if (source_terminal(event)) {
+		auto& m = *event.mutable_coverage_manifest();
+		const auto it = source_counts_.find(m.source());
+		const auto counts = it == source_counts_.end() ? DeliveryCounts{} : it->second;
+		m.set_agent_received(counts.received);
+		m.set_agent_persisted(counts.persisted);
+	}
 	if (!causality::valid(event))
 		return Status::Invalid("invalid fact");
 	seq_by_source_[source] = std::max(seq, id->sequence());
 	if (event.provider() == "etrace-cupti" && event.has_activity() && !event.activity().has_coverage_heartbeat())
 		++activity_counts_[source].received;
+	if (source_record(event))
+		++source_counts_[source].received;
 	auto size = event.ByteSizeLong();
 	if (reorder_.buffered() >= cfg_.max_buffered_events || size > cfg_.max_buffered_bytes - bytes_) {
 		++dropped_;
@@ -262,7 +294,8 @@ std::vector<v1::FactBatch> FactPipeline::drain_batches(int64_t now_ns) {
 		        e.payload_case() >= v1::Event::kDeviceStall ? static_cast<int>(e.payload_case()) : 0;
 		auto& group = pending[{e.contract_revision(), feature}];
 		// Reserve space for the final varint and nested protobuf lengths after earlier batches commit.
-		const size_t cost = e.ByteSizeLong() + 4 + (e.activity().has_coverage_heartbeat() ? 16 : 0);
+		const size_t cost =
+		        e.ByteSizeLong() + 4 + ((e.activity().has_coverage_heartbeat() || source_terminal(e)) ? 16 : 0);
 		if (!group.bytes || static_cast<size_t>(out[group.index].events_size()) >= cfg_.max_batch_events ||
 		    group.bytes + cost > cfg_.max_batch_bytes) {
 			group.index = out.size();
@@ -275,7 +308,7 @@ std::vector<v1::FactBatch> FactPipeline::drain_batches(int64_t now_ns) {
 	};
 	std::vector<v1::Event*> pulses;
 	for (auto& item : ready) {
-		if (item.event.activity().has_coverage_heartbeat())
+		if (item.event.activity().has_coverage_heartbeat() || source_terminal(item.event))
 			pulses.push_back(&item.event);
 		else
 			append(std::move(item.event));

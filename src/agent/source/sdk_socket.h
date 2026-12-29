@@ -15,7 +15,7 @@ namespace etrace::agent {
 class SdkSocket {
 public:
 	SdkSocket(std::string path, std::string host, causality::IEventSink& sink, telemetry::Registry& reg,
-	          uint32_t coverage_pid = 0);
+	          uint32_t coverage_pid = 0, uint32_t storage_pid = 0);
 	~SdkSocket();
 	SdkSocket(const SdkSocket&) = delete;
 	SdkSocket& operator=(const SdkSocket&) = delete;
@@ -37,6 +37,8 @@ private:
 	int fd_ = -1;
 	int lock_ = -1;
 	uint32_t coverage_pid_;
+	uint32_t storage_pid_;
+	std::unique_ptr<Peer> storage_peer_;
 	int pid_fd_ = -1;
 };
 

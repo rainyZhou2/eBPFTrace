@@ -107,7 +107,10 @@ void mark_boundary(v1::Diagnosis& out, const v1::EventId& id, std::string_view r
 }
 
 Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diagnosis& diagnosis)
-    : budget_(budget), begin_ns_(input.begin_ns()), end_ns_(input.end_ns()) {
+    : probe_rotation_seed(input.solver_policy().probe_rotation_seed()),
+      budget_(budget),
+      begin_ns_(input.begin_ns()),
+      end_ns_(input.end_ns()) {
 	auto& coverage = *diagnosis.mutable_coverage();
 	const bool oversized = exceeds_budget(input, budget);
 	externally_sliced = input.truncated() || input.targeted_slice();
@@ -382,9 +385,12 @@ bool Window::lifecycle_allows(const v1::Event& event, const v1::Identity& resour
 		return true;
 	}
 	const auto& lifetime = position->second;
+	const bool job_permit = (resource.kind() == "exclusive_lease" || resource.kind() == "exclusive_slot") &&
+	                        stable(resource) && resource.scope() == event.job_id();
 	auto known = [&](const v1::Event* anchor) {
 		return !anchor ||
-		       (!gaps.contains(anchor->id().source_instance()) && anchor->host_id() == event.host_id());
+		       (!gaps.contains(anchor->id().source_instance()) &&
+		        (job_permit ? anchor->job_id() == event.job_id() : anchor->host_id() == event.host_id()));
 	};
 	return !lifetime.conflict && known(lifetime.create) && known(lifetime.destroy) &&
 	       (!lifetime.create || ordered_before(*lifetime.create, start(*lifetime.create), event)) &&

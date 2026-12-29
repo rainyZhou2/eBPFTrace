@@ -33,6 +33,7 @@ struct Window : public ResourceView {
 	MembershipIndex memberships;
 	Collectives collectives;
 	size_t indexed_units = 0;
+	std::string_view probe_rotation_seed;
 	bool incomplete_index = false;
 	bool externally_sliced = false;
 	bool incomplete_candidates = false;

@@ -22,8 +22,50 @@ bool verify_quantile(causality::Repository& repo, std::string_view tenant, const
 }
 }  // namespace
 
+bool valid_delivery_correction(const v1::PlanOutcome& original, const v1::PlanOutcome& update) {
+	if (original.delivery_revision() != 1 || update.delivery_revision() != 2 ||
+	    original.deliveries_size() != update.deliveries_size())
+		return false;
+	auto expected = original;
+	expected.set_delivery_revision(2);
+	bool pending = false;
+	uint64_t events = 0, losses = 0, bytes = 0;
+	for (int i = 0; i < update.deliveries_size(); ++i) {
+		const auto& initial = original.deliveries(i);
+		const auto& row = update.deliveries(i);
+		if (row.pending() || row.events() < initial.events() ||
+		    row.events() - initial.events() > initial.pending() ||
+		    row.exported_bytes() < initial.exported_bytes() || row.losses() < initial.losses() ||
+		    events > UINT64_MAX - row.events() || bytes > UINT64_MAX - row.exported_bytes() ||
+		    static_cast<__uint128_t>(initial.pending()) * 65536 <
+		            row.exported_bytes() - initial.exported_bytes())
+			return false;
+		if (initial.pending()) {
+			const auto unreported =
+			        initial.pending() - std::min(initial.pending(), row.losses() - initial.losses());
+			if (row.losses() != UINT64_MAX && row.exported_bytes() - initial.exported_bytes() < unreported)
+				return false;
+			pending = true;
+			auto& amended = *expected.mutable_deliveries(i);
+			amended.set_events(row.events());
+			amended.set_losses(row.losses());
+			amended.set_exported_bytes(row.exported_bytes());
+			amended.clear_pending();
+			causality::set_delivery_rate(amended, original.duration_ns());
+		}
+		events += row.events();
+		bytes += row.exported_bytes();
+		losses += std::min(UINT64_MAX - losses, row.losses());
+	}
+	expected.set_event_count(events);
+	expected.set_losses(losses);
+	expected.set_exported_bytes(bytes);
+	return pending && expected.SerializeAsString() == update.SerializeAsString();
+}
+
 bool verify_samples(const v1::WindowInput& input, const v1::CaptureTrigger& trigger, const v1::Event& scope) {
-	if (input.truncated() || trigger.samples_size() != 100)
+	if (input.truncated() || trigger.samples_size() != 100 || !causality::comparable_workload(scope) ||
+	    causality::comparison_key(scope) != trigger.comparison())
 		return false;
 	using SampleKey = std::pair<int64_t, causality::EventKey>;
 	std::map<SampleKey, uint64_t> samples;
@@ -45,7 +87,7 @@ bool verify_samples(const v1::WindowInput& input, const v1::CaptureTrigger& trig
 		if (!duration || !finish || !event.stamp().has_normalized_ns() || !finish->has_normalized_ns() ||
 		    event.stamp().normalized_ns() < trigger.sample_window_begin_ns() ||
 		    finish->normalized_ns() > trigger.sample_window_end_ns() ||
-		    event.workload_class() != trigger.workload_class() ||
+		    !causality::comparable_workload(event) || event.workload_class() != trigger.workload_class() ||
 		    causality::comparison_key(event) != trigger.comparison())
 			continue;
 		samples.emplace(SampleKey{event.stamp().normalized_ns(), id}, duration);
@@ -131,8 +173,8 @@ std::optional<v1::DiagnosisRequest> capture_request(const v1::FactBatch& batch, 
 		    trigger.fence() || trigger.policy_epoch() ||
 		    causality::latency_duration_ns(*target).value_or(0) < std::max(floor, trigger.threshold_ns()))
 			return {};
-		if (p99 && (trigger.sample_count() != 100 || trigger.samples_size() != 100 ||
-		            trigger.quantile_method() != "nearest_rank" ||
+		if (p99 && (!causality::comparable_workload(*target) || trigger.sample_count() != 100 ||
+		            trigger.samples_size() != 100 || trigger.quantile_method() != "nearest_rank" ||
 		            trigger.quantile_ns() < std::max(floor, trigger.threshold_ns()) ||
 		            trigger.sample_window_begin_ns() <= 0 || trigger.sample_window_end_ns() > now ||
 		            trigger.sample_window_end_ns() < end->normalized_ns() ||
@@ -145,6 +187,7 @@ std::optional<v1::DiagnosisRequest> capture_request(const v1::FactBatch& batch, 
 		cmd.set_trigger_deadline_ns(end->normalized_ns() + 300000000000LL);
 	} else {
 		if (!assignment || trigger.reason() != "followup" || assignment->revoked() || trigger.samples_size() ||
+		    (!assignment->plan_id().empty() && !causality::comparable_workload(*target)) ||
 		    trigger.capture_ref() != assignment->plan_id() || target->capture_ref() != assignment->plan_id() ||
 		    trigger.policy_epoch() != assignment->policy_epoch() || trigger.fence() != assignment->fence() ||
 		    target->stamp().normalized_ns() < assignment->grant_start_ns() ||
@@ -160,6 +203,12 @@ std::optional<v1::DiagnosisRequest> capture_request(const v1::FactBatch& batch, 
 			return {};
 		cmd.set_capture_ref(assignment->plan_id());
 		*cmd.mutable_trials() = assignment->plan().trials();
+		for (auto& trial : *cmd.mutable_trials()) {
+			if ((!trial.host().empty() && trial.host() != target->host_id()) || trial.has_evidence() ||
+			    trial.has_dependent())
+				return {};
+			trial.set_host(target->host_id());
+		}
 		cmd.set_round(assignment->round() + 1);
 		cmd.set_parent_id(assignment->diagnosis_id());
 		cmd.set_parent_revision(assignment->revision());
@@ -209,7 +258,11 @@ bool submit_capture(causality::Repository& repo, std::string_view tenant, const 
 			return false;
 	}
 	auto cmd = capture_request(batch, child ? &assignment : nullptr, now, thresholds);
-	if (!cmd || (batch.trigger().reason() == "p99" && !verify_quantile(repo, tenant, batch.trigger(), event, now)))
+	const auto target = std::ranges::find_if(batch.events(), [&](const auto& e) {
+		return causality::key(e.id()) == causality::key(batch.trigger().target());
+	});
+	if (!cmd || target == batch.events().end() ||
+	    (batch.trigger().reason() == "p99" && !verify_quantile(repo, tenant, batch.trigger(), *target, now)))
 		return false;
 	auto id = sha256_hex(child ? "followup:" + cmd->parent_id() + ":" + event.host_id()
 	                           : "trigger:" + cmd->job_id() + ":" + cmd->target().SerializeAsString());

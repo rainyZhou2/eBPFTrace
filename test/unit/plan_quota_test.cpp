@@ -1,6 +1,7 @@
 #include "collector/causality/plan_quota.h"
 #include <gtest/gtest.h>
 #include <nlohmann/json.hpp>
+#include <set>
 #include "analysis/probe_plan.h"
 #include "graph_worker/k8s_lease.h"
 #include "platform/digest.h"
@@ -63,6 +64,80 @@ TEST(PlanQuota, GrantsSurviveHandoffAndPrioritizeUnservedPeers) {
 	EXPECT_EQ(token, attempt(next, "a", issued));
 	EXPECT_EQ(attempt(next, "a", issued + 11000000000LL), 0u);
 	EXPECT_GT(attempt(next, "b", issued + 11000000000LL), token);
+}
+
+TEST(PlanQuota, RevisionOneParentsRotateBeforeTruncatingLargeInventories) {
+	std::vector<causality::v1::ProbePlan> plans(180);
+	std::vector<causality::v1::ProbePlan*> order;
+	for (unsigned i = 0; i < plans.size(); ++i) {
+		plans[i].set_host("host-" + std::to_string(i));
+		plans[i].set_host_role(i < 120 ? "late_member" : i == 120 ? "healthy_control" : "candidate");
+		order.push_back(&plans[i]);
+	}
+	std::set<std::string> seen;
+	for (unsigned i = 0; i < 80; ++i) {
+		auto selected = order;
+		const auto seed = sha256_hex(std::to_string(i));
+		causality::prioritize_probe_hosts(selected, seed, 1);
+		auto replay = order;
+		causality::prioritize_probe_hosts(replay, seed, 1);
+		ASSERT_EQ(selected, replay);
+		EXPECT_EQ(selected[0]->host_role(), "late_member");
+		EXPECT_EQ(selected[1]->host_role(), "healthy_control");
+		for (size_t n = 0; n < 64; ++n)
+			seen.insert(selected[n]->host());
+	}
+	EXPECT_EQ(seen.size(), plans.size());
+}
+
+TEST(PlanQuota, LargeJobReservesRoomForPeersAfterPrioritySorting) {
+	std::vector<std::string> eligible;
+	for (size_t i = 0; i < 64; ++i)
+		eligible.push_back("node-" + std::to_string(i));
+	const auto issued = unix_nano(etrace::now());
+	std::set<std::string> selected;
+	for (size_t i = 0; i < 60; ++i) {
+		PlanQuota cold(4);
+		const auto parent = sha256_hex("job-parent-" + std::to_string(i));
+		for (const auto& host : eligible) {
+			causality::v1::PlanAssignment assignment;
+			assignment.set_diagnosis_id(parent);
+			assignment.set_issued_ns(issued);
+			assignment.set_revision(1);
+			assignment.set_expires_ns(issued + 8000000000LL);
+			assignment.mutable_plan()->set_host(host);
+			int64_t started = 0;
+			if (cold.reserve_plan("tenant", "job", parent + host, assignment, eligible, 1200, issued,
+			                      started))
+				selected.insert(host);
+		}
+	}
+	EXPECT_GT(selected.size(), 20u);
+	EXPECT_TRUE(selected.contains(eligible.front()));
+}
+
+TEST(PlanQuota, MoreThanOnePageRotatesAfterSuccessfulGrants) {
+	PlanQuota quota(4);
+	std::vector<std::string> hosts;
+	for (unsigned i = 0; i < 137; ++i)
+		hosts.push_back("worker-" + std::to_string(i));
+	std::set<std::string> served;
+	for (unsigned round = 0; round < 35; ++round) {
+		const int64_t issued = 1'000'000'000LL + round * 12'000'000'000LL;
+		for (const auto& host : hosts) {
+			causality::v1::PlanAssignment assignment;
+			assignment.set_diagnosis_id(sha256_hex("repeat"));
+			assignment.set_issued_ns(issued);
+			assignment.set_expires_ns(issued + 8'000'000'000LL);
+			assignment.set_revision(1);
+			assignment.mutable_plan()->set_host(host);
+			int64_t started = 0;
+			if (quota.reserve_plan("tenant", "job", host + std::to_string(round), assignment, hosts,
+			                       hosts.size(), issued, started))
+				served.insert(host);
+		}
+	}
+	EXPECT_EQ(served.size(), hosts.size());
 }
 
 TEST(PlanQuota, IndependentCollectorsUseOneFencedBudget) {

@@ -1,5 +1,6 @@
 #include "collector/causality/plan_quota.h"
 #include <algorithm>
+#include <charconv>
 #include <map>
 #include <nlohmann/json.hpp>
 #include "analysis/probe_plan.h"
@@ -100,8 +101,8 @@ uint64_t PlanQuota::reserve(std::string_view tenant, std::string_view job, std::
 uint64_t PlanQuota::reserve_plan(std::string_view tenant, std::string_view job, std::string_view id,
                                  causality::v1::PlanAssignment& plan, const std::vector<std::string>& eligible,
                                  uint32_t hosts, int64_t now_ns, int64_t& started) {
-	if (!hosts || eligible.empty() || eligible.size() > 64 || tenant.empty() || job.empty() ||
-	    plan.plan().host().empty() || id.empty() || now_ns <= 0 || plan.issued_ns() <= 0 ||
+	if (!hosts || eligible.empty() || eligible.size() > causality::kMaxProbeHosts || tenant.empty() ||
+	    job.empty() || plan.plan().host().empty() || id.empty() || now_ns <= 0 || plan.issued_ns() <= 0 ||
 	    plan.issued_ns() > now_ns || plan.expires_ns() <= now_ns ||
 	    plan.expires_ns() - plan.issued_ns() > kMaxLease)
 		return 0;
@@ -129,10 +130,34 @@ uint64_t PlanQuota::transact(std::string_view tenant, Slot& slot, uint32_t hosts
 				if (prior.job == slot.job && prior.started < plan->issued_ns())
 					last[prior.host] = std::max(last[prior.host], prior.started);
 			auto order = eligible;
+			if (hosts > 64 && order.size() > 4 && !plan->diagnosis_id().empty()) {
+				// Keep the three role priorities and rotate one cold admission across all other hosts.
+				const auto digest = sha256_hex(plan->diagnosis_id());
+				uint64_t offset = 0;
+				std::from_chars(digest.data(), digest.data() + 16, offset, 16);
+				auto first = order.begin() + 3;
+				std::rotate(first, first + offset % (order.size() - 3), order.end());
+			}
 			if (!last.empty()) {
 				std::map<std::string, int64_t> ages;
-				for (const auto& name : order)
-					ages[name] = last[sha256_hex(name)];
+				std::string_view cursor;
+				for (auto it = state.history.rbegin(); it != state.history.rend(); ++it)
+					if (it->job == slot.job && it->started < plan->issued_ns()) {
+						cursor = it->host;
+						break;
+					}
+				std::string previous;
+				for (const auto& name : order) {
+					const auto id = sha256_hex(name);
+					ages[name] = last[id];
+					if (id == cursor)
+						previous = name;
+				}
+				if (order.size() > kHistory && !previous.empty()) {
+					std::ranges::sort(order);
+					std::rotate(order.begin(), std::ranges::upper_bound(order, previous),
+					            order.end());
+				}
 				std::ranges::stable_sort(order, {}, [&](const auto& name) { return ages.at(name); });
 			}
 			auto window = *plan;

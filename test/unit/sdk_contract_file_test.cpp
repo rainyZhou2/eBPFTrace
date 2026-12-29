@@ -76,4 +76,62 @@ TEST(SdkContractFile, KernelCredentialsOwnTheBootProcessAndDeviceScope) {
 	}
 	std::filesystem::remove_all(dir);
 }
+TEST(SdkContractFile, StorageRequiresOptInPinnedProcessAndLocalJob) {
+	char dir[] = "/tmp/etrace-storage-XXXXXX";
+	ASSERT_NE(::mkdtemp(dir), nullptr);
+	const auto path = std::string(dir) + "/sdk";
+	for (auto pid : {0, ::getppid(), ::getpid()}) {
+		telemetry::Registry registry(false);
+		FactPipeline pipeline({.host_id = "host", .job_id = "job"});
+		SdkSocket socket(path, "host", pipeline, registry, 0, pid);
+		causality::v1::ContractCapabilities remote;
+		remote.set_contract_revision(1);
+		remote.add_payload_tags(34);
+		socket.advertise(remote);
+		EXPECT_EQ(nlohmann::json::parse(std::ifstream(path + ".capabilities")).at("payload_tags").size(),
+		          pid ? 1u : 0u);
+		std::jthread thread([&](std::stop_token stop) { socket.run(stop); });
+		const auto event = nlohmann::json::parse(
+		        R"({"schema_version":1,"contract_revision":1,"provider":"etrace-storage","job_id":"job","host_id":"host","id":{"source_instance":"storage","sequence":"1"},"stamp":{"domain":"unix","raw_ns":"12","normalized_ns":"12","uncertainty_ns":"0","calibration_epoch":"1"},"storage_io":{"phase":"DEVICE_SERVICE","attempt":1,"request_id":"req","end":{"domain":"unix","raw_ns":"18","normalized_ns":"18","uncertainty_ns":"0","calibration_epoch":"1"}}})");
+		sockaddr_un addr{};
+		addr.sun_family = AF_UNIX;
+		std::memcpy(addr.sun_path, path.c_str(), path.size() + 1);
+		auto send = [&](nlohmann::json data) {
+			const int fd = ::socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+			ASSERT_GE(fd, 0);
+			const auto payload = data.dump();
+			auto sent = ::sendto(fd, payload.data(), payload.size(), 0, reinterpret_cast<sockaddr*>(&addr),
+			                     sizeof(addr));
+			::close(fd);
+			ASSERT_GT(sent, 0);
+		};
+		auto other = event;
+		other["host_id"] = "other";
+		send(other);
+		other = event;
+		other["job_id"] = "other";
+		send(other);
+		other = event;
+		other["execution_scope"] = nlohmann::json::object();
+		send(other);
+		send(event);
+		auto& rejected = registry.counter("etrace_agent_sdk_rejected_total");
+		auto& received = registry.counter("etrace_agent_sdk_received_total");
+		for (unsigned i = 0; i < 100 && rejected.Value() + received.Value() < 4; ++i)
+			std::this_thread::sleep_for(std::chrono::milliseconds(5));
+		const bool allowed = pid == ::getpid();
+		EXPECT_EQ(rejected.Value(), allowed ? 3 : 4);
+		EXPECT_EQ(received.Value(), allowed ? 1 : 0);
+		ASSERT_TRUE(pipeline.flush({}).ok());
+		auto data = pipeline.drain_batches(1000000000);
+		ASSERT_EQ(data.size(), allowed ? 1u : 0u);
+		if (allowed) {
+			const auto& scope = data.front().events(0).execution_scope();
+			EXPECT_EQ(scope.host_tgid(), static_cast<uint32_t>(pid));
+			EXPECT_TRUE(causality::stable(scope.process()));
+			EXPECT_EQ(scope.process().scope(), "host");
+		}
+	}
+	std::filesystem::remove_all(dir);
+}
 }  // namespace etrace::agent

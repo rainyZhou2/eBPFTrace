@@ -1,6 +1,7 @@
 #include "agent/fact_runtime.h"
 
 #include <google/protobuf/json/json.h>
+#include <sys/resource.h>
 #include <sys/utsname.h>
 #include <unistd.h>
 #include <algorithm>
@@ -27,6 +28,13 @@ namespace {
 namespace v1 = causality::v1;
 using Clock = std::chrono::steady_clock;
 
+std::optional<uint64_t> thread_user_ns() {
+	rusage usage{};
+	if (::getrusage(RUSAGE_THREAD, &usage) || usage.ru_utime.tv_sec < 0 || usage.ru_utime.tv_usec < 0)
+		return {};
+	return static_cast<uint64_t>(usage.ru_utime.tv_sec) * 1000000000 + usage.ru_utime.tv_usec * 1000;
+}
+
 void wall_time(v1::ClockStamp* stamp, Time t, uint64_t uncertainty) {
 	const auto ns = unix_nano(t);
 	stamp->set_domain("unix");
@@ -52,7 +60,8 @@ v1::Event catalog(causality::CapabilitySet caps, const FactOptions& options) {
 	if (options.probe_profile)
 		*out.mutable_capabilities()->mutable_profile() = *options.probe_profile;
 	for (auto& c : caps.sources) {
-		if (!options.adaptive || !included(options.allowed_probes, c.name()))
+		c.set_authorized(c.active() || (options.adaptive && included(options.allowed_probes, c.name())));
+		if (!c.authorized())
 			c.set_configurable(false);
 		*out.mutable_capabilities()->add_sources() = std::move(c);
 	}
@@ -69,12 +78,12 @@ void decode_fields(config::Fields& f, FactOptions& o) {
 	        "events_per_second", o.events_per_second)("clock_error_ns", o.clock_error_ns)("adaptive", o.adaptive)(
 	        "allowed_probes", o.allowed_probes)("startup_probes", o.startup_probes)("kill_file", o.kill_file)(
 	        "trusted_stall_socket", o.trusted_stall_socket)("trusted_stall_pid", o.trusted_stall_pid)(
-	        "clock_mode", o.clock_mode)("clock_file", o.clock_file)("auto_followups", o.auto_followups)(
-	        "probe_cooldown", o.probe_cooldown)("max_probe_jitter", o.max_probe_jitter)(
-	        "max_active_sources", o.max_active_sources)("history_capacity", o.history_capacity)(
-	        "trigger_wait_ns", o.trigger_wait_ns)("trigger_p99_ns", o.trigger_p99_ns)(
-	        "trigger_step_ns", o.slo.step_ns)("trigger_ttft_ns", o.slo.ttft_ns)("trigger_tpot_ns", o.slo.tpot_ns)(
-	        "max_rss_bytes", o.max_rss_bytes)("max_map_bytes", o.max_map_bytes)(
+	        "storage_source_pid", o.storage_source_pid)("clock_mode", o.clock_mode)("clock_file", o.clock_file)(
+	        "auto_followups", o.auto_followups)("probe_cooldown", o.probe_cooldown)(
+	        "max_probe_jitter", o.max_probe_jitter)("max_active_sources", o.max_active_sources)(
+	        "history_capacity", o.history_capacity)("trigger_wait_ns", o.trigger_wait_ns)(
+	        "trigger_p99_ns", o.trigger_p99_ns)("trigger_step_ns", o.slo.step_ns)("trigger_ttft_ns", o.slo.ttft_ns)(
+	        "trigger_tpot_ns", o.slo.tpot_ns)("max_rss_bytes", o.max_rss_bytes)("max_map_bytes", o.max_map_bytes)(
 	        "max_export_bytes_per_second", o.max_export_bytes_per_second)("max_cpu_ratio", o.max_cpu_ratio)(
 	        "max_bpf_cpu_ratio", o.max_bpf_cpu_ratio)("require_bpf_measurement", o.require_bpf_measurement);
 	std::string json;
@@ -108,6 +117,9 @@ void FactOptions::validate() const {
 		throw Error("linux_events requires a positive target_pid");
 	if (!events_per_second || events_per_second > 100000 || clock_error_ns > 60000000000ULL)
 		throw Error("invalid causality clock or source budget");
+	if (storage_source_pid && (storage_source_pid > INT32_MAX || storage_source_pid == trusted_stall_pid ||
+	                           !std::filesystem::path(sdk_socket).is_absolute()))
+		throw Error("storage source requires sdk_socket and a PID distinct from the coverage attestor");
 	if ((trusted_stall_socket.empty() != (!trusted_stall_pid)) || trusted_stall_pid > INT32_MAX ||
 	    (!trusted_stall_socket.empty() &&
 	     (!std::filesystem::path(trusted_stall_socket).is_absolute() || trusted_stall_socket == sdk_socket)))
@@ -184,7 +196,8 @@ FactRuntime::FactRuntime(FactOptions options, const grpcexp::Options& transport,
 		coverage_ = std::make_unique<SdkSocket>(options_.trusted_stall_socket, host_, pipeline_, deps.registry,
 		                                        options_.trusted_stall_pid);
 	if (!options_.sdk_socket.empty())
-		socket_ = std::make_unique<SdkSocket>(options_.sdk_socket, host_, pipeline_, deps.registry);
+		socket_ = std::make_unique<SdkSocket>(options_.sdk_socket, host_, pipeline_, deps.registry, 0,
+		                                      options_.storage_source_pid);
 	if (options_.linux_events) {
 		source_ = std::make_unique<linux_source::Source>(options_.target_pid);
 		auto status =
@@ -251,7 +264,15 @@ causality::Status FactRuntime::emit(v1::Event e) {
 	e.mutable_id()->set_source_instance(instance_ + e.id().source_instance());
 	const auto capture = e.capture_ref();
 	const auto source = capture.empty() ? std::string{} : e.probe_source();
+	const auto begin = capture.empty() ? std::nullopt : thread_user_ns();
 	auto status = pipeline_.emit(std::move(e));
+	if (!capture.empty()) {
+		const auto finish = thread_user_ns();
+		std::optional<uint64_t> consumed;
+		if (begin && finish && *finish >= *begin)
+			consumed = *finish - *begin;
+		accounting_.record_cpu(capture, source, consumed);
+	}
 	if (!status.ok()) {
 		if (!capture.empty())
 			accounting_.reject(capture, source);
@@ -347,7 +368,8 @@ void FactRuntime::heartbeat() {
 		std::lock_guard lock(telemetry_mutex_);
 		*stats = telemetry_;
 		if (options_.probe_profile)
-			causality::apply_probe_feedback(*caps.mutable_capabilities()->mutable_profile(), feedback_);
+			causality::apply_probe_feedback(*caps.mutable_capabilities()->mutable_profile(), feedback_,
+			                                host_);
 	}
 	for (const auto& probe : caps.capabilities().sources())
 		if (probe.active())
@@ -486,9 +508,14 @@ void FactRuntime::ship(std::stop_token stop) {
 					log_.warn("SDK capability publication failed", {{"err", e}});
 				}
 			}
-			if (outcomes_.size() && Clock::now() >= audit_retry) {
+			if (Clock::now() >= audit_retry) {
 				try {
-					deliver_outcome(stop);
+					if (auto correction = accounting_.correction()) {
+						outcomes_.put(correction->SerializeAsString());
+						accounting_.ack_correction(correction->plan_id());
+					}
+					if (outcomes_.size())
+						deliver_outcome(stop);
 					audit_attempt = 0;
 				} catch (const std::exception& e) {
 					if (stop.stop_requested())
@@ -605,31 +632,33 @@ void FactRuntime::control(std::stop_token stop) {
 				cost.set_user_cpu_ppm(ppm(health.cpu_ratio - before.cpu_ratio));
 				if (health.bpf_runtime_known && before.bpf_runtime_known)
 					cost.set_bpf_cpu_ppm(ppm(health.bpf_cpu_ratio - before.bpf_cpu_ratio));
-				if (health.rss_bytes != UINT64_MAX)
+				if (health.rss_bytes && before.rss_bytes && health.rss_bytes != UINT64_MAX &&
+				    before.rss_bytes != UINT64_MAX)
 					cost.set_rss_bytes(delta(health.rss_bytes, before.rss_bytes));
 				cost.set_map_bytes(delta(health.map_bytes, before.map_bytes));
 				cost.set_queue_ppm(ppm(health.queue_saturation - before.queue_saturation));
 				cost.set_export_bytes_per_second(
 				        delta(health.export_bytes_per_second, before.export_bytes_per_second));
 			}
+			receipt.set_duration_ns(
+			        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - activated).count());
 			if (receipt.stopped_ns()) {
 				if (!flush(stop).ok())
 					log_.warn("pending probe flush failed", {{"plan_id", plan.plan_id()}});
-				auto counters = accounting_.finish(plan.plan_id());
-				receipt.set_losses(counters.losses);
-				receipt.set_event_count(counters.events);
-				receipt.set_exported_bytes(counters.bytes);
-				for (auto& [_, delivery] : counters.deliveries)
-					*receipt.add_deliveries() = std::move(delivery);
+				if (!accounting_.finalize(receipt))
+					log_.warn("probe delivery reconciliation unavailable",
+					          {{"plan_id", plan.plan_id()}});
 			}
-			receipt.set_duration_ns(
-			        std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now() - activated).count());
 		}
 		if (receipt.state() == "APPLIED")
 			*receipt.mutable_active_probes() = plan.plan().sources();
 		try {
 			outcomes_.put(receipt.SerializeAsString());
+			if (receipt.delivery_revision())
+				accounting_.published(receipt.plan_id());
 		} catch (const std::exception& e) {
+			if (receipt.delivery_revision())
+				accounting_.ack_correction(receipt.plan_id());
 			log_.error("probe outcome persistence failed",
 			           {{"err", e}, {"state", state}, {"plan_id", plan.plan_id()}});
 		}
@@ -701,8 +730,8 @@ void FactRuntime::control(std::stop_token stop) {
 			const auto page_size = ::sysconf(_SC_PAGESIZE);
 			if (std::ifstream("/proc/self/statm") >> pages >> resident && page_size > 0)
 				health.rss_bytes = resident * static_cast<uint64_t>(page_size);
-			else if (health.max_rss_bytes)
-				health.rss_bytes = UINT64_MAX;
+			else
+				health.rss_bytes = health.max_rss_bytes ? UINT64_MAX : 0;
 			health.cpu_ratio = static_cast<double>(current - last_cpu) / CLOCKS_PER_SEC /
 			                   std::chrono::duration<double>(t - last_tick).count();
 			last_cpu = current;

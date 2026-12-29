@@ -131,7 +131,7 @@ void ResourceGraph::build(const Window& window, size_t edge_limit, const std::se
 		if (it != lifetimes.end() &&
 		    (it->second.closed || (it->second.created && !precedes(*it->second.created, e))))
 			return false;
-		return global_permit(e, id) || window.lifecycle_allows(e, id);
+		return window.lifecycle_allows(e, id);
 	};
 	size_t history_limit = window.candidate_limit();
 	for (const auto& [_, ev] : window.events) {
@@ -167,7 +167,9 @@ void ResourceGraph::build(const Window& window, size_t edge_limit, const std::se
 			}
 			--history_limit;
 			auto& owner = owners[{ownership_scope(*ev, res), key(res)}];
-			if (!stable(res) || !stable(ev->actor()) || !window.contains_interval(*ev))
+			if (!stable(res) || !stable(ev->actor()) || !window.contains_interval(*ev) ||
+			    (res.kind() == "exclusive_lease" && action == v1::Synchronization::ACQUIRE &&
+			     !ev->synchronization().has_lease_until_ns()))
 				owner.ambiguous = true;
 			owner.history.push_back(ev);
 		}

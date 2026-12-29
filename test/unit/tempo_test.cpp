@@ -74,6 +74,9 @@ TEST(Tempo, FetchesProtobufTraceWithNanosecondPrecisionAndHeaders) {
 			auto* attr = rs->mutable_resource()->add_attributes();
 			attr->set_key("service.name");
 			attr->mutable_value()->set_string_value("trainer");
+			auto* provider = rs->mutable_resource()->add_attributes();
+			provider->set_key("etrace.provider");
+			provider->mutable_value()->set_string_value("etrace.offcpu");
 
 			auto* ss = rs->add_scope_spans();
 			auto* root = ss->add_spans();
@@ -116,6 +119,7 @@ TEST(Tempo, FetchesProtobufTraceWithNanosecondPrecisionAndHeaders) {
 	EXPECT_EQ(spans[0].span_id, root_hex);
 	EXPECT_TRUE(spans[0].parent_id.empty());
 	EXPECT_EQ(spans[0].service, "trainer");
+	EXPECT_EQ(spans[0].attrs["resource.etrace.provider"], "etrace.offcpu");
 	EXPECT_EQ(unix_nano(spans[0].start), 1'700'000'000'000'000'123LL);
 	EXPECT_EQ(unix_nano(spans[0].end), 1'700'000'000'050'000'987LL);
 	EXPECT_EQ(spans[0].duration(), Duration(50'000'864));
@@ -185,6 +189,7 @@ TEST(Tempo, DecodesOtlpJsonFallbackWithBase64AndHexIds) {
 	EXPECT_EQ(spans[0].span_id, root_hex);
 	EXPECT_TRUE(spans[0].parent_id.empty());
 	EXPECT_EQ(spans[0].service, "gateway");
+	EXPECT_EQ(spans[0].attrs["resource.service.name"], "gateway");
 	EXPECT_EQ(unix_nano(spans[0].start), 1'700'000'000'000'000'010LL);
 	EXPECT_EQ(unix_nano(spans[0].end), 1'700'000'000'005'000'099LL);
 	EXPECT_EQ(spans[1].span_id, child_hex);

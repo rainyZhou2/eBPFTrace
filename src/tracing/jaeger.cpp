@@ -4,6 +4,7 @@
 
 #include <format>
 #include <nlohmann/json.hpp>
+#include "model/resource_attributes.h"
 #include "platform/hex.h"
 
 namespace etrace::tracing::jaeger {
@@ -44,10 +45,19 @@ std::vector<Span> convert(const nlohmann::json& data, const std::string& trace_i
 		if (normalize_id(t.value("traceID", ""), 32) != trace_id ||
 		    (t.contains("warnings") && !t.at("warnings").empty()) || !t.at("spans").is_array())
 			throw PartialResponse();
-		std::map<std::string, std::string> services;
+		std::map<std::string, model::ResourceAttributes> processes;
 		if (auto it = t.find("processes"); it != t.end() && it->is_object()) {
 			for (const auto& [id, p] : it->items()) {
-				services[id] = p.value("serviceName", "");
+				auto& attrs = processes[id];
+				if (!attrs.record("service.name", p.value("serviceName", "")))
+					throw PartialResponse();
+				if (p.contains("tags") && p["tags"].is_array()) {
+					for (const auto& tag : p["tags"])
+						if (tag.contains("value") && tag["value"].is_string() &&
+						    !attrs.record(tag.value("key", ""),
+						                  tag["value"].get<std::string>()))
+							throw PartialResponse();
+				}
 			}
 		}
 		for (const auto& s : t.value("spans", nlohmann::json::array())) {
@@ -57,7 +67,6 @@ std::vector<Span> convert(const nlohmann::json& data, const std::string& trace_i
 			Span sp;
 			sp.span_id = normalize_id(s.value("spanID", ""), 16);
 			sp.name = s.value("operationName", "");
-			sp.service = services[s.value("processID", "")];
 			int64_t start = s.value("startTime", int64_t{0});
 			int64_t dur = s.value("duration", int64_t{0});
 			if (start < 0 || dur < 0 || start > INT64_MAX / 1000 - dur)
@@ -76,6 +85,8 @@ std::vector<Span> convert(const nlohmann::json& data, const std::string& trace_i
 				sp.attrs[tag.value("key", "")] =
 				        tag_value(tag.contains("value") ? tag["value"] : nlohmann::json());
 			}
+			if (auto it = processes.find(s.value("processID", "")); it != processes.end())
+				it->second.attach(sp.service, sp.attrs);
 			out.push_back(std::move(sp));
 		}
 	}
@@ -85,9 +96,9 @@ std::vector<Span> convert(const nlohmann::json& data, const std::string& trace_i
 }  // namespace
 
 void Options::validate() const {
-	if (timeout <= Duration::zero() || token.find_first_of("\r\n") != std::string::npos)
+	if (timeout < 1ms || timeout > 5min || token.find_first_of("\r\n") != std::string::npos)
 		throw Error("invalid Jaeger timeout or credentials");
-	if (!parse_http_url(url)) {
+	if (!parse_http_url(url) || url.find_first_of("\r\n?#") != std::string::npos) {
 		throw Error("url must be an http(s) URL");
 	}
 }
@@ -96,7 +107,10 @@ void decode_fields(config::Fields& f, Options& o) {
 	f("url", o.url)("timeout", o.timeout)("token", o.token);
 }
 
-Backend::Backend(Options o) : opts_(std::move(o)), base_(*parse_http_url(opts_.url)) {}
+Backend::Backend(Options o) : opts_(std::move(o)) {
+	opts_.validate();
+	base_ = parse_http_url(opts_.url).value();
+}
 
 std::vector<Span> Backend::trace(const std::string& trace_id) {
 	httplib::Client cli(base_.origin());

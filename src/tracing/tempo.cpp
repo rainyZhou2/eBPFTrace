@@ -9,6 +9,7 @@
 #include <span>
 
 #include "etrace/interop/tempo.pb.h"
+#include "model/resource_attributes.h"
 #include "opentelemetry/proto/common/v1/common.pb.h"
 #include "opentelemetry/proto/trace/v1/trace.pb.h"
 #include "platform/hex.h"
@@ -206,13 +207,12 @@ std::string json_any_to_string(const nlohmann::json& v) {
 std::vector<Span> convert_proto(const opentelemetry::proto::trace::v1::TracesData& td, const std::string& trace_id) {
 	std::vector<Span> out;
 	for (const auto& rs : td.resource_spans()) {
-		std::string service;
+		model::ResourceAttributes attributes;
 		if (rs.has_resource()) {
 			for (const auto& attr : rs.resource().attributes()) {
-				if (attr.key() == "service.name" && attr.value().has_string_value()) {
-					service = attr.value().string_value();
-					break;
-				}
+				if (attr.value().has_string_value() &&
+				    !attributes.record(attr.key(), attr.value().string_value()))
+					throw PartialResponse();
 			}
 		}
 		for (const auto& ss : rs.scope_spans()) {
@@ -230,12 +230,12 @@ std::vector<Span> convert_proto(const opentelemetry::proto::trace::v1::TracesDat
 				}
 				sp.parent_id = bytes_to_id_hex(s.parent_span_id(), 16);
 				sp.name = s.name();
-				sp.service = service;
 				sp.start = from_unix_nano(static_cast<int64_t>(s.start_time_unix_nano()));
 				sp.end = from_unix_nano(static_cast<int64_t>(s.end_time_unix_nano()));
 				for (const auto& kv : s.attributes()) {
 					sp.attrs[kv.key()] = proto_any_to_string(kv.value());
 				}
+				attributes.attach(sp.service, sp.attrs);
 				out.push_back(std::move(sp));
 			}
 		}
@@ -270,14 +270,14 @@ std::vector<Span> convert_json(const std::string& body, const std::string& trace
 		if (!rs.is_object()) {
 			throw PartialResponse();
 		}
-		std::string service;
+		model::ResourceAttributes attributes;
 		if (auto res_it = rs.find("resource"); res_it != rs.end() && res_it->is_object()) {
 			for (const auto& attr : res_it->value("attributes", nlohmann::json::array())) {
-				if (attr.is_object() && attr.value("key", "") == "service.name" &&
-				    attr.contains("value")) {
-					service = json_any_to_string(attr["value"]);
-					break;
-				}
+				if (attr.is_object() && attr.contains("value") &&
+				    attr.at("value").contains("stringValue") &&
+				    !attributes.record(attr.value("key", ""),
+				                       attr.at("value").at("stringValue").get<std::string>()))
+					throw PartialResponse();
 			}
 		}
 		const nlohmann::json* scopes = nullptr;
@@ -306,7 +306,6 @@ std::vector<Span> convert_json(const std::string& body, const std::string& trace
 				}
 				sp.parent_id = json_id_to_hex(s.value("parentSpanId", ""), 8);
 				sp.name = s.value("name", "");
-				sp.service = service;
 				const auto start = parse_u64_json(s, "startTimeUnixNano"),
 				           end = parse_u64_json(s, "endTimeUnixNano");
 				if (end > INT64_MAX || end < start)
@@ -320,6 +319,7 @@ std::vector<Span> convert_json(const std::string& body, const std::string& trace
 						                             : std::string();
 					}
 				}
+				attributes.attach(sp.service, sp.attrs);
 				out.push_back(std::move(sp));
 			}
 		}
@@ -346,13 +346,13 @@ bool looks_like_json(std::string_view content_type, std::string_view body) {
 }  // namespace
 
 void Options::validate() const {
-	if (!parse_http_url(url)) {
+	if (!parse_http_url(url) || url.find_first_of("\r\n?#") != std::string::npos) {
 		throw Error("tempo: url must be an http(s) URL");
 	}
 	if (token.find_first_of("\r\n") != std::string::npos || tenant_id.find_first_of("\r\n") != std::string::npos)
 		throw Error("invalid Tempo header");
-	if (timeout <= Duration(0)) {
-		throw Error("tempo: timeout must be positive");
+	if (timeout < 1ms || timeout > 5min) {
+		throw Error("tempo: timeout must be within 1ms and 5m");
 	}
 	if (!token.empty() && (!username.empty() || !password.empty())) {
 		throw Error("tempo: token and basic auth cannot both be configured");
@@ -367,7 +367,10 @@ void decode_fields(config::Fields& f, Options& o) {
 	        "password", o.password);
 }
 
-Backend::Backend(Options o) : opts_(std::move(o)), base_(*parse_http_url(opts_.url)) {}
+Backend::Backend(Options o) : opts_(std::move(o)) {
+	opts_.validate();
+	base_ = parse_http_url(opts_.url).value();
+}
 
 std::vector<Span> Backend::trace(const std::string& trace_id) {
 	httplib::Client cli(base_.origin());

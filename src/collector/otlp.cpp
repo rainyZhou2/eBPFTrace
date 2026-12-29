@@ -7,6 +7,7 @@
 #include <span>
 
 #include "collector/service.h"
+#include "model/resource_attributes.h"
 #include "opentelemetry/proto/common/v1/common.pb.h"
 #include "opentelemetry/proto/trace/v1/trace.pb.h"
 #include "platform/digest.h"
@@ -176,34 +177,15 @@ bool OtlpTraceHandler::authorized_grpc(const grpc::ServerContext& ctx) const {
 	return false;
 }
 
-namespace {
-using ResourceAttributes = std::map<std::string, std::string>;
-void record_resource(ResourceAttributes& attributes, const std::string& name, const std::string& value) {
-	if (name == "service.name" || name == "service.namespace" || name == "service.instance.id" ||
-	    name == "service.version" || name == "host.name" || name == "k8s.pod.uid" || name == "k8s.namespace.name" ||
-	    name == "k8s.pod.name" || name == "k8s.container.name" || name == "container.id" ||
-	    name == "etrace.provider" || name == "etrace.conversion.version" || name == "etrace.evidence.kind") {
-		const auto [entry, inserted] = attributes.emplace("resource." + name, value);
-		if (!inserted && entry->second != value)
-			throw InvalidBatch("conflicting OTLP resource attribute");
-	}
-}
-void attach_resource(storage::TraceSpan& span, const ResourceAttributes& attrs) {
-	if (auto service = attrs.find("resource.service.name"); service != attrs.end())
-		span.service = service->second;
-	for (const auto& [k, v] : attrs)
-		span.attrs.insert_or_assign(k, v);
-}
-}  // namespace
-
 void OtlpTraceHandler::ingest_proto(const opentelemetry::proto::collector::trace::v1::ExportTraceServiceRequest& req) {
 	std::vector<storage::TraceSpan> out;
 	for (const auto& rs : req.resource_spans()) {
-		ResourceAttributes attributes;
+		model::ResourceAttributes attributes;
 		if (rs.has_resource()) {
 			for (const auto& attr : rs.resource().attributes()) {
-				if (attr.value().has_string_value())
-					record_resource(attributes, attr.key(), attr.value().string_value());
+				if (attr.value().has_string_value() &&
+				    !attributes.record(attr.key(), attr.value().string_value()))
+					throw InvalidBatch("conflicting OTLP resource attribute");
 			}
 		}
 		for (const auto& ss : rs.scope_spans()) {
@@ -232,7 +214,7 @@ void OtlpTraceHandler::ingest_proto(const opentelemetry::proto::collector::trace
 				for (const auto& kv : s.attributes()) {
 					sp.attrs[kv.key()] = any_value_to_str(kv.value());
 				}
-				attach_resource(sp, attributes);
+				attributes.attach(sp.service, sp.attrs);
 				out.push_back(std::move(sp));
 			}
 		}
@@ -263,13 +245,14 @@ void OtlpTraceHandler::ingest_json(const std::string& body) {
 		if (!rs.is_object()) {
 			continue;
 		}
-		ResourceAttributes attributes;
+		model::ResourceAttributes attributes;
 		if (auto r = rs.find("resource"); r != rs.end() && r->is_object()) {
 			for (const auto& kv : r->value("attributes", nlohmann::json::array())) {
 				if (kv.is_object() && kv.contains("value") && kv["value"].is_object() &&
-				    kv["value"].contains("stringValue"))
-					record_resource(attributes, kv.value("key", ""),
-					                kv["value"].at("stringValue").get<std::string>());
+				    kv["value"].contains("stringValue") &&
+				    !attributes.record(kv.value("key", ""),
+				                       kv["value"].at("stringValue").get<std::string>()))
+					throw InvalidBatch("conflicting OTLP resource attribute");
 			}
 		}
 		for (const auto& ss : rs.value("scopeSpans", nlohmann::json::array())) {
@@ -304,7 +287,7 @@ void OtlpTraceHandler::ingest_json(const std::string& body) {
 						                                        : std::string();
 					}
 				}
-				attach_resource(sp, attributes);
+				attributes.attach(sp.service, sp.attrs);
 				out.push_back(std::move(sp));
 			}
 		}

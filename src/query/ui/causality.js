@@ -364,17 +364,36 @@ function stages(nodes) {
   const rows = new Map();
   for (const node of nodes) {
     const key = JSON.stringify([node.host, node.provider, node.kind, node.rank, operation(node), node.stage_key]);
-    if (!rows.has(key)) rows.set(key, { label: [node.host, node.provider, node.kind,
+    if (!rows.has(key)) rows.set(key, { stage: node.stage_key, label: [node.host, node.provider, node.kind,
       node.rank == null ? "" : "Rank " + node.rank, operation(node), node.stage_key && "Stage " + node.stage_key].filter(Boolean).join(" · "), count: 0, total: 0n, instances: [] });
     const row = rows.get(key);
     ++row.count;
     const begin = node.begin?.normalized_ns, end = node.end?.normalized_ns;
-    row.instances.push({ id: eventName(node.event), start: begin == null ? null : BigInt(begin),
+    row.instances.push({ id: node.event?.source_instance && node.event.sequence != null ? eventName(node.event) : null,
       duration: begin == null || end == null || BigInt(end) < BigInt(begin) ? null : BigInt(end) - BigInt(begin) });
     if (begin == null || end == null || BigInt(end) < BigInt(begin)) row.total = null;
     else if (row.total != null) row.total += BigInt(end) - BigInt(begin);
   }
   return rows;
+}
+
+function alignExecutions(a, b) {
+  const before = a?.instances || [], after = b?.instances || [];
+  function unique(items) {
+    const index = new Map();
+    for (const item of items) if (item.id) index.set(item.id, index.has(item.id) ? null : item);
+    return index;
+  }
+  const left = unique(before), right = unique(after), matched = new Set();
+  const single = a?.stage && before.length === 1 && after.length === 1;
+  const pairs = before.map(x => {
+    const same = left.get(x.id) === x && right.get(x.id);
+    const y = same || (single ? after[0] : null);
+    if (y) matched.add(y);
+    return { x, y, basis: same ? "Event ID" : y ? "Stage key" : "Baseline only" };
+  });
+  for (const y of after) if (!matched.has(y)) pairs.push({ y, basis: "Current only" });
+  return pairs;
 }
 
 function stageComparison(before, after) {
@@ -387,21 +406,85 @@ function stageComparison(before, after) {
     row.append(element("strong", (a || b).label), facts([
       ["Baseline events", a?.count ?? 0], ["Current events", b?.count ?? 0],
       ["Baseline sum", ns(a?.total)], ["Current sum", ns(b?.total)],
-      ["Difference", change > 0n ? "+" + ns(change) : ns(change)]]));
-    const order = (a, b) => a.start === b.start ? a.id.localeCompare(b.id) :
-      a.start == null ? 1 : b.start == null || a.start < b.start ? -1 : 1;
-    const prior = (a?.instances || []).sort(order), current = (b?.instances || []).sort(order);
+      ["Sum difference", change > 0n ? "+" + ns(change) : ns(change)]]));
+    const pairs = alignExecutions(a, b);
     const details = element("details");
-    details.append(element("summary", "Executions in observed order"));
-    const indices = Array.from({length: Math.max(prior.length, current.length)}, (_, i) => i);
-    details.append(limited(indices, i => {
-      const x = prior[i], y = current[i];
-      return facts([["Baseline " + (i + 1), x ? x.id + " · " + ns(x.duration) : unknown],
-        ["Current " + (i + 1), y ? y.id + " · " + ns(y.duration) : unknown]]);
+    details.append(element("summary", "Execution matches · " + pairs.filter(p => !p.x || !p.y).length + " unmatched"));
+    const describe = item => item ? (item.id || unknown) + " · " + ns(item.duration) : "—";
+    details.append(limited(pairs, ({x, y, basis}) => {
+      const delta = x?.duration == null || y?.duration == null ? null : y.duration - x.duration;
+      return facts([["Match", basis], ["Baseline", describe(x)], ["Current", describe(y)],
+        ["Duration change", delta > 0n ? "+" + ns(delta) : ns(delta)]]);
     }, "", 12));
     row.append(details);
     return row;
   }, "No stage evidence.", 20);
+}
+
+const mapLimit = 128;
+
+function dependencyIndex(edges, target) {
+  const nodes = new Map();
+  function endpoint(ref) {
+    const id = refName(ref);
+    if (!nodes.has(id)) nodes.set(id, { ref, id, links: [], pending: 0, layer: 0 });
+    return nodes.get(id);
+  }
+  const links = edges.map(edge => {
+    const a = endpoint(edge.prerequisite), b = endpoint(edge.dependent);
+    const key = JSON.stringify([a.id, b.id, edge.relation, edge.grade, edge.rule, edge.reason]);
+    return {a, b, edge, key};
+  }).sort((x, y) => x.key < y.key ? -1 : x.key > y.key ? 1 : 0);
+  for (const link of links) {
+    link.a.links.push(link);
+    if (link.a !== link.b) link.b.links.push(link);
+    ++link.b.pending;
+  }
+  const ids = [...nodes.keys()].sort();
+  const queue = ids.map(id => nodes.get(id)).filter(n => !n.pending);
+  for (let i = 0; i < queue.length; ++i) {
+    const node = queue[i];
+    for (const {a, b} of node.links) {
+      if (a !== node) continue;
+      b.layer = Math.max(b.layer, a.layer + 1);
+      if (!--b.pending) queue.push(b);
+    }
+  }
+  const roots = [], seen = new Set();
+  for (const id of [refName(target), ...ids]) {
+    const root = nodes.get(id);
+    if (!root || seen.has(root)) continue;
+    roots.push(root);
+    const component = [root];
+    seen.add(root);
+    for (let i = 0; i < component.length; ++i) {
+      const node = component[i];
+      for (const {a, b} of node.links) {
+        const peer = a === node ? b : a;
+        if (!seen.has(peer)) {
+          seen.add(peer);
+          component.push(peer);
+        }
+      }
+    }
+  }
+  return roots;
+}
+
+function neighborhood(anchor, offset) {
+  const nodes = new Set([anchor]), links = new Set();
+  // Keep each view connected. Page high-degree anchors before following their neighbors.
+  for (const node of nodes) {
+    for (let i = node === anchor ? offset : 0; i < node.links.length; ++i) {
+      const link = node.links[i];
+      if (node !== anchor && (link.a === anchor || link.b === anchor)) continue;
+      nodes.add(link.a);
+      nodes.add(link.b);
+      links.add(link);
+      if (links.size === mapLimit) return {nodes, links};
+    }
+  }
+  return {nodes, links};
 }
 
 function edgeComparison(before, after) {
@@ -638,6 +721,12 @@ export function installCausality({ refresh, saveState }) {
           if (index.missing_shards?.length) entries.push(["Missing shards", index.missing_shards.join(", ")]);
           if (index.boundaries?.length) entries.push(["Index limits", index.boundaries.join(", ")]);
           output.append(facts(entries));
+          if (index.physical_shards?.length) output.append(limited(index.physical_shards, shard => facts([
+            ["Physical shard", shard.id],
+            ["Response", shard.responded ? "Received" : "No response"],
+            ["Shard watermark", shard.processed_until_ns && shard.processed_until_ns !== "0" ? ns(shard.processed_until_ns) : unknown],
+            ["Missing salts", shard.missing_salts?.join(", ") || "None reported"]
+          ]), "", 8));
         }
         if (page.topology_refs?.length) output.append(facts([["Topology", page.topology_refs.join(", ")]]));
         if (["ACCEPTED", "RUNNING", "RETRYING"].includes(page.status)) {
@@ -806,9 +895,15 @@ export function installCausality({ refresh, saveState }) {
       ["Evidence gap", gap.code], ["Recovery", gap.recoverability],
       ["Providers", gap.required_providers?.join(", ") || unknown]
     ])));
-    if (report.probe_recommendations?.length) gaps.append(limited(report.probe_recommendations, entry => facts([
-      ["Action", entry.action], ["Evidence gap", entry.gap], ["Reason", entry.reason]
-    ])));
+    if (report.probe_recommendations?.length) gaps.append(limited(report.probe_recommendations, entry => {
+      const row = element("div", null, "boundary");
+      const entries = [["Action", entry.action], ["Evidence gap", entry.gap], ["Reason", entry.reason],
+        ["Host", entry.host], ["Source", entry.source], ["Version", entry.version], ["Permission", entry.permission],
+        ["Prerequisites", entry.prerequisites?.join(", ")], ["Conflicts", entry.conflicts?.join(", ")]];
+      row.append(facts(entries.filter(([, value]) => value)));
+      if (entry.capability_evidence) row.append("Capability evidence · ", reference(entry.capability_evidence));
+      return row;
+    }, "", 8));
     if (report.boundaries?.length) gaps.append(limited(report.boundaries, item => {
       const row = element("div", null, "boundary");
       row.append(reference(item.event), " · " + item.reason);
@@ -818,6 +913,16 @@ export function installCausality({ refresh, saveState }) {
     diag("coverage").replaceChildren(facts([["Accepted", coverage.accepted_events], ["Duplicates", coverage.duplicate_events],
       ["Conflicts", coverage.conflicting_ids], ["Rejected", coverage.rejected_events], ["Sources with gaps", coverage.sources_with_gaps],
       ["Reference model", report.reference_model || unknown]]));
+    const read = report.stage_read;
+    if (read) {
+      const box = diag("coverage");
+      box.append(element("h3", "Replay input · " + (read.slices?.length || 0) + " slices"));
+      if (read.fallback_reason) box.append(element("p", "Fallback · " + read.fallback_reason, "warning"));
+      if (read.slices?.length) box.append(limited(read.slices, (slice, i) => facts([
+        ["Slice", i + 1], ["Begin", ns(slice.begin_ns)], ["End", ns(slice.end_ns)],
+        ["Events", slice.events], ["Bytes", slice.bytes], ["Digest", slice.digest]
+      ]), "", 8));
+    }
     if (report.coverage_assessments?.length)
       diag("coverage").append(limited(report.coverage_assessments, item => {
         const row = element("div", null, "boundary");
@@ -845,28 +950,8 @@ export function installCausality({ refresh, saveState }) {
     }));
   }
 
-  function topology(edges) {
+  function topology(nodes, links, anchor) {
     const frame = element("div", null, "dependency-map");
-    const nodes = new Map();
-    function endpoint(ref) {
-      const id = refName(ref);
-      if (!nodes.has(id)) nodes.set(id, { ref, id, children: [], pending: 0, layer: 0 });
-      return nodes.get(id);
-    }
-    const links = edges.map(edge => {
-      const a = endpoint(edge.prerequisite), b = endpoint(edge.dependent);
-      a.children.push(b);
-      ++b.pending;
-      return {a, b, edge};
-    });
-    const queue = [...nodes.values()].filter(n => !n.pending);
-    for (let i = 0; i < queue.length; ++i) {
-      const n = queue[i];
-      for (const child of n.children) {
-        child.layer = Math.max(child.layer, n.layer + 1);
-        if (!--child.pending) queue.push(child);
-      }
-    }
     const columns = new Map();
     for (const node of nodes.values()) {
       if (!columns.has(node.layer)) columns.set(node.layer, []);
@@ -881,10 +966,11 @@ export function installCausality({ refresh, saveState }) {
     };
     const graph = svg("svg", {width, height, role: "group", "aria-label": "Execution dependencies"});
     frame.append(graph);
-    for (const [layer, group] of columns) group.forEach((n, i) => {
+    const layers = [...columns.keys()].sort((a, b) => a - b);
+    layers.forEach((level, layer) => columns.get(level).forEach((n, i, group) => {
       n.x = layer * 392 + 16;
       n.y = (height - (group.length - 1) * 68) / 2 + i * 68;
-    });
+    }));
     function interactive(label, activate) {
       const g = svg("g", {tabindex: 0, role: "button", "aria-label": label});
       const title = svg("title", {});
@@ -917,6 +1003,7 @@ export function installCausality({ refresh, saveState }) {
     }
     for (const n of nodes.values()) {
       const g = interactive(n.id, () => reference(n.ref).click());
+      if (n === anchor) g.classList.add("map-anchor");
       const gate = n.ref.aggregate_id;
       g.append(svg("rect", {x:n.x, y:n.y-20, width:184, height:40, rx:gate ? 18 : 4,
         fill:gate ? "#d6efe7" : "#f7fafc", stroke:gate ? "#006353" : "#54748f"}));
@@ -927,6 +1014,43 @@ export function installCausality({ refresh, saveState }) {
     return frame;
   }
 
+  function exploreDependencies(panel, edges, target) {
+    const roots = dependencyIndex(edges, target);
+    if (!roots.length) return panel.append(element("p", "No matching dependencies.", "meta"));
+    const history = [];
+    function show(view) {
+      const {component, anchor, offset} = view;
+      function go(node, start = 0, group = component) {
+        history.push(view);
+        if (history.length > 64) history.shift();
+        show({component: group, anchor: node, offset: start});
+      }
+      const {nodes, links} = neighborhood(anchor, offset);
+      const bar = element("div", null, "toolbar");
+      if (history.length) bar.append(button("Back in graph", () => show(history.pop())));
+      if (roots.length > 1) {
+        if (component) bar.append(button("Previous component", () => go(roots[component - 1], 0, component - 1)));
+        bar.append("Component " + (component + 1) + " / " + roots.length);
+        if (component + 1 < roots.length)
+          bar.append(button("Next component", () => go(roots[component + 1], 0, component + 1)));
+      }
+      if (anchor.links.length > mapLimit) {
+        if (offset) bar.append(button("Previous connections", () => go(anchor, offset - mapLimit)));
+        bar.append("Connections " + (offset + 1) + "–" + Math.min(offset + mapLimit, anchor.links.length) + " / " + anchor.links.length);
+        if (offset + mapLimit < anchor.links.length)
+          bar.append(button("Next connections", () => go(anchor, offset + mapLimit)));
+      }
+      const frame = topology(nodes, links, anchor);
+      panel.replaceChildren(bar, element("p", "Centered on " + anchor.id + " · " + links.size + " visible edges", "meta"), frame);
+      const boundary = [...nodes].filter(n => n !== anchor && n.links.some(link => !links.has(link)));
+      if (boundary.length) panel.append(limited(boundary, node =>
+        button("Continue via " + node.id, () => go(node), "map-continue"), "", 8));
+      frame.scrollLeft = anchor.x + 92 - frame.clientWidth / 2;
+      frame.scrollTop = anchor.y - frame.clientHeight / 2;
+    }
+    show({component: 0, anchor: roots[0], offset: 0});
+  }
+
   diag("map-open").onclick = () => task("map", async signal => {
     const current = state;
     const edges = await readGraph(signal, current, "edges");
@@ -934,11 +1058,10 @@ export function installCausality({ refresh, saveState }) {
     signal.throwIfAborted();
     const box = diag("map");
     const filtered = edges.filter(e => !value("grade") || e.grade === value("grade"));
-    const groups = [];
-    for (let i = 0; i < filtered.length; i += 128) groups.push(filtered.slice(i, i + 128));
+    const panel = element("div");
     box.append(element("p", "Revision " + current.report.graph_revision + " · " + filtered.length +
-      " edges · Solid SEMANTIC, dotted OBSERVED, dashed other grades", "meta"),
-      limited(groups, topology, "No matching dependencies.", 1));
+      " edges · Solid SEMANTIC, dotted OBSERVED, dashed other grades", "meta"), panel);
+    exploreDependencies(panel, filtered, current.report.target);
   }, "map");
 
   function edgeRow(edge) {
@@ -1369,7 +1492,7 @@ export function installCausality({ refresh, saveState }) {
       const before = await readGraph(signal, previous, "nodes"), after = await readGraph(signal, state, "nodes");
       signal.throwIfAborted();
       box.append(element("h3", "Stage differences"),
-        element("p", "Sums of normalized intervals by host, provider, rank and operation. Overlaps count separately. Open intervals have unknown duration.", "meta"),
+        element("p", "Sums of normalized intervals by host, provider, rank and operation. Overlaps count separately. Open intervals have unknown duration. Individual executions match by event ID or a unique stage key.", "meta"),
         stageComparison(before, after));
     } catch (error) {
       signal.throwIfAborted();

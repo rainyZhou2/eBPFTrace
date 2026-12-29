@@ -177,3 +177,5 @@ body.tab-causality #filters, #causality [hidden] { display: none; }
 #causality .dependency-map { overflow: auto; max-height: 32rem; border: 1px solid #c5d6df; margin: .75rem 0; }
 #causality .dependency-map g { cursor: pointer; font: 12px system-ui; }
 #causality .dependency-map g:is(:hover,:focus) :is(rect,path) { stroke: #0041ae; stroke-width: 3; }
+#causality .dependency-map .map-anchor rect { stroke: #0041ae; stroke-width: 3; }
+#causality .map-continue { margin: 0 .5rem .5rem 0; max-width: 100%; white-space: normal; overflow-wrap: anywhere; }

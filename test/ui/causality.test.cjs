@@ -529,7 +529,8 @@ test("cross-job lookup accepts explicit job IDs and separates delay from validat
   const { page, click, requests } = await inspect(t, { respond: req => {
     if (req.endpoint === "impacts") return { status: 202, json: { impact_id: id } };
     if (req.endpoint === id) return { json: { impact_id: id, status: "COMPLETE", input_cutoff_ns: String(start),
-      index_status: { used_fallback: true, processed_until_ns: "0", missing_shards: [0, 5], boundaries: ["index_gap"] },
+      index_status: { used_fallback: true, processed_until_ns: "0", missing_shards: [0, 5], boundaries: ["index_gap"],
+        physical_shards: [{id: 0, processed_until_ns: String(start), responded: false, missing_salts: [3, 11]}] },
       topology_refs: ["topology-7"], targets: [{ strongest_claim: "L3", job_id: "job-b", target,
         delay_ns: { lower_ns: "27", upper_ns: "38" }, benefit_ns: { lower_ns: "10", upper_ns: "20" },
         validation_ref: "validation-5", witness_refs: [{ event }], contradicting_refs: [remote],
@@ -544,7 +545,7 @@ test("cross-job lookup accepts explicit job IDs and separates delay from validat
   assert.deepEqual(requests.find(r => r.endpoint === "impacts").body.job_ids, ["job-a", "job-b"]);
   const text = await page.locator("#diag-inspector").innerText();
   for (const part of ["topology-7", "27 ns", "38 ns", "10 ns", "20 ns", "Fallback scan", "index_gap",
-    "0, 5", "Gate gate-3", "19 ns", "clock_overlap", "node-B#9007199254740992", "node-A#9007199254740993"])
+    "0, 5", "Physical shard", "3, 11", "No response", "Gate gate-3", "19 ns", "clock_overlap", "node-B#9007199254740992", "node-A#9007199254740993"])
     assert.ok(text.includes(part), text);
   assert.match(text, /Index watermark\s+Unknown/i);
 });
@@ -626,4 +627,98 @@ test("follow-up compares parent-pinned stage timings without claiming revision w
   assert.doesNotMatch(view, /Withdrawn/);
   assert.equal(requests.find(r => r.endpoint === "parent").params.revision, parentRevision);
   assert.ok(requests.every(r => r.method === "GET"));
+});
+
+test("stage comparison pairs stable identities and keeps inserted and deleted repeats unmatched", async t => {
+  const baseline = "6001";
+  const step = (sequence, begin, stage_key = "repeated") => ({ ...nodes[0], stage_key,
+    event: { source_instance: "step", sequence }, begin: stamp(begin), end: stamp(begin + 10) });
+  const before = [step("10", 0), step("20", 20), step("30", 40, "unique"), step("40", 60, "")];
+  const after = [step("50", 0), step("10", 20), step("60", 40, "unique"), step("70", 60, "")];
+  const { page, click } = await inspect(t, { respond: ({endpoint, params}) => {
+    const prior = params.revision === baseline;
+    if (endpoint === "a" && prior) return { json: { ...report, graph_revision: baseline } };
+    if (endpoint === "graph") return { json: { graph_revision: prior ? baseline : revision,
+      [params.type]: params.type === "nodes" ? (prior ? before : after) : [], next_offset: null } };
+  } });
+  await click("Compare");
+  await page.getByLabel("Baseline revision").fill(baseline);
+  await click("Compare reports");
+  const box = page.locator("#diag-comparison");
+  await box.getByText(/Stage differences/).waitFor();
+  const rows = await box.locator("details dl").allTextContents();
+  assert.equal(rows.length, 6);
+  for (const re of [/Event ID.*step#10.*step#10/, /Baseline only.*step#20/, /Current only.*step#50/,
+    /Stage key.*step#30.*step#60/, /Baseline only.*step#40/, /Current only.*step#70/])
+    assert.ok(rows.some(row => re.test(row)), JSON.stringify(rows));
+});
+
+test("graph traverses off-screen aggregate boundaries from a stable target across backend pages", async t => {
+  const id = "g".repeat(64);
+  const node = i => i ? i === 128 ? { aggregate_id: id } : { source_instance: "chain", sequence: String(i) } : target;
+  const links = Array.from({ length: 140 }, (_, k) => ({ prerequisite: node(k + 1), dependent: node(k),
+    relation: "step-" + (k + 1), grade: "SEMANTIC" })).reverse();
+  const aggregate = e => e.prerequisite.aggregate_id || e.dependent.aggregate_id;
+  const { page, click } = await inspect(t, { report: { aggregate_nodes: [{aggregate_id: id}] },
+    respond: ({endpoint, params}) => {
+      if (endpoint !== "graph" || params.type === "nodes") return;
+      const all = links.filter(e => Boolean(aggregate(e)) === (params.type === "aggregate_edges"));
+      const offset = Number(params.offset), cap = Math.min(70, Number(params.limit));
+      return { json: {graph_revision: revision, [params.type]: all.slice(offset, offset + cap),
+        next_offset: offset + cap < all.length ? offset + cap : null} };
+    } });
+  await click("Causal graph");
+  await click("Map all graph pages");
+  const map = page.locator("#diag-map");
+  await map.locator("svg").waitFor();
+  assert.equal(await map.getByRole("button", {name: /step-1 ·/}).count(), 1);
+  assert.equal(await map.locator("svg g path:first-of-type").count(), 128);
+  const anchor = await map.locator(".map-anchor rect").boundingBox();
+  const viewport = await map.locator(".dependency-map").boundingBox();
+  assert.ok(anchor.x >= viewport.x && anchor.x + anchor.width <= viewport.x + viewport.width);
+  await click("Continue via Gate " + id);
+  assert.equal(await map.getByRole("button", {name: /step-129 ·/}).count(), 1);
+  assert.equal(await map.getByRole("button", {name: /step-140 ·/}).count(), 1);
+  await click("Back in graph");
+  assert.equal(await map.getByRole("button", {name: /step-1 ·/}).count(), 1);
+});
+
+test("probe recommendations and bounded replay slices retain capability and precision", async t => {
+  const { page, content } = await inspect(t, { report: {
+    probe_recommendations: [{ action: "check", gap: "gap", reason: "why", host: "worker-7",
+      source: "gpu", version: "cuda-13", permission: "ops-only", prerequisites: ["driver"],
+      conflicts: ["profiling"], capability_evidence: event }],
+    stage_read: { fallback_reason: "stage_budget", slices: Array.from({length: 60}, (_, i) => ({
+      begin_ns: String(start), end_ns: String(start + 1n), events: "22", bytes: "47", digest: "slice-" + i })) }
+  } });
+  const view = await content("unknowns");
+  for (const part of ["worker-7", "gpu", "cuda-13", "ops-only", "driver", "profiling", "node-A#9007199254740992"])
+    assert.ok(view.includes(part), view);
+  const coverage = page.locator("#diag-coverage");
+  assert.match(await coverage.textContent(), /stage_budget/);
+  assert.match(await coverage.textContent(), /1723000000000000010 ns/);
+  assert.doesNotMatch(await coverage.textContent(), /slice-59/);
+});
+
+test("high-degree dependencies remain reachable without merging disconnected components", async t => {
+  const links = Array.from({ length: 129 }, (_, i) => ({ ...edges[0], prerequisite: {
+    source_instance: "rank", sequence: String(i + 1).padStart(3, "0") } }));
+  links.unshift({ ...edges[0], dependent: remote, relation: "SEPARATE" });
+  const { page, click } = await inspect(t, {respond: ({endpoint, params}) => {
+    if (endpoint !== "graph" || params.type !== "edges") return;
+    const offset = Number(params.offset), limit = Number(params.limit);
+    return { json: { graph_revision: revision, edges: links.slice(offset, offset + limit),
+      next_offset: offset + limit < links.length ? offset + limit : null } };
+  }});
+  await click("Causal graph");
+  await click("Map all graph pages");
+  const map = page.locator("#diag-map");
+  await map.locator("svg").waitFor();
+  assert.equal(await map.getByRole("button", { name: /SEPARATE/ }).count(), 0);
+  await click("Next connections");
+  assert.equal(await map.getByRole("button", { name: "rank#129", exact: true }).count(), 1);
+  await click("Next component");
+  assert.equal(await map.getByRole("button", { name: /SEPARATE/ }).count(), 1);
+  await click("Previous component");
+  assert.equal(await map.getByRole("button", { name: "rank#001", exact: true }).count(), 1);
 });

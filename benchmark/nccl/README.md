@@ -62,7 +62,7 @@ Status: **measured on a 4-GPU NVIDIA Tesla V100-SXM2-32GB node** (`ecs.gn6e-c12g
 
 ## Controlled multi-rank workload
 
-[acceptance.py](acceptance.py) exercises two NCCL communicators, controlled arrival delay, point-to-point transfers, CUDA event re-recording and graph replay. See [the adapter guide](../../docs/gpu-adapters.md) for the build matrix, agent configuration, control runs and hardware acceptance boundaries.
+[acceptance.py](acceptance.py) exercises two NCCL communicators, controlled arrival delay, point-to-point transfers, CUDA event re-recording and graph replay. Pass `--topology` and `--sampling` with anonymized setup identifiers and record their definitions with the results. Each rank reports its environment and actual payload bytes. The rank summary uses nearest-rank monotonic latency percentiles and includes barriers, injected sleep and reporting in step throughput. Separate the control and delayed steps. A missing driver or topology field leaves the setup unverified. Pair baseline and instrumented runs under the same workload. Collect independent Agent resource, loss, end-to-revision latency and ground truth evidence before release. See [the adapter guide](../../docs/gpu-adapters.md) for the build matrix, agent configuration, control runs and hardware acceptance boundaries.
 
 ## Paired DDP, FSDP and TP training
 

@@ -91,6 +91,37 @@ TEST(HoldoutValidation, RejectsJobBlockAndRunLeakageBeforeExclusions) {
 	EXPECT_EQ(Holdout(data, 0.10).rejection(), "missing_independent_holdout");
 }
 
+TEST(HoldoutValidation, ReleasePairsRequireIndependentLaunchesWithRestorationAndBothOrders) {
+	auto data = pairs();
+	data.minimum_release_pairs = 8;
+	EXPECT_EQ(Holdout(data, 0.1).rejection(), "missing_launch_proof");
+	for (auto* split : {&data.training, &data.holdout}) {
+		for (size_t i = 0; i < split->size(); ++i) {
+			auto& row = split->at(i);
+			row.job_id = row.run_id;
+			row.launch = LaunchProof{row.time_block, row.time_block, row.run_id, i % 2 ? "AB" : "BA", true};
+		}
+	}
+	EXPECT_TRUE(Holdout(data, 0.1).evaluate(100, 20).rejection.empty());
+	data.minimum_release_pairs = 9;
+	EXPECT_EQ(Holdout(data, 0.1).rejection(), "insufficient_release_pairs");
+	data.minimum_release_pairs = 7;
+	data.holdout[0].warmup = true;
+	for (auto field : {&LaunchProof::machine_id, &LaunchProof::incident_family, &LaunchProof::parent_incident}) {
+		auto shared = data;
+		(*shared.holdout[0].launch).*field = (*shared.training[0].launch).*field;
+		EXPECT_EQ(Holdout(shared, 0.1).rejection(), "holdout_scope_leakage");
+	}
+	data.holdout[0].launch->rollback_verified = false;
+	EXPECT_EQ(Holdout(data, 0.1).rejection(), "rollback_unverified");
+	data.holdout[0].launch->rollback_verified = true;
+	for (auto& row : data.holdout)
+		row.launch->pair_order = "AB";
+	EXPECT_EQ(Holdout(data, 0.1).rejection(), "missing_counterbalanced_pairs");
+	data.holdout[1].job_id = data.holdout[2].job_id;
+	EXPECT_EQ(Holdout(data, 0.1).rejection(), "duplicate_launch_job");
+}
+
 TEST(HoldoutValidation, MonitoringDriftAndIdleEvidenceAreIndependent) {
 	auto data = pairs();
 	data.idle_model = true;

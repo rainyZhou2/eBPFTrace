@@ -11,6 +11,13 @@
 
 namespace etrace::causality::validation {
 using Exposure = std::pair<uint32_t, uint32_t>;
+inline constexpr uint32_t kMinRuns = 5;
+inline constexpr uint32_t kMaxRuns = 128;
+
+struct LaunchProof {
+	std::string machine_id, incident_family, parent_incident, pair_order;
+	bool rollback_verified = false;
+};
 
 struct PairedRun {
 	std::string run_id, time_block, job_id;
@@ -19,6 +26,7 @@ struct PairedRun {
 	std::string discard_reason;
 	std::optional<uint64_t> recoverable_idle_ns;
 	Exposure exposure{};
+	std::optional<LaunchProof> launch;
 };
 
 struct Experiment {
@@ -26,6 +34,7 @@ struct Experiment {
 	uint64_t resolution_ns = 0, clock_error_ns = 0, noise_ns = 0;
 	bool idle_model = false;
 	std::vector<PairedRun> training, holdout;
+	uint32_t minimum_release_pairs = 0;
 };
 
 struct RunCounts {

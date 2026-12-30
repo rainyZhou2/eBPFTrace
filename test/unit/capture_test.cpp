@@ -277,7 +277,17 @@ TEST_F(LocalCapture, LocalWalAndSnapshotUsePeerScopedReadOnlyFile) {
 	EXPECT_EQ(request({}, cfg.control.socket, body).body.at("code"), 2);
 	auto start = std::vector<std::string>{"--socket",  cfg.control.socket,    "--ttl", "10s", "--request-id",
 	                                      "start-one", "--events-per-second", "1500"};
+	for (auto op : {"read-result", "read-index"}) {
+		body["op"] = op;
+		auto unavailable = request({}, cfg.control.socket, body);
+		EXPECT_EQ(unavailable.body.at("code"), 2);
+		EXPECT_LT(unavailable.file.get(), 0);
+	}
 	std::ostringstream pending;
+	std::ostringstream rejected;
+	EXPECT_EQ(app::snapshot::run("start-capture", start, pending, rejected), 4);
+	EXPECT_EQ(history.stats().pins, 0u);
+	control.update({.pressure = "normal"});
 	ASSERT_EQ(app::snapshot::run("start-capture", start, pending, err), 0) << err.str();
 	const auto begun = json::parse(pending.str());
 	EXPECT_EQ(begun.at("generation"), meta.process_generation());

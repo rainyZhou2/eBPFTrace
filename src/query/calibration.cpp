@@ -53,6 +53,14 @@ Json runs(const std::vector<CalibrationRun>& values) {
 			out.back()["resource_units"] = value.resource_units;
 		if (value.recoverable_idle_ns)
 			out.back()["recoverable_idle_ns"] = *value.recoverable_idle_ns;
+		if (value.launch) {
+			const auto& proof = *value.launch;
+			out.back()["launch"] = {{"machine_id", proof.machine_id},
+			                        {"incident_family", proof.incident_family},
+			                        {"parent_incident", proof.parent_incident},
+			                        {"pair_order", proof.pair_order},
+			                        {"rollback_verified", proof.rollback_verified}};
+		}
 	}
 	return out;
 }
@@ -60,6 +68,7 @@ Json runs(const std::vector<CalibrationRun>& values) {
 }  // namespace
 
 void decode_fields(config::Fields& f, SimulationPolicy& policy) {
+	f("minimum_release_pairs", policy.minimum_release_pairs);
 	f("publish_predictions", policy.publish_predictions)("require_independent_holdout",
 	                                                     policy.require_independent_holdout)(
 	        "max_relative_error", policy.max_relative_error)("domain", policy.domain)("active_digests",
@@ -69,12 +78,26 @@ void decode_fields(config::Fields& f, SimulationPolicy& policy) {
 void SimulationPolicy::validate() const {
 	if (!require_independent_holdout || !std::isfinite(max_relative_error) || max_relative_error < 0 ||
 	    max_relative_error > 0.10 || (publish_predictions && !valid_domain(domain)) ||
+	    (minimum_release_pairs && (minimum_release_pairs < causality::validation::kMinRuns ||
+	                               minimum_release_pairs > causality::validation::kMaxRuns)) ||
 	    active_digests.size() > 256 ||
 	    !std::ranges::all_of(active_digests, [](const auto& value) { return is_lower_hex(value, 64); }))
 		throw Error("invalid simulation publication policy");
 }
 
 void decode_fields(config::Fields& f, CalibrationRun& run) {
+	YAML::Node launch;
+	f("launch", launch);
+	if (!launch.IsNull()) {
+		if (!launch.IsMap())
+			config::fail(f.path(), "invalid launch proof");
+		config::Fields fields(launch, f.path() + ".launch");
+		auto& proof = run.launch.emplace();
+		fields("machine_id", proof.machine_id)("incident_family", proof.incident_family)(
+		        "parent_incident", proof.parent_incident)("pair_order", proof.pair_order)(
+		        "rollback_verified", proof.rollback_verified);
+		fields.done();
+	}
 	YAML::Node scenario, idle;
 	f("recoverable_idle_ns", idle)("job_id", run.job_id)("workload_units", run.workload_units)("resource_units",
 	                                                                                           run.resource_units);
@@ -89,6 +112,7 @@ void decode_fields(config::Fields& f, CalibrationRun& run) {
 }
 
 void decode_fields(config::Fields& f, CalibrationRecordV2& record) {
+	f("plan_digest", record.plan_digest);
 	YAML::Node clock, noise;
 	f("tenant", record.tenant)("job_id", record.job_id)("target_source", record.target_source)(
 	        "target_sequence", record.target_sequence)("snapshot_digest", record.snapshot_digest)(
@@ -162,15 +186,22 @@ void Calibration::validate() const {
 	} else {
 		const auto& v = validation;
 		if (observed_baseline_ns || observed_scenario_ns || !bounded(v.tenant) || !bounded(v.job_id) ||
-		    v.target_source.empty() || v.target_source.size() > 256 || !v.target_sequence ||
-		    !is_lower_hex(v.snapshot_digest, 64) || !is_lower_hex(v.expanded_targets_digest, 64) ||
-		    !bounded(v.rule_version) || !bounded(v.model) || !valid_domain(v.domain) ||
-		    !bounded(v.experiment_id) || !bounded(v.approved_by) || v.expires_at_ns <= 0 || !v.resolution_ns ||
-		    v.resolution_ns > causality::kMaxWindowNs || v.clock_error_ns > causality::kMaxWindowNs ||
-		    v.noise_ns > causality::kMaxWindowNs || v.training.size() > 128 || v.holdout.size() > 128)
+		    (!v.plan_digest.empty() && !is_lower_hex(v.plan_digest, 64)) || v.target_source.empty() ||
+		    v.target_source.size() > 256 || !v.target_sequence || !is_lower_hex(v.snapshot_digest, 64) ||
+		    !is_lower_hex(v.expanded_targets_digest, 64) || !bounded(v.rule_version) || !bounded(v.model) ||
+		    !valid_domain(v.domain) || !bounded(v.experiment_id) || !bounded(v.approved_by) ||
+		    v.expires_at_ns <= 0 || !v.resolution_ns || v.resolution_ns > causality::kMaxWindowNs ||
+		    v.clock_error_ns > causality::kMaxWindowNs || v.noise_ns > causality::kMaxWindowNs ||
+		    v.training.size() > causality::validation::kMaxRuns ||
+		    v.holdout.size() > causality::validation::kMaxRuns)
 			throw Error("invalid validation binding or experiment");
 		for (const auto* split : {&v.training, &v.holdout}) {
 			for (const auto& run : *split) {
+				if (run.launch &&
+				    (!bounded(run.launch->machine_id) || !bounded(run.launch->incident_family) ||
+				     !bounded(run.launch->parent_incident) ||
+				     (run.launch->pair_order != "AB" && run.launch->pair_order != "BA")))
+					throw Error("invalid launch proof");
 				if (!bounded(run.run_id) || !bounded(run.time_block) || run.job_id.size() > 128 ||
 				    (run.workload_units == 0) != (run.resource_units == 0) ||
 				    run.discard_reason.size() > 128 || run.control_ns > causality::kMaxWindowNs ||
@@ -262,6 +293,8 @@ std::string Calibration::serialize() const {
 		                        {"noise_ns", v.noise_ns},
 		                        {"training", runs(v.training)},
 		                        {"holdout", runs(v.holdout)}};
+		if (!v.plan_digest.empty())
+			record["validation"]["plan_digest"] = v.plan_digest;
 	}
 	return record.dump();
 }

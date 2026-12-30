@@ -6,22 +6,22 @@
 
 namespace etrace::causality::detail {
 namespace {
-void reconstruct(const v1::WindowInput& input, const v1::Diagnosis& reported, const SolveBudget& budget,
-                 Solved& result) {
+std::string reconstruct(const v1::WindowInput& input, const v1::Diagnosis& reported, const SolveBudget& budget,
+                        Solved& result) {
 	auto& out = result.diagnosis;
 	out.set_tenant(input.tenant());
 	out.set_job_id(input.job_id());
 	out.set_graph_revision(input.revision());
 	const Window window(input, budget, out);
 	if (window.incomplete_index)
-		return;
+		return "incomplete_graph";
 	std::set<const v1::Event*> reached;
 	std::set<EventKey> evidence;
 	std::set<std::string> reasons;
 	CollectiveGraph graph(window, budget, result, reached, evidence, reasons);
 	for (const auto& edge : reported.aggregate_edges()) {
-		if (budget.interrupted())
-			return;
+		if (window.stopped() || out.truncated())
+			break;
 		if (!edge.prerequisite().has_aggregate_id() || !edge.dependent().has_event())
 			continue;
 		auto id = key(edge.dependent().event());
@@ -33,6 +33,9 @@ void reconstruct(const v1::WindowInput& input, const v1::Diagnosis& reported, co
 		result.graph.emplace_back();
 		graph.discover(result.events.size() - 1);
 	}
+	if (!window.limit_reason().empty())
+		return std::string(window.limit_reason());
+	return budget.interrupted() || out.truncated() ? "graph_budget" : "";
 }
 }  // namespace
 
@@ -42,7 +45,9 @@ AttributionGates::AttributionGates(const v1::WindowInput& input, const v1::Diagn
 	if (diagnosis.aggregate_edges().empty())
 		return;
 	Solved expected;
-	reconstruct(input, diagnosis, budget, expected);
+	limit_reason_ = reconstruct(input, diagnosis, budget, expected);
+	if (!limit_reason_.empty())
+		return;
 	std::map<std::string_view, const v1::AggregateNode*> nodes;
 	for (const auto& node : expected.diagnosis.aggregate_nodes())
 		if (node.complete())

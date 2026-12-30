@@ -133,7 +133,7 @@ def integer(value, minimum=0):
     return value
 
 
-def holdout_check(record, baseline, prediction, evaluation_run):
+def holdout_check(record, baseline, prediction, evaluation_run, *, bootstrap_seed=0x455452414345):
     """Recompute measurement gates using raw run pairs from the pinned controller input."""
     ids = {evaluation_run}
     training_blocks = set()
@@ -168,7 +168,7 @@ def holdout_check(record, baseline, prediction, evaluation_run):
     effect = statistics.fmean(differences)
     if abs(effect) <= noise:
         raise ValueError("indistinguishable_from_noise")
-    bounds = bootstrap(differences, 0x455452414345)
+    bounds = bootstrap(differences, bootstrap_seed)
     if bounds[0] <= 0 <= bounds[1]:
         raise ValueError("holdout interval crosses zero")
     if prediction * effect <= 0:
@@ -184,6 +184,15 @@ def canonical_digest(data):
                                      allow_nan=False).encode()).hexdigest()
 
 
+def validate_domain(domain):
+    required = {"device", "topology", "driver", "runtime", "algorithm", "parallelism", "input",
+                "concurrency", "scheduler", "cache", "workload", "rank_layout", "batch"}
+    if (not isinstance(domain, dict) or not required.issubset(domain) or len(domain) > 32
+            or not all(isinstance(v, str) and 0 < len(v.encode()) <= 128
+                       for entry in domain.items() for v in entry)):
+        raise ValueError("invalid calibration domain")
+
+
 def verified_prediction(row, simulation, calibration, target):
     if calibration is None:
         raise ValueError("unregistered holdout")
@@ -191,11 +200,7 @@ def verified_prediction(row, simulation, calibration, target):
     record = raw["validation"]
     stats = simulation["validation"]
     predicted = integer(simulation["signed_delta_ns"], -(1 << 63))
-    required_domain = {"device", "topology", "driver", "runtime", "algorithm", "parallelism", "input",
-                       "concurrency", "scheduler", "cache", "workload", "rank_layout", "batch"}
-    if (not isinstance(record["domain"], dict) or not required_domain.issubset(record["domain"])
-            or not all(record["domain"].values())):
-        raise ValueError("invalid calibration domain")
+    validate_domain(record["domain"])
     if (simulation.get("invalidated") or simulation.get("rejection_reasons") or raw["model_version"] != 2
             or simulation["model_version"] != 2 or record["revoked"] is not False
             or simulation["status"] not in ("fixed_dag_prediction", "resource_constrained_prediction", "predicted_regression")

@@ -67,6 +67,7 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
                    const SolveBudget& budget) {
 	auto& out = result.diagnosis;
 	auto& summary = *out.mutable_impact_summary();
+	*summary.mutable_filter() = filter;
 	const auto n = result.graph.size(), count = result.events.size();
 	const bool incomplete = out.truncated() || window.incomplete_index || !window.gaps.empty() ||
 	                        out.coverage().conflicting_ids() || out.coverage().rejected_events();

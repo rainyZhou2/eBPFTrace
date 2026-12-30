@@ -84,7 +84,7 @@ def inventory(plan, allocation, hosts, at_ns):
     )
 
 
-def authority(path):
+def authority(path, *, expected_digest=None):
     with opened(path, 64 << 20) as stream:
         info = os.fstat(stream.fileno())
         require(
@@ -96,6 +96,8 @@ def authority(path):
         )
         data = stream.read((64 << 20) + 1)
         require(len(data) == info.st_size, "allocation changed during read")
+        if expected_digest is not None:
+            require(digest(data) == sha(expected_digest), "authority digest mismatch")
         return parse(data)
 
 

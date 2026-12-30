@@ -82,8 +82,34 @@ std::vector<validation::PairedRun> paired_runs(const std::vector<CalibrationRun>
 		                  r.warmup,
 		                  r.discard_reason,
 		                  r.recoverable_idle_ns,
-		                  {r.workload_units, r.resource_units}});
+		                  {r.workload_units, r.resource_units},
+		                  r.launch});
 	return result;
+}
+
+std::string approval_error(const CalibrationRecordV2& record, const SimulationPolicy& policy,
+                           const std::string& digest) {
+	const bool scoped = policy.minimum_release_pairs || !record.plan_digest.empty() ||
+	                    std::ranges::any_of(record.training, [](const auto& r) { return r.launch.has_value(); }) ||
+	                    std::ranges::any_of(record.holdout, [](const auto& r) { return r.launch.has_value(); });
+	if (!scoped)
+		return {};
+	if (!policy.minimum_release_pairs || record.plan_digest.empty())
+		return "missing_release_plan";
+	if (std::ranges::find(policy.active_digests, digest) == policy.active_digests.end())
+		return "release_approval_missing";
+	for (const auto* split : {&record.training, &record.holdout})
+		if (std::ranges::any_of(*split, [&](const auto& r) { return r.job_id == record.job_id; }))
+			return "evaluation_job_reused";
+	return {};
+}
+
+validation::Holdout assessment_for(const CalibrationRecordV2& record, const SimulationPolicy& policy,
+                                   validation::Exposure exposure) {
+	return validation::Holdout({exposure, record.resolution_ns, record.clock_error_ns, record.noise_ns,
+	                            record.domain.contains("idle_model"), paired_runs(record.training),
+	                            paired_runs(record.holdout), policy.minimum_release_pairs},
+	                           policy.max_relative_error);
 }
 
 }  // namespace
@@ -131,6 +157,10 @@ causality::v1::Simulation validated_simulation(const v1::WindowInput& input, con
 		return reject("rule_version_mismatch");
 	if (v.domain != policy.domain)
 		return reject("domain_mismatch");
+	const auto data = record->serialize();
+	const auto digest = sha256_hex(data);
+	if (auto reason = approval_error(v, policy, digest); !reason.empty())
+		return reject(reason);
 	if (input.ByteSizeLong() > budget.max_input_bytes + 65536)
 		return reject("snapshot_too_large");
 	auto snapshot = input;
@@ -141,10 +171,7 @@ causality::v1::Simulation validated_simulation(const v1::WindowInput& input, con
 	validation::Exposure exposure{};
 	if (!read_exposure(v, exposure))
 		return reject("monitoring_exposure_mismatch");
-	const validation::Holdout holdout(
-	        {exposure, v.resolution_ns, v.clock_error_ns, v.noise_ns, v.domain.contains("idle_model"),
-	         paired_runs(v.training), paired_runs(v.holdout)},
-	        policy.max_relative_error);
+	const auto holdout = assessment_for(v, policy, exposure);
 	if (!holdout.rejection().empty())
 		return reject(holdout.rejection());
 	causality::CalibrationCheck check{true, policy.max_relative_error, holdout.baseline_ns()};
@@ -161,13 +188,12 @@ causality::v1::Simulation validated_simulation(const v1::WindowInput& input, con
 
 	auto assessment = holdout.evaluate(sim.predicted_baseline_ns(), sim.signed_delta_ns());
 	auto& stats = assessment.stats;
-	const auto data = record->serialize();
 	const auto encoded = Json::parse(data).at("validation");
 	stats.set_training_digest(sha256_hex(encoded.at("training").dump()));
 	stats.set_holdout_digest(sha256_hex(encoded.at("holdout").dump()));
 	stats.set_expires_at_ns(v.expires_at_ns);
 	*sim.mutable_validation() = std::move(stats);
-	sim.set_validation_ref(sha256_hex(data));
+	sim.set_validation_ref(digest);
 	sim.set_snapshot_digest(v.snapshot_digest);
 	sim.set_rule_version(v.rule_version);
 	sim.set_model_version(record->model_version);
@@ -445,11 +471,30 @@ std::vector<HistoricalSimulation> SimulationService::history(const std::string& 
 			reason = "publication_disabled";
 		else if (!latest || latest->graph_revision() != revision)
 			reason = "revision_superseded";
+		else if (latest->status() != "COMPLETE" || latest->truncated())
+			reason = "incomplete_execution_model";
 		else if (latest->snapshot_expires_at_ns() > 0 && latest->snapshot_expires_at_ns() <= unix_nano(now()))
 			reason = "snapshot_expired";
 		else if (item.validation().baseline_relative_error() > policy_.max_relative_error ||
 		         item.validation().delta_relative_error() > policy_.max_relative_error)
 			reason = "error_threshold_changed";
+		else {
+			reason = approval_error(current->validation, policy_, ref);
+			if (reason.empty()) {
+				validation::Exposure exposure{};
+				if (!read_exposure(current->validation, exposure)) {
+					reason = "monitoring_exposure_mismatch";
+					continue;
+				}
+				const auto holdout = assessment_for(current->validation, policy_, exposure);
+				const auto result =
+				        holdout.evaluate(item.predicted_baseline_ns(), item.signed_delta_ns());
+				reason = result.rejection;
+				if (reason.empty() && item.has_recoverable_idle_ns() &&
+				    result.recoverable_idle_ns != item.recoverable_idle_ns())
+					reason = "idle_calibration_changed";
+			}
+		}
 	}
 	return history;
 }

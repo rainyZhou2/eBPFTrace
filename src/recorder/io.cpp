@@ -17,6 +17,8 @@ namespace etrace::recorder::io {
 
 [[noreturn]] void fail(std::string_view operation) {
 	const auto error = std::error_code(errno, std::generic_category());
+	if (error == std::errc::no_such_file_or_directory)
+		throw MissingFile("recorder " + std::string(operation) + ": " + error.message());
 	if (error == std::errc::permission_denied || error == std::errc::operation_not_permitted)
 		throw AccessDenied("recorder " + std::string(operation) + ": " + error.message());
 	if (error == std::errc::too_many_symbolic_link_levels || error == std::errc::not_a_directory)

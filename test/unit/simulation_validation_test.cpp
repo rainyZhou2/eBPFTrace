@@ -146,6 +146,49 @@ TEST_F(SimulationValidation, JobLeakageAndLegacyMissingIdentityBlockNewPredictio
 	rejected("missing_run_job_id");
 }
 
+TEST_F(SimulationValidation, ReleasePolicyBindsPlanDigestExactCalibrationAndIndependentHoldout) {
+	policy.minimum_release_pairs = 30;
+	rejected("missing_release_plan");
+	auto& v = record.validation;
+	v.plan_digest = sha256_hex("paired-plan");
+	for (auto* split : {&v.training, &v.holdout}) {
+		const auto seed = split->front();
+		split->assign(30, seed);
+		for (size_t i = 0; i < split->size(); ++i) {
+			auto& row = split->at(i);
+			row.run_id = row.time_block + "-" + std::to_string(i);
+			row.job_id = row.run_id;
+			row.launch = causality::validation::LaunchProof{row.time_block, row.time_block, row.run_id,
+			                                                i % 2 ? "AB" : "BA", true};
+		}
+	}
+	rejected("release_approval_missing");
+	policy.active_digests = {sha256_hex(record.serialize())};
+	auto approved = run();
+	ASSERT_TRUE(approved.has_signed_delta_ns()) << approved.DebugString();
+	EXPECT_EQ(approved.validation().holdout_runs(), 30u);
+	EXPECT_EQ(approved.validation_ref(), policy.active_digests.front());
+	EXPECT_EQ(config::parse<Calibration>(record.serialize()).serialize(), record.serialize());
+	auto launch_job = v.training[0].job_id;
+	v.training[0].job_id = v.job_id;
+	policy.active_digests = {sha256_hex(record.serialize())};
+	rejected("evaluation_job_reused");
+	v.training[0].job_id = launch_job;
+	policy.active_digests = {sha256_hex(record.serialize())};
+	v.holdout[1].launch->rollback_verified = false;
+	rejected("release_approval_missing");
+	policy.active_digests = {sha256_hex(record.serialize())};
+	rejected("rollback_unverified");
+	v.holdout[1].launch->rollback_verified = true;
+	v.holdout[0].warmup = true;
+	policy.active_digests = {sha256_hex(record.serialize())};
+	rejected("insufficient_release_pairs");
+	policy.minimum_release_pairs = 0;
+	rejected("missing_release_plan");
+	policy.minimum_release_pairs = 129;
+	EXPECT_THROW(policy.validate(), Error);
+}
+
 TEST_F(SimulationValidation, TrainingFitsWorkloadAndResourceExposureWithoutHoldoutLeakage) {
 	auto& v = record.validation;
 	v.domain["workload_units"] = "2";

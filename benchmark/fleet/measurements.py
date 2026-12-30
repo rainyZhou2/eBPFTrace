@@ -2,6 +2,7 @@
 """Independent stationarity, overhead and end-to-end performance checks."""
 
 from collections import Counter, defaultdict
+from decimal import Decimal
 import random
 import statistics
 
@@ -152,22 +153,28 @@ def paired_costs(records, required, failures, missing):
             missing.append("insufficient_pairs:" + group)
         data = dict(pairs=len(entries))
         for name in ["throughput", *fields]:
-            samples = []
-            for row in entries:
-                if enhanced:
-                    number(row["enhanced_seconds"], "enhancement", 1, 30)
-                relative = scalar(row["candidate"][name], name, 1e-12) / scalar(
-                    row["baseline"][name], name, 1e-12
-                )
-                samples.append(1 - relative if name == "throughput" else relative - 1)
             limit = (
                 0.05
                 if enhanced
                 else (0.01 if name == "throughput" else 0.02 if rule["workload"] == "inference" else 0.03)
             )
-            bounds = bootstrap(samples, 71)
-            data[name] = dict(mean=statistics.fmean(samples) if samples else None, ci95=bounds, limit=limit)
-            if len(entries) >= 30 and bounds[1] > limit:
+            # Bootstrap distance to the limit so equality stays exactly zero even after resampling.
+            threshold = Decimal(str(limit))
+            margins = []
+            for row in entries:
+                if enhanced:
+                    number(row["enhanced_seconds"], "enhancement", 1, 30)
+                base = Decimal(str(scalar(row["baseline"][name], name, 1e-12)))
+                trial = Decimal(str(scalar(row["candidate"][name], name, 1e-12)))
+                delta = base - trial if name == "throughput" else trial - base
+                margins.append(float(delta / base - threshold))
+            bounds = bootstrap(margins, 71)
+            data[name] = dict(
+                mean=statistics.fmean(margins) + limit if margins else None,
+                ci95=[v + limit for v in bounds] if bounds else None,
+                limit=limit,
+            )
+            if len(entries) >= 30 and bounds[1] > 0:
                 failures.append("overhead:" + group + "/" + name)
         result[group] = data
     return result

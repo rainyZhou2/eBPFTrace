@@ -10,8 +10,6 @@
 
 namespace etrace::causality::validation {
 namespace {
-constexpr size_t kMinRuns = 5;
-constexpr size_t kMaxRuns = 128;
 constexpr size_t kBootstrapSamples = 2000;
 // Keep every paired sum exact in double, including a one-nanosecond unmonitored reference.
 constexpr uint64_t kMaxDuration = (uint64_t{1} << std::numeric_limits<double>::digits) / kMaxRuns;
@@ -109,9 +107,47 @@ bool invalid(const PairedRun& run) {
 	       (!run.warmup && run.discard_reason.empty() && (!run.control_ns || !run.unmonitored_ns));
 }
 
+std::string release_evidence(const Experiment& experiment) {
+	std::set<std::string_view> machines, families, parents, jobs;
+	for (const auto* split : {&experiment.training, &experiment.holdout}) {
+		bool control_first = false, scenario_first = false;
+		const bool training = split == &experiment.training;
+		for (const auto& run : *split) {
+			if (!run.launch)
+				return "missing_launch_proof";
+			const auto& proof = *run.launch;
+			if (!proof.rollback_verified || run.discard_reason == "rollback_failure")
+				return "rollback_unverified";
+			for (const auto* field : {&proof.machine_id, &proof.incident_family, &proof.parent_incident})
+				if (field->empty() || field->size() > 128)
+					return "missing_launch_identity";
+			if (proof.pair_order != "AB" && proof.pair_order != "BA")
+				return "invalid_pair_order";
+			if (training) {
+				machines.insert(proof.machine_id);
+				families.insert(proof.incident_family);
+				parents.insert(proof.parent_incident);
+			} else if (machines.contains(proof.machine_id) || families.contains(proof.incident_family) ||
+			           parents.contains(proof.parent_incident)) {
+				return "holdout_scope_leakage";
+			}
+			if (run.warmup || !run.discard_reason.empty() || run.exposure != experiment.target)
+				continue;
+			if (!jobs.insert(run.job_id).second)
+				return "duplicate_launch_job";
+			control_first |= proof.pair_order == "AB";
+			scenario_first |= proof.pair_order == "BA";
+		}
+		if (!control_first || !scenario_first)
+			return "missing_counterbalanced_pairs";
+	}
+	return {};
+}
+
 std::string samples(const Experiment& v, Sample& training, Sample& holdout, RunCounts& train_counts,
                     RunCounts& test_counts, MonitoringCost& cost, double limit, uint64_t noise) {
 	if (!std::isfinite(limit) || limit < 0 || limit > 0.10 || !v.resolution_ns ||
+	    (v.minimum_release_pairs && (v.minimum_release_pairs < kMinRuns || v.minimum_release_pairs > kMaxRuns)) ||
 	    noise > std::numeric_limits<int64_t>::max() || v.training.size() > kMaxRuns || v.holdout.size() > kMaxRuns)
 		return "invalid_validation_experiment";
 	cost.target = v.target;
@@ -157,6 +193,13 @@ std::string samples(const Experiment& v, Sample& training, Sample& holdout, RunC
 	}
 	if (training.differences.size() < kMinRuns || holdout.differences.size() < kMinRuns)
 		return "missing_independent_holdout";
+	if (v.minimum_release_pairs) {
+		if (training.differences.size() < v.minimum_release_pairs ||
+		    holdout.differences.size() < v.minimum_release_pairs)
+			return "insufficient_release_pairs";
+		if (auto error = release_evidence(v); !error.empty())
+			return error;
+	}
 	return cost.fit(train_costs, test_costs, limit, noise);
 }
 

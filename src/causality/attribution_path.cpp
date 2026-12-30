@@ -47,6 +47,11 @@ Attribution attribution_path(const v1::WindowInput& w, const v1::Diagnosis& d, c
 	std::set<std::pair<EventKey, int>> disputed;
 	std::map<EventKey, std::vector<size_t>> incoming;
 	const detail::AttributionGates gates(w, d, budget);
+	if (!gates.limit_reason().empty()) {
+		block(gates.limit_reason());
+		out.truncated = true;
+		return out;
+	}
 	for (int i = 0; i < d.edges_size(); ++i) {
 		const auto& e = d.edges(i);
 		auto from = key(e.prerequisite()), to = key(e.dependent());

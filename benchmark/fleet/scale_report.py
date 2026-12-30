@@ -30,6 +30,10 @@ JOBS = {
     "G5": (128, "world_all dp tp pp async_checkpoint masked branch_switch G5-a G5-b G5-c G5-d G5-e G5-f"),
 }
 COMBINED = "healthy other_site_burst training_site_burst receiver_loss recovery"
+MAX_NEW_VISIBLE_MS = 30000
+MAX_DRAIN_MS = 300000
+MAX_PUBLISH_MS = 60000
+MIN_DISCONNECT_SECONDS = 120
 
 
 def requirements(plan, allocation):
@@ -83,10 +87,13 @@ def recovery(records, scenarios, failures, missing):
         if row["status"] != "PASS" or row["restored"] is not True:
             failures.append(case)
         if case == "disconnect":
-            number(row["outage_s"], "disconnection", 120)
-            if number(row["visibility_ms"], "visibility") > 30000 or number(row["drain_ms"], "drain") > 300000:
+            number(row["outage_s"], "disconnection", MIN_DISCONNECT_SECONDS)
+            if (
+                number(row["visibility_ms"], "visibility") > MAX_NEW_VISIBLE_MS
+                or number(row["drain_ms"], "drain") > MAX_DRAIN_MS
+            ):
                 failures.append("recovery_timeout")
-        if case == "lease_loss" and number(row["publish_ms"], "publish") > 60000:
+        if case == "lease_loss" and number(row["publish_ms"], "publish") > MAX_PUBLISH_MS:
             failures.append("publication_recovery")
         if case == "rollback":
             withdrawals = [number(v, "withdrawal latency") for v in row["withdrawal_ms"]]
@@ -103,7 +110,7 @@ def recovery(records, scenarios, failures, missing):
     return dict(cases=sorted(seen), withdrawal_ms=quantiles(withdrawals))
 
 
-def evaluate(plan, directory, observer):
+def evaluate(plan, directory, observer, *, observer_digest=None):
     report = {
         "status": "MISSING",
         "release_eligible": False,
@@ -115,7 +122,7 @@ def evaluate(plan, directory, observer):
     if plan["mode"] != "audit" or not observer:
         missing.append("sealed_scheduler_and_observer_evidence")
         return report
-    seal = authority(observer)
+    seal = authority(observer, expected_digest=observer_digest)
     manifest_bytes = read(directory / "manifest.json")
     manifest = parse(manifest_bytes)
     bound, allocation = manifest["bound_ns"], manifest["allocation"]
@@ -160,13 +167,19 @@ def evaluate(plan, directory, observer):
     if missing:
         return report
 
+    def check_origin(row, name):
+        require(
+            identity(row, "run_id", "attempt_id") == identity(allocation, "run_id", "attempt_id"),
+            "mismatched trial for " + name,
+        )
+        require(row.get("synthetic", False) is False, "synthetic scale input: " + name)
+        if observer_digest is not None and "scope_digest" in row:
+            require(row["scope_digest"] == seal["scope_digest"], "foreign evidence scope: " + name)
+
     def records(name):
         key = name + ".jsonl"
         for row in rows(directory / key, expected_digest=report["files"][key]):
-            require(
-                identity(row, "run_id", "attempt_id") == identity(allocation, "run_id", "attempt_id"),
-                "mismatched trial for " + name,
-            )
+            check_origin(row, name)
             yield row
 
     def meta(name):
@@ -174,10 +187,7 @@ def evaluate(plan, directory, observer):
         raw = read(directory / key)
         require(digest(raw) == report["files"][key], "artifact digest mismatch")
         item = parse(raw)
-        require(
-            identity(item, "run_id", "attempt_id") == identity(allocation, "run_id", "attempt_id"),
-            "mismatched trial",
-        )
+        check_origin(item, name)
         return item
 
     hosts = list(records("node_inventory"))

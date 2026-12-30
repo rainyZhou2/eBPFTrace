@@ -48,7 +48,12 @@ Publication open_publication(const std::filesystem::path& state, const recorder:
 		check();
 		const auto path =
 		        state / (n == 1 ? "incidents" : "revisions") / (id + ".r" + std::to_string(n) + ".etrace");
-		auto fd = recorder::io::open(path, O_RDONLY);
+		recorder::io::File fd;
+		try {
+			fd = recorder::io::open(path, O_RDONLY);
+		} catch (const recorder::io::MissingFile&) {
+			throw recorder::Conflict("incident revision unavailable");
+		}
 		struct stat info{};
 		if (::fstat(fd.get(), &info) || !S_ISREG(info.st_mode) || info.st_uid != ::geteuid() ||
 		    (info.st_mode & 0022))

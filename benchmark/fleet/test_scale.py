@@ -24,6 +24,37 @@ JOB = dict(tenant="t1", job_id="j1", job_attempt="a")
 
 
 class ScaleTests(unittest.TestCase):
+    def test_paired_cost_limits_are_inclusive_and_use_registered_units(self):
+        for capture, throughput, tail, count in (
+            ("steady", 99, 103, 30),
+            ("steady", 99, 103, 57),
+            ("enhanced", 95, 105, 41),
+        ):
+            pairs = [
+                dict(
+                    stratum="s",
+                    pair_id=f"p{i}",
+                    baseline_id=f"b{i}",
+                    candidate_id=f"c{i}",
+                    status="COMPLETE",
+                    baseline_workload=SHA,
+                    candidate_workload=SHA,
+                    samples=100,
+                    enhanced_seconds=30,
+                    baseline=dict(throughput=100, step_p99_ns=100),
+                    candidate=dict(throughput=throughput, step_p99_ns=tail),
+                )
+                for i in range(count)
+            ]
+            rules = {"s": dict(workload="training", capture=capture)}
+            failed, missing = [], []
+            paired_costs(pairs, rules, failed, missing)
+            self.assertFalse(failed or missing, (capture, count, failed))
+            for row in pairs:
+                row["candidate"].update(throughput=throughput - 0.0001, step_p99_ns=tail + 0.0001)
+            paired_costs(pairs, rules, failed, missing)
+            self.assertEqual(set(failed), {"overhead:s/throughput", "overhead:s/step_p99_ns"})
+
     def test_reference(self):
         plan = estimate(REFERENCE)
         self.assertEqual(

@@ -46,6 +46,48 @@ Job and combined runs additionally require [membership, cutoff and receipt evide
 
 `rollout_verdict.json` covers exactly one attempt, one scale and one mode. Exit 0 indicates a completed measurement, 1 a failed gate, 2 malformed input and 77 missing evidence. `release_eligible` stays false. Verify every lower tier, hardware pool, peak period, independent control, fault environment and rollback before approving an expansion. Concurrent F4 and G5 require a separate combined result. Local success gives no evidence for remote ingestion.
 
+## Fault observations and scoped sign-off
+
+Use a new audit plan and attempt for each environment, workload, scale and deployment mode. The collectors are offline readers. Run disruptive exercises only in a separately approved isolated pool. Keep the independent observer, scheduler and approval register in separate write domains. Obtain the two SHA-256 pins below through trusted channels. An unsigned file beside the attempt cannot authenticate itself.
+
+Before binding, add `production_review` to the audit plan with these entries. Use `assurance.digest(assurance.encoded(value))` for canonical JSON digests and SHA-256 of the exact bytes for files.
+
+* `environment` contains the full Git `commit`, `profile`, `architecture`, `kernel`, `device`, `driver`, `cuda`, `nccl`, `framework`, `network` and `environment` (dedicated_hardware or production_pilot). Use explicit identifiers for inapplicable technologies. For multiple kernels use the digest of the sorted distinct kernel IDs.
+* `launches_digest` pins the sorted list of independent blind diagnosis launch IDs. Retain timeouts and failures. Use at least 299 independent negative controls.
+* `component_cases` maps required components to digests of their sorted case IDs. Include cli, agent, recorder, archive, solver, compatibility and packaging. Add sdk after P0 and collector, worker, query, operator and storage for nonlocal modes. Register further required suites under distinct component IDs. Keep the S, K, hardware, ablation and comparison case IDs traceable to their original reports.
+
+After [binding the inventory](#independent-observation-contract), list the exercises and collect the observer's immutable JSONL.
+
+```sh
+python3 benchmark/fleet/fault_exercise.py approved.json "$ATTEMPT" --list-cases
+python3 benchmark/fleet/fault_exercise.py approved.json "$ATTEMPT" \
+  --observations "$MONITOR/observations.jsonl" --observations-sha256 "$OBSERVATIONS_SHA256"
+```
+
+Supply one row per case with `manifest_digest`, run and attempt IDs, `case`, `observer`, distinct `injector` and `status`. Use FAILED, MISSING or UNSUPPORTED with a reason when incomplete. OBSERVED requires `environment=dedicated_hardware`, `independent_readback=true`, one observer clock domain, ordered fault, service recovery and final verification timestamps in ns, configuration hashes before and after restoration, expected and observed outcome digests and safety counters. See [measure](fault_exercise.py) and the [executable contract](test_production_review.py) for each record shape.
+
+* Loss checks use one source generation starting at sequence one. Preserve its generated, WAL-synced, read-back replica and recovered contiguous frontiers, prefix hashes and reported gap. Disk loss uses only independently copied data for the durability guarantee. Unsynced and unreplicated suffixes are reported separately.
+* Disconnect requires 120 seconds of outage. New events must become visible within 30 seconds of recovery and the queue must drain within 300 seconds. Publication must resume within 60 seconds of lease acquisition. Each takeover checks stale writes, root uniqueness and revision monotonicity. Include API outage, lagging replica, routing rollback and site isolation for nonlocal modes.
+* Rollback needs an issued and removed timestamp per inventoried node, no leaked resources, the old binary and query path, and restored business behavior. A complete collection writes `failover.jsonl` for the existing scale evaluator. The separate `exercises.json` retains raw record digests, time deltas, loss and failure details even for unsuccessful assessments.
+
+Build `scope` by copying the registered environment and adding `full_agent=true` and the allocation's run_id, attempt_id, version, mode, scope, observer, binary_digest, config_digest, plan_digest, inventory_digest and workload. Add its canonical `scope_digest` and `source=full_agent` to the existing independent scale seal. Place that private file at `$ATTEMPT/observer.json`. Add the following pinned files to the attempt. Each JSONL row includes `scope_digest`, `environment` and `observer`.
+
+| File | Required evidence |
+|---|---|
+| `hours.jsonl` | A complete node census for each consecutive hour from the binding time. Include CPU, RSS, Map, FD, thread, disk, queue and P99 peaks, separate byte counts, loss, hard stops, process roll and host restart evidence. P0 requires 24 hours. P1 requires a seven-day production pilot. Longer registered fleet periods apply in full. |
+| `quality.jsonl` | One blind row per launch with `launch_id`, `blind=true`, truth and observed root, label and affected-rank sets. Keep `observed=null` for missing results. The diagnosis scorer recomputes attribution and false-confirmation gates. Prediction claims need a separate [intervention review](../diagnosis/README.md#preregistered-intervention-reviews). |
+| `components.jsonl` | Component, registered and passed counts, and MEASURED, FAIL, MISSING, UNSUPPORTED or SYNTHETIC status. The last three require a reason and cannot satisfy required checks. For measured and failed rows include `report_digest` of `evidence-<digest>` containing the same scope, environment, component and observer, `measured=true` and a `cases` object mapping case IDs to PASS, FAIL or SKIPPED. |
+| `incident.etrace` | Exact offline evidence package independently read by all three reviewers. |
+
+The independent approval system exports a private `etrace.production-review/v1` register with `expires_at_ns`, `subject` and `approvals`. Its subject contains scope, manifest_digest, package_digest, path_digest, unknowns_digest, next_capture_digest and a `files` map pinning observer.json, observations.jsonl, hours.jsonl, components.jsonl and quality.jsonl. Each distinct reviewer records role (sre, framework or platform), reviewer ID, approved_ns, canonical subject_digest, decision, offline flag and independently computed package, path, unknowns and next-capture digests. All three must agree offline. The trusted register authenticates reviewers. The SHA-256 pin checks that the register has remained unchanged.
+
+```sh
+python3 benchmark/fleet/production_review.py approved.json "$ATTEMPT" \
+  --approval "$REGISTER" --approval-sha256 "$REGISTER_SHA256" --out "$ATTEMPT/review.json"
+```
+
+This recomputes scale, throughput, tail, recovery, soak and diagnosis gates using the original evidence. Exit codes are 0 for a scoped pass, 1 for failed gates, 2 for invalid data and 77 for missing prerequisites. Unsupported components remain visible separately. `signed_off_for_scope` applies only to the reviewed attempt. `release_eligible` stays false. Retain independent passing records for each lower tier and run a separate combined trial before claiming simultaneous fleet and job capacity.
+
 ## Fleet Operator compatibility
 
 Omitting `spec.bindingMode` preserves legacy single-process selection. For multi-process trials, follow the [Fleet rollout procedure](../../docs/fleet.md#同一作业的进程级多绑定). Update the CRD, RBAC and Operator first. Enable `agent.control.multiBindings` with a trusted node UID map, cluster UID, tenant, mTLS, and a dedicated control token. Only the trusted scheduler or administrator may write policies. Set `spec.bindingMode=multi` with an explicit process inventory, cluster UID, attempt ID and monotonic generation. The launcher must select the approved per-process socket before SDK startup. The Operator rejects conflicting Agent endpoints and unsupported protocol versions.

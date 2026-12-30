@@ -1,5 +1,6 @@
 #pragma once
 
+#include "analysis/validation/holdout.h"
 #include "causality/engine.h"
 #include "platform/config.h"
 
@@ -32,6 +33,7 @@ struct CalibrationRun {
 	std::string job_id;
 	uint32_t workload_units = 0;
 	uint32_t resource_units = 0;
+	std::optional<causality::validation::LaunchProof> launch;
 };
 
 struct CalibrationRecordV2 {
@@ -53,6 +55,7 @@ struct CalibrationRecordV2 {
 	uint64_t noise_ns = 0;
 	std::vector<CalibrationRun> training;
 	std::vector<CalibrationRun> holdout;
+	std::string plan_digest;
 };
 
 struct SimulationPolicy {
@@ -61,6 +64,7 @@ struct SimulationPolicy {
 	double max_relative_error = 0.10;
 	std::map<std::string, std::string> domain;
 	std::vector<std::string> active_digests;
+	uint32_t minimum_release_pairs = 0;
 	void validate() const;
 };
 

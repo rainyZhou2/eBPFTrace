@@ -1055,6 +1055,55 @@ TEST_F(WindowStorage, ImpactBenefitRequiresMatchingValidationAndLivePinnedPublic
 	ASSERT_TRUE(store->cancel("tenant", job.id));
 	EXPECT_FALSE(validate(hash).has_benefit_ns());
 }
+TEST_F(WindowStorage, HistoricalPredictionRechecksMonitoringCostAfterThresholdChange) {
+	store->submit("tenant", job.id, job.request);
+	auto& event = *batch.add_events();
+	event = make("zz", 1);
+	auto& end = *event.mutable_execution()->mutable_end();
+	end.set_raw_ns(event.stamp().raw_ns() + 100);
+	end.set_normalized_ns(event.stamp().normalized_ns() + 100);
+	store->write_facts("tenant", batch);
+	auto input = store->load("tenant", job, 10, 8192);
+	auto report = causality::solve(input);
+	ASSERT_EQ(report.status(), "COMPLETE");
+	auto record = query::testing::approved(input, {"zz", 1, 20}, 100, 80);
+	auto& evidence = record.validation;
+	evidence.plan_digest = sha256_hex("monitoring-cost");
+	for (auto* split : {&evidence.training, &evidence.holdout}) {
+		for (size_t i = 0; i < split->size(); ++i) {
+			auto& row = split->at(i);
+			row.unmonitored_ns = 93;
+			row.control_ns = split == &evidence.training ? 103 : 97;
+			row.scenario_ns = row.control_ns - 20;
+			row.job_id = row.run_id;
+			row.launch = causality::validation::LaunchProof{row.time_block, row.time_block, row.run_id,
+			                                                i % 2 ? "AB" : "BA", true};
+		}
+	}
+	input.clear_revision();
+	const auto data = input.SerializeAsString(), hash = sha256_hex(data);
+	store->save_artifact("tenant", job.id, job.revision, job.input_cutoff, causality::ArtifactKind::input,
+	                     {hash, data});
+	store->publish("tenant", job, report, hash);
+	auto policy = query::testing::publication();
+	policy.minimum_release_pairs = 8;
+	policy.active_digests = {sha256_hex(record.serialize())};
+	query::SimulationService publisher(*store, "tenant", {record}, true, policy);
+	const auto latest = store->diagnosis("tenant", job.id, {});
+	ASSERT_TRUE(latest);
+	auto result = publisher.run(job.id, *latest, record.changes(), {});
+	ASSERT_TRUE(result.has_signed_delta_ns()) << result.DebugString();
+	const auto scenario = sha256_hex(record.scenario_key());
+	const auto initial = publisher.history(job.id, job.revision, scenario);
+	ASSERT_EQ(initial.size(), 1u);
+	EXPECT_TRUE(initial[0].invalidation_reason.empty());
+	policy.max_relative_error = 0.05;
+	query::SimulationService restarted(*store, "tenant", {}, true, policy);
+	const auto after = restarted.history(job.id, job.revision, scenario);
+	ASSERT_EQ(after.size(), 1u);
+	EXPECT_EQ(after[0].invalidation_reason, "monitoring_cost_drift");
+}
+
 TEST_F(WindowStorage, CalibrationRemainsBoundAfterQueryRestart) {
 	store->submit("tenant", job.id, job.request);
 	*batch.add_events() = make("zz", 1);

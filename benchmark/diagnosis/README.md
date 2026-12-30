@@ -46,6 +46,23 @@ Before blind evaluation, register a separate `calibrations.jsonl` and pin its SH
 
 The scorer checks the artifact, model and split digests, domain, target, revision, scenario, invalidation, expiry and direction. It rejects reused run IDs, shared calibration and holdout time blocks, reuse of the evaluation run, and splits with fewer than five independent usable pairs. It separately recomputes baseline and delta error limits of 10%, the maximum of timing resolution, twice the clock error and registered noise, and a 2,000-resample paired bootstrap interval. A raw interval crossing zero, a noise-level effect or missing independent input rejects the prediction. The offline bootstrap is independent of the Query service's generator. Validation requires both intervals to exclude zero in the claimed direction.
 
+### Preregistered intervention reviews
+
+Use the [intervention reviewer](intervention_review.py) on the independent evaluator. Before measurement, seal an `etrace.intervention-plan/v1` JSON object with `seed`, `minimum_release_pairs`, `max_relative_error_ppm` up to 100000, `allowed_exclusions`, `scope_digest` and three ordered arrays named `development`, `training` and `holdout`. Compute `scope_digest(record)` from the planned v2 calibration using the reviewer. It binds diagnosis, revision, interventions, domain, model, experiment, rule, timing uncertainty, snapshot and expanded targets while omitting measurements and approval fields. Retain the SHA-256 of the exact plan bytes outside the run directory. Set `validation.plan_digest` to that value.
+
+Each plan row identifies a complete launch by `run_id`, `job_id`, `time_block`, `machine_id`, `incident_family` and `parent_incident`. Use `launch(run)` to include warmup status and exposure units in training and holdout rows. Keep all five grouping dimensions disjoint across splits. Use fresh jobs distinct from the evaluated job. Schedule control A and intervention B with `assignment(seed + 1, len(training))` and `assignment(seed + 2, len(holdout))` before execution. Record each run's `launch` object with machine, family, parent, `pair_order` (AB or BA) and boolean `rollback_verified`. Stop the experiment if restoration fails and retain the failed record. Count only independent usable target launches. Plan at least 30 per split and allow extra launches for exclusions.
+
+Before revealing measurements, seal `etrace.blind-predictions/v1` with the same `plan_digest`, `predicted_baseline_ns`, `signed_delta_ns` and `rows` of `run_id` and `signed_delta_ns` for holdout launches. Preserve refusals with a null delta. The evaluator supplies both pins from trusted storage. Use a fresh output path.
+
+```sh
+python3 benchmark/diagnosis/intervention_review.py \
+  --plan plan.json --plan-sha256 "$PLAN_SHA256" \
+  --predictions blind.json --predictions-sha256 "$BLIND_SHA256" \
+  --calibration calibration.json --out review.json
+```
+
+The immutable report retains both signs of measured effects, the paired interval, monitoring costs, exclusions, missing predictions, overestimates and underestimates. A review never enables publication. After independent approval, a trusted Query administrator may pin the exact canonical v2 `calibration_digest` in `simulation.active_digests`, enable `persist_calibrations` and `simulation.publish_predictions`, set `simulation.minimum_release_pairs` to the registered threshold (5–128) and configure the matching domain and error limit. The calibration must fit 64 KiB. Query repeats its scope, holdout, expiry and revocation checks. Remove the pin or disable publication to withdraw predictions while keeping the audit history. A zero threshold retains legacy behavior for records without release metadata and rejects preregistered records.
+
 ## Training overhead
 
 The [training controller](../nccl/training.py) creates a separate performance experiment. Recompute it with `python3 benchmark/diagnosis/paired.py DIRECTORY`. Reserve a fresh directory for each backend, strategy, machine type and injection. A run is one launch of all ranks. Steps within the run do not count as independent observations. The baseline and instrumented attempts get distinct IDs but share the model and data seed.

@@ -5,8 +5,15 @@
 #include <string>
 #include <string_view>
 
+#include "platform/error.h"
+
 namespace etrace::recorder::io {
 namespace fs = std::filesystem;
+
+class MissingFile : public Error {
+public:
+	using Error::Error;
+};
 
 class File {
 public:

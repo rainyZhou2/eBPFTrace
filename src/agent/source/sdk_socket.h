@@ -19,7 +19,8 @@ public:
 	~SdkSocket();
 	SdkSocket(const SdkSocket&) = delete;
 	SdkSocket& operator=(const SdkSocket&) = delete;
-	void run(std::stop_token stop);
+	static constexpr uint32_t max_receive_batch = 16;
+	void run(std::stop_token stop, uint32_t batch = 1);
 	void advertise(const causality::v1::ContractCapabilities& remote);
 
 private:
@@ -31,6 +32,7 @@ private:
 	std::map<int, std::unique_ptr<Peer>> peers_;
 	std::string boot_;
 	bool process(std::string_view bytes, int pid);
+	bool deliver(causality::v1::Event event, int pid);
 	bool assign_scope(causality::v1::Event& event, int pid);
 	std::string path_;
 	std::string host_;

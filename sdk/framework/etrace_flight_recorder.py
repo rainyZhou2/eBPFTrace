@@ -31,6 +31,18 @@ def _number(value, bits=64, minimum=0):
     return value
 
 
+LATENCY_KINDS = ("STEP", "TTFT", "TPOT")
+
+
+def validate_latency(kind, begin_ns, end_ns, clock_error_ns):
+    if kind not in LATENCY_KINDS:
+        raise ValueError("unsupported latency observation")
+    _number(begin_ns, 63, 1)
+    _number(end_ns, 63, 1)
+    if end_ns <= begin_ns or end_ns + clock_error_ns >= 1 << 63:
+        raise ValueError("invalid application time interval")
+
+
 def _label(value, limit=128):
     if not isinstance(value, str) or not value.isprintable() or not 0 < len(value.encode()) <= limit:
         raise ValueError("invalid identifier")
@@ -301,13 +313,16 @@ class EventSender:
 
         try:
             doc = read_document(os.environ.get("ETRACE_CAPABILITIES_FILE", self.path + ".capabilities"), 65536)
-            enabled = type(doc.get("stream_receipts")) is int and doc["stream_receipts"] == 1
         except (OSError, ValueError, RecursionError):
-            enabled = False
+            doc = {}
+        self._capabilities = doc
         self.receipt_errors = 0
-        if enabled:
+        if type(doc.get("stream_receipts")) is int and doc["stream_receipts"] == 1:
             self._heartbeat = threading.Thread(target=self._pulses, name="etrace-receipts", daemon=True)
             self._heartbeat.start()
+
+    def _write_datagram(self, payload):
+        return self._socket.sendto(payload, self.path)
 
     def _receipt(self, provider, closed=False):
         if not self._heartbeat or self._pid != os.getpid():
@@ -319,7 +334,7 @@ class EventSender:
                    closed=closed, first=int(last != 0), last=last, sent=sent, dropped=last-sent, watermark=last)
         payload = b"ETRACE/1 " + json.dumps(doc, separators=(",", ":")).encode()
         try:
-            if self._socket.sendto(payload, self.path) != len(payload):
+            if self._write_datagram(payload) != len(payload):
                 self.receipt_errors += 1
         except OSError:
             self.receipt_errors += 1
@@ -370,6 +385,21 @@ class EventSender:
         finally:
             self._retrying.remove(provider)
 
+    def _advance(self, provider, count):
+        if provider not in self._sources:
+            self._sources[provider] = (uuid.uuid4().hex, 0)
+            if not self._closed:
+                self._receipt(provider)
+        source, previous = self._sources[provider]
+        self._sources[provider] = (source, previous + count)
+        self.sequence += count
+        return self._sources[provider]
+
+    def _skip_latency(self, count):
+        with self._lock:
+            self._advance("etrace-pytorch", count)
+            self.dropped += count
+
     def _send(self, fact, key=None, *, allow_yield=False, retry_budget_ms=None):
         if self._pid != os.getpid():
             raise RuntimeError("re-open EventSender after fork")
@@ -377,25 +407,18 @@ class EventSender:
         with self._lock:
             if key is not None and key in self._seen:
                 return False
-            # The solver binds each source instance to exactly one host and provider.
             provider = fact["provider"]
-            if provider not in self._sources:
-                self._sources[provider] = (uuid.uuid4().hex, 0)
-                if not self._closed:
-                    self._receipt(provider)
-            source, previous = self._sources[provider]
-            self._sources[provider] = (source, previous + 1)
-            self.sequence += 1
+            source, sequence = self._advance(provider, 1)
             if self._closed or provider in self._retrying:
                 self.dropped += 1
                 return False
-            fact["id"] = dict(source_instance=source, sequence=previous + 1)
+            fact["id"] = dict(source_instance=source, sequence=sequence)
             payload = json.dumps(fact, separators=(",", ":"), ensure_ascii=False).encode()
             if len(payload) <= 65536:
                 attempts = 26 if allow_yield else 1
                 for attempt in range(attempts):
                     try:
-                        if self._socket.sendto(payload, self.path) == len(payload):
+                        if self._write_datagram(payload) == len(payload):
                             self._sent[provider] = self._sent.get(provider, 0) + 1
                             if key is not None:
                                 self._seen[key] = None
@@ -588,20 +611,15 @@ class EventSender:
         if retry_budget_ms is not None and (not allow_yield or type(retry_budget_ms) is not int
                                             or not 1 <= retry_budget_ms <= 250):
             raise ValueError("latency retry budget requires yielding and 1 to 250 ms")
-        if kind not in ("STEP", "TTFT", "TPOT"):
-            raise ValueError("unsupported latency observation")
-        begin = _number(begin_ns, 63, 1)
-        end = _number(end_ns, 63, 1)
-        if end <= begin or end + self.error >= 1 << 63:
-            raise ValueError("invalid application time interval")
+        validate_latency(kind, begin_ns, end_ns, self.error)
 
         def stamp(ns):
             return dict(domain="unix", raw_ns=ns, normalized_ns=ns,
                         uncertainty_ns=self.error, calibration_epoch=1)
 
         return self._send(dict(schema_version=1, job_id=self.job, host_id=self.host,
-                               provider="etrace-pytorch", stamp=stamp(begin),
-                               observation=dict(kind=kind, end=stamp(end))), allow_yield=allow_yield,
+                               provider="etrace-pytorch", stamp=stamp(begin_ns),
+                               observation=dict(kind=kind, end=stamp(end_ns))), allow_yield=allow_yield,
                           retry_budget_ms=retry_budget_ms)
 
     def emit_dump(self, dump, *, rank, membership_epoch):

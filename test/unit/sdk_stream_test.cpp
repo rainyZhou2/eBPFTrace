@@ -95,13 +95,18 @@ private:
 	std::optional<std::string> old_;
 };
 
-TEST(SdkStreams, NativePublisherClosesOverRealDatagramSocket) {
+class SdkReceiveBatch : public ::testing::TestWithParam<uint32_t> {};
+
+TEST_P(SdkReceiveBatch, NativePublisherClosesOverRealDatagramSocket) {
 	testing::TempDir tmp;
 	const auto path = tmp / "events.sock";
 	telemetry::Registry reg(false);
 	FactPipeline pipeline({.host_id = "host", .job_id = "job"});
 	SdkSocket receiver(path, "host", pipeline, reg, 0, 0, 0, "job");
-	std::jthread run([&](std::stop_token stop) { receiver.run(stop); });
+	EXPECT_THROW(receiver.run({}, 0), Error);
+	EXPECT_THROW(receiver.run({}, SdkSocket::max_receive_batch + 1), Error);
+	const auto batch = GetParam();
+	std::jthread run([&](std::stop_token stop) { receiver.run(stop, batch); });
 	ScopedEnv socket("ETRACE_FACT_SOCKET", path);
 	ScopedEnv job("ETRACE_JOB_ID", "job");
 	ScopedEnv host("ETRACE_HOST_ID", "host");
@@ -127,6 +132,8 @@ TEST(SdkStreams, NativePublisherClosesOverRealDatagramSocket) {
 	EXPECT_FALSE(gap.has_first_time_ns());
 	EXPECT_FALSE(gap.has_last_time_ns());
 }
+
+INSTANTIATE_TEST_SUITE_P(SdkStreams, SdkReceiveBatch, ::testing::Values(1, 8, 16));
 
 TEST(FleetIdentity, RequiresBothPodAndFullContainerIdentity) {
 	const std::string uid = "737f8ab0-b6a8-4e11-97b1-07dd2393869c";

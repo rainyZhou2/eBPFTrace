@@ -29,7 +29,8 @@ public:
 		std::optional<StreamLoss> loss;
 	};
 	Result pulse(const StreamPulse& update, int pid, Clock::time_point now);
-	bool accepts(const std::string& source, const std::string& provider, int pid, uint64_t sequence) const;
+	bool accepts(const std::string& source, const std::string& provider, int pid, uint64_t sequence,
+	             bool require_open = false) const;
 	std::optional<StreamLoss> received(const std::string& source, uint64_t sequence);
 	std::vector<StreamLoss> expire(Clock::time_point now, bool stopping = false);
 

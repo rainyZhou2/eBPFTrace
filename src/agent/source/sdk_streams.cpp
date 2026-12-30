@@ -40,10 +40,11 @@ SdkStreams::Result SdkStreams::pulse(const StreamPulse& p, int pid, Clock::time_
 	return result;
 }
 
-bool SdkStreams::accepts(const std::string& source, const std::string& provider, int pid, uint64_t sequence) const {
+bool SdkStreams::accepts(const std::string& source, const std::string& provider, int pid, uint64_t sequence,
+                         bool require_open) const {
 	const auto it = streams_.find(source);
 	if (it == streams_.end())
-		return true;
+		return !require_open;
 	const auto& s = it->second;
 	return s.pid == pid && s.pulse.provider == provider && !s.pulse.closed && sequence > s.high;
 }

@@ -20,6 +20,8 @@
 #include <filesystem>
 #include <fstream>
 #include <sstream>
+#include <vector>
+#include "agent/source/latency_frame.h"
 #include "agent/source/process_scope.h"
 
 #include "platform/error.h"
@@ -172,9 +174,14 @@ void SdkSocket::advertise(const causality::v1::ContractCapabilities& remote) {
 		    std::ranges::find(remote.payload_tags(), static_cast<uint32_t>(tag)) != remote.payload_tags().end())
 			tags.push_back(tag);
 	}
+	struct stat ns{};
+	const auto ns_path = peer_pid_ ? "/proc/" + std::to_string(peer_pid_) + "/ns/pid" : "/proc/self/ns/pid";
+	const bool frames = !coverage_pid_ && !job_.empty() && ::stat(ns_path.c_str(), &ns) == 0;
 	auto data = nlohmann::json{
 	        {"contract_revision", tags.empty() ? 0 : 1},
 	        {"stream_receipts", coverage_pid_ || job_.empty() ? 0 : 1},
+	        {"latency_frame", frames ? 1 : 0},
+	        {"latency_pidns", frames ? ns.st_ino : 0},
 	        {"payload_tags",
 	         tags}}.dump();
 	if (data == advertised_)
@@ -349,6 +356,25 @@ bool SdkSocket::process(std::string_view bytes, int pid) {
 	constexpr std::string_view prefix = "ETRACE/1 ";
 	if (bytes.starts_with(prefix))
 		return pulse(bytes.substr(prefix.size()), pid);
+	if (bytes.starts_with(latency_magic)) {
+		if (coverage_pid_)
+			return false;
+		auto events = decode_latency_frame(bytes, job_, host_);
+		if (events.empty())
+			return false;
+		auto& first = events.front();
+		if (!streams_.accepts(first.id().source_instance(), first.provider(), pid, first.id().sequence(), true))
+			return false;
+		const bool scoped = assign_scope(first, pid);
+		if (!scoped)
+			first.clear_execution_scope();
+		for (size_t i = 1; scoped && i < events.size(); ++i)
+			*events[i].mutable_execution_scope() = first.execution_scope();
+		bool complete = true;
+		for (auto& event : events)
+			complete &= deliver(std::move(event), pid);
+		return complete;
+	}
 	namespace v1 = causality::v1;
 	v1::Event e;
 	if (!google::protobuf::json::JsonStringToMessage(bytes, &e).ok() || !causality::valid(e.id()) ||
@@ -425,6 +451,10 @@ bool SdkSocket::process(std::string_view bytes, int pid) {
 		    }))
 			return false;
 	}
+	return deliver(std::move(e), pid);
+}
+
+bool SdkSocket::deliver(causality::v1::Event e, int pid) {
 	const auto sequence = e.id().sequence();
 	const auto source = e.id().source_instance();
 	if (!streams_.accepts(source, e.provider(), pid, sequence) || !sink_.emit(std::move(e)).ok())
@@ -434,8 +464,24 @@ bool SdkSocket::process(std::string_view bytes, int pid) {
 	return true;
 }
 
-void SdkSocket::run(std::stop_token stop) {
-	std::array<char, 65536> data;
+void SdkSocket::run(std::stop_token stop, uint32_t batch) {
+	if (!batch || batch > max_receive_batch)
+		throw Error("invalid SDK receive batch");
+	struct Datagram {
+		std::array<char, 65536> data;
+		alignas(cmsghdr) char control[CMSG_SPACE(sizeof(ucred))];
+		iovec io;
+	};
+	std::vector<Datagram> buffers(batch);
+	std::vector<mmsghdr> messages(batch);
+	for (uint32_t i = 0; i < batch; ++i) {
+		auto& slot = buffers[i];
+		slot.io = {slot.data.data(), slot.data.size()};
+		auto& header = messages[i].msg_hdr;
+		header.msg_iov = &slot.io;
+		header.msg_iovlen = 1;
+		header.msg_control = slot.control;
+	}
 	pollfd poll_fd{fd_, POLLIN, 0};
 	auto next = SdkStreams::Clock::now() + 1s;
 	while (!stop.stop_requested()) {
@@ -452,40 +498,51 @@ void SdkSocket::run(std::stop_token stop) {
 			fail("poll");
 		if (!status)
 			continue;
-		for (int burst = 0; burst < 256 && !stop.stop_requested(); ++burst) {
-			iovec io{data.data(), data.size()};
-			alignas(cmsghdr) char control[CMSG_SPACE(sizeof(ucred))]{};
-			msghdr msg{};
-			msg.msg_iov = &io;
-			msg.msg_iovlen = 1;
-			msg.msg_control = control;
-			msg.msg_controllen = sizeof(control);
-			ssize_t count = ::recvmsg(fd_, &msg, 0);
-			if (count < 0 && errno == EINTR)
-				continue;
-			if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-				break;
-			if (count < 0)
-				fail("receive");
-			auto* header = CMSG_FIRSTHDR(&msg);
-			ucred sender{};
-			if (!header || header->cmsg_level != SOL_SOCKET || header->cmsg_type != SCM_CREDENTIALS ||
-			    header->cmsg_len != CMSG_LEN(sizeof(sender)) ||
-			    (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
-				rejected_.Increment();
-				continue;
+		const auto deadline = SdkStreams::Clock::now() + 2ms;
+		for (uint32_t remaining = 256;
+		     remaining && !stop.stop_requested() && SdkStreams::Clock::now() < deadline;) {
+			const auto limit = std::min(batch, remaining);
+			for (uint32_t i = 0; i < limit; ++i)
+				messages[i].msg_hdr.msg_controllen = sizeof(buffers[i].control);
+			int received;
+			if (batch == 1) {
+				const auto n = ::recvmsg(fd_, &messages.front().msg_hdr, MSG_DONTWAIT);
+				received = n < 0 ? -1 : 1;
+				if (n >= 0)
+					messages.front().msg_len = static_cast<unsigned>(n);
+			} else {
+				received = ::recvmmsg(fd_, messages.data(), limit, MSG_DONTWAIT, nullptr);
 			}
-			std::memcpy(&sender, CMSG_DATA(header), sizeof(sender));
-			pollfd peer{pid_fd_, POLLIN, 0};
-			if (sender.uid != peer_uid_ ||
-			    (peer_pid_ &&
-			     (static_cast<uint32_t>(sender.pid) != peer_pid_ || ::poll(&peer, 1, 0) != 0)) ||
-			    (coverage_pid_ &&
-			     (static_cast<uint32_t>(sender.pid) != coverage_pid_ || ::poll(&peer, 1, 0) != 0)) ||
-			    !process({data.data(), static_cast<size_t>(count)}, sender.pid))
-				rejected_.Increment();
-			else
-				received_.Increment();
+			if (received < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK))
+				break;
+			if (received < 0)
+				fail("receive");
+			if (!received)
+				break;
+			remaining -= received;
+			for (int i = 0; i < received; ++i) {
+				auto& msg = messages[i].msg_hdr;
+				auto* header = CMSG_FIRSTHDR(&msg);
+				ucred sender{};
+				if (!header || header->cmsg_level != SOL_SOCKET ||
+				    header->cmsg_type != SCM_CREDENTIALS ||
+				    header->cmsg_len != CMSG_LEN(sizeof(sender)) ||
+				    (msg.msg_flags & (MSG_TRUNC | MSG_CTRUNC))) {
+					rejected_.Increment();
+					continue;
+				}
+				std::memcpy(&sender, CMSG_DATA(header), sizeof(sender));
+				pollfd peer{pid_fd_, POLLIN, 0};
+				if (sender.uid != peer_uid_ ||
+				    (peer_pid_ &&
+				     (static_cast<uint32_t>(sender.pid) != peer_pid_ || ::poll(&peer, 1, 0) != 0)) ||
+				    (coverage_pid_ && (static_cast<uint32_t>(sender.pid) != coverage_pid_ ||
+				                       ::poll(&peer, 1, 0) != 0)) ||
+				    !process({buffers[i].data.data(), messages[i].msg_len}, sender.pid))
+					rejected_.Increment();
+				else
+					received_.Increment();
+			}
 		}
 	}
 	for (const auto& loss : streams_.expire(SdkStreams::Clock::now(), true))

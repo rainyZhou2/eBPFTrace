@@ -135,17 +135,19 @@
       "provider": "etrace-pytorch / etrace-pytorch-fr",
       "probes": [
         "live markers",
+        "latency observations",
         "Flight Recorder"
       ],
       "abi": "Event v1, runtime-specific snapshot",
       "minimum": "Python 3.10+, PyTorch snapshot compatibility must be tested",
       "activation": "Opt-in",
-      "setup": "EventSender and ProcessGroupTrace or trusted snapshot",
-      "evidence": "Collective arrival, enqueue and completion observations",
-      "limits": "Unsupported records, mismatched rank maps and late polling reduce precision.",
+      "setup": "EventSender, BufferedLatencySender, ProcessGroupTrace or trusted snapshot",
+      "evidence": "Collective markers and application STEP, TTFT and TPOT observations",
+      "limits": "Queue admission and socket submission cannot establish persistence. Unsupported records, mismatched rank maps and late polling reduce precision.",
       "source": "sdk/framework/etrace_flight_recorder.py#etrace-pytorch-fr",
       "tests": [
-        "test/sdk/test_framework.py#test_flight_recorder_real_shape_and_redaction"
+        "test/sdk/test_framework.py#test_flight_recorder_real_shape_and_redaction",
+        "test/sdk/test_latency_sender.py#test_overflow_keeps_the_final_gap_in_the_receipt"
       ],
       "validation": "contract",
       "deployment": "unverified"

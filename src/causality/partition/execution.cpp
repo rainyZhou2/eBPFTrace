@@ -4,6 +4,7 @@
 #include <deque>
 
 #include "analysis/path_witness.h"
+#include "causality/partition/collective_reduction.h"
 #include "causality/solved.h"
 #include "core/causality/facts.h"
 
@@ -125,12 +126,16 @@ v1::Diagnosis compare(const v1::WindowInput& input, const SolveBudget& budget, T
 		trial.status = Status::incomplete;
 		return reference;
 	}
-	// v1 collectives do not carry independent observed winner receipts.
-	for (const auto& node : reference.aggregate_nodes())
-		if (node.predicate() != v1::ALL) {
-			trial.status = Status::unsupported_gate;
+	const auto inventory = partition_inventory(budget.device_sources, budget);
+	if (inventory.status != Status::ok || inventory.pages.size() > 1) {
+		trial.status = inventory.status == Status::ok ? Status::incomplete : inventory.status;
+		return reference;
+	}
+	for (const auto& node : reference.aggregate_nodes()) {
+		trial.status = check_collective(node, budget);
+		if (trial.status != Status::ok)
 			return reference;
-		}
+	}
 	auto candidate = detail::build(input, budget, nullptr, nullptr, &trial).diagnosis;
 	if (budget.interrupted())
 		trial.status = Status::interrupted;

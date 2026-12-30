@@ -4,6 +4,7 @@
 
 #include "model/offcpu_evidence.h"
 #include "platform/digest.h"
+#include "wire/offcpu_kind.h"
 
 namespace etrace::collector {
 namespace {
@@ -65,19 +66,8 @@ void write_legacy_observations(causality::FactWriter& writer, std::string_view t
 		stamp(*interval->mutable_end(), legacy.end);
 		interval->set_evidence_ref(legacy.evidence_id.empty() ? model::offcpu_evidence_id(batch, job->second, i)
 		                                                      : legacy.evidence_id);
-		switch (legacy.reason) {
-			case model::OffCPUReason::blocked:
-				interval->set_kind(v1::ObservedInterval::OFF_CPU_BLOCKED);
-				break;
-			case model::OffCPUReason::preempted:
-				interval->set_kind(v1::ObservedInterval::OFF_CPU_PREEMPTED);
-				break;
-			case model::OffCPUReason::gpu:
-				interval->set_kind(v1::ObservedInterval::GPU_HOST_WAIT);
-				break;
-			default:
-				break;
-		}
+		if (auto kind = wire::offcpu_kind(legacy.reason))
+			interval->set_kind(*kind);
 		if (static_cast<size_t>(facts.events_size()) >= causality::kFactBatchLimit) {
 			flush();
 		}

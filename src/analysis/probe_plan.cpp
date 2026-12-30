@@ -1,4 +1,5 @@
 #include "analysis/probe_plan.h"
+#include "analysis/probe_catalog.h"
 #include "analysis/probe_cost.h"
 
 #include <algorithm>
@@ -14,10 +15,7 @@
 #include "platform/digest.h"
 
 namespace etrace::causality {
-namespace {
-
-using Catalog = std::map<std::string_view, const v1::SourceCapability*>;
-using Choices = std::map<std::string_view, const v1::SourceCapability*>;
+namespace probe_catalog {
 
 bool closure(const Catalog& catalog, const v1::SourceCapability& source, Choices& choices,
              std::set<std::string_view>& visiting, std::vector<const v1::SourceCapability*>& order) {
@@ -69,6 +67,14 @@ bool compatible(const Choices& selected) {
 	}
 	return true;
 }
+
+}  // namespace probe_catalog
+namespace {
+using probe_catalog::Catalog;
+using probe_catalog::Choices;
+using probe_catalog::closure;
+using probe_catalog::compatible;
+using probe_catalog::resolves;
 
 constexpr std::string_view kPlanner = "heuristic-v2";
 

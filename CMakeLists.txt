@@ -213,14 +213,15 @@ etrace_library(etrace_platform
        OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB)
 
 etrace_library(etrace_causality
-  SOURCES src/core/causality/facts.cpp src/core/causality/evidence.cpp src/core/causality/clock.cpp
+  SOURCES src/core/causality/facts.cpp src/core/causality/evidence.cpp src/core/causality/clock.cpp src/core/causality/trigger_validation.cpp
           src/causality/workload_graph.cpp src/causality/solver_policy.cpp src/causality/incremental.cpp src/causality/report.cpp src/causality/replay.cpp src/causality/replay_evidence.cpp src/causality/window.cpp src/causality/rules.cpp src/causality/discovery.cpp src/causality/collective_graph.cpp src/causality/resource_graph.cpp
           src/causality/partition/frontier.cpp src/causality/partition/run.cpp
-          src/causality/partition/window_graph.cpp src/causality/partition/shard.cpp src/causality/partition/execution.cpp src/causality/partition/components.cpp
+          src/causality/partition/window_graph.cpp src/causality/partition/shard.cpp src/causality/partition/execution.cpp src/causality/partition/components.cpp src/causality/partition/collective_reduction.cpp
           src/causality/manifest.cpp src/causality/stage_replay.cpp src/causality/interval_bounds.cpp src/causality/engine.cpp src/causality/impact.cpp src/causality/impact_delay.cpp
           src/analysis/collective.cpp src/analysis/membership.cpp src/analysis/critical_path.cpp src/analysis/stall.cpp src/analysis/device_coverage.cpp src/analysis/workload.cpp src/analysis/transfer.cpp src/analysis/storage_io.cpp src/analysis/topology.cpp
-          src/analysis/probe_plan.cpp src/analysis/probe_plan_feedback.cpp
-          src/analysis/probe_cost.cpp src/analysis/counterfactual.cpp src/analysis/chakra.cpp
+          src/analysis/probe_plan.cpp src/analysis/probe_plan_feedback.cpp src/analysis/probe_shadow.cpp
+          src/causality/attribution_path.cpp src/causality/attribution_gates.cpp src/core/causality/common_coverage.cpp
+          src/analysis/probe_cost.cpp src/analysis/counterfactual.cpp src/analysis/validation/holdout.cpp src/analysis/chakra.cpp
   DEPS etrace_digest etrace_causality_proto absl::flat_hash_map absl::flat_hash_set)
 etrace_library(etrace_model SOURCES src/model/model.cpp src/model/offcpu_evidence.cpp src/model/resource_attributes.cpp DEPS etrace_platform)
 etrace_library(etrace_wire SOURCES src/wire/wire.cpp DEPS etrace_model etrace_proto)

@@ -1,4 +1,5 @@
 #include "analysis/probe_cost.h"
+#include <algorithm>
 #include <set>
 
 namespace etrace::causality {
@@ -68,6 +69,15 @@ uint64_t ProbeBudget::normalized_delta(const ProbeBudget& base) const {
 			sum += static_cast<__uint128_t>(delta) * 1000000 / (limit_[i] - base.used_[i]);
 	}
 	return sum;
+}
+double ProbeBudget::bottleneck_delta(const ProbeBudget& base) const {
+	double largest = 0;
+	for (size_t i = 0; i < used_.size(); ++i) {
+		if (used_[i] > base.used_[i])
+			largest = std::max(largest,
+			                   static_cast<double>(used_[i] - base.used_[i]) / (limit_[i] - base.used_[i]));
+	}
+	return largest;
 }
 v1::ProbeCost ProbeBudget::total() const {
 	v1::ProbeCost c;

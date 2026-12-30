@@ -3,6 +3,20 @@
 {{- $ns := .Release.Namespace -}}
 {{- $replicas := int (include "etrace.graphWorkerReplicas" .) -}}
 {{- $leaseEnabled := eq (include "etrace.graphWorkerLeaseEnabled" .) "true" -}}
+{{- $worker := .Values.graphWorker -}}
+{{- if and $worker.partition.devicePages (not $worker.inventoryClaim) }}
+{{- fail "partition.devicePages requires a trusted inventoryClaim" }}
+{{- end }}
+{{- $cost := $worker.costScheduling -}}
+{{- if $cost.enabled }}
+{{- if gt (int $worker.batchLimit) (int $cost.capacity) }}{{ fail "batchLimit exceeds costScheduling.capacity" }}{{ end }}
+{{- if gt (len $cost.weights) (int $cost.capacity) }}{{ fail "too many costScheduling weights" }}{{ end }}
+{{- $seen := dict }}
+{{- range $cost.weights }}
+{{- if hasKey $seen .job }}{{ fail "duplicate job weight" }}{{ end }}
+{{- $_ := set $seen .job true }}
+{{- end }}
+{{- end }}
 {{- if $leaseEnabled }}
 apiVersion: v1
 kind: ServiceAccount
@@ -60,6 +74,23 @@ data:
     poll_interval: {{ .Values.graphWorker.pollInterval }}
     task_timeout: {{ int .Values.graphWorker.taskTimeoutSeconds }}s
     task_concurrency: {{ int .Values.graphWorker.taskConcurrency }}
+    {{- if or $cost.enabled (ne (int $worker.batchLimit) 8) }}
+    batch_limit: {{ int $worker.batchLimit }}
+    {{- end }}
+    {{- if $cost.enabled }}
+    cost_scheduling:
+      enabled: true
+      capacity: {{ int $cost.capacity }}
+      read_bytes_per_unit: {{ int64 $cost.readBytesPerUnit }}
+      cpu_us_per_unit: {{ int64 $cost.cpuUsPerUnit }}
+      weights: {{ toJson $cost.weights }}
+    {{- end }}
+    {{- if $worker.inventoryClaim }}
+    device_inventory_dir: /var/lib/etrace/inventory
+    {{- end }}
+    {{- if $worker.partition.devicePages }}
+    partition_device_pages: true
+    {{- end }}
     {{- if .Values.graphWorker.stageResults }}
     stage_results: true
     {{- end }}
@@ -100,6 +131,9 @@ data:
         username: "${CLICKHOUSE_USER}"
         password: "${CLICKHOUSE_PASSWORD}"
         causality_enabled: true
+        {{- if $worker.workerJobs }}
+        worker_jobs: {{ toJson $worker.workerJobs }}
+        {{- end }}
         auto_migrate: false
 ---
 apiVersion: v1
@@ -134,7 +168,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/config: {{ printf "%s-%v-%d-%s" .Values.global.clusterTier $leaseEnabled $replicas (toJson (pick .Values.graphWorker "stageResults" "partition" "taskTimeoutSeconds" "taskConcurrency" "pollInterval" "lease")) | sha256sum }}
+        checksum/config: {{ printf "%s-%v-%d-%s" .Values.global.clusterTier $leaseEnabled $replicas (toJson (pick $worker "stageResults" "partition" "taskTimeoutSeconds" "taskConcurrency" "pollInterval" "lease" "batchLimit" "costScheduling" "workerJobs" "inventoryClaim")) | sha256sum }}
         checksum/storage: {{ include "etrace.clickhouseConfig" . | sha256sum }}
       labels:
         {{- include "etrace.componentLabels" (dict "root" . "component" "graph-worker") | nindent 8 }}
@@ -219,6 +253,11 @@ spec:
             capabilities:
               drop: ["ALL"]
           volumeMounts:
+            {{- if $worker.inventoryClaim }}
+            - name: device-inventory
+              mountPath: /var/lib/etrace/inventory
+              readOnly: true
+            {{- end }}
             {{- if .Values.clickhouse.tlsCASecret }}
             - name: clickhouse-ca
               mountPath: /etc/etrace/clickhouse
@@ -228,6 +267,12 @@ spec:
               mountPath: /etc/etrace
               readOnly: true
       volumes:
+        {{- if $worker.inventoryClaim }}
+        - name: device-inventory
+          persistentVolumeClaim:
+            claimName: {{ $worker.inventoryClaim | quote }}
+            readOnly: true
+        {{- end }}
         {{- if .Values.clickhouse.tlsCASecret }}
         - name: clickhouse-ca
           secret:

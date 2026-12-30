@@ -1,5 +1,28 @@
 {{- if .Values.agent.enabled }}
 {{- $multi := .Values.agent.control.multiBindings }}
+{{- $host := .Values.agent.hostBudget }}
+{{- $permits := .Values.agent.planPermits }}
+{{- $rate := int64 .Values.agent.recoveryBytesPerSecond }}
+{{- if and $permits (or (not $multi.enabled) (not $host)) }}
+{{- fail "agent.planPermits requires hostBudget and multiBindings" }}
+{{- end }}
+{{- if and (or $host $rate) (ne .Values.agent.exporter.driver "grpc") }}
+{{- fail "hostBudget and recoveryBytesPerSecond require the gRPC exporter" }}
+{{- end }}
+{{- if $host }}
+{{- $control := .Values.agent.control }}
+{{- range $name := list "events_per_second" "export_bytes_per_second" "rss_bytes" "map_bytes" "cpu_millis" "bpf_cpu_millis" "write_bytes_per_second" }}
+{{- if or (le (int64 (get (default dict $host.capacity) $name)) 0) (le (int64 (get (default dict $host.base) $name)) 0) }}
+{{- fail (printf "hostBudget requires positive capacity and base for %s" $name) }}
+{{- end }}
+{{- if and $control.enabled (ne $name "write_bytes_per_second") (le (int64 (get $control.sessionBudget $name)) 0) }}
+{{- fail (printf "hostBudget requires a positive sessionBudget for %s" $name) }}
+{{- end }}
+{{- end }}
+{{- if ge $rate (int64 $host.capacity.export_bytes_per_second) }}
+{{- fail "recoveryBytesPerSecond must leave spare host export bandwidth" }}
+{{- end }}
+{{- end }}
 {{- $park := and .Values.agent.preflight.enabled (eq .Values.agent.preflight.mode "park") }}
 {{- if and $multi.enabled (or (not .Values.agent.control.enabled) (not .Values.tls.requireClientCert) (empty $multi.tenant) (empty $multi.clusterUID) (empty $multi.nodeUIDConfigMap)) }}
 {{- fail "Multi-binding control requires enabled control, mTLS, tenant, clusterUID and nodeUIDConfigMap" }}
@@ -31,6 +54,27 @@ data:
     spool:
       dir: /var/lib/etrace/spool
       max_bytes: {{ include "etrace.agentSpoolBytes" . }}
+      {{- if $rate }}
+      recovery_bytes_per_second: {{ $rate }}
+      {{- end }}
+    {{- if $host }}
+    host_budget:
+      directory: /var/lib/etrace/host-budget
+      {{- range $name, $limits := $host }}
+      {{ $name }}: {{ toJson $limits }}
+      {{- end }}
+    {{- end }}
+    {{- if $permits }}
+    plan_permits:
+      directory: /run/etrace-permits
+      authority: {{ $permits.authority | quote }}
+      site: {{ $permits.site | quote }}
+      rack: {{ $permits.rack | quote }}
+      domains: {{ toJson $permits.domains }}
+      topology_version: {{ int64 $permits.topologyVersion }}
+      tenant: {{ $multi.tenant | quote }}
+      cluster_uid: {{ $multi.clusterUID | quote }}
+    {{- end }}
     sources:
       - driver: offcpu
         options:
@@ -151,7 +195,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/config: {{ printf "%s-%s-%v-%s" .Values.global.clusterTier .Values.agent.exporter.driver .Values.tls.enabled (toJson .Values.agent.control) | sha256sum }}
+        checksum/config: {{ printf "%s-%s-%v-%s" .Values.global.clusterTier .Values.agent.exporter.driver .Values.tls.enabled (toJson (pick .Values.agent "control" "hostBudget" "planPermits" "recoveryBytesPerSecond" "spoolMaxBytes")) | sha256sum }}
       labels:
         {{- include "etrace.componentLabels" (dict "root" . "component" "agent") | nindent 8 }}
     spec:
@@ -335,6 +379,11 @@ spec:
               readOnly: true
             - name: spool
               mountPath: /var/lib/etrace
+            {{- if $permits }}
+            - name: plan-permits
+              mountPath: /run/etrace-permits
+              readOnly: true
+            {{- end }}
             {{- if .Values.agent.control.enabled }}
             - name: job-sockets
               mountPath: {{ .Values.agent.control.socketDir }}
@@ -371,6 +420,12 @@ spec:
           hostPath:
             path: {{ .Values.agent.hostSpoolPath }}
             type: DirectoryOrCreate
+        {{- if $permits }}
+        - name: plan-permits
+          hostPath:
+            path: /var/lib/etrace-permits
+            type: Directory
+        {{- end }}
         {{- if .Values.agent.control.enabled }}
         - name: job-sockets
           hostPath:

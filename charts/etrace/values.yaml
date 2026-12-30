@@ -100,6 +100,9 @@ agent:
   hostSpoolPath: /var/lib/etrace
   # null = auto-derived from global.clusterTier (small: 256Mi, medium: 512Mi, large: 1Gi)
   spoolMaxBytes: null
+  recoveryBytesPerSecond: 0
+  hostBudget: {}
+  planPermits: {}
   gpu:
     enabled: true
     libraryPatterns:
@@ -180,6 +183,15 @@ graphWorker:
   pollInterval: 2s
   taskTimeoutSeconds: 60
   taskConcurrency: 1
+  batchLimit: 8
+  workerJobs: []
+  inventoryClaim: ""
+  costScheduling:
+    enabled: false
+    capacity: 256
+    readBytesPerUnit: 1048576
+    cpuUsPerUnit: 10000
+    weights: []
   stageResults: false
   partition:
     shards: 0
@@ -188,6 +200,7 @@ graphWorker:
     routingEpoch: 0
     publish: false
     largeWindows: false
+    devicePages: false
   lease:
     ttl: 30s
     forceK8s: false

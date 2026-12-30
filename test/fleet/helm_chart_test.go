@@ -555,6 +555,87 @@ func TestPartitionWorkerRequiresLeasesAndPinnedRoute(t *testing.T) {
 	t.Fatal("missing graph worker configuration")
 }
 
+func TestWorkerDevicePagesAndCostScheduling(t *testing.T) {
+	worker := map[string]interface{}{}
+	overrides := map[string]interface{}{
+		"graphWorker": worker,
+		"auth":        map[string]interface{}{"existingSecret": "vault-auth"},
+		"clickhouse":  map[string]interface{}{"existingSecret": "vault-ch"},
+	}
+	render := func() (string, corev1.PodTemplateSpec) {
+		t.Helper()
+		objs, err := renderChart(t, overrides)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg string
+		var template corev1.PodTemplateSpec
+		for _, obj := range objs {
+			if data, ok, _ := unstructured.NestedString(obj.Object, "data", "graph-worker.yaml"); ok {
+				cfg = data
+			}
+			if obj.GetKind() == "StatefulSet" && strings.HasSuffix(obj.GetName(), "-graph-worker") {
+				var set appsv1.StatefulSet
+				data, err := obj.MarshalJSON()
+				if err != nil || json.Unmarshal(data, &set) != nil {
+					t.Fatal("cannot decode graph worker StatefulSet")
+				}
+				template = set.Spec.Template
+			}
+		}
+		if cfg == "" || template.Annotations["checksum/config"] == "" {
+			t.Fatal("missing graph worker config or checksum")
+		}
+		return cfg, template
+	}
+	cfg, _ := render()
+	for _, key := range []string{"partition_device_pages:", "device_inventory_dir:", "cost_scheduling:", "worker_jobs:"} {
+		if strings.Contains(cfg, key) {
+			t.Fatalf("unexpected default key %s", key)
+		}
+	}
+	worker["partition"] = map[string]interface{}{"devicePages": true}
+	if _, err := renderChart(t, overrides); err == nil || !strings.Contains(err.Error(), "inventoryClaim") {
+		t.Fatalf("missing inventory source accepted %v", err)
+	}
+	worker["inventoryClaim"] = "owned-inventory"
+	worker["workerJobs"] = []interface{}{"job-a", "job-b"}
+	_, unweighted := render()
+	cost := map[string]interface{}{"enabled": true, "capacity": 4, "weights": []interface{}{map[string]interface{}{"job": "job-a", "weight": 2}}}
+	worker["costScheduling"] = cost
+	if _, err := renderChart(t, overrides); err == nil || !strings.Contains(err.Error(), "batchLimit") {
+		t.Fatalf("incompatible batch size accepted %v", err)
+	}
+	worker["batchLimit"] = 4
+	cfg, pod := render()
+	if pod.Annotations["checksum/config"] == unweighted.Annotations["checksum/config"] {
+		t.Fatal("cost scheduling configuration did not trigger rollout")
+	}
+	for _, key := range []string{"partition_device_pages: true", "device_inventory_dir: /var/lib/etrace/inventory", "batch_limit: 4", "cost_scheduling:", "capacity: 4", "read_bytes_per_unit: 1048576", "cpu_us_per_unit: 10000", `weights: [{"job":"job-a","weight":2}]`, `worker_jobs: ["job-a","job-b"]`} {
+		if !strings.Contains(cfg, key) {
+			t.Fatalf("missing %s", key)
+		}
+	}
+	mounted, attached := false, false
+	for _, mount := range pod.Spec.Containers[0].VolumeMounts {
+		if mount.Name == "device-inventory" && mount.MountPath == "/var/lib/etrace/inventory" && mount.ReadOnly {
+			mounted = true
+		}
+	}
+	for _, volume := range pod.Spec.Volumes {
+		if claim := volume.PersistentVolumeClaim; volume.Name == "device-inventory" && claim != nil && claim.ReadOnly && claim.ClaimName == "owned-inventory" {
+			attached = true
+		}
+	}
+	if !mounted || !attached {
+		t.Fatal("missing read-only device inventory mount")
+	}
+	cost["weights"] = []interface{}{map[string]interface{}{"job": "job-a", "weight": 65}}
+	if _, err := renderChart(t, overrides); err == nil || !strings.Contains(err.Error(), "weight") {
+		t.Fatalf("invalid job weight accepted %v", err)
+	}
+}
+
 func TestStorageCutoverChangesEveryConsumerTemplate(t *testing.T) {
 	db := map[string]interface{}{"existingSecret": "vault-ch"}
 	collector := map[string]interface{}{}
@@ -693,5 +774,41 @@ func TestHelmMultiBindingIdentity(t *testing.T) {
 	tls["requireClientCert"] = false
 	if _, err := renderChart(t, opts); err == nil {
 		t.Fatal("accepted non-mTLS control")
+	}
+}
+
+func TestHelmAgentRecoveryAndPermits(t *testing.T) {
+	multi := map[string]interface{}{"enabled": true, "clusterUID": "east", "tenant": "lab", "nodeUIDConfigMap": "node-ids"}
+	control := map[string]interface{}{"multiBindings": multi}
+	permits := map[string]interface{}{"authority": "ops", "site": "east", "rack": "r1", "domains": []interface{}{"power"}, "topologyVersion": 5}
+	agent := map[string]interface{}{"control": control, "planPermits": permits, "recoveryBytesPerSecond": 32768}
+	opts := map[string]interface{}{"tls": map[string]interface{}{"requireClientCert": true}, "agent": agent}
+	if _, err := renderChart(t, opts); err == nil || !strings.Contains(err.Error(), "hostBudget") {
+		t.Fatalf("permits without host budget: %v", err)
+	}
+	session := map[string]interface{}{"events_per_second": 2000, "export_bytes_per_second": 1048576, "rss_bytes": 536870912, "map_bytes": 268435456, "cpu_millis": 100, "bpf_cpu_millis": 50}
+	control["sessionBudget"] = session
+	agent["hostBudget"] = map[string]interface{}{
+		"capacity": map[string]interface{}{"events_per_second": 100000, "export_bytes_per_second": 8388608, "write_bytes_per_second": 8388608, "rss_bytes": 2147483648, "map_bytes": 1073741824, "cpu_millis": 500, "bpf_cpu_millis": 250},
+		"base":     map[string]interface{}{"events_per_second": 50000, "export_bytes_per_second": 4194304, "write_bytes_per_second": 4194304, "rss_bytes": 1073741824, "map_bytes": 536870912, "cpu_millis": 200, "bpf_cpu_millis": 100},
+	}
+	rendered, err := renderChart(t, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	output := string(mustJSON(t, rendered))
+	for _, key := range []string{"plan_permits:", "recovery_bytes_per_second: 32768", "host_budget:", "topology_version: 5", "/var/lib/etrace/host-budget", "/run/etrace-permits", "/var/lib/etrace-permits"} {
+		if !strings.Contains(output, key) {
+			t.Errorf("missing %s", key)
+		}
+	}
+	agent["recoveryBytesPerSecond"] = 8388608
+	if _, err := renderChart(t, opts); err == nil {
+		t.Fatal("replay can starve current traffic")
+	}
+	agent["recoveryBytesPerSecond"] = 0
+	multi["enabled"] = false
+	if _, err := renderChart(t, opts); err == nil {
+		t.Fatal("accepted unscoped grants")
 	}
 }

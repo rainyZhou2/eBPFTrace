@@ -224,6 +224,25 @@ const std::string& ArchiveReader::id() const {
 const std::vector<uint16_t>& ArchiveReader::unknown_kinds() const {
 	return impl_->unknown;
 }
+std::string ArchiveReader::followup() const {
+	const pb::FrameEntry* summary = nullptr;
+	for (const auto& frame : index().frames()) {
+		if (frame.kind() != pb::PLAN_JOURNAL || frame.stream_id() != "followup" || !frame.segment_id().empty())
+			continue;
+		if (summary)
+			return "recurrence_unknown";
+		summary = &frame;
+	}
+	if (!summary)
+		return {};
+	pb::PlanJournal journal;
+	validation::parse(journal, read(summary->ordinal()));
+	const auto& kind = journal.event_kind();
+	if (journal.outcome().empty() && journal.plan_id() == summary->batch_or_object_id() &&
+	    (kind == "no_recurrence" || kind == "recurrence_observed" || kind == "recurrence_unknown"))
+		return kind;
+	return {};
+}
 std::string ArchiveReader::read(uint64_t ordinal) const {
 	check(ordinal && ordinal <= static_cast<uint64_t>(impl_->index.frames_size()), "invalid frame ordinal");
 	return impl_->read(impl_->index.frames(static_cast<int>(ordinal - 1)));

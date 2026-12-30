@@ -117,7 +117,7 @@ void LocalPlanStore::committed(const v1::FactBatch& batch) {
 	}
 	try {
 		history_.pin(id, id, duration_cast<milliseconds>(policy.before),
-		             duration_cast<milliseconds>(policy.after));
+		             duration_cast<milliseconds>(policy.after), toolkit::proto_json(request->target()));
 	} catch (const recorder::ArchiveLimit& e) {
 		++rejected_;
 		log_.warn("trigger pin rejected", {{"incident", id}, {"err", e}});

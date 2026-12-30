@@ -68,6 +68,78 @@ TEST_F(HistoryTest, RevisionChainAndIndexCursorRemainBoundToOriginalIncident) {
 	EXPECT_THROW(capture::open_publication(dir, other, "job", 1, "", 0), AccessDenied);
 }
 
+TEST_F(HistoryTest, LateProfileGetsImmutableRevisionAcrossRestart) {
+	std::string original;
+	{
+		History history(options, meta);
+		history.append(pb::BATCH, batch("first"), "first", "profile");
+		std::this_thread::sleep_for(5ms);
+		history.pin("incident", "request", 1s, 0ms);
+		const ArchiveReader first(history.publish("incident"));
+		original = first.id();
+		const auto cutoff = first.metadata().trigger_unix_ns();
+		auto append = [&](const std::string& id, int64_t end) {
+			v1::Batch sample;
+			sample.set_id(id);
+			sample.set_window_start_unix_nano(end - 1000);
+			sample.set_window_end_unix_nano(end);
+			history.append(pb::BATCH, sample.SerializeAsString(), id, "profile");
+		};
+		append("unrelated", cutoff + 5000000);
+		EXPECT_TRUE(history.ready().empty());
+		append("late", cutoff - 10000);
+		append("late", cutoff - 10000);
+	}
+	{
+		History recovered(options, meta);
+		ASSERT_EQ(recovered.ready(), std::vector<std::string>{"incident"});
+		const auto path = recovered.publish("incident");
+		EXPECT_EQ(path, dir / "revisions/incident.r2.etrace");
+		const ArchiveReader reader(path);
+		EXPECT_EQ(reader.metadata().revision(), 2u);
+		ASSERT_EQ(reader.metadata().parent_digests_size(), 1);
+		EXPECT_EQ(reader.metadata().parent_digests(0), original);
+		EXPECT_EQ(batches(path), (std::vector<std::string>{"first", "late"}));
+		EXPECT_TRUE(recovered.ready().empty());
+		EXPECT_EQ(ArchiveReader(dir / "incidents/incident.r1.etrace").id(), original);
+	}
+	History restarted(options, meta);
+	EXPECT_TRUE(restarted.ready().empty());
+	EXPECT_EQ(restarted.incident_status("incident").revision, 2u);
+	EXPECT_GE(capture::open_publication(dir, meta, "incident", 2, "", 0).file.get(), 0);
+	EXPECT_EQ(restarted.stats().archive_bytes, fs::file_size(dir / "incidents/incident.r1.etrace") +
+	                                                   fs::file_size(dir / "revisions/incident.r2.etrace"));
+}
+
+TEST_F(HistoryTest, ZeroLookbackPreservesOnlyTriggerAndDoesNotRearmAfterRecovery) {
+	const std::string target = R"({"source_instance":"linux","sequence":"3"})";
+	{
+		History history(options, meta);
+		history.append(pb::BATCH, batch("unrelated"), "unrelated", "profile");
+		causality::v1::FactBatch facts;
+		facts.set_batch_id("trigger");
+		facts.mutable_trigger()->mutable_target()->set_source_instance("linux");
+		facts.mutable_trigger()->mutable_target()->set_sequence(3);
+		auto* event = facts.add_events();
+		*event->mutable_id() = facts.trigger().target();
+		event->set_host_id(meta.host_id());
+		event->set_job_id(meta.job_id());
+		history.append(pb::FACT_BATCH, facts.SerializeAsString(), facts.batch_id(), "facts");
+		history.pin("alert", "once", 0ms, 0ms, target);
+	}
+	History recovered(options, meta);
+	recovered.pin("alert", "once", 0ms, 0ms, target);
+	const auto path = recovered.publish("alert");
+	const ArchiveReader reader(path);
+	EXPECT_EQ(reader.metadata().target(), target);
+	EXPECT_TRUE(batches(path).empty());
+	EXPECT_EQ(std::ranges::count(reader.index().frames(), pb::FACT_BATCH, &pb::FrameEntry::kind), 1);
+	recovered.pin("alert", "once", 0ms, 0ms, target);
+	EXPECT_TRUE(recovered.ready().empty());
+	EXPECT_EQ(recovered.stats().pins, 0u);
+	EXPECT_EQ(ArchiveReader(recovered.publish("alert")).id(), reader.id());
+}
+
 TEST_F(HistoryTest, DurableWithdrawalSurvivesRestartAndCannotReArm) {
 	options.history_bytes = 4 << 20;
 	{

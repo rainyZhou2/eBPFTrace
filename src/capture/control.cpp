@@ -270,10 +270,15 @@ Response ControlServer::handle(const json& body, agent::FactRuntime& facts) {
 	    (revision != 1 && (id.empty() || (op != "get-status" && op != "read-result" && op != "read-index"))))
 		return failure(2, "invalid incident or revision");
 	if ((op == "status" || op == "get-status") && !id.empty() && revision == 1) {
-		const auto state = history_.status(id);
-		if (state == "unknown")
+		const auto status = history_.incident_status(id);
+		if (status.state == "unknown")
 			return failure(2, "unknown incident id");
-		return {json{{"code", 0}, {"state", state}, {"incident_id", id}, {"revision", 1}}};
+		json reply{{"code", 0}, {"state", status.state}, {"incident_id", id}, {"revision", 1}};
+		if (status.revision)
+			reply["latest_revision"] = status.revision;
+		if (!status.followup.empty())
+			reply["followup"] = status.followup;
+		return {std::move(reply)};
 	}
 	if (id.empty() && (op == "status" || op == "get-status" || op == "top")) {
 		const auto stats = history_.stats();
@@ -501,14 +506,28 @@ void ControlServer::publish(std::stop_token stop, agent::FactRuntime& facts) {
 		for (const auto& id : history_.ready()) {
 			if (stop.stop_requested())
 				return;
-			std::vector<std::string> gaps;
-			if (facts.spool_bytes())
-				gaps.emplace_back("fact_delivery_pending");
-			if (facts.losses())
-				gaps.emplace_back("fact_delivery_loss");
-			if (tap_.lost())
-				gaps.emplace_back("profile_truncated");
 			try {
+				std::vector<std::string> gaps;
+				if (history_.status(id) == "pending") {
+					const auto deadline = steady_clock::now() + 2s;
+					if (!profile_barrier_.flush(stop, deadline - 1s))
+						gaps.emplace_back("profile_barrier_timeout");
+					const auto progress = facts.snapshot_barrier(stop, deadline);
+					if (!progress.facts)
+						gaps.emplace_back(progress.fact_loss ? "facts_barrier_loss"
+						                                     : "facts_barrier_timeout");
+					if (!progress.outcomes)
+						gaps.emplace_back(progress.outcome_loss ? "outcomes_barrier_loss"
+						                                        : "outcomes_barrier_timeout");
+					if (stop.stop_requested())
+						return;
+				}
+				if (facts.spool_bytes())
+					gaps.emplace_back("fact_delivery_pending");
+				if (facts.losses())
+					gaps.emplace_back("fact_delivery_loss");
+				if (tap_.lost())
+					gaps.emplace_back("profile_truncated");
 				history_.publish(id, gaps, seal_windows, stop);
 				++published_;
 				log_.info("local incident sealed", {{"incident", id}});

@@ -56,6 +56,7 @@ public:
 	const pb::ArchiveIndex& index() const;
 	const std::string& id() const;
 	const std::vector<uint16_t>& unknown_kinds() const;
+	std::string followup() const;
 	std::string read(uint64_t ordinal) const;
 
 private:

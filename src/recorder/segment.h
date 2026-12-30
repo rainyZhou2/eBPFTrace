@@ -22,6 +22,7 @@ struct Segment {
 inline constexpr uint64_t commit_bytes = 48;
 using Visitor = std::function<void(const Record&, uint64_t)>;
 Key key(const Record&);
+std::string revision_uuid(const std::string& parent_digest);
 std::string encode(const google::protobuf::Message&);
 void load(const std::filesystem::path&, google::protobuf::Message&, uint64_t max_bytes);
 void commit(const std::filesystem::path&, uint64_t offset, std::string_view encoded);

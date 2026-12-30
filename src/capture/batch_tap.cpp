@@ -1,9 +1,11 @@
 #include "capture/batch_tap.h"
 
+#include <google/protobuf/json/json.h>
 #include <algorithm>
 #include <map>
 
 #include "agent/delivery/flow_control.h"
+#include "core/causality/facts.h"
 #include "platform/digest.h"
 #include "platform/hex.h"
 #include "recorder/coverage.h"
@@ -169,7 +171,24 @@ void seal_windows(recorder::ArchiveWriter& writer, const std::vector<causality::
 	auto& meta = writer.metadata();
 	if (truncated)
 		meta.add_gaps("window_input_truncated");
-	auto windows = toolkit::build_windows(batches, meta.tenant(), meta.job_id(), {}, truncated || meta.gaps_size());
+	causality::v1::EventId target;
+	if (!meta.target().empty()) {
+		if (!google::protobuf::json::JsonStringToMessage(meta.target(), &target).ok() ||
+		    !causality::valid(target))
+			throw recorder::InvalidArchive("invalid local incident target");
+		const auto observed = std::ranges::any_of(batches, [&](const auto& batch) {
+			return std::ranges::any_of(batch.events(), [&](const auto& event) {
+				return causality::key(event.id()) == causality::key(target) && causality::valid(event);
+			});
+		});
+		if (!observed) {
+			meta.add_gaps("trigger_target_missing");
+			meta.set_reason("no_eligible_target");
+			return;
+		}
+	}
+	auto windows =
+	        toolkit::build_windows(batches, meta.tenant(), meta.job_id(), target, truncated || meta.gaps_size());
 	for (const auto& window : windows) {
 		auto bytes = window.SerializeAsString();
 		writer.append(pb::WINDOW_INPUT, bytes, sha256_hex(bytes), "window");

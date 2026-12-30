@@ -127,11 +127,23 @@ void frame(const pb::FrameEntry& entry, uint64_t length, const ReaderLimits& lim
 }
 
 void payload(const pb::FrameEntry& entry, std::string_view bytes, const pb::CaptureMetadata& meta,
-             const ReaderLimits& limits, const pb::ArchiveIndex* index) {
+             const ReaderLimits& limits, const pb::ArchiveIndex* index, pb::FrameEntry* timing) {
+	if (timing) {
+		timing->clear_event_begin_ns();
+		timing->clear_event_end_ns();
+	}
+	auto observe = [&](int64_t begin, int64_t end) {
+		if (!timing || begin <= 0 || begin > end)
+			return;
+		if (!timing->event_begin_ns() || begin < timing->event_begin_ns())
+			timing->set_event_begin_ns(begin);
+		timing->set_event_end_ns(std::max(end, timing->event_end_ns()));
+	};
 	switch (entry.kind()) {
 		case pb::BATCH: {
 			auto batch = decode<v1::Batch>(bytes, limits);
 			check(batch.id() == entry.batch_or_object_id(), "profile batch ID mismatch");
+			observe(batch.window_start_unix_nano(), batch.window_end_unix_nano());
 			check(batch.evidence_job().empty() || batch.evidence_job() == meta.job_id(),
 			      "batch outside capture scope");
 			break;
@@ -140,6 +152,15 @@ void payload(const pb::FrameEntry& entry, std::string_view bytes, const pb::Capt
 			auto batch = decode<causality::v1::FactBatch>(bytes, limits);
 			check(batch.batch_id() == entry.batch_or_object_id(), "fact batch ID mismatch");
 			events(batch.events(), meta);
+			if (timing) {
+				for (const auto& event : batch.events()) {
+					const auto& stamp = event.has_wait()          ? event.wait().end()
+					                    : event.has_observation() ? event.observation().end()
+					                                              : event.stamp();
+					if (stamp.has_normalized_ns())
+						observe(stamp.normalized_ns(), stamp.normalized_ns());
+				}
+			}
 			break;
 		}
 		case pb::WINDOW_INPUT:
@@ -169,6 +190,7 @@ void payload(const pb::FrameEntry& entry, std::string_view bytes, const pb::Capt
 			auto plan = decode<pb::PlanJournal>(bytes, limits);
 			if (!plan.outcome().empty()) {
 				auto outcome = decode<causality::v1::PlanOutcome>(plan.outcome(), limits);
+				observe(outcome.observed_ns(), outcome.observed_ns());
 				check(outcome.job_id() == meta.job_id() && outcome.plan_id() == plan.plan_id(),
 				      "plan receipt mismatch");
 			}

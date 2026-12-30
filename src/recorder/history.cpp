@@ -86,7 +86,8 @@ History::Impl::Impl(HistoryOptions opts, pb::CaptureMetadata meta)
 	lock = io::open(dir / ".lock", O_CREAT | O_RDWR);
 	if (::flock(lock.get(), LOCK_EX | LOCK_NB))
 		io::fail("exclusive recorder lock");
-	for (const char* area : {"wal", "history", "pins", "incidents", "withdrawals", "quarantine", "work"})
+	for (const char* area :
+	     {"wal", "history", "pins", "incidents", "revisions", "withdrawals", "quarantine", "work"})
 		ensure_directory(dir / area);
 	refill = monotonic_ns();
 	tokens = options.write_bytes_per_second;
@@ -126,6 +127,9 @@ void History::Impl::charge(uint64_t bytes) {
 bool History::Impl::pinned(const std::string& id) const {
 	for (const auto& [_, pin] : pins)
 		if (std::ranges::find(pin.segments(), id) != pin.segments().end())
+			return true;
+	for (const auto& [_, revision] : revisions)
+		if (std::ranges::find(revision.pin.segments(), id) != revision.pin.segments().end())
 			return true;
 	return false;
 }
@@ -206,6 +210,7 @@ void History::Impl::deliver(const internal::Record& record, std::string_view enc
 	counters.history_bytes += bytes;
 	++counters.archived;
 	extend(segment);
+	observe_late(record);
 }
 
 void History::Impl::append(pb::FrameEntry entry, std::string_view bytes) {
@@ -218,7 +223,7 @@ void History::Impl::append(pb::FrameEntry entry, std::string_view bytes) {
 	                  "unsupported rolling history record");
 	validation::limit(bytes.size() < options.segment_bytes, "record too large for segment");
 	try {
-		validation::payload(entry, bytes, identity, {});
+		validation::payload(entry, bytes, identity, {}, nullptr, &entry);
 	} catch (const ArchiveLimit& e) {
 		if (!entry.session_id().empty())
 			throw InvalidArchive(e.what());
@@ -234,7 +239,7 @@ void History::Impl::append(pb::FrameEntry entry, std::string_view bytes) {
 		entry.set_received_begin_ns(unix_ns());
 		entry.set_received_end_ns(entry.received_begin_ns());
 	}
-	entry.set_index_quality("receive_only");
+	entry.set_index_quality(entry.event_begin_ns() > 0 ? "event_range" : "receive_only");
 	validation::limit(seq < UINT64_MAX, "ingest sequence exhausted");
 	entry.set_first_seq(seq + 1);
 	entry.set_last_seq(seq + 1);

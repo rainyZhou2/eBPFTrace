@@ -176,6 +176,194 @@ TEST_F(LocalCapture, ProfileSplitPreservesOrdinalAndOpenWaitRemainsSeparate) {
 	EXPECT_EQ(open, 1u);
 }
 
+TEST_F(LocalCapture, SnapshotPreservesTriggerEvenWhenLongerWaitsExist) {
+	meta.set_target(R"({"source_instance":"linux","sequence":"1"})");
+	recorder::ArchiveWriter writer(path, meta);
+	v1::FactBatch input;
+	input.set_batch_id("times");
+	for (unsigned i = 1; i <= 5; ++i) {
+		auto& e = *input.add_events();
+		e.set_schema_version(1);
+		e.set_job_id(meta.job_id());
+		e.set_host_id(meta.host_id());
+		e.set_provider("etrace.offcpu");
+		e.mutable_id()->set_source_instance("linux");
+		e.mutable_id()->set_sequence(i);
+		auto stamp = [](auto* t, int64_t ns) {
+			t->set_domain("unix");
+			t->set_raw_ns(ns);
+			t->set_normalized_ns(ns);
+			t->set_uncertainty_ns(0);
+			t->set_calibration_epoch(1);
+		};
+		stamp(e.mutable_stamp(), 100000000);
+		stamp(e.mutable_observation()->mutable_end(), 100000000 + i * 1000000);
+		e.mutable_observation()->set_kind(v1::ObservedInterval::OFF_CPU_BLOCKED);
+		e.mutable_observation()->set_evidence_ref(std::string(64, 'a'));
+	}
+	seal_windows(writer, {input}, false);
+	writer.finish();
+	recorder::ArchiveReader reader(path);
+	ASSERT_EQ(reader.metadata().window_ids_size(), 1);
+	for (const auto& entry : reader.index().frames()) {
+		if (entry.kind() != pb::WINDOW_INPUT)
+			continue;
+		v1::WindowInput window;
+		ASSERT_TRUE(window.ParseFromString(reader.read(entry.ordinal())));
+		EXPECT_EQ(window.target().sequence(), 1u);
+	}
+}
+
+TEST_F(LocalCapture, ProfileBarrierCompletesEmptyIntervalsAndStopsPromptly) {
+	struct EmptySource : agent::Source {
+		std::atomic<unsigned> calls = 0;
+		std::string name() const override { return "empty"; }
+		void start() override {}
+		void collect(model::Batch&) override { ++calls; }
+		void close() override {}
+	} source;
+	agent::ProcessorChain processors;
+	BatchTap tap([](auto, auto, const auto&, const auto&) { FAIL() << "unexpected empty batch write"; }, 1024);
+	doctor::CollectionBarrier barrier;
+	doctor::Session session{source, processors, tap, {}};
+	session.interval = 60s;
+	session.barrier = &barrier;
+	std::jthread worker([&](std::stop_token stop) { session.run(stop, 60s); });
+	EXPECT_TRUE(barrier.flush({}, steady_clock::now() + 2s));
+	EXPECT_TRUE(barrier.flush({}, steady_clock::now() + 2s));
+	EXPECT_EQ(source.calls.load(), 2u);
+	worker.request_stop();
+	worker.join();
+	EXPECT_FALSE(barrier.flush(worker.get_stop_token(), steady_clock::now() + 2s));
+}
+
+TEST_F(LocalCapture, SnapshotBarrierFlushesWithoutWaitingForBaselineIntervalAndRejectsQuarantine) {
+	cfg.facts.linux_events = false;
+	cfg.facts.batch.max_delay = 5s;
+	auto logger = log::Logger::discard();
+	telemetry::Registry metrics(false);
+	std::atomic<bool> reject = false;
+	std::atomic<int> archived = 0;
+	Append append = [&](auto, auto, const auto&, const auto&) {
+		if (reject.exchange(false))
+			throw recorder::Conflict("duplicate test identity");
+		++archived;
+	};
+	agent::FactRuntime runtime(cfg.facts, local_delivery(append, cfg.frame_limit(), nullptr), meta.host_id(),
+	                           (dir / "delivery").string(), cfg.fact_wal(), {}, {logger, metrics, "/proc"});
+	std::jthread collect([&](std::stop_token stop) { runtime.collect(stop); });
+	std::jthread deliver([&](std::stop_token stop) { runtime.ship(stop); });
+	auto flush = [&] { return runtime.snapshot_barrier({}, steady_clock::now() + 2s); };
+	auto first = flush();
+	EXPECT_TRUE(first.facts && first.outcomes);
+	ASSERT_GT(archived.load(), 0);
+	auto sample = [&] {
+		model::Batch b;
+		b.resource = {meta.host_id(), meta.session_id(), "test", {}};
+		b.id = "batch-" + random_hex(4);
+		auto& event = b.events.emplace_back();
+		event.task.pid = getpid();
+		event.task.tid = getpid();
+		event.reason = model::OffCPUReason::blocked;
+		event.start = now() - 4ms;
+		event.end = now();
+		runtime.observe(b);
+	};
+	reject = true;
+	sample();
+	auto quarantined = flush();
+	EXPECT_FALSE(quarantined.facts);
+	EXPECT_GT(runtime.delivery_losses(), 0u);
+	reject = false;
+	const auto count = archived.load();
+	sample();
+	auto last = flush();
+	EXPECT_TRUE(last.facts && last.outcomes);
+	EXPECT_GT(archived.load(), count);
+	std::stop_source cancelled;
+	cancelled.request_stop();
+	auto stopped = runtime.snapshot_barrier(cancelled.get_token(), steady_clock::now() + 2s);
+	EXPECT_FALSE(stopped.facts || stopped.outcomes);
+}
+
+TEST_F(LocalCapture, NoRecurrenceRequiresActivatedProbeAndSettledDelivery) {
+	auto run = [&](const std::string& incident, bool pending, bool revoked, bool recurred = false) {
+		auto options = cfg.recorder;
+		options.state_dir = dir / incident;
+		recorder::History history(options, meta);
+		auto trigger = [&](bool child) {
+			v1::FactBatch batch;
+			batch.set_batch_id(child ? "child" : "parent");
+			auto& event = *batch.add_events();
+			event.set_host_id(meta.host_id());
+			event.set_job_id(meta.job_id());
+			event.mutable_stamp()->set_normalized_ns(child ? 1200 : 100);
+			event.mutable_wait()->mutable_end()->set_normalized_ns(child ? 1400 : 300);
+			event.mutable_id()->set_source_instance("linux");
+			event.mutable_id()->set_sequence(child ? 2 : 1);
+			auto& intent = *batch.mutable_trigger();
+			*intent.mutable_target() = event.id();
+			intent.set_comparison("same-workload");
+			if (child) {
+				event.set_capture_ref("active");
+				intent.set_reason("followup");
+				intent.set_parent_id(incident);
+				intent.set_parent_revision(1);
+				intent.set_capture_ref("active");
+				intent.set_fence(2);
+				intent.set_policy_epoch(4);
+			}
+			history.append(pb::FACT_BATCH, batch.SerializeAsString(), batch.batch_id(), "facts");
+		};
+		trigger(false);
+		auto receipt = [&](const std::string& state) {
+			v1::PlanOutcome value;
+			value.set_state(state);
+			value.set_job_id(meta.job_id());
+			value.set_host(meta.host_id());
+			value.set_diagnosis_id(incident);
+			value.set_revision(1);
+			value.set_plan_id("active");
+			value.set_started_ns(1000);
+			value.set_fence(2);
+			value.set_policy_epoch(4);
+			if (state == "APPLIED")
+				value.add_active_probes("sched_detail");
+			else {
+				value.set_delivery_revision(1);
+				value.set_stopped_ns(2000);
+				auto& source = *value.add_deliveries();
+				source.set_source("sched_detail");
+				source.set_pending(pending);
+			}
+			pb::PlanJournal journal;
+			journal.set_event_kind(state);
+			journal.set_plan_id(value.plan_id());
+			journal.set_outcome(value.SerializeAsString());
+			history.append(pb::PLAN_JOURNAL, journal.SerializeAsString(), state, "outcomes");
+		};
+		receipt("APPLIED");
+		if (recurred)
+			trigger(true);
+		receipt(revoked ? "REVOKED" : "EXPIRED");
+		history.pin(incident, "request", 1s, 0ms, R"({"source_instance":"linux","sequence":"1"})");
+		recorder::ArchiveReader reader(history.publish(incident));
+		EXPECT_EQ(history.incident_status(incident).followup, reader.followup());
+		for (const auto& entry : reader.index().frames()) {
+			if (entry.stream_id() != "followup")
+				continue;
+			pb::PlanJournal journal;
+			if (journal.ParseFromString(reader.read(entry.ordinal())))
+				return journal.event_kind();
+		}
+		return std::string{};
+	};
+	EXPECT_EQ(run("clean", false, false), "no_recurrence");
+	EXPECT_EQ(run("pending", true, false), "recurrence_unknown");
+	EXPECT_EQ(run("cancelled", false, true), "recurrence_unknown");
+	EXPECT_EQ(run("observed", false, false, true), "recurrence_observed");
+}
+
 TEST_F(LocalCapture, LocalWalAndSnapshotUsePeerScopedReadOnlyFile) {
 	cfg.facts.linux_events = false;
 	recorder::History history(cfg.recorder, meta);
@@ -256,6 +444,8 @@ TEST_F(LocalCapture, LocalWalAndSnapshotUsePeerScopedReadOnlyFile) {
 	EXPECT_EQ(::fcntl(result.file.get(), F_GETFL) & O_ACCMODE, O_RDONLY);
 	recorder::ArchiveReader reader(path);
 	EXPECT_EQ(reader.id(), recorder::ArchiveReader(result.file.get()).id());
+	for (const auto* reason : {"profile_barrier_timeout", "facts_barrier_timeout", "outcomes_barrier_timeout"})
+		EXPECT_NE(std::ranges::find(reader.metadata().gaps(), reason), reader.metadata().gaps().end());
 	ASSERT_EQ(reader.metadata().window_ids_size(), 1);
 	EXPECT_EQ(reader.metadata().job_id(), meta.job_id());
 	ASSERT_EQ(event.evidence_id, model::offcpu_evidence_id(b, meta.job_id(), 0));

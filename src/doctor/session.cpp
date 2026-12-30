@@ -7,6 +7,25 @@
 
 namespace etrace::doctor {
 
+bool CollectionBarrier::flush(std::stop_token stop, std::chrono::steady_clock::time_point deadline) {
+	std::unique_lock lock(mutex_);
+	const auto generation = ++requested_;
+	changed_.notify_all();
+	return changed_.wait_until(lock, stop, deadline, [&] { return completed_ >= generation; });
+}
+
+uint64_t CollectionBarrier::wait(std::stop_token stop, std::chrono::steady_clock::time_point wake) {
+	std::unique_lock lock(mutex_);
+	changed_.wait_until(lock, stop, wake, [&] { return requested_ > completed_; });
+	return requested_;
+}
+
+void CollectionBarrier::complete(uint64_t generation) {
+	std::lock_guard lock(mutex_);
+	completed_ = generation;
+	changed_.notify_all();
+}
+
 Window Session::run(std::stop_token st, Duration d) {
 	Window w;
 	w.start = now();
@@ -17,7 +36,10 @@ Window Session::run(std::stop_token st, Duration d) {
 	std::condition_variable_any cv;
 	while (true) {
 		auto wake = std::min(next, deadline);
-		{
+		uint64_t generation = 0;
+		if (barrier)
+			generation = barrier->wait(st, wake);
+		else {
 			std::unique_lock lock(mu);
 			cv.wait_until(lock, st, wake, [] { return false; });
 		}
@@ -30,7 +52,10 @@ Window Session::run(std::stop_token st, Duration d) {
 		}
 		collect(w, last);
 		last = now();
-		next += interval;
+		if (barrier)
+			barrier->complete(generation);
+		if (next <= std::chrono::steady_clock::now())
+			next += interval;
 	}
 	collect(w, last);
 	w.end = now();

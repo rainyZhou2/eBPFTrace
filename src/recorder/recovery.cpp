@@ -55,9 +55,45 @@ void History::Impl::restore_incidents() {
 		ArchiveReader reader(path);
 		const auto& meta = reader.metadata();
 		check_owner(meta, identity);
-		validation::check(archive(meta.incident_id()) == path, "incident filename mismatch");
-		published.emplace(meta.incident_id(), Publication{meta.request_id(), same_scope(meta)});
+		validation::check(meta.revision() == 1 && archive(meta.incident_id()) == path,
+		                  "incident filename mismatch");
+		published.emplace(meta.incident_id(),
+		                  Publication{meta.request_id(), same_scope(meta), 1, reader.id(), reader.followup()});
+		restore_revision(reader);
 		counters.archive_bytes += fs::file_size(path);
+	}
+}
+void History::Impl::restore_revisions() {
+	for (auto& [id, previous] : published) {
+		std::string revision_scope = previous.same_scope ? scope : std::string{};
+		while (previous.revision < 32) {
+			const auto path = revision_path(id, previous.revision + 1);
+			if (fs::exists(path.string() + ".partial"))
+				quarantine(path.string() + ".partial");
+			if (!fs::exists(path))
+				break;
+			ArchiveReader reader(path);
+			const auto& meta = reader.metadata();
+			// Externally installed revisions have their own retention owner.
+			if (meta.archive_uuid() != internal::revision_uuid(previous.digest)) {
+				revisions.erase(id);
+				break;
+			}
+			check_owner(meta, identity);
+			if (revision_scope.empty())
+				revision_scope = scope_key(ArchiveReader(archive(id)).metadata());
+			validation::check(
+			        meta.incident_id() == id && meta.revision() == previous.revision + 1 &&
+			                meta.request_id() == previous.request_id && scope_key(meta) == revision_scope &&
+			                !meta.parent_digests().empty() &&
+			                meta.parent_digests(meta.parent_digests_size() - 1) == previous.digest,
+			        "invalid incident revision chain");
+			++previous.revision;
+			previous.digest = reader.id();
+			previous.followup = reader.followup();
+			restore_revision(reader);
+			counters.archive_bytes += fs::file_size(path);
+		}
 	}
 }
 void History::Impl::restore_withdrawals() {
@@ -157,6 +193,9 @@ void History::Impl::restore_segments() {
 			io::publish(dir.get(), path.filename(), segment.id + ".seg");
 		}
 		validation::limit(segment.keys.size() + committed.size() <= 262144, "too many history keys");
+		if (!revisions.empty())
+			internal::scan(path.parent_path() / (segment.id + ".seg"), options.segment_bytes, false,
+			               [&](const auto& record, uint64_t) { observe_late(record); });
 		for (size_t i = 0; i < segment.keys.size(); ++i)
 			validation::check(committed.emplace(segment.keys[i], digests[i]).second,
 			                  "duplicate history record");
@@ -224,6 +263,14 @@ void History::Impl::expire() {
 			++it;
 			continue;
 		}
+		revisions.erase(it->first);
+		while (it->second.revision > 1) {
+			const auto revision = revision_path(it->first, it->second.revision);
+			const auto bytes = fs::file_size(revision);
+			io::remove(revision);
+			counters.archive_bytes -= bytes;
+			--it->second.revision;
+		}
 		const auto size = fs::file_size(path);
 		io::remove(path);
 		counters.archive_bytes -= size;
@@ -257,6 +304,7 @@ void History::Impl::recover() {
 	io::replace(file, raw);
 	counters.write_bytes += raw.size();
 	restore_incidents();
+	restore_revisions();
 	restore_withdrawals();
 	restore_pins();
 	restore_segments();

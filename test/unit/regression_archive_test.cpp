@@ -14,6 +14,29 @@
 namespace etrace::recorder::test {
 namespace {
 namespace fv = causality::v1;
+TEST_F(RecorderFixture, FollowupIsAnUnverifiedObservationAndCannotGrantCapabilities) {
+	auto read = [&](const std::string& name, const std::vector<std::string>& kinds) {
+		ArchiveWriter writer(dir / name, meta);
+		for (const auto& kind : kinds) {
+			pb::PlanJournal row;
+			row.set_plan_id("decision-" + kind);
+			row.set_event_kind(kind);
+			writer.append(pb::PLAN_JOURNAL, row.SerializeAsString(), row.plan_id(), "followup");
+		}
+		writer.finish();
+		return toolkit::analyze(ArchiveReader(dir / name));
+	};
+	auto observed = read("one.etrace", {"no_recurrence"});
+	ASSERT_TRUE(observed.contains("followup"));
+	EXPECT_EQ(observed.at("followup").at("state"), "no_recurrence");
+	EXPECT_EQ(observed.at("followup").at("source_trust"), "unverified");
+	EXPECT_EQ(observed.at("status"), "PARTIAL");
+	EXPECT_TRUE(observed.at("claims").empty());
+	EXPECT_FALSE(read("other.etrace", {"APPLIED"}).contains("followup"));
+	EXPECT_EQ(read("ambiguous.etrace", {"no_recurrence", "recurrence_observed"}).at("followup").at("state"),
+	          "recurrence_unknown");
+}
+
 class RegressionArchiveTest : public RecorderFixture {
 public:
 	fs::path golden = fs::path(ETRACE_SOURCE_DIR) / "test/toolkit/golden/wait.etrace";

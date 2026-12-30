@@ -1,6 +1,8 @@
 #pragma once
 
+#include <condition_variable>
 #include <functional>
+#include <mutex>
 #include <stop_token>
 #include <vector>
 
@@ -11,6 +13,19 @@
 #include "storage/storage.h"
 
 namespace etrace::doctor {
+
+class CollectionBarrier {
+public:
+	bool flush(std::stop_token stop, std::chrono::steady_clock::time_point deadline);
+
+private:
+	friend struct Session;
+	uint64_t wait(std::stop_token stop, std::chrono::steady_clock::time_point wake);
+	void complete(uint64_t generation);
+	std::mutex mutex_;
+	std::condition_variable_any changed_;
+	uint64_t requested_ = 0, completed_ = 0;
+};
 
 struct Window {
 	Time start{};
@@ -43,6 +58,7 @@ struct Session {
 
 	std::function<void(model::Batch&)> observe;
 	std::function<bool()> valid_target;
+	CollectionBarrier* barrier = nullptr;
 
 	Window run(std::stop_token st, Duration d);
 

@@ -308,6 +308,8 @@ struct CaptureSession {
 		model::Resource resource{meta.host_id(), meta.session_id(), meta.build_version(), {}};
 		agent::policy::Traffic traffic;
 		doctor::Session session{source, processors, tap, resource};
+		if (server)
+			session.barrier = &server->profile_barrier();
 		session.interval = interval;
 		session.skip_pid = getpid();
 		session.log = log;

@@ -34,6 +34,7 @@ public:
 	void serve(std::stop_token stop, agent::FactRuntime& facts);
 	void update(const RuntimeSample& sample);
 	void publish(std::stop_token stop, agent::FactRuntime& facts);
+	doctor::CollectionBarrier& profile_barrier() { return profile_barrier_; }
 
 private:
 	Response handle(const nlohmann::json& body, agent::FactRuntime& facts);
@@ -46,6 +47,7 @@ private:
 	recorder::io::File lock_, socket_;
 	std::mutex usage_mutex_;
 	RuntimeSample usage_;
+	doctor::CollectionBarrier profile_barrier_;
 	std::atomic<uint64_t> published_{0}, failed_{0};
 };
 

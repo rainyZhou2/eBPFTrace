@@ -34,8 +34,22 @@ struct History::Impl {
 	struct Publication {
 		std::string request_id;
 		bool same_scope;
+		uint32_t revision = 1;
+		std::string digest;
+		std::string followup;
+	};
+	struct Revision {
+		internal::Pin pin;
+		uint64_t through = 0;
 	};
 	std::map<std::string, Publication> published, withdrawals;
+	std::map<std::string, Revision> revisions;
+	void watch(const internal::Pin& pin, uint64_t through);
+	void observe_late(const internal::Record& record);
+	void restore_revision(const ArchiveReader& reader);
+	void restore_revisions();
+	fs::path revision_path(const std::string& id, uint32_t revision) const;
+	bool revision_ready(const std::string& id) const;
 	static constexpr size_t max_withdrawals = 4096;
 	void restore_withdrawals();
 	std::string publishing;
@@ -78,5 +92,6 @@ struct History::Impl {
 
 int64_t monotonic_ns();
 int64_t unix_ns();
+bool overlaps_cutoff(const internal::Pin& pin, const internal::Record& record);
 void check_id(const std::string&);
 }  // namespace etrace::recorder

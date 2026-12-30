@@ -42,6 +42,12 @@ struct HistoryStats {
 	uint64_t dropped = 0, quarantined = 0, available_before_ms = 0, write_bytes = 0;
 };
 
+struct IncidentStatus {
+	std::string state;
+	uint32_t revision = 0;
+	std::string followup;
+};
+
 class History {
 public:
 	using Enrich = std::function<void(ArchiveWriter&, const std::vector<causality::v1::FactBatch>&, bool)>;
@@ -57,13 +63,14 @@ public:
 	void account_delivery_write(uint64_t bytes);
 	void mark_gap(const std::string& reason);
 	void pin(std::string incident_id, std::string request_id, std::chrono::milliseconds before,
-	         std::chrono::milliseconds after);
+	         std::chrono::milliseconds after, std::string target = {});
 	std::filesystem::path publish(const std::string& incident_id, std::vector<std::string> gaps = {},
 	                              Enrich enrich = {}, std::stop_token stop = {});
 	std::vector<std::string> ready() const;
 	void cancel(const std::string& incident_id);
 	std::string cancel_capture(const std::string& incident_id);
 	std::string status(const std::string& incident_id) const;
+	IncidentStatus incident_status(const std::string& incident_id) const;
 	HistoryStats stats() const;
 
 private:

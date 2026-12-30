@@ -145,6 +145,8 @@ Json analyze(const recorder::ArchiveReader& reader, const Request& req) {
 	                 {"peer_gpu_impact_ns", nullptr},
 	                 {"recoverable_idle_ns", nullptr}}}};
 	Json gaps = meta.gaps();
+	if (auto followup = reader.followup(); !followup.empty())
+		result["followup"] = {{"state", followup}, {"source_trust", "unverified"}};
 	for (const auto& source : meta.missing_sources())
 		gaps.push_back("missing_source:" + source);
 	if (meta.interrupted())

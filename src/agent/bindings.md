@@ -1,0 +1,18 @@
+# Fleet binding sets
+
+Enable `control.multi_bindings` only on full Linux agents with host PID and cgroup visibility. Keep it disabled during mixed-version rollouts until the Operator can negotiate v2. A node needs a readable unified cgroup v2 hierarchy under `/sys/fs/cgroup`, access to the target's `/proc/<pid>/{stat,maps,ns/pid,cgroup}`, pidfd support and sufficient probe and socket permissions. An unverified target fails independently.
+
+## Scope and capacity
+
+Set `control.tenant` to the tenant authorized by the configured gRPC transport, `control.cluster_uid` to the cluster identity and `control.node_uid` to the Kubernetes Node UID. These are trusted deployment values. A single agent uses one collector credential and one tenant. Use separate agents and disjoint private spool and socket roots for distinct tenants. Configure `control.require_pod_identity`, a nonempty probe allowlist, control TLS with a client CA and required client certificates, and a dedicated bearer token. Keep control and collector credentials separate.
+
+Each process uses independent probes, a session resource reservation and optionally `<control.socket_dir>/<job_id>/events.<host_tgid>.sock`. The trusted launcher supplies that socket path. Expose only the authorized job directory to the workload. The sender must pass kernel PID and UID checks. The node verifies membership, birth in nanoseconds, PID namespace inode, pidfd liveness and the original process memory mapping. Loss of verified identity closes admission. `control.max_sessions` and `control.session_budget` apply across both protocol versions. Budget storage separately for every live and retained partition. Profile the per-event identity checks under the intended workload before increasing density.
+
+## Protocol and recovery
+
+- Negotiate `GET /api/v2/control/status`. Require `binding_sets_v2`, verify the node UID and boot ID against inventory, and use the returned `agent_instance` on every request. A restarted agent rejects old envelopes. Unsupported agents reject v2.
+- POST to `/api/v2/control/bind`, `/api/v2/control/renew` and `/api/v2/control/unbind`. Each JSON object contains `agent_instance` and `entries`, with a limit of 64 items and 256 KiB. Read every receipt, including when the HTTP status is 200. Outstanding work may exceed the five-second admission deadline. Later items are rejected with `deadline`.
+- The request identity comprises `controller_uid`, `binding_id`, positive `generation` and an increasing decimal `request_id`. Retry a lost response with identical bytes. A repeated request cannot extend the lease. Renew every 30 seconds. After 90 seconds without renewal use a higher generation. Explicitly unbind the previous generation before changing policy. Omissions leave the previous lease unchanged.
+- The agent retains generation fences for up to 65,536 distinct identities per instance. Monitor `binding_fences`, `binding_fence_limit` and `budget_rejections`. At capacity new identities fail closed. Drain the agent before rotating it. Reconcile all desired bindings after rediscovery.
+- Shutdown closes admission, joins workers, flushes and attempts bounded delivery. Inspect `retained_bytes` on final flush errors. The same host boot and binding reopen `<spool>/binding-<sha256(boot_id + "/" + binding_id)>` and replay queued records under their original source IDs. Retired bindings leave closed WALs for operator recovery. Preserve these directories and track free space. Live session status excludes retired partitions.
+- To roll back, stop creating new bindings, explicitly revoke current generations, verify closed receipts and retained WALs, then disable `multi_bindings`. Legacy job deletion cannot revoke a v2 binding.

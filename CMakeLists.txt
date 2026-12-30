@@ -266,12 +266,12 @@ etrace_library(etrace_symbol
 etrace_library(etrace_unwind SOURCES src/unwind/unwind.cpp src/unwind/sframe.cpp src/unwind/cpython.cpp DEPS etrace_symbol)
 etrace_library(etrace_agent
   SOURCES src/agent/pipeline.cpp src/agent/plugins.cpp src/agent/policy.cpp
-          src/agent/policy/capture.cpp src/agent/source/time_sync.cpp src/agent/policy/cai.cpp src/agent/policy/control_loop.cpp src/agent/policy/cluster_profile.cpp src/agent/policy/session_budget.cpp src/agent/policy/node_budget.cpp src/agent/policy/host_budget.cpp
-          src/agent/exporter/grpc.cpp src/agent/exporter/pyroscope.cpp src/agent/exporter/otlp.cpp src/agent/exporter/otlp_delivery.cpp
+          src/agent/policy/capture.cpp src/agent/source/time_sync.cpp src/agent/policy/cai.cpp src/agent/policy/control_loop.cpp src/agent/policy/cluster_profile.cpp src/agent/policy/session_budget.cpp src/agent/policy/node_budget.cpp src/agent/policy/host_budget.cpp src/agent/delivery/flow_control.cpp
+          src/agent/exporter/plugins.cpp src/agent/exporter/grpc.cpp src/agent/exporter/pyroscope.cpp src/agent/exporter/otlp.cpp src/agent/exporter/otlp_delivery.cpp
           src/agent/processor/container.cpp src/agent/processor/symbolize.cpp
           src/agent/source/capability.cpp src/agent/source/fact_pipeline.cpp
           src/agent/fact_options.cpp src/agent/fact_runtime.cpp src/agent/session_runtime.cpp
-          src/agent/control_server.cpp src/agent/freeze_file.cpp
+          src/agent/control_server.cpp src/agent/bindings.cpp src/agent/freeze_file.cpp
           src/agent/source/sdk_socket.cpp src/agent/source/latency_frame.cpp src/agent/source/sdk_streams.cpp src/agent/source/process_scope.cpp
           src/agent/source/linux/attribution.cpp src/agent/source/linux/decoder.cpp src/agent/source/linux/cgroup.cpp src/agent/source/linux/source.cpp
           ${LINUX_BPF_SRC}
@@ -350,7 +350,9 @@ endif()
 
 etrace_library(etrace_recorder SOURCES src/recorder/segment.cpp src/recorder/history.cpp
   src/recorder/pin.cpp src/recorder/recovery.cpp DEPS etrace_archive_reader)
-target_link_libraries(etrace_app PUBLIC etrace_recorder)
+etrace_library(etrace_capture SOURCES src/capture/batch_tap.cpp src/capture/forward.cpp src/capture/forward_queue.cpp
+  DEPS etrace_recorder etrace_agent etrace_doctor etrace_inventory)
+target_link_libraries(etrace_app PUBLIC etrace_capture)
 if(ETRACE_BUILD_TESTS)
   enable_testing()
   add_subdirectory(test/recorder)

@@ -6,10 +6,14 @@
 #include <algorithm>
 #include <filesystem>
 #include <format>
+#include <optional>
 
+#include "agent/exporter/grpc.h"
 #include "agent/freeze_file.h"
 #include "agent/pipeline.h"
 #include "agent/plugin.h"
+#include "agent/source/offcpu/budget.h"
+#include "agent/source/offcpu/source.h"
 #include "platform/hex.h"
 #include "platform/lifecycle.h"
 #include "platform/spool.h"
@@ -28,6 +32,42 @@ std::string agent_id(const std::string& node) {
 	return hex_encode(std::span<const uint8_t>(sum, 8));
 }
 
+std::vector<etrace::agent::offcpu::Options> host_profiles(const Config& cfg) {
+	using namespace etrace::agent;
+	std::vector<offcpu::Options> profiles;
+	profiles.reserve(cfg.sources.size());
+	for (const auto& source : cfg.sources) {
+		if (source.driver != "offcpu")
+			throw Error("host_budget lacks cost accounting for source " + source.driver);
+		profiles.push_back(source.options_as<offcpu::Options>());
+	}
+	offcpu::apply_host_budget(profiles, cfg.interval, cfg.host_budget.base);
+	return profiles;
+}
+
+etrace::agent::policy::HostResources host_demand(const Config& cfg) {
+	using namespace etrace::agent::policy;
+	HostResources demand;
+	const auto& base = cfg.host_budget.base;
+	if (!base.write_bytes_per_second)
+		throw Error("host_budget requires a base write allowance for remote spool");
+	auto complete = [](const SessionResources& resources) {
+		return resources.events_per_second && resources.export_bytes_per_second && resources.rss_bytes &&
+		       resources.map_bytes && resources.cpu_millis && resources.bpf_cpu_millis;
+	};
+	if (!cfg.sources.empty() && !complete(base))
+		throw Error("host_budget requires explicit base resources for profile sources");
+	if (cfg.control.enabled()) {
+		if (!complete(cfg.control.session_budget))
+			throw Error("host_budget requires explicit aggregate dynamic session limits");
+		demand = {cfg.control.session_budget, 0};
+	} else if (!cfg.causality.job_id.empty())
+		demand = {reservation(cfg.causality), 0};
+	if (cfg.archive_and_forward.enabled)
+		demand.write_bytes_per_second = cfg.archive_and_forward.history.write_bytes_per_second;
+	return demand;
+}
+
 }  // namespace
 
 void decode_fields(config::Fields& f, SpoolConfig& c) {
@@ -36,9 +76,10 @@ void decode_fields(config::Fields& f, SpoolConfig& c) {
 
 void decode_fields(config::Fields& f, Config& c) {
 	decode_common(f, c.common);
+	f("host_budget", c.host_budget);
 	f("node", c.node)("labels", c.labels)("proc_root", c.proc_root)("interval", c.interval)("spool", c.spool)(
 	        "retry", c.retry)("sources", c.sources)("processors", c.processors)("exporter", c.exporter)(
-	        "causality", c.causality)("control", c.control);
+	        "causality", c.causality)("control", c.control)("archive_and_forward", c.archive_and_forward);
 }
 
 void Config::validate() {
@@ -91,23 +132,66 @@ void Config::validate() {
 		throw Error("spool.dir is required");
 	}
 	control.validate();
+	if (archive_and_forward.enabled) {
+		archive_and_forward.validate();
+		if (control.enabled() || causality.job_id.empty() || !causality.target_pid ||
+		    causality.target_pid > INT32_MAX ||
+		    (!causality.sdk_socket.empty() && causality.sdk_peer_pid != causality.target_pid) ||
+		    sources.size() > 1 ||
+		    (!sources.empty() &&
+		     sources.front().options_as<etrace::agent::offcpu::Options>().target_pid != causality.target_pid))
+			throw Error(
+			        "archive_and_forward requires a single resident job and matching PID-scoped sources");
+		const auto remote = std::filesystem::weakly_canonical(spool.dir);
+		const auto local = std::filesystem::weakly_canonical(archive_and_forward.history.state_dir);
+		auto [a, b] = std::mismatch(remote.begin(), remote.end(), local.begin(), local.end());
+		if (!std::filesystem::path(spool.dir).is_absolute() || a == remote.end() || b == local.end())
+			throw Error("archive_and_forward requires separate absolute spool and history directories");
+		const auto limit = std::min<uint64_t>(archive_and_forward.queue_bytes - 1024,
+		                                      archive_and_forward.history.segment_bytes - 4096);
+		if (causality.batch_bytes(exporter.options_as<etrace::agent::grpcexp::Options>().max_send_msg_bytes) +
+		            causality.trigger_reserve() >
+		    limit)
+			throw Error("archive_and_forward queue or segment cannot hold a fact batch");
+	}
 	if (control.enabled() && !causality.job_id.empty() &&
 	    !etrace::agent::policy::reservation(causality).exceeds(control.session_budget).empty())
 		throw Error("resident causality exceeds control session budget");
+	if (host_budget.enabled()) {
+		host_budget.validate();
+		if (host_budget.directory == spool.dir ||
+		    host_budget.directory == archive_and_forward.history.state_dir)
+			throw Error("host budget requires a dedicated directory");
+		host_budget.check(host_demand(*this));
+		for (const auto& profile : host_profiles(*this))
+			etrace::agent::offcpu::validate_map_budget(profile);
+	}
 }
 
 void run(std::stop_token st, const Config& cfg) {
 	auto log = log::make(cfg.common.log, "etrace-agent");
+	std::optional<etrace::agent::policy::HostBudget> host;
+	if (cfg.host_budget.enabled())
+		host.emplace(cfg.host_budget, "remote/" + cfg.node + "/" + cfg.spool.dir, host_demand(cfg));
 	telemetry::Registry reg;
 	telemetry::Admin admin(cfg.common.admin, reg, log);
 	spool::Spool queue(cfg.spool.dir, cfg.spool.max_bytes);
 
 	etrace::agent::Deps deps{log, reg, cfg.proc_root};
+	std::unique_ptr<capture::ForwardArchive> archive;
+	if (cfg.archive_and_forward.enabled)
+		archive = std::make_unique<capture::ForwardArchive>(cfg.archive_and_forward, cfg.causality, cfg.node,
+		                                                    version, !cfg.sources.empty(), deps);
 	etrace::agent::PipelineConfig pc;
+	pc.mirror = archive.get();
 	pc.resource = model::Resource{cfg.node, agent_id(cfg.node), version, cfg.labels};
 	pc.interval = cfg.interval;
-	for (const auto& sc : cfg.sources) {
-		pc.sources.push_back(etrace::agent::new_source(sc, deps));
+	if (host) {
+		for (auto& profile : host_profiles(cfg))
+			pc.sources.push_back(std::make_unique<etrace::agent::offcpu::Source>(std::move(profile), deps));
+	} else {
+		for (const auto& sc : cfg.sources)
+			pc.sources.push_back(etrace::agent::new_source(sc, deps));
 	}
 	for (const auto& p : cfg.processors) {
 		pc.processors.add(etrace::agent::new_processor(p, deps));
@@ -123,8 +207,10 @@ void run(std::stop_token st, const Config& cfg) {
 			causal_cfg.kill_file = etrace::agent::freeze_path(cfg.spool.dir);
 		}
 		facts = std::make_unique<etrace::agent::FactRuntime>(
-		        causal_cfg, cfg.exporter.options_as<etrace::agent::grpcexp::Options>(), cfg.node, cfg.spool.dir,
-		        cfg.spool.max_bytes, cfg.retry, deps);
+		        causal_cfg,
+		        std::make_unique<etrace::agent::grpcexp::Exporter>(
+		                cfg.exporter.options_as<etrace::agent::grpcexp::Options>()),
+		        cfg.node, cfg.spool.dir, cfg.spool.max_bytes, cfg.retry, deps, archive.get());
 		pc.observe = [&facts](auto& batch) { facts->observe(batch); };
 		admin.add_readiness_check("fact-spool", [&facts](Duration) {
 			if (facts->saturated())
@@ -164,6 +250,12 @@ void run(std::stop_token st, const Config& cfg) {
 		}
 	});
 
+	if (host) {
+		const auto state = host->observe({});
+		if (state.limited)
+			throw Error("host budget exhausted during startup");
+		log.info("host budget reserved", {{"holders", state.holders}});
+	}
 	log.info("agent starting", {{"node", cfg.node}, {"version", version}});
 	lifecycle::FuncComponent admin_c("admin", [&](std::stop_token s) { admin.run(s); });
 	lifecycle::FuncComponent pipe_c("pipeline", [&](std::stop_token s) { pipe.run(s); });
@@ -191,6 +283,8 @@ void run(std::stop_token st, const Config& cfg) {
 	               {[&] {
 		                if (control_srv)
 			                control_srv->close();
+		                if (archive)
+			                archive->close();
 	                },
 	                [&] {
 		                if (facts)

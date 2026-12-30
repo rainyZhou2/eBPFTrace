@@ -9,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include "agent/delivery/mirror.h"
 #include "agent/plugin.h"
 #include "model/model.h"
 #include "platform/backoff.h"
@@ -28,6 +29,7 @@ struct PipelineConfig {
 	backoff::Policy retry;
 	log::Logger log = log::Logger::discard();
 	std::function<void(model::Batch&)> observe;
+	delivery::Mirror* mirror = nullptr;
 };
 
 // Pipeline decouples collection from delivery through a durable queue:

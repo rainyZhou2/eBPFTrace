@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "agent/exporter/grpc.h"
 #include "agent/fact_runtime.h"
 #include "agent/policy/capture.h"
 #include "agent/source/fact_pipeline.h"

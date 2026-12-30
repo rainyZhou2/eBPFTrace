@@ -14,6 +14,9 @@
 #include <string_view>
 #include <vector>
 
+#include <nlohmann/json_fwd.hpp>
+
+#include "agent/bindings.h"
 #include "agent/fact_options.h"
 #include "agent/policy/session_budget.h"
 #include "platform/auth.h"
@@ -37,6 +40,8 @@ struct ControlConfig {
 	std::vector<std::string> tokens;
 	bool allow_unauthenticated = false;
 	bool require_pod_identity = false;
+	bool multi_bindings = false;
+	std::string tenant, cluster_uid, node_uid;
 	std::vector<std::string> allowed_probes;
 	uint32_t max_sessions = 16;
 	uint32_t sdk_receive_batch = 1;
@@ -84,7 +89,12 @@ public:
 	virtual void stop() noexcept = 0;
 };
 
-using SessionFactory = std::function<std::unique_ptr<DynamicSession>(const FactOptions&)>;
+struct SessionOptions : FactOptions {
+	std::string partition;
+	std::shared_ptr<BindingLease> lease;
+};
+
+using SessionFactory = std::function<std::unique_ptr<DynamicSession>(const SessionOptions&)>;
 
 // ControlServer exposes an authenticated node-local control plane for
 // etrace-operator to bind/unbind job-scoped causality probe sessions
@@ -95,7 +105,8 @@ public:
 	ControlServer(ControlConfig cfg, std::string node, std::string spool_dir,
 	              std::function<uint64_t()> base_spool_bytes, SessionFactory factory, log::Logger log,
 	              policy::SessionResources resident = {},
-	              int transport_limit = FactPipelineConfig::default_batch_bytes);
+	              int transport_limit = FactPipelineConfig::default_batch_bytes,
+	              ProcessVerifier verifier = verify_process);
 	~ControlServer();
 
 	void routes(httplib::Server& srv);
@@ -111,15 +122,26 @@ public:
 	                                           int64_t max_bytes, backoff::Policy retry, Deps deps);
 
 private:
+	struct SessionChange {
+		ControlServer& owner;
+		const std::string& key;
+		~SessionChange();
+	};
 	struct Entry {
 		DynamicSessionSpec spec;
 		policy::SessionResources resources;
 		std::unique_ptr<DynamicSession> session;
 		std::chrono::steady_clock::time_point expires;
+		std::shared_ptr<BindingLease> lease;
 	};
 
 	policy::SessionResources committed_except(std::string_view job) const;
 	void expire_sessions();
+	void register_binding_routes(httplib::Server& server);
+	void handle_bindings(BindingCommand command, const httplib::Request& req, httplib::Response& res);
+	void update_binding(BindingCommand command, const nlohmann::json& item, nlohmann::json& receipt);
+	SessionOptions parse_session(const nlohmann::json& j, DynamicSessionSpec& spec, bool multi) const;
+	void prepare_socket(const DynamicSessionSpec& spec) const;
 	void audit(std::string_view operation, int status, std::string_view job = {}) const;
 	bool check_auth(const httplib::Request& req, httplib::Response& res) const;
 	void validate_socket_path(const std::string& path) const;
@@ -148,6 +170,10 @@ private:
 	int transport_limit_;
 	std::map<std::string, policy::SessionResources> changing_;
 	uint64_t budget_rejections_ = 0;
+	ProcessVerifier verifier_;
+	std::string agent_instance_, boot_id_;
+	std::map<std::string, BindingFence> fences_;
+	std::map<std::string, uint32_t> reserved_pids_;
 };
 
 }  // namespace etrace::agent

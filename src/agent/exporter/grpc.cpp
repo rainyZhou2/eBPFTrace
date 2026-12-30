@@ -4,82 +4,10 @@
 #include <format>
 #include <vector>
 
+#include "agent/delivery/flow_control.h"
 #include "wire/wire.h"
 
 namespace etrace::agent::grpcexp {
-
-namespace {
-
-// Room for the batch's field tag and length prefix in PushRequest and for the
-// "/<n>" suffix of a part id.
-constexpr size_t kPartSlack = 32;
-// Field tag and length prefix of one sample or event.
-constexpr size_t kItemSlack = 6;
-
-// split packs the samples and events of a batch into requests of at most
-// limit bytes. Parts get ids derived from the batch id, so a retry after a
-// partial failure resends the same parts and the collector deduplicates
-// them. Items that do not fit in a request on their own are counted in
-// dropped.
-std::vector<etrace::v1::PushRequest> split(etrace::v1::Batch& full, size_t limit, size_t& dropped) {
-	etrace::v1::Batch header;
-	header.set_id(full.id());
-	if (!full.evidence_job().empty() || full.resource().labels().contains("job_attempt")) {
-		header.set_evidence_job(full.evidence_job());
-		header.set_original_batch_id(full.original_batch_id().empty() ? full.id() : full.original_batch_id());
-	}
-	*header.mutable_resource() = full.resource();
-	header.set_window_start_unix_nano(full.window_start_unix_nano());
-	header.set_window_end_unix_nano(full.window_end_unix_nano());
-	constexpr size_t kOffsetSlack = 6;
-	const auto base = header.ByteSizeLong() + kPartSlack + (header.original_batch_id().empty() ? 0 : kOffsetSlack);
-
-	std::vector<etrace::v1::PushRequest> parts;
-	etrace::v1::PushRequest cur;
-	size_t used = 0;
-	auto flush = [&] {
-		if (used == 0) {
-			return;
-		}
-		cur.mutable_batch()->set_id(std::format("{}/{}", full.id(), parts.size()));
-		parts.push_back(std::move(cur));
-		cur = {};
-		used = 0;
-	};
-	auto add = [&](auto& item, auto append) {
-		size_t n = item.ByteSizeLong() + kItemSlack;
-		if (base + n > limit) {
-			if (!header.original_batch_id().empty())
-				flush();
-			dropped++;
-			return;
-		}
-		if (base + used + n > limit) {
-			flush();
-		}
-		if (used == 0) {
-			*cur.mutable_batch() = header;
-		}
-		append(cur.mutable_batch())->Swap(&item);
-		used += n;
-	};
-	for (auto& s : *full.mutable_offcpu()) {
-		add(s, [](etrace::v1::Batch* p) { return p->add_offcpu(); });
-	}
-	uint32_t ordinal = full.event_offset();
-	for (auto& e : *full.mutable_events()) {
-		add(e, [ordinal](etrace::v1::Batch* part) {
-			if (part->events().empty() && !part->original_batch_id().empty())
-				part->set_event_offset(ordinal);
-			return part->add_events();
-		});
-		++ordinal;
-	}
-	flush();
-	return parts;
-}
-
-}  // namespace
 
 void Options::validate() const {
 	grpcx::ClientConfig::validate();
@@ -111,7 +39,7 @@ void Exporter::export_batch(std::stop_token st, const model::Batch& b) {
 		return;
 	}
 	size_t dropped = 0;
-	for (const auto& part : split(*req.mutable_batch(), limit, dropped)) {
+	for (const auto& part : delivery::split_batch(*req.mutable_batch(), limit, dropped)) {
 		push(st, part);
 	}
 	if (dropped) {

@@ -1,5 +1,6 @@
 #include "agent/control_server.h"
 
+#include <sys/un.h>
 #include <algorithm>
 #include <filesystem>
 #include <format>
@@ -9,6 +10,7 @@
 #include "agent/source/linux/catalog.h"
 #include "agent/source/process_scope.h"
 #include "agent/source/sdk_socket.h"
+#include "platform/hex.h"
 
 #include "agent/freeze_file.h"
 #include "agent/policy/cluster_profile.h"
@@ -17,8 +19,6 @@
 namespace etrace::agent {
 
 namespace {
-
-constexpr auto binding_ttl = 90s;
 
 uint64_t verify_target(const DynamicSessionSpec& spec) {
 	if (spec.binding_id.empty() || spec.binding_id.size() > 128 ||
@@ -33,19 +33,16 @@ uint64_t verify_target(const DynamicSessionSpec& spec) {
 	return birth;
 }
 
-struct SessionChange {
-	std::mutex& mutex;
-	std::map<std::string, policy::SessionResources>& changing;
-	const std::string& job;
-	~SessionChange() {
-		std::lock_guard lock(mutex);
-		changing.erase(job);
-	}
-};
-
 }  // namespace
 
+ControlServer::SessionChange::~SessionChange() {
+	std::lock_guard lock(owner.mu_);
+	owner.changing_.erase(key);
+	owner.reserved_pids_.erase(key);
+}
+
 void decode_fields(config::Fields& f, ControlConfig& c) {
+	f("multi_bindings", c.multi_bindings)("tenant", c.tenant)("cluster_uid", c.cluster_uid)("node_uid", c.node_uid);
 	f("sdk_receive_batch", c.sdk_receive_batch)("batch", c.batch);
 	f("http", c.http)("tokens", c.tokens)("allow_unauthenticated", c.allow_unauthenticated)(
 	        "max_sessions", c.max_sessions)("socket_dir", c.socket_dir)("allowed_probes", c.allowed_probes)(
@@ -55,6 +52,13 @@ void decode_fields(config::Fields& f, ControlConfig& c) {
 
 void ControlConfig::validate() const {
 	batch.validate();
+	if (multi_bindings &&
+	    (!enabled() || !require_pod_identity || allow_unauthenticated || !http.tls.enabled ||
+	     !http.tls.require_client_cert || http.tls.insecure_skip_verify || tokens.empty() ||
+	     !valid_binding_name(tenant) || !valid_binding_name(cluster_uid) || !valid_binding_name(node_uid)))
+		throw Error(
+		        "control: multi_bindings requires mTLS, token, require_pod_identity, tenant, cluster_uid and "
+		        "node_uid");
 	if (!enabled()) {
 		return;
 	}
@@ -122,7 +126,7 @@ FactOptions DynamicSessionSpec::to_fact_options(const std::string& kill_file) co
 
 ControlServer::ControlServer(ControlConfig cfg, std::string node, std::string spool_dir,
                              std::function<uint64_t()> base_spool_bytes, SessionFactory factory, log::Logger log,
-                             policy::SessionResources resident, int transport_limit)
+                             policy::SessionResources resident, int transport_limit, ProcessVerifier verifier)
     : cfg_(std::move(cfg)),
       node_(std::move(node)),
       spool_dir_(std::move(spool_dir)),
@@ -133,7 +137,14 @@ ControlServer::ControlServer(ControlConfig cfg, std::string node, std::string sp
       factory_(std::move(factory)),
       log_(std::move(log)),
       resident_(resident),
-      transport_limit_(transport_limit) {
+      transport_limit_(transport_limit),
+      verifier_(std::move(verifier)) {
+	if (cfg_.multi_bindings) {
+		cfg_.validate();
+		agent_instance_ = random_hex(16);
+		if (!factory_ || !verifier_ || !(std::ifstream("/proc/sys/kernel/random/boot_id") >> boot_id_))
+			throw Error("control: missing binding runtime or host identity");
+	}
 	if (!resident_.exceeds(cfg_.session_budget).empty())
 		throw Error("resident causality exceeds control session budget");
 }
@@ -182,6 +193,7 @@ void ControlServer::audit(std::string_view operation, int status, std::string_vi
 }
 
 void ControlServer::routes(httplib::Server& srv) {
+	register_binding_routes(srv);
 	srv.Get("/api/v1/control/status", [this](const auto& req, auto& res) {
 		if (check_auth(req, res)) {
 			handle_status(req, res);
@@ -224,12 +236,16 @@ void ControlServer::run(std::stop_token st) {
 
 void ControlServer::expire_sessions() {
 	std::map<std::string, std::pair<uint32_t, uint64_t>> stale;
+	std::map<std::string, std::shared_ptr<BindingLease>> revoked;
 	{
 		std::lock_guard lock(mu_);
 		for (const auto& [job, entry] : sessions_)
-			if (entry.spec.process_birth)
+			if (entry.lease)
+				revoked.emplace(job, entry.lease);
+			else if (entry.spec.process_birth)
 				stale.emplace(job, std::pair{entry.spec.target_pid, entry.spec.process_birth});
 	}
+	std::erase_if(revoked, [](const auto& item) { return item.second->active(); });
 	std::erase_if(stale, [](const auto& item) {
 		const auto& [pid, birth] = item.second;
 		return birth_ns("/proc/" + std::to_string(pid)) == birth;
@@ -239,11 +255,20 @@ void ControlServer::expire_sessions() {
 		std::lock_guard lock(mu_);
 		const auto now = std::chrono::steady_clock::now();
 		for (auto it = sessions_.begin(); it != sessions_.end();) {
+			if (changing_.contains(it->first)) {
+				++it;
+				continue;
+			}
+			const auto dead = revoked.find(it->first);
 			const auto old = stale.find(it->first);
 			const auto& spec = it->second.spec;
-			if ((old != stale.end() && old->second == std::pair{spec.target_pid, spec.process_birth}) ||
+			if ((dead != revoked.end() && it->second.lease == dead->second) ||
+			    (old != stale.end() && old->second == std::pair{spec.target_pid, spec.process_birth}) ||
 			    !it->second.session->healthy() ||
-			    (!it->second.spec.binding_id.empty() && now >= it->second.expires)) {
+			    (!it->second.lease && !it->second.spec.binding_id.empty() && now >= it->second.expires)) {
+				if (it->second.lease)
+					it->second.lease->revoke();
+				reserved_pids_.emplace(it->first, spec.target_pid);
 				changing_.emplace(it->first, it->second.resources);
 				expired.insert(sessions_.extract(it++));
 			} else
@@ -251,10 +276,10 @@ void ControlServer::expire_sessions() {
 		}
 	}
 	for (auto& [id, entry] : expired) {
-		SessionChange change{mu_, changing_, id};
+		SessionChange change{*this, id};
 		entry.session->stop();
 		entry.session.reset();
-		audit("session_expire", 200, id);
+		audit("session_expire", 200, entry.spec.job_id);
 	}
 }
 
@@ -263,6 +288,9 @@ void ControlServer::close() noexcept {
 	{
 		std::lock_guard lock(mu_);
 		closed_ = true;
+		for (auto& [_, entry] : sessions_)
+			if (entry.lease)
+				entry.lease->revoke();
 		drained.swap(sessions_);
 	}
 	for (auto& [_, entry] : drained) {
@@ -321,7 +349,7 @@ void ControlServer::handle_status(const httplib::Request&, httplib::Response& re
 			const uint64_t sb = e.session->backlog_bytes();
 			total_spool += sb;
 			active.push_back({
-			        {"job_id", id},
+			        {"job_id", e.spec.job_id},
 			        {"target_pid", e.spec.target_pid},
 			        {"adaptive", e.spec.adaptive},
 			        {"cluster_tier", e.spec.cluster_tier},
@@ -342,6 +370,67 @@ void ControlServer::handle_status(const httplib::Request&, httplib::Response& re
 	http::write_json(res, 200, out.dump());
 }
 
+SessionOptions ControlServer::parse_session(const nlohmann::json& j, DynamicSessionSpec& spec, bool multi) const {
+	for (const auto* key : {"target_pid", "events_per_second", "trigger_wait_ns", "trigger_p99_ns",
+	                        "trigger_step_ns", "trigger_ttft_ns", "trigger_tpot_ns"}) {
+		if (!j.contains(key))
+			continue;
+		if (!j[key].is_number_unsigned() ||
+		    ((std::string_view(key) == "target_pid" || std::string_view(key) == "events_per_second") &&
+		     j[key].get<uint64_t>() > INT32_MAX))
+			throw Error("invalid numeric session field");
+	}
+	spec.binding_id = j.value("binding_id", std::string{});
+	spec.pod_uid = j.value("pod_uid", std::string{});
+	spec.container_id = j.value("container_id", std::string{});
+	spec.cluster_tier = j.value("cluster_tier", cfg_.default_cluster_tier);
+	if (spec.cluster_tier.empty())
+		spec.cluster_tier = cfg_.default_cluster_tier;
+	spec.target_pid = j.value("target_pid", uint32_t{0});
+	spec.linux_events = j.value("linux_events", true);
+	spec.adaptive = j.value("adaptive", true);
+	spec.auto_followups = j.value("auto_followups", false);
+	spec.allowed_probes = j.value("allowed_probes", std::vector<std::string>{});
+	spec.startup_probes = j.value("startup_probes", std::vector<std::string>{});
+	spec.sdk_socket = j.value("sdk_socket", std::string{});
+	spec.events_per_second = j.value("events_per_second", uint32_t{5000});
+	spec.trigger_wait_ns = j.value("trigger_wait_ns", uint64_t{0});
+	spec.trigger_p99_ns = j.value("trigger_p99_ns", uint64_t{0});
+	spec.trigger_step_ns = j.value("trigger_step_ns", uint64_t{0});
+	spec.trigger_ttft_ns = j.value("trigger_ttft_ns", uint64_t{0});
+	spec.trigger_tpot_ns = j.value("trigger_tpot_ns", uint64_t{0});
+	validate_socket_path(spec.sdk_socket);
+	const auto file = multi ? std::format("events.{}.sock", spec.target_pid) : "events.sock";
+	if (!spec.sdk_socket.empty() &&
+	    (spec.sdk_socket.size() >= sizeof(sockaddr_un::sun_path) ||
+	     spec.sdk_socket != (std::filesystem::path(cfg_.socket_dir) / spec.job_id / file).string()))
+		throw Error("invalid job socket");
+	for (const auto* probes : {&spec.allowed_probes, &spec.startup_probes})
+		for (const auto& name : *probes)
+			if (std::ranges::find(cfg_.allowed_probes, name) == cfg_.allowed_probes.end())
+				throw Error("probe denied by local allowlist");
+	SessionOptions fo{spec.to_fact_options(kill_file_)};
+	fo.sdk_receive_batch = cfg_.sdk_receive_batch;
+	fo.batch = cfg_.batch;
+	fo.batch_bytes(transport_limit_);
+	if (!multi && (cfg_.require_pod_identity || !spec.binding_id.empty() || !spec.pod_uid.empty() ||
+	               !spec.container_id.empty()))
+		spec.process_birth = verify_target(spec);
+	return fo;
+}
+
+void ControlServer::prepare_socket(const DynamicSessionSpec& spec) const {
+	if (!spec.sdk_socket.empty()) {
+		const auto base = std::filesystem::path(cfg_.socket_dir);
+		if (std::filesystem::is_symlink(base))
+			throw Error("unsafe socket root");
+		const auto dir = base / spec.job_id;
+		std::filesystem::create_directories(dir);
+		if (std::filesystem::is_symlink(dir))
+			throw Error("unsafe socket directory");
+	}
+}
+
 void ControlServer::handle_put_session(const httplib::Request& req, httplib::Response& res, const std::string& job_id) {
 	if (!factory_) {
 		http::write_json(res, 501, R"({"error":"dynamic causality sessions require grpc exporter"})");
@@ -349,56 +438,14 @@ void ControlServer::handle_put_session(const httplib::Request& req, httplib::Res
 	}
 	DynamicSessionSpec spec;
 	spec.job_id = job_id;
-	FactOptions fo;
+	SessionOptions fo;
 	try {
 		if (req.body.size() > 16384 || job_id == "." || job_id == ".." || job_id.size() > 128)
 			throw Error("invalid session request");
 		auto j = parse_flat_record(req.body);
 		if (!j.is_object())
 			throw Error("expected session object");
-		for (const auto* key : {"target_pid", "events_per_second", "trigger_wait_ns", "trigger_p99_ns",
-		                        "trigger_step_ns", "trigger_ttft_ns", "trigger_tpot_ns"}) {
-			if (!j.contains(key))
-				continue;
-			if (!j[key].is_number_unsigned() ||
-			    ((std::string_view(key) == "target_pid" || std::string_view(key) == "events_per_second") &&
-			     j[key].get<uint64_t>() > INT32_MAX))
-				throw Error("invalid numeric session field");
-		}
-		spec.binding_id = j.value("binding_id", std::string{});
-		spec.pod_uid = j.value("pod_uid", std::string{});
-		spec.container_id = j.value("container_id", std::string{});
-		spec.cluster_tier = j.value("cluster_tier", cfg_.default_cluster_tier);
-		if (spec.cluster_tier.empty())
-			spec.cluster_tier = cfg_.default_cluster_tier;
-		spec.target_pid = j.value("target_pid", uint32_t{0});
-		spec.linux_events = j.value("linux_events", true);
-		spec.adaptive = j.value("adaptive", true);
-		spec.auto_followups = j.value("auto_followups", false);
-		spec.allowed_probes = j.value("allowed_probes", std::vector<std::string>{});
-		spec.startup_probes = j.value("startup_probes", std::vector<std::string>{});
-		spec.sdk_socket = j.value("sdk_socket", std::string{});
-		spec.events_per_second = j.value("events_per_second", uint32_t{5000});
-		spec.trigger_wait_ns = j.value("trigger_wait_ns", uint64_t{0});
-		spec.trigger_p99_ns = j.value("trigger_p99_ns", uint64_t{0});
-		spec.trigger_step_ns = j.value("trigger_step_ns", uint64_t{0});
-		spec.trigger_ttft_ns = j.value("trigger_ttft_ns", uint64_t{0});
-		spec.trigger_tpot_ns = j.value("trigger_tpot_ns", uint64_t{0});
-		validate_socket_path(spec.sdk_socket);
-		if (!spec.sdk_socket.empty() &&
-		    spec.sdk_socket != (std::filesystem::path(cfg_.socket_dir) / job_id / "events.sock").string())
-			throw Error("invalid job socket");
-		for (const auto* probes : {&spec.allowed_probes, &spec.startup_probes})
-			for (const auto& name : *probes)
-				if (std::ranges::find(cfg_.allowed_probes, name) == cfg_.allowed_probes.end())
-					throw Error("probe denied by local allowlist");
-		fo = spec.to_fact_options(kill_file_);
-		fo.sdk_receive_batch = cfg_.sdk_receive_batch;
-		fo.batch = cfg_.batch;
-		fo.batch_bytes(transport_limit_);
-		if (cfg_.require_pod_identity || !spec.binding_id.empty() || !spec.pod_uid.empty() ||
-		    !spec.container_id.empty())
-			spec.process_birth = verify_target(spec);
+		fo = parse_session(j, spec, false);
 	} catch (const std::exception&) {
 		http::write_json(res, 400, R"({"error":"invalid session, target identity or probe policy"})");
 		return;
@@ -418,6 +465,15 @@ void ControlServer::handle_put_session(const httplib::Request& req, httplib::Res
 			return http::write_json(res, 503, R"({"error":"shutting down"})");
 		if (changing_.contains(job_id))
 			return http::write_json(res, 409, R"({"error":"session changing"})");
+		if (cfg_.multi_bindings &&
+		    (std::ranges::any_of(sessions_,
+		                         [&](const auto& item) {
+			                         return item.first != job_id &&
+			                                item.second.spec.target_pid == spec.target_pid;
+		                         }) ||
+		     std::ranges::any_of(reserved_pids_,
+		                         [&](const auto& item) { return item.second == spec.target_pid; })))
+			return http::write_json(res, 409, R"({"error":"process already bound"})");
 		auto existing = sessions_.find(job_id);
 		if (existing != sessions_.end()) {
 			if (existing->second.spec.binding_id != spec.binding_id)
@@ -439,26 +495,19 @@ void ControlServer::handle_put_session(const httplib::Request& req, httplib::Res
 		}
 		const auto held = existing == sessions_.end() ? requested : requested.peak(existing->second.resources);
 		changing_.emplace(job_id, held);
+		reserved_pids_.emplace(job_id, spec.target_pid);
 		if (existing != sessions_.end()) {
 			old = std::move(existing->second.session);
 			sessions_.erase(existing);
 		}
 	}
-	SessionChange change{mu_, changing_, job_id};
+	SessionChange change{*this, job_id};
 	if (old) {
 		old->stop();
 		old.reset();
 	}
 	try {
-		if (!spec.sdk_socket.empty()) {
-			const auto base = std::filesystem::path(cfg_.socket_dir);
-			if (std::filesystem::is_symlink(base))
-				throw Error("unsafe socket root");
-			const auto dir = base / job_id;
-			std::filesystem::create_directories(dir);
-			if (std::filesystem::is_symlink(dir))
-				throw Error("unsafe socket directory");
-		}
+		prepare_socket(spec);
 		auto created = factory_(fo);
 		if (!created || !created->healthy() ||
 		    (spec.process_birth && verify_target(spec) != spec.process_birth))
@@ -492,10 +541,11 @@ void ControlServer::handle_delete_session(const httplib::Request& req, httplib::
 		    it->second.spec.binding_id != req.get_header_value("If-Match"))
 			return http::write_json(res, 412, R"({"error":"binding changed"})");
 		changing_.emplace(job_id, it->second.resources);
+		reserved_pids_.emplace(job_id, it->second.spec.target_pid);
 		victim = std::move(it->second.session);
 		sessions_.erase(it);
 	}
-	SessionChange change{mu_, changing_, job_id};
+	SessionChange change{*this, job_id};
 	victim->stop();
 	victim.reset();
 	http::write_json(res, 200, nlohmann::json{{"job_id", job_id}, {"unbound", true}}.dump());

@@ -14,7 +14,7 @@ struct SloThresholds {
 	uint64_t step_ns = 0, ttft_ns = 0, tpot_ns = 0;
 	bool enabled() const { return step_ns || ttft_ns || tpot_ns; }
 };
-enum class Delivery { persisted, exported, lost };
+enum class Delivery { persisted, archived, exported, lost };
 struct ProbeCounts {
 	uint64_t events = 0, bytes = 0, losses = 0;
 	std::map<std::string, causality::v1::ProbeDelivery> deliveries;
@@ -57,6 +57,12 @@ public:
 	Capture(uint64_t wait_ns, uint64_t p99_ns, bool followups, SloThresholds slo = {}, std::string workload = {});
 	void arm(const causality::v1::PlanAssignment& assignment, int64_t now, const HistoryRing& history);
 	void cancel();
+	struct Intent {
+		uint64_t generation;
+		int64_t prepared_ns;
+	};
+	std::optional<Intent> prepare(causality::v1::FactBatch& batch, const HistoryRing& history, int64_t now);
+	void commit(const Intent& intent);
 	bool detect(causality::v1::FactBatch& batch, const HistoryRing& history, int64_t now);
 
 private:
@@ -70,6 +76,7 @@ private:
 	};
 	std::mutex mutex_;
 	std::optional<Session> active_;
+	uint64_t generation_ = 0;
 	int64_t cooldown_until_ = 0;
 	uint64_t wait_ns_, p99_ns_;
 	bool followups_;

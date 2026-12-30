@@ -46,7 +46,7 @@ void Session::skip_self(std::vector<model::OffCPUEvent>& evs) const {
 }
 
 void Session::list_blocked(Window& w) {
-	if (!blocked) {
+	if (!blocked || (valid_target && !valid_target())) {
 		return;
 	}
 	std::vector<model::OffCPUEvent> evs;
@@ -70,6 +70,8 @@ void Session::list_blocked(Window& w) {
 }
 
 void Session::collect(Window& w, Time from) {
+	if (valid_target && !valid_target())
+		return;
 	auto to = now();
 	model::Batch b;
 	b.id = std::format("doctor-{}", w.batches);
@@ -93,6 +95,10 @@ void Session::collect(Window& w, Time from) {
 	} catch (const std::exception& e) {
 		log.warn("processing failed, keeping unsymbolized stacks", {{"err", e}});
 	}
+	if (valid_target && !valid_target())
+		return;
+	if (observe)
+		observe(b);
 	try {
 		store.write_batch(b);
 	} catch (const storage::DuplicateError&) {

@@ -19,11 +19,28 @@
 #include "platform/digest.h"
 #include "platform/hex.h"
 #include "platform/sync.h"
+#include "wire/offcpu_kind.h"
 
 namespace etrace::agent {
 namespace {
 namespace v1 = causality::v1;
 using Clock = std::chrono::steady_clock;
+
+class GuardedSink final : public causality::IEventSink {
+public:
+	GuardedSink(causality::IEventSink& sink, std::function<bool()> admitted)
+	    : sink_(sink), admitted_(std::move(admitted)) {}
+	causality::Status emit(v1::Event event) override {
+		if (!admitted_())
+			return causality::Status::Unavailable("binding expired");
+		return sink_.emit(std::move(event));
+	}
+	causality::Status flush(std::stop_token stop) override { return sink_.flush(stop); }
+
+private:
+	causality::IEventSink& sink_;
+	std::function<bool()> admitted_;
+};
 
 std::optional<uint64_t> thread_user_ns() {
 	rusage usage{};
@@ -66,8 +83,9 @@ v1::Event catalog(causality::CapabilitySet caps, const FactOptions& options) {
 }
 }  // namespace
 
-FactRuntime::FactRuntime(FactOptions options, const grpcexp::Options& transport, std::string host,
-                         const std::string& dir, int64_t max_bytes, const backoff::Policy& retry, Deps deps)
+FactRuntime::FactRuntime(FactOptions options, std::unique_ptr<delivery::Facts> transport, std::string host,
+                         const std::string& dir, int64_t max_bytes, const backoff::Policy& retry, Deps deps,
+                         delivery::Mirror* mirror, std::function<bool()> admission)
     : options_(std::move(options)),
       host_(std::move(host)),
       proc_root_(deps.proc_root),
@@ -78,11 +96,12 @@ FactRuntime::FactRuntime(FactOptions options, const grpcexp::Options& transport,
       queue_(dir + "/facts-" + sha256_hex(options_.job_id).substr(0, 24), max_bytes),
       outcomes_(dir + "/outcomes-" + sha256_hex(options_.job_id + "\n" + host_).substr(0, 24),
                 std::min<int64_t>(max_bytes, 4 << 20)),
-      transport_(transport),
+      transport_(std::move(transport)),
+      mirror_(mirror),
       pipeline_({.host_id = host_,
                  .job_id = options_.job_id,
                  .max_batch_events = options_.batch.max_events,
-                 .max_batch_bytes = options_.batch_bytes(transport.max_send_msg_bytes),
+                 .max_batch_bytes = options_.batch_bytes(transport_ ? transport_->payload_limit() : 0),
                  .clock_error_ns = options_.clock_error_ns}),
       controller_(
               {.max_events_per_second = options_.events_per_second,
@@ -102,22 +121,30 @@ FactRuntime::FactRuntime(FactOptions options, const grpcexp::Options& transport,
       dropped_(deps.registry.counter("etrace_agent_fact_rejected_total")),
       retries_(deps.registry.counter("etrace_agent_fact_retries_total")),
       sent_(deps.registry.counter("etrace_agent_fact_batches_sent_total")),
+      archived_(deps.registry.counter("etrace_agent_fact_batches_archived_total")),
       state_(deps.registry.gauge("etrace_agent_probe_state")),
       bpf_known_(deps.registry.gauge("etrace_agent_bpf_runtime_known")),
       queue_limited_(deps.registry.gauge("etrace_agent_probe_queue_limited")) {
 	telemetry_.set_bpf_cpu_ratio(-1);
 	sample_clock();
+	if (admission) {
+		sdk_gate_ = std::make_unique<GuardedSink>(pipeline_, admission);
+		linux_gate_ =
+		        std::make_unique<GuardedSink>(static_cast<causality::IEventSink&>(*this), std::move(admission));
+	}
 	if (!options_.trusted_stall_socket.empty())
 		coverage_ = std::make_unique<SdkSocket>(options_.trusted_stall_socket, host_, pipeline_, deps.registry,
 		                                        options_.trusted_stall_pid);
 	if (!options_.sdk_socket.empty())
-		socket_ = std::make_unique<SdkSocket>(options_.sdk_socket, host_, pipeline_, deps.registry, 0,
-		                                      options_.storage_source_pid, options_.sdk_peer_pid,
-		                                      options_.job_id);
+		socket_ = std::make_unique<SdkSocket>(options_.sdk_socket, host_, sdk_gate_ ? *sdk_gate_ : pipeline_,
+		                                      deps.registry, 0, options_.storage_source_pid,
+		                                      options_.sdk_peer_pid, options_.job_id);
 	if (options_.linux_events) {
-		source_ = std::make_unique<linux_source::Source>(options_.target_pid);
-		auto status =
-		        source_->start({host_, options_.job_id, deps.proc_root, options_.events_per_second}, *this);
+		source_ = std::make_unique<linux_source::Source>(
+		        options_.target_pid,
+		        transport_->destination() == delivery::Destination::history ? options_.max_map_bytes : 0);
+		auto status = source_->start({host_, options_.job_id, deps.proc_root, options_.events_per_second},
+		                             linux_gate_ ? *linux_gate_ : *this);
 		if (!status.ok())
 			throw Error("linux events: " + status.message);
 		if (!options_.startup_probes.empty()) {
@@ -228,19 +255,10 @@ void FactRuntime::observe(model::Batch& batch) {
 		wall_time(e.mutable_stamp(), event.start, options_.clock_error_ns);
 		auto* interval = e.mutable_observation();
 		wall_time(interval->mutable_end(), event.end, options_.clock_error_ns);
-		switch (event.reason) {
-			case model::OffCPUReason::blocked:
-				interval->set_kind(v1::ObservedInterval::OFF_CPU_BLOCKED);
-				break;
-			case model::OffCPUReason::preempted:
-				interval->set_kind(v1::ObservedInterval::OFF_CPU_PREEMPTED);
-				break;
-			case model::OffCPUReason::gpu:
-				interval->set_kind(v1::ObservedInterval::GPU_HOST_WAIT);
-				break;
-			default:
-				continue;
-		}
+		const auto kind = wire::offcpu_kind(event.reason);
+		if (!kind)
+			continue;
+		interval->set_kind(*kind);
 		batch.evidence_job = options_.job_id;
 		event.evidence_id = model::offcpu_evidence_id(batch, batch.evidence_job, i);
 		interval->set_evidence_ref(event.evidence_id);
@@ -307,14 +325,20 @@ void FactRuntime::persist() {
 	bool failed = false, attempted = false;
 	for (auto& batch : pipeline_.drain_batches(unix_nano(now()))) {
 		attempted = true;
-		if (options_.adaptive && capture_allowed_.load())
-			capture_.detect(batch, controller_.history(), unix_nano(now()));
+		auto intent = options_.adaptive && capture_allowed_.load()
+		                      ? capture_.prepare(batch, controller_.history(), unix_nano(now()))
+		                      : std::nullopt;
 		event_count_.fetch_add(batch.events_size(), std::memory_order_relaxed);
 		auto before = queue_.evicted();
 		std::vector<spool::Record> losses;
 		try {
 			pipeline_.update_persisted_counts(batch);
-			queue_.put(batch.SerializeAsString(), &losses);
+			const auto bytes = batch.SerializeAsString();
+			if (mirror_)
+				mirror_->offer(delivery::Payload::facts, batch.batch_id(), bytes);
+			queue_.put(bytes, &losses);
+			if (intent)
+				capture_.commit(*intent);
 			accounting_.record(batch, policy::Delivery::persisted);
 			pipeline_.persisted(batch);
 			persisted_.Increment(batch.events_size());
@@ -350,6 +374,15 @@ void FactRuntime::persist() {
 uint64_t FactRuntime::spool_bytes() const noexcept {
 	return static_cast<uint64_t>(std::max<int64_t>(0, queue_.bytes())) +
 	       static_cast<uint64_t>(std::max<int64_t>(0, outcomes_.bytes()));
+}
+
+void FactRuntime::delivery_limit(uint32_t events_per_second) {
+	if (source_)
+		source_->delivery_limit(events_per_second);
+}
+
+linux_source::Usage FactRuntime::linux_usage() const {
+	return source_ ? source_->usage() : linux_source::Usage{};
 }
 
 bool FactRuntime::saturated() const {
@@ -401,12 +434,113 @@ void FactRuntime::deliver_outcome(std::stop_token stop) {
 		return;
 	}
 	try {
-		transport_.report_outcome(stop, receipt);
+		transport_->report_outcome(stop, receipt);
 		outcomes_.ack(record->id);
 	} catch (const PermanentError& e) {
 		outcomes_.quarantine(record->id);
 		log_.error("rejected plan outcome", {{"err", e}, {"plan_id", receipt.plan_id()}});
 	}
+}
+
+uint64_t FactRuntime::losses() const {
+	return gaps_.load() + delivery_losses();
+}
+
+uint64_t FactRuntime::delivery_losses() const {
+	return pipeline_.dropped_count() + queue_.evicted() + queue_.corrupted() + outcomes_.evicted() +
+	       outcomes_.corrupted() + write_error_.load();
+}
+
+v1::CaptureTelemetry FactRuntime::telemetry() {
+	std::lock_guard lock(telemetry_mutex_);
+	return telemetry_;
+}
+
+void FactRuntime::publish_capabilities(std::stop_token stop) {
+	if (!socket_ && !coverage_)
+		return;
+	v1::ContractCapabilities caps;
+	try {
+		caps = transport_->capabilities(stop);
+	} catch (const std::exception& e) {
+		log_.warn("capability discovery failed", {{"err", e}});
+	}
+	if (socket_)
+		socket_->advertise(caps);
+	if (coverage_)
+		coverage_->advertise(caps);
+}
+
+void FactRuntime::persist_outcome(const v1::PlanOutcome& outcome) {
+	const auto bytes = outcome.SerializeAsString();
+	if (mirror_)
+		mirror_->offer(delivery::Payload::outcome, outcome.plan_id(), bytes);
+	outcomes_.put(bytes);
+}
+
+void FactRuntime::deliver_correction() {
+	if (auto correction = accounting_.correction()) {
+		persist_outcome(*correction);
+		accounting_.ack_correction(correction->plan_id());
+	}
+}
+
+bool FactRuntime::deliver_facts(std::stop_token stop) {
+	auto record = queue_.peek();
+	if (!record)
+		return false;
+	v1::FactBatch batch;
+	if (!batch.ParseFromString(record->data) || batch.events().empty()) {
+		queue_.quarantine(record->id);
+		dropped_.Increment();
+		return true;
+	}
+	try {
+		transport_->export_facts(stop, batch);
+		if (transport_->destination() == delivery::Destination::history) {
+			accounting_.record(batch, policy::Delivery::archived);
+			archived_.Increment();
+		} else {
+			accounting_.record(batch, policy::Delivery::exported);
+			sent_.Increment();
+		}
+		if (transport_->destination() == delivery::Destination::collector)
+			exported_bytes_.fetch_add(record->data.size(), std::memory_order_relaxed);
+	} catch (const PermanentError& e) {
+		log_.error("rejected fact batch", {{"err", e}, {"record", record->id}});
+		dropped_.Increment(batch.events_size());
+		report_batch_loss(batch, "rejected_fact_batch");
+		if (transport_->destination() == delivery::Destination::history) {
+			queue_.quarantine(record->id);
+			return true;
+		}
+	}
+	queue_.ack(record->id);
+
+	return true;
+}
+
+void FactRuntime::drain(std::stop_token stop) {
+	int attempt = 0;
+	while (!stop.stop_requested()) {
+		try {
+			deliver_correction();
+			if (outcomes_.size())
+				deliver_outcome(stop);
+			if (!deliver_facts(stop) && outcomes_.size() == 0)
+				return;
+			attempt = 0;
+		} catch (const Error& e) {
+			if (++attempt > 24)
+				throw;
+			retries_.Increment();
+			log_.warn("final delivery delayed", {{"err", e}});
+			if (!retry_.wait(stop, attempt - 1))
+				break;
+		}
+	}
+	if (spool_bytes())
+		throw Error("fact delivery deadline exceeded, retaining WAL");
 }
 
 void FactRuntime::ship(std::stop_token stop) {
@@ -418,28 +552,16 @@ void FactRuntime::ship(std::stop_token stop) {
 	while (!stop.stop_requested()) {
 		try {
 			if ((socket_ || coverage_) && Clock::now() >= refresh) {
-				v1::ContractCapabilities capabilities;
-				try {
-					capabilities = transport_.capabilities(stop);
-				} catch (const std::exception& e) {
-					log_.warn("collector capability discovery failed", {{"err", e}});
-				}
 				refresh = Clock::now() + 30s;
 				try {
-					if (socket_)
-						socket_->advertise(capabilities);
-					if (coverage_)
-						coverage_->advertise(capabilities);
+					publish_capabilities(stop);
 				} catch (const std::exception& e) {
 					log_.warn("SDK capability publication failed", {{"err", e}});
 				}
 			}
 			if (Clock::now() >= audit_retry) {
 				try {
-					if (auto correction = accounting_.correction()) {
-						outcomes_.put(correction->SerializeAsString());
-						accounting_.ack_correction(correction->plan_id());
-					}
+					deliver_correction();
 					if (outcomes_.size())
 						deliver_outcome(stop);
 					audit_attempt = 0;
@@ -451,32 +573,14 @@ void FactRuntime::ship(std::stop_token stop) {
 					audit_attempt = std::min(30, audit_attempt + 1);
 				}
 			}
-			auto record = queue_.peek();
 			if (auto count = queue_.corrupted(); count > corrupt) {
 				report_loss("corrupt_fact_record", count - corrupt);
 				corrupt = count;
 			}
-			if (!record) {
+			if (!deliver_facts(stop)) {
 				sleep_for(stop, 100ms);
 				continue;
 			}
-			v1::FactBatch batch;
-			if (!batch.ParseFromString(record->data) || batch.events().empty()) {
-				queue_.quarantine(record->id);
-				dropped_.Increment();
-				continue;
-			}
-			try {
-				transport_.export_facts(stop, batch);
-				accounting_.record(batch, policy::Delivery::exported);
-				sent_.Increment();
-				exported_bytes_.fetch_add(record->data.size(), std::memory_order_relaxed);
-			} catch (const PermanentError& e) {
-				log_.error("rejected fact batch", {{"err", e}, {"record", record->id}});
-				dropped_.Increment(batch.events_size());
-				report_batch_loss(batch, "rejected_fact_batch");
-			}
-			queue_.ack(record->id);
 			attempt = 0;
 		} catch (const std::exception& e) {
 			if (stop.stop_requested())
@@ -585,7 +689,7 @@ void FactRuntime::control(std::stop_token stop) {
 		if (receipt.state() == "APPLIED")
 			*receipt.mutable_active_probes() = plan.plan().sources();
 		try {
-			outcomes_.put(receipt.SerializeAsString());
+			persist_outcome(receipt);
 			if (receipt.delivery_revision())
 				accounting_.published(receipt.plan_id());
 		} catch (const std::exception& e) {
@@ -697,7 +801,7 @@ void FactRuntime::control(std::stop_token stop) {
 			req.clear_feedback_profile();
 			if (options_.probe_profile && t >= refresh_profile)
 				req.set_feedback_profile(causality::profile_key(*options_.probe_profile));
-			assigned = transport_.poll_plan(stop, req);
+			assigned = transport_->poll_plan(stop, req);
 			if (!req.feedback_profile().empty() && assigned.feedback_profile() == req.feedback_profile()) {
 				std::lock_guard lock(telemetry_mutex_);
 				feedback_.set_feedback_profile(assigned.feedback_profile());

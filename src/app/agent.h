@@ -7,7 +7,9 @@
 
 #include "agent/control_server.h"
 #include "agent/fact_runtime.h"
+#include "agent/policy/host_budget.h"
 #include "app/common.h"
+#include "capture/forward.h"
 #include "platform/backoff.h"
 #include "platform/config.h"
 
@@ -31,6 +33,8 @@ struct Config {
 	config::Plugin exporter;
 	etrace::agent::FactOptions causality;
 	etrace::agent::ControlConfig control;
+	capture::ForwardOptions archive_and_forward;
+	etrace::agent::policy::HostBudgetConfig host_budget;
 
 	Config() { common.admin.listen = ":9431"; }
 	// validate fills node from the hostname when unset.

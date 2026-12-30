@@ -3,6 +3,7 @@
 #include <sstream>
 
 #include "agent/exporter/otlp.h"
+#include "agent/source/offcpu/budget.h"
 #include "agent/source/offcpu/options.h"
 #include "app/agent.h"
 #include "app/collector.h"
@@ -286,6 +287,92 @@ TEST(Configs, ShippedConfigsParse) {
 	// Plugin options are decoded by the driver; check the shipped ones too.
 	EXPECT_NO_THROW(a.sources[0].options_as<agent::offcpu::Options>());
 	EXPECT_NO_THROW(q.storage.options_as<storage::clickhouse::Options>());
+}
+
+app::agent::Config remote_profiles() {
+	app::agent::Config cfg;
+	cfg.node = "remote";
+	cfg.exporter.driver = "grpc";
+	cfg.interval = 1s;
+	cfg.sources = {{"offcpu", config::parse_text("cluster_tier: medium")},
+	               {"offcpu", config::parse_text("cluster_tier: medium")}};
+	cfg.host_budget.directory = "/run/etrace/host-budget";
+	cfg.host_budget.capacity = {{20000, 4 << 20, 512 << 20, 512 << 20, 100, 80}, 4 << 20};
+	cfg.host_budget.base = cfg.host_budget.capacity;
+	return cfg;
+}
+
+TEST(Configs, RemoteProfilesShareProcessCpuAndChargeBothBpfObjects) {
+	auto cfg = remote_profiles();
+	ASSERT_NO_THROW(cfg.validate());
+	auto& base = cfg.host_budget.base;
+	--base.bpf_cpu_millis;
+	EXPECT_THROW(cfg.validate(), Error);
+	++base.bpf_cpu_millis;
+	--base.cpu_millis;
+	EXPECT_THROW(cfg.validate(), Error);
+	++base.cpu_millis;
+	--base.events_per_second;
+	EXPECT_THROW(cfg.validate(), Error);
+	cfg.interval = 3s;
+	base.events_per_second = 10000;
+	EXPECT_NO_THROW(cfg.validate());
+	--base.events_per_second;
+	EXPECT_THROW(cfg.validate(), Error);
+}
+
+TEST(Configs, RemoteProfilesDivideMapsAndApplyIndependentKernelRates) {
+	const auto cfg = remote_profiles();
+	auto base = cfg.host_budget.base;
+	++base.map_bytes;
+	std::vector<agent::offcpu::Options> profiles;
+	EXPECT_NO_THROW(agent::offcpu::apply_host_budget(profiles, 0s, {}));
+	for (const auto& source : cfg.sources)
+		profiles.push_back(source.options_as<agent::offcpu::Options>());
+	agent::offcpu::apply_host_budget(profiles, cfg.interval, base);
+	for (const auto& options : profiles) {
+		EXPECT_EQ(options.state_store, agent::offcpu::kStateHash);
+		EXPECT_EQ(options.map_budget, 256u << 20);
+		EXPECT_EQ(options.trace_rate, 2500u);
+		EXPECT_EQ(options.stack_rate, 7500u);
+	}
+	profiles.back().policy.max_bpf_ratio = 0;
+	EXPECT_THROW(agent::offcpu::apply_host_budget(profiles, cfg.interval, base), Error);
+}
+
+TEST(Configs, RemoteProfilesAccountForInitialAndAdaptiveEventLimits) {
+	auto cfg = remote_profiles();
+	cfg.sources.front().options["max_events_per_interval"] = 10001;
+	EXPECT_THROW(cfg.validate(), Error);
+	cfg.sources.front().options["max_events_per_interval"] = 2000;
+	--cfg.host_budget.base.events_per_second;
+	EXPECT_THROW(cfg.validate(), Error);
+	cfg.interval = 1500ms;
+	cfg.host_budget.base.events_per_second = 13333;
+	EXPECT_THROW(cfg.validate(), Error);
+	++cfg.host_budget.base.events_per_second;
+	EXPECT_NO_THROW(cfg.validate());
+}
+
+TEST(Configs, RemoteProfilesRejectUnboundedSourcesAndInfeasibleMapsOnlyWithHostBudget) {
+	auto cfg = remote_profiles();
+	cfg.host_budget.base.map_bytes = 1;
+	EXPECT_THROW(cfg.validate(), Error);
+	cfg.host_budget.base.map_bytes = 16 << 20;
+	EXPECT_THROW(cfg.validate(), Error);
+	cfg.host_budget.base = cfg.host_budget.capacity;
+	cfg.sources.back().options["state_store"] = "task_storage";
+	EXPECT_THROW(cfg.validate(), Error);
+	cfg.sources.back().options["state_store"] = "auto";
+	cfg.sources.back().options["policy"]["enabled"] = false;
+	EXPECT_THROW(cfg.validate(), Error);
+	cfg.host_budget = {};
+	EXPECT_NO_THROW(cfg.validate());
+	auto options = cfg.sources.back().options_as<agent::offcpu::Options>();
+	EXPECT_EQ(options.map_budget, 0u);
+	EXPECT_EQ(options.trace_rate, 0u);
+	EXPECT_EQ(options.stack_rate, 0u);
+	EXPECT_EQ(options.state_store, agent::offcpu::kStateAuto);
 }
 
 TEST(Configs, ExternalProfileDeploymentUsesAuthenticatedHttpProtobuf) {

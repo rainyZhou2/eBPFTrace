@@ -1,9 +1,12 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 
-#include "agent/exporter/grpc.h"
+#include "agent/delivery/facts.h"
+#include "agent/delivery/mirror.h"
 #include "agent/fact_options.h"
+#include "agent/plugin.h"
 #include "agent/policy/capture.h"
 #include "agent/policy/control_loop.h"
 #include "agent/source/fact_pipeline.h"
@@ -18,16 +21,24 @@ namespace etrace::agent {
 // finish() detaches the Linux sources before persisting remaining facts.
 class FactRuntime final : private causality::IEventSink {
 public:
-	FactRuntime(FactOptions options, const grpcexp::Options& transport, std::string host, const std::string& dir,
-	            int64_t max_bytes, const backoff::Policy& retry, Deps deps);
+	FactRuntime(FactOptions options, std::unique_ptr<delivery::Facts> transport, std::string host,
+	            const std::string& dir, int64_t max_bytes, const backoff::Policy& retry, Deps deps,
+	            delivery::Mirror* mirror = nullptr, std::function<bool()> admission = {});
 	void collect(std::stop_token stop);
 	void ship(std::stop_token stop);
+	void publish_capabilities(std::stop_token stop);
+	void drain(std::stop_token stop);
+	uint64_t losses() const;
+	uint64_t delivery_losses() const;
+	causality::v1::CaptureTelemetry telemetry();
 	void receive(std::stop_token stop);
 	void receive_stalls(std::stop_token stop);
 	void control(std::stop_token stop);
 	void finish();
 	void observe(model::Batch& batch);
 	bool saturated() const;
+	void delivery_limit(uint32_t events_per_second);
+	linux_source::Usage linux_usage() const;
 	uint64_t spool_bytes() const noexcept;
 
 private:
@@ -36,6 +47,9 @@ private:
 	void heartbeat();
 	void persist();
 	void deliver_outcome(std::stop_token stop);
+	bool deliver_facts(std::stop_token stop);
+	void deliver_correction();
+	void persist_outcome(const causality::v1::PlanOutcome& outcome);
 	void sample_clock();
 	void report_loss(std::string reason, uint64_t count);
 	void report_batch_loss(const causality::v1::FactBatch& batch, const std::string& reason);
@@ -50,7 +64,8 @@ private:
 	log::Logger log_;
 	spool::Spool queue_;
 	spool::Spool outcomes_;
-	grpcexp::Exporter transport_;
+	std::unique_ptr<delivery::Facts> transport_;
+	delivery::Mirror* mirror_;
 	FactPipeline pipeline_;
 	policy::ControlLoop controller_;
 	policy::Capture capture_;
@@ -68,9 +83,11 @@ private:
 	prometheus::Counter& dropped_;
 	prometheus::Counter& retries_;
 	prometheus::Counter& sent_;
+	prometheus::Counter& archived_;
 	prometheus::Gauge& state_;
 	prometheus::Gauge& bpf_known_;
 	prometheus::Gauge& queue_limited_;
+	std::unique_ptr<causality::IEventSink> sdk_gate_, linux_gate_;
 	std::unique_ptr<SdkSocket> socket_, coverage_;
 	std::unique_ptr<linux_source::Source> source_;
 };

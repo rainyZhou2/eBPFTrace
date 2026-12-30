@@ -101,6 +101,8 @@ void ProbeAccounting::record(const v1::FactBatch& batch, Delivery stage) {
 			continue;
 		if (stage != Delivery::persisted)
 			delivery.set_pending(delivery.pending() - 1);
+		if (stage == Delivery::archived)
+			continue;
 		if (stage == Delivery::exported) {
 			delivery.set_exported_bytes(delivery.exported_bytes() + e.ByteSizeLong());
 		} else if (stage == Delivery::persisted && e.has_gap()) {
@@ -217,6 +219,7 @@ void Capture::arm(const v1::PlanAssignment& plan, int64_t now, const HistoryRing
 		return;
 	auto begin = history_start(history, now);
 	std::lock_guard lock(mutex_);
+	++generation_;
 	active_ = Session{
 	        plan.diagnosis_id(),      plan.revision(),     begin,       now, plan.expires_ns(), plan.plan_id(),
 	        plan.plan().comparison(), plan.policy_epoch(), plan.fence()};
@@ -224,6 +227,7 @@ void Capture::arm(const v1::PlanAssignment& plan, int64_t now, const HistoryRing
 }
 void Capture::cancel() {
 	std::lock_guard lock(mutex_);
+	++generation_;
 	active_.reset();
 	samples_.clear();
 }
@@ -291,13 +295,32 @@ void Capture::classify(v1::FactBatch& batch, int64_t now) {
 }
 
 bool Capture::detect(v1::FactBatch& batch, const HistoryRing& history, int64_t now) {
+	auto intent = prepare(batch, history, now);
+	if (intent)
+		commit(*intent);
+	return intent.has_value();
+}
+
+void Capture::commit(const Intent& intent) {
+	std::lock_guard lock(mutex_);
+	if (intent.generation != generation_)
+		return;
+	++generation_;
+	if (active_)
+		active_->fired = true;
+	else
+		cooldown_until_ = intent.prepared_ns + 30000000000LL;
+	samples_.clear();
+}
+
+std::optional<Capture::Intent> Capture::prepare(v1::FactBatch& batch, const HistoryRing& history, int64_t now) {
 	std::lock_guard lock(mutex_);
 	classify(batch, now);
 	if (active_ && active_->expiry <= now)
 		active_.reset();
 	if ((active_ && active_->fired) ||
 	    (!active_ && ((!wait_ns_ && !p99_ns_ && !slo_.enabled()) || now < cooldown_until_)))
-		return false;
+		return {};
 	auto eligible = [now](const v1::Event& event) -> std::optional<uint64_t> {
 		auto* finish = causality::end(event);
 		const auto latency = causality::latency_kind(event);
@@ -406,12 +429,9 @@ bool Capture::detect(v1::FactBatch& batch, const HistoryRing& history, int64_t n
 			trigger->set_fence(active_->fence);
 			trigger->set_capture_ref(active_->ref);
 			event.set_capture_ref(active_->ref);
-			active_->fired = true;
-		} else
-			cooldown_until_ = now + 30000000000LL;
-		samples_.clear();
-		return true;
+		}
+		return Intent{generation_, now};
 	}
-	return false;
+	return {};
 }
 }  // namespace etrace::agent::policy

@@ -41,6 +41,9 @@ struct Session {
 	log::Logger log = log::Logger::discard();
 	std::function<Time()> now = etrace::now;
 
+	std::function<void(model::Batch&)> observe;
+	std::function<bool()> valid_target;
+
 	Window run(std::stop_token st, Duration d);
 
 private:

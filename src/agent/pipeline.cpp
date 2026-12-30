@@ -102,6 +102,8 @@ void Pipeline::collect(Time start, Time end) {
 		log_.error("encode batch", {{"batch", b.id}});
 		return;
 	}
+	if (c_.mirror)
+		c_.mirror->offer(delivery::Payload::profile, b.id, data);
 	try {
 		c_.queue->put(data);
 	} catch (const std::exception& e) {

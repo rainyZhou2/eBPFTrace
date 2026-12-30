@@ -127,9 +127,10 @@ bool Handler::check_auth(const httplib::Request& req, httplib::Response& res) co
 		return false;
 	}
 	if (const auto* scope = auth_.restricted(credentials)) {
-		const bool scoped = req.path == "/api/v1/targets" || req.path == "/api/v1/capabilities" ||
-		                    req.path == "/api/v1/impacts" || req.path.starts_with("/api/v1/impacts/") ||
-		                    req.path == "/api/v1/diagnoses" || req.path.starts_with("/api/v1/diagnoses/");
+		const bool scoped = req.path == "/api/v1/site-route" || req.path == "/api/v1/targets" ||
+		                    req.path == "/api/v1/capabilities" || req.path == "/api/v1/impacts" ||
+		                    req.path.starts_with("/api/v1/impacts/") || req.path == "/api/v1/diagnoses" ||
+		                    req.path.starts_with("/api/v1/diagnoses/");
 		if (!scoped || (scope->read_only && req.method != "GET" && req.method != "HEAD")) {
 			write_error(req, res, 403, "forbidden");
 			return false;

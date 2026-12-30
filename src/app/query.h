@@ -8,6 +8,7 @@
 #include "platform/ratelimit.h"
 #include "query/auth.h"
 #include "query/calibration.h"
+#include "query/site_directory.h"
 
 namespace etrace::app::query {
 
@@ -23,6 +24,7 @@ struct Config {
 	ratelimit::Policy rate_limit;
 	config::Plugin storage;
 	std::string causality_tenant;
+	std::vector<etrace::query::SiteRoute> site_routes;
 	bool persist_calibrations = false;
 	etrace::query::SimulationPolicy simulation;
 	std::vector<etrace::query::Calibration> simulation_calibrations;

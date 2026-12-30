@@ -57,7 +57,7 @@ void append_scopes(const std::string& file, etrace::query::AuthConfig& auth) {
 
 void decode_fields(config::Fields& f, Config& c) {
 	std::vector<std::string> files;
-	f("scoped_token_files", files);
+	f("scoped_token_files", files)("site_routes", c.site_routes);
 	decode_common(f, c.common);
 	f("http", c.http)("max_range", c.max_range)("trace_lookback", c.trace_lookback)(
 	        "max_chain_depth", c.max_chain_depth)("max_events", c.max_events)(
@@ -72,6 +72,9 @@ void decode_fields(config::Fields& f, Config& c) {
 }
 
 void Config::validate() const {
+	if (!site_routes.empty() && causality_tenant.empty())
+		throw Error("site routes require a causality tenant");
+	static_cast<void>(etrace::query::SiteDirectory(site_routes));
 	if (storage.driver.empty()) {
 		throw Error("storage.driver is required");
 	}
@@ -130,8 +133,10 @@ void run(std::stop_token st, const Config& cfg) {
 		log.info("query authentication uses client certificates");
 	}
 	etrace::query::Handler handler(svc, backend.get(), std::move(handler_options), log);
+	etrace::query::SiteDirectory sites(cfg.site_routes);
 	http::Server srv("query-http", cfg.http, log);
 	handler.routes(srv.server());
+	sites.routes(srv.server(), handler.auth());
 	std::optional<etrace::query::DiagnosisRoutes> diagnoses;
 	if (!cfg.causality_tenant.empty()) {
 		diagnoses.emplace(dynamic_cast<causality::Repository&>(*store), cfg.causality_tenant, log,

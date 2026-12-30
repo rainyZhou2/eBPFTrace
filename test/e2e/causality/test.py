@@ -108,11 +108,16 @@ path = "diagnoses/" + result["id"]
 reader = os.environ["ETRACE_READ_TOKEN"]
 other = os.environ["ETRACE_OTHER_TOKEN"]
 assert api(path, token=reader)["read_only"]
+assert api("site-route?job_id=training-1", token=reader) == {
+    "job_id": "training-1", "cluster_uid": "west", "routing_epoch": "12", "query_origin": "https://query:8080"}
 assert result["id"] in {d["id"] for d in api("diagnoses?job_id=training-1", token=reader)["items"]}
 assert not api("diagnoses?job_id=training-2", token=other)["items"]
 assert api(path + "/followups", token=reader)["children"] == []
 assert api("targets?job_id=training-1", token=reader)["read_only"]
 for route, payload, credential, expected in (
+        ("site-route?job_id=training-1", None, other, 404),
+        ("site-route?job_id=training-1&job_id=training-2", None, reader, 400),
+        ("site-route?job_id=training-1&routing_epoch=11", None, reader, 409),
         (path + "/cancel", {}, reader, 403),
         (path + "/simulate", {}, reader, 403),
         ("diagnoses", request, other, 403),
@@ -139,6 +144,13 @@ def published():
 
 first = eventually(published)
 assert first["status"] == "PARTIAL", first
+page = path + "/graph?revision=1&limit=1&snapshot_ref="
+assert api(page + first["snapshot_ref"], token=reader)["snapshot_ref"] == first["snapshot_ref"]
+try:
+    api(page + "0" * 64, token=reader)
+    raise AssertionError("stale snapshot accepted")
+except urllib.error.HTTPError as exc:
+    assert exc.code == 409
 def group(d):
     return next(c for c in d["collectives"] if c["group_uuid"] == "g1" and
                 c["membership_epoch"] == "1" and c["sequence"] == "7")

@@ -166,6 +166,8 @@ import { diag, installCausality } from "./causality.js";
   function eventDetail(e) {
     var lines = [e.comm + "[" + e.tid + "] " + e.reason + " " + ms(Date.parse(e.end) * 1e6 - Date.parse(e.start) * 1e6)];
     if (e.reason === "gpu") {
+      lines.push("OBSERVED · Host synchronization. Stack labels identify associated operations only.");
+      lines.push("Device activity and protocol blocking evidence are required to measure exposed wait.");
       lines.push("stream " + e.gpu_stream + ", " + e.gpu_launches + " kernels queued since its previous wait");
     }
     lines = lines.concat(["", "blocked in:"], e.stack.map(function (f) { return "  " + f; }));

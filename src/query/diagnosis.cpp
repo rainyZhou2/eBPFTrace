@@ -134,7 +134,16 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 			throw ClientError{404, "diagnosis or revision not found"};
 		}
 		scope(req, report->job_id(), 404);
-		return *report;
+		if (req.get_param_value_count("revision") > 1 || req.get_param_value_count("snapshot_ref") > 1)
+			throw ClientError{400, "ambiguous snapshot selector"};
+		if (req.has_param("snapshot_ref")) {
+			const auto ref = req.get_param_value("snapshot_ref");
+			if (!revision || !is_lower_hex(ref, 64))
+				throw ClientError{400, "snapshot requires revision and digest"};
+			if (*revision != report->graph_revision() || ref != report->snapshot_ref())
+				throw ClientError{409, "diagnosis snapshot changed"};
+		}
+		return std::move(*report);
 	};
 	server.Get("/api/v1/capabilities", guarded([this](const auto& req, auto& res) {
 		           const auto node = req.get_param_value("node");
@@ -522,6 +531,7 @@ void DiagnosisRoutes::routes(httplib::Server& server) {
 		           }
 		           const auto key = nodes ? "nodes" : aggregate ? "aggregate_edges" : "edges";
 		           Json body{{"status", report.status()},
+		                     {"snapshot_ref", report.snapshot_ref()},
 		                     {"graph_revision", std::to_string(report.graph_revision())},
 		                     {"truncated", report.truncated()},
 		                     {key, Json::array()},

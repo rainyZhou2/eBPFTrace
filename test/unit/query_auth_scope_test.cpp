@@ -7,11 +7,23 @@
 #include "platform/config.h"
 #include "query/auth.h"
 #include "query/http.h"
+#include "query/site_directory.h"
 #include "storage/memory/memory.h"
 
 namespace etrace::query {
 namespace {
 
+TEST(SiteDirectory, RequiresUniqueJobOwnershipAndTlsOrigin) {
+	const SiteRoute valid{"job", "site", "https://query.cluster:8443", 42};
+	EXPECT_NO_THROW(valid.validate());
+	EXPECT_THROW(SiteDirectory({valid, valid}), Error);
+	for (const auto& value : {"http://query", "https://query/x", "https://user@query", "https://x:65536",
+	                          "https://x?job=b", "https://x\\evil"}) {
+		auto route = valid;
+		route.query_origin = value;
+		EXPECT_THROW(route.validate(), Error);
+	}
+}
 constexpr std::string_view kPolicy = R"(
 tokens: [operator]
 basic_user: ops

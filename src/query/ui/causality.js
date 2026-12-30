@@ -156,7 +156,12 @@ async function summary(signal, id, revision) {
 async function readPart(signal, state, type, offset, limit = 200) {
   if (offset == null) return { data: [], next: null };
   const revision = state.report.graph_revision;
-  const data = pinned(await request(signal, state.base + "/graph", { revision, type, offset, limit }), revision);
+  const params = { revision, type, offset, limit };
+  if (state.report.snapshot_ref) params.snapshot_ref = state.report.snapshot_ref;
+  const data = pinned(await request(signal, state.base + "/graph", params), revision);
+  if (data.snapshot_ref && data.snapshot_ref !== state.report.snapshot_ref) {
+    throw new Error("Snapshot changed. Reload the diagnosis.");
+  }
   const rows = data[type], next = data.next_offset;
   if (!Array.isArray(rows) || rows.length > limit ||
       (next != null && (!Number.isSafeInteger(next) || !rows.length || next !== offset + rows.length || next > 100000))) {
@@ -917,6 +922,8 @@ export function installCausality({ refresh, saveState }) {
       const item = element("div", null, "boundary");
       const label = claim.state === "UNKNOWN" ? "Unknown" : claim.level || claim.state || unknown;
       item.append(reference(claim.target), " · " + label + " · " + claim.kind + " · " + bounds(claim.bounds));
+      if (claim.kind === "host_wait_ns")
+        item.append(" · Host observation only. Device blocking and overlap require separate evidence.");
       if (claim.reason_codes?.length) item.append(" · " + claim.reason_codes.join(", "));
       return item;
     }, "", 10));

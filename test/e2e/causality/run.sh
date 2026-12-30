@@ -49,6 +49,7 @@ if [ "${ETRACE_REPLICATED:-0}" = 1 ]; then
         echo "    cluster: diagnostics" >> "$KEYS/$service.yaml"
     done
 fi
+echo 'site_routes: [{job: training-1, cluster_uid: west, routing_epoch: 12, query_origin: "https://query:8080"}]' >> "$KEYS/query.yaml"
 if [ "${ETRACE_EVIDENCE:-0}" = 1 ]; then
     export ETRACE_ATTESTOR_TOKEN="$(openssl rand -hex 24)"
     sed '/^fact_policy:/,$d; /^tokens:/s/]$/, "${ETRACE_ATTESTOR_TOKEN}"]/' ../../../configs/causality/collector.yaml > "$KEYS/collector.yaml"

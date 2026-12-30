@@ -3,10 +3,12 @@ import statistics
 
 
 class ScaleRun:
-    def __init__(self, rows, trials, windows):
+    def __init__(self, rows, trials, windows, *, buffered_burst=False):
         if not (2 <= rows <= 50_000 and 5 <= trials <= 200 and 1 <= windows <= min(16, rows)):
             raise ValueError("invalid scale dimensions")
-        self.reference = (rows, trials, windows) == (10_000, 200, 1)
+        if buffered_burst and (windows != 1 or rows > 16384):
+            raise ValueError("burst requires one target and at most 8192 events per sender")
+        self.reference = not buffered_burst and (rows, trials, windows) == (10_000, 200, 1)
         self.trials = trials
         self.windows = windows
         self.last_end = 0

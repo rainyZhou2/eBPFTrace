@@ -6,13 +6,91 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmark/diagnosis"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmark/fleet"))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmark/nccl"))
 
+import open_loop
+import window_profile
 import overlap
 import report_v2
 import run as controller
 import score
 from bounded import execute
+
+
+class Clock:
+    def __init__(self):
+        self.now = 0
+
+    def sleep(self, seconds):
+        self.now += round(seconds * 1e9)
+
+
+class OpenLoop(unittest.TestCase):
+    def test_schedule_is_independent_of_sender_and_accounts_for_overload(self):
+        for delay in (1_000_000, 50_000_000):
+            clock = Clock()
+            times = []
+
+            def send(i):
+                times.append(clock.now)
+                clock.now += delay
+                return i != 1
+
+            result = open_loop.generate(20, 100, [send, send], clock=lambda: clock.now, sleep=clock.sleep)
+            self.assertEqual(result["planned"], 40)
+            self.assertEqual(result["attempted"], len(times))
+            for job in result["jobs"]:
+                self.assertEqual(job["sent"] + job["missed"] + job["dropped"], 20)
+            if delay == 1_000_000:
+                self.assertEqual(times, [10_000_000 * i for i in range(40)])
+                self.assertEqual(result["sent"], 38)
+                self.assertTrue(result["schedule_within_tolerance"])
+            else:
+                self.assertLess(len(times), 20)
+                self.assertGreater(result["jobs"][0]["missed"], 0)
+
+    def test_saturation_and_dimension_limits(self):
+        data = open_loop.generate(5, 0, [lambda _: True])
+        self.assertEqual(data["sent"], 5)
+        self.assertIsNone(data["schedule_lag"]["p99_ns"])
+        self.assertIsNone(data["schedule_within_tolerance"])
+        for args in ((5, -1, 2), (5, 10, 0), (50000, 1, 2), (1 << 50, 0, 1)):
+            with self.assertRaises(ValueError):
+                open_loop.validate(*args)
+
+
+class WindowProfile(unittest.TestCase):
+    def setUp(self):
+        self.rows = [dict(trial=i, rows=10000, windows=1, layout="shared", total_rows=10000,
+                          begin_ns=1+i*20000000, end_ns=10000001+i*20000000, capability_rows=[0],
+                          delivery_retries=0, retry_budget_ms=200, allow_yield=True, ingestion_ms=3000,
+                          arrival_to_query_ms=[900], end_to_end_ms=[3900], submit_to_poll_ms=[300],
+                          submission_lag_ms=20) for i in range(200)]
+
+    def test_acceptance_requires_the_registered_population_and_clock(self):
+        self.assertTrue(window_profile.measure(self.rows)["target_met"])
+        self.assertRaises(ValueError, window_profile.measure, self.rows[:-1])
+        self.assertRaises(ValueError, window_profile.measure, self.rows + [self.rows[0]])
+        for delta in (dict(trial=1), dict(ingestion_ms=75), dict(retry_budget_ms=250), dict(receive_batch=8),
+                      dict(worker_batch_limit=32), dict(worker_concurrency=4),
+                      dict(submit_to_poll_ms=[float("nan")]), dict(end_ns=self.rows[1]["end_ns"])):
+            with self.subTest(delta=delta), self.assertRaises(ValueError):
+                window_profile.measure([dict(self.rows[0], **delta)] + self.rows[1:])
+
+    def test_burst_requires_drain_and_a_separate_latency_gate(self):
+        for row in self.rows:
+            row.update(allow_yield=False, retry_budget_ms=None, buffered_burst=dict(
+                admitted=10000, sent=10000, submitted=10000, peak_queued=5000, frames=158,
+                dropped=0, pending=0, retries=0, queue_full=0, failed=0, expired=0, cancelled=0, receipt_errors=0))
+        self.assertIsNone(window_profile.measure(self.rows)["target_met"])
+        for row in self.rows[:11]:
+            row.update(arrival_to_query_ms=[5100], end_to_end_ms=[8100])
+        self.assertFalse(window_profile.measure(self.rows)["passed_5s_gate"])
+        self.rows[1]["buffered_burst"]["expired"] = 1
+        self.assertRaises(ValueError, window_profile.measure, self.rows)
+        del self.rows[1]["buffered_burst"]
+        self.assertRaises(ValueError, window_profile.measure, self.rows)
 
 
 class ReportV2(unittest.TestCase):

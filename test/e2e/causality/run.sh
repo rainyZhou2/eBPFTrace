@@ -3,12 +3,24 @@ set -eu
 cd "$(dirname "$0")"
 export HOST_ARCH="${HOST_ARCH:-$(uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')}"
 selected=0
-for flag in "${ETRACE_KERNEL:-0}" "${ETRACE_CPU_BENCH:-0}" "${ETRACE_SCALE:-0}" "${ETRACE_HA:-0}" "${ETRACE_REPLICATED:-0}" "${ETRACE_SHARDED:-0}" "${ETRACE_FAILURES:-0}" "${ETRACE_EVIDENCE:-0}"; do
+for flag in "${ETRACE_KERNEL:-0}" "${ETRACE_CPU_BENCH:-0}" "${ETRACE_SCALE:-0}" "${ETRACE_FLEET_SCALE:-0}" "${ETRACE_HA:-0}" "${ETRACE_REPLICATED:-0}" "${ETRACE_SHARDED:-0}" "${ETRACE_FAILURES:-0}" "${ETRACE_EVIDENCE:-0}"; do
     case "$flag" in 1) selected=$((selected + 1)) ;; 0) ;; *) exit 2 ;; esac
 done
 if [ "$selected" -gt 1 ]; then echo "Select one causality test mode" >&2; exit 2; fi
 if [ "${ETRACE_KERNEL:-0}" = 1 ] || [ "${ETRACE_CPU_BENCH:-0}" = 1 ]; then export COMPOSE_FILE=compose.yaml:kernel.yaml; fi
-if [ "${ETRACE_SCALE:-0}" = 1 ]; then export COMPOSE_FILE=compose.yaml:scale.yaml; fi
+if [ "${ETRACE_SCALE:-0}" = 1 ]; then
+    export COMPOSE_FILE=compose.yaml:scale.yaml
+    if [ "${SCALE_RECEIVE_BATCH:-1}" != 1 ]; then
+        case "$SCALE_RECEIVE_BATCH" in [2-9]|1[0-6]) ;; *) exit 2 ;; esac
+        export FLEET_RECEIVE_BATCH="$SCALE_RECEIVE_BATCH"
+        export COMPOSE_FILE="$COMPOSE_FILE:sdk-batch.yaml"
+    fi
+    if [ "${SCALE_BUFFERED_BURST:-0}" = 1 ]; then export COMPOSE_FILE="$COMPOSE_FILE:fleet-pid.yaml"; fi
+fi
+if [ "${ETRACE_FLEET_SCALE:-0}" = 1 ]; then
+    export COMPOSE_FILE=compose.yaml:sdk-batch.yaml:fleet.yaml
+    if [ "${FLEET_SHARED_PID:-0}" = 1 ]; then export COMPOSE_FILE="$COMPOSE_FILE:fleet-pid.yaml"; fi
+fi
 if [ "${ETRACE_HA:-0}" = 1 ]; then export COMPOSE_FILE=compose.yaml:ha.yaml; fi
 if [ "${ETRACE_EVIDENCE:-0}" = 1 ]; then export COMPOSE_FILE=compose.yaml:evidence.yaml; fi
 if [ "${ETRACE_REPLICATED:-0}" = 1 ]; then
@@ -43,6 +55,17 @@ awk '/^auth:$/ {print; print "  scoped_tokens:"
     next} {print}' ../../../configs/causality/query.yaml > "$KEYS/query.yaml"
 sed '/^fact_policy:/,$d' ../../../configs/causality/collector.yaml > "$KEYS/collector.yaml"
 cp ../../../configs/causality/agent.yaml "$KEYS/agent.yaml"
+if [ "${ETRACE_SCALE:-0}" = 1 ]; then
+    case "${SCALE_WORKER_CONCURRENCY:-1}" in 1|2|3|4) ;; *) exit 2 ;; esac
+    case "${SCALE_WORKER_BATCH_LIMIT:-8}" in 8|32) ;; *) exit 2 ;; esac
+    cp ../../../configs/causality/graph-worker.yaml "$KEYS/worker.yaml"
+    printf 'task_concurrency: %s\n' "${SCALE_WORKER_CONCURRENCY:-1}" >> "$KEYS/worker.yaml"
+    printf 'batch_limit: %s\n' "${SCALE_WORKER_BATCH_LIMIT:-8}" >> "$KEYS/worker.yaml"
+fi
+if [ "${ETRACE_FLEET_SCALE:-0}" = 1 ] || { [ "${ETRACE_SCALE:-0}" = 1 ] && [ "${SCALE_RECEIVE_BATCH:-1}" != 1 ]; }; then
+    cp ../../../configs/causality/sdk-agent.yaml "$KEYS/agent.yaml"
+    echo '  sdk_receive_batch: "${FLEET_RECEIVE_BATCH}"' >> "$KEYS/agent.yaml"
+fi
 if [ "${ETRACE_KERNEL:-0}" = 1 ]; then
     echo "  auto_followups: true" >> "$KEYS/agent.yaml"
     echo "  trigger_ttft_ns: 10000000" >> "$KEYS/agent.yaml"
@@ -96,6 +119,11 @@ fi
             printf '    - {job: training-1, host: %s, provider: %s, token: "${ETRACE_INGEST_TOKEN}"}\n' "$host" "$provider"
         done
     done
+    if [ "${ETRACE_FLEET_SCALE:-0}" = 1 ]; then
+        for provider in etrace-agent etrace-pytorch; do
+            printf '    - {job: training-2, host: node-1, provider: %s, token: "${ETRACE_INGEST_TOKEN}"}\n' "$provider"
+        done
+    fi
     if [ "${ETRACE_KERNEL:-0}" = 1 ] || [ "${ETRACE_CPU_BENCH:-0}" = 1 ]; then
         echo '    - {job: training-1, host: node-0, provider: etrace-linux, token: "${ETRACE_INGEST_TOKEN}"}'
     fi

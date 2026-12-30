@@ -1,0 +1,5 @@
+services:
+  agent1:
+    pid: service:agent0
+  client:
+    pid: service:agent0

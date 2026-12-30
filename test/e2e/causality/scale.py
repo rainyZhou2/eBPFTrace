@@ -4,13 +4,11 @@ import json
 import os
 from pathlib import Path
 import re
-import ssl
 import time
-import urllib.error
-import urllib.request
-import uuid
 
 from etrace_flight_recorder import EventSender
+from etrace_latency import BufferedLatencySender
+from scale_client import api, metrics, query_storage, ready, until, verify_input
 from scale_metrics import ScaleRun
 
 
@@ -24,52 +22,32 @@ windows = int(os.environ["SCALE_WINDOWS"])
 layout = os.environ.get("SCALE_LAYOUT", "shared")
 if layout not in ("shared", "disjoint"):
     raise ValueError("unknown scale layout")
-run = ScaleRun(rows, trials, windows)
-tls = ssl.create_default_context(cafile="/keys/ca.pem")
+worker_concurrency = int(os.environ.get("SCALE_WORKER_CONCURRENCY", "1"))
+worker_batch_limit = int(os.environ.get("SCALE_WORKER_BATCH_LIMIT", "8"))
+receive_batch = int(os.environ.get("SCALE_RECEIVE_BATCH", "1"))
+burst = os.environ.get("SCALE_BUFFERED_BURST", "0") == "1"
+if burst and allow_yield:
+    raise ValueError("the buffered burst has its own delivery policy")
+run = ScaleRun(rows, trials, windows, buffered_burst=burst)
 
 
-def read(request):
-    with urllib.request.urlopen(request, context=tls, timeout=6) as response:
-        return response.read(8 << 20).decode()
-
-
-def api(path, body=None):
-    headers = {"Authorization": "Bearer " + os.environ["ETRACE_QUERY_TOKEN"],
-               "Content-Type": "application/json", "Idempotency-Key": uuid.uuid4().hex}
-    payload = json.dumps(body).encode() if body else None
-    return json.loads(read(urllib.request.Request("https://query:8080/api/v1/" + path, payload, headers)))
-
-
-def until(probe):
-    deadline = time.monotonic() + 45
-    while time.monotonic() < deadline:
-        result = probe()
-        if result:
-            return result
-        time.sleep(.05)
-    raise TimeoutError(probe.__name__)
-
-
-def metrics(service, port):
-    data = read(f"http://{service}:{port}/metrics")
-    return {line.split()[0]: float(line.split()[1]) for line in data.splitlines()
-            if line.startswith("etrace_") and len(line.split()) == 2 and "{" not in line}
-
-
-def ready():
-    try:
-        return metrics("worker", 9434) and all(metrics(f"agent{i}", 9431) for i in range(2))
-    except urllib.error.URLError as error:
-        if not isinstance(error.reason, ConnectionRefusedError):
-            raise
-        return False
-
-
-def query_storage(sql):
-    req = urllib.request.Request("http://clickhouse:8123/", sql.encode(),
-                                 {"X-ClickHouse-User": "etrace",
-                                  "X-ClickHouse-Key": os.environ["CLICKHOUSE_PASSWORD"]})
-    return read(req)
+def submit_burst(begin):
+    with contextlib.ExitStack() as stack:
+        streams = [stack.enter_context(BufferedLatencySender(f"/sockets/a{i}.sock", job_id="training-1",
+                                                             clock_error_ns=1, capacity=8192)) for i in range(2)]
+        admitted = 0
+        for i in range(rows):
+            stamp = begin + i * 1000 + 10
+            admitted += streams[i % 2].submit("TTFT", stamp, stamp + 500)
+    stats = [s.stats() for s in streams]
+    counts = {key: sum(getattr(s, key) for s in stats) for key in
+              ("submitted", "sent", "dropped", "queue_full", "expired", "failed", "cancelled",
+               "receipt_errors", "pending", "frames", "retries")}
+    counts.update(admitted=admitted, peak_queued=max(s.peak_queued for s in stats))
+    if (admitted != rows or not all(s.frames for s in stats) or counts["sent"] != rows
+            or counts["pending"] or counts["dropped"] or counts["receipt_errors"]):
+        raise RuntimeError(f"incomplete buffered burst {counts}")
+    return counts
 
 
 def at_server(begin, end):
@@ -82,16 +60,6 @@ def at_server(begin, end):
     return (last, size) if count == rows and hosts == 2 else None
 
 
-def verify_input(begin, end, cutoff, accepted):
-    sql = ("SELECT uniqExactIf(tuple(source,sequence),capability=0), "
-           "uniqExactIf(tuple(source,sequence),capability=1) FROM etrace.causality_events_v1 "
-           "WHERE tenant='isolated' AND job='training-1' AND normalized=1 "
-           f"AND event_time >= {begin} AND event_time < {end} AND received_ns <= {cutoff}")
-    facts, snapshots = map(int, query_storage(sql).split())
-    assert facts == rows and facts + snapshots == accepted, (facts, snapshots, accepted)
-    return snapshots
-
-
 def sample(index):
     before = metrics("worker", 9434)
     agents = [metrics(f"agent{i}", 9431) for i in range(2)]
@@ -102,19 +70,25 @@ def sample(index):
     for index_in_batch in range(batches):
         begin = started - 1_000_000_000 + index_in_batch * rows * 1000
         ranges.append((begin, begin + rows * 1000))
-    with contextlib.ExitStack() as stack:
-        senders = [[stack.enter_context(EventSender(f"/sockets/a{i}.sock", job_id="training-1",
-                                                    clock_error_ns=1)) for i in range(2)] for _ in ranges]
-        for i in range(rows):
-            for j, (begin, _) in enumerate(ranges):
-                stamp = begin + i * 1000 + 10
-                if not senders[j][i % 2].emit_latency("TTFT", stamp, stamp + 500, allow_yield=allow_yield,
-                                                       retry_budget_ms=retry_budget_ms):
-                    raise RuntimeError(f"socket backpressure at window {j}, input {i}")
-                if (i * batches + j + 1) % 10 == 0:
-                    time.sleep(.002)
-        retries = sum(sender.delivery_retries for group in senders for sender in group)
-        assert not any(sender.dropped for group in senders for sender in group)
+    details = {}
+    if burst:
+        counts = submit_burst(ranges[0][0])
+        details["buffered_burst"] = counts
+        retries = counts["retries"]
+    else:
+        with contextlib.ExitStack() as stack:
+            senders = [[stack.enter_context(EventSender(f"/sockets/a{i}.sock", job_id="training-1",
+                                                        clock_error_ns=1)) for i in range(2)] for _ in ranges]
+            for i in range(rows):
+                for j, (begin, _) in enumerate(ranges):
+                    stamp = begin + i * 1000 + 10
+                    if not senders[j][i % 2].emit_latency("TTFT", stamp, stamp + 500, allow_yield=allow_yield,
+                                                           retry_budget_ms=retry_budget_ms):
+                        raise RuntimeError(f"socket backpressure at window {j}, input {i}")
+                    if (i * batches + j + 1) % 10 == 0:
+                        time.sleep(.002)
+            retries = sum(sender.delivery_retries for group in senders for sender in group)
+            assert not any(sender.dropped for group in senders for sender in group)
     size = 0
     requests = []
     for begin, end in ranges:
@@ -142,6 +116,7 @@ def sample(index):
     assert len(pending) == windows
     visible = {}
     accepted = {}
+    statuses = {}
 
     def progress():
         # Share the 20 requests/s query budget across all outstanding targets.
@@ -155,6 +130,7 @@ def sample(index):
             coverage = answer["coverage"]
             assert not answer["truncated"] and int(answer["graph_revision"]) == 1, answer
             assert not any(int(coverage[k]) for k in ("conflicting_ids", "rejected_events", "sources_with_gaps")), coverage
+            statuses[key] = answer["status"]
             accepted[key] = int(coverage["accepted_events"])
             visible[key] = (time.time_ns() - arrivals[key]) / 1e6
             del pending[key]
@@ -171,7 +147,7 @@ def sample(index):
         key, cutoff, variants = line.split()
         assert int(variants) == 1 and int(cutoff) >= submitted[key], line
         poll_delay[key] = (int(cutoff) - submitted[key]) / 1e6
-        snapshots[key] = verify_input(*periods[key], int(cutoff), accepted[key])
+        snapshots[key] = verify_input("training-1", *periods[key], int(cutoff), rows, accepted[key])
     assert poll_delay.keys() == submitted.keys()
     phases = ("input", "solver", "persist")
 
@@ -204,7 +180,10 @@ def sample(index):
     run.record(ranges[0][0], ranges[-1][1], arrivals_ms, elapsed_ms, retries)
     print(json.dumps(dict(trial=index, begin_ns=ranges[0][0], end_ns=ranges[-1][1], rows=rows, windows=windows, layout=layout,
                           allow_yield=allow_yield, retry_budget_ms=retry_budget_ms, delivery_retries=retries,
-                          total_rows=rows*batches, input_bytes=size, payload_bytes=delta,
+                          worker_batch_limit=worker_batch_limit, worker_concurrency=worker_concurrency,
+                          receive_batch=receive_batch,
+                          statuses=[statuses[k] for k in submitted],
+                          **details, total_rows=rows*batches, input_bytes=size, payload_bytes=delta,
                           capability_rows=[snapshots[k] for k in submitted],
                           ingestion_ms=(last-started)/1e6, submission_lag_ms=(submit-last)/1e6,
                           worker=stage, submit_to_poll_ms=[poll_delay[k] for k in submitted],
@@ -216,6 +195,9 @@ until(ready)
 for i in range(trials):
     sample(i)
 summary = run.summary()
+summary["receive_batch"] = receive_batch
+summary["worker_concurrency"] = worker_concurrency
+summary["worker_batch_limit"] = worker_batch_limit
 print(json.dumps(summary))
 if summary["p95_ms"] > 5000:
     raise SystemExit("arrival-to-query gate failed")

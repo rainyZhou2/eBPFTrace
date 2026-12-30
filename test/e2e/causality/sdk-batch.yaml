@@ -1,0 +1,11 @@
+services:
+  agent0:
+    environment:
+      FLEET_RECEIVE_BATCH: ${FLEET_RECEIVE_BATCH:-1}
+    volumes:
+      - ${KEYS:?}/agent.yaml:/config/sdk-agent.yaml:ro
+  agent1:
+    volumes:
+      - ${KEYS:?}/agent.yaml:/config/sdk-agent.yaml:ro
+    environment:
+      FLEET_RECEIVE_BATCH: ${FLEET_RECEIVE_BATCH:-1}

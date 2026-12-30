@@ -1,10 +1,18 @@
 services:
+  worker:
+    volumes:
+      - ${KEYS:?}/worker.yaml:/keys/worker.yaml:ro
+    command: [etrace, graph-worker, -config, /keys/worker.yaml]
   client:
     command: [python, -B, /scale.py]
     environment:
       CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?}
+      SCALE_WORKER_CONCURRENCY: ${SCALE_WORKER_CONCURRENCY:-1}
+      SCALE_WORKER_BATCH_LIMIT: ${SCALE_WORKER_BATCH_LIMIT:-8}
+      SCALE_RECEIVE_BATCH: ${SCALE_RECEIVE_BATCH:-1}
       SCALE_ALLOW_YIELD: ${SCALE_ALLOW_YIELD:-0}
       SCALE_RETRY_BUDGET_MS: ${SCALE_RETRY_BUDGET_MS:-0}
+      SCALE_BUFFERED_BURST: ${SCALE_BUFFERED_BURST:-0}
       SCALE_ROWS: ${SCALE_ROWS:-10000}
       SCALE_TRIALS: ${SCALE_TRIALS:-5}
       SCALE_LAYOUT: ${SCALE_LAYOUT:-shared}
@@ -12,3 +20,4 @@ services:
     volumes:
       - ./scale_metrics.py:/scale_metrics.py:ro
       - ./scale.py:/scale.py:ro
+      - ./scale_client.py:/scale_client.py:ro

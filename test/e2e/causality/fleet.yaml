@@ -1,0 +1,19 @@
+services:
+  agent1:
+    environment:
+      ETRACE_JOB_ID: training-2
+  client:
+    command: [python, -B, /fleet/compose.py]
+    environment:
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD:?}
+      PYTHONPATH: /sdk:/
+      FLEET_RECEIVE_BATCH: ${FLEET_RECEIVE_BATCH:-1}
+      FLEET_ROWS: ${FLEET_ROWS:-1000}
+      FLEET_RATE: ${FLEET_RATE:-1000}
+      FLEET_TRIALS: ${FLEET_TRIALS:-1}
+      FLEET_MAX_AGE_MS: ${FLEET_MAX_AGE_MS:-0}
+      FLEET_QUEUE_CAPACITY: ${FLEET_QUEUE_CAPACITY:-0}
+      FLEET_SHARED_PID: ${FLEET_SHARED_PID:-0}
+    volumes:
+      - ./scale_client.py:/scale_client.py:ro
+      - ../../../benchmark/fleet:/fleet:ro

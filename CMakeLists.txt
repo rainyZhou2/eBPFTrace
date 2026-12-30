@@ -400,7 +400,7 @@ etrace_library(etrace_capture SOURCES src/capture/batch_tap.cpp src/capture/loca
           src/capture/control.cpp src/capture/publication.cpp src/capture/local_plan.cpp src/capture/static_grant.cpp src/capture/authority_file.cpp
   DEPS etrace_recorder etrace_agent etrace_doctor etrace_inventory)
 if(ETRACE_FULL)
-  target_sources(etrace_capture PRIVATE src/capture/forward.cpp src/capture/forward_queue.cpp)
+  target_sources(etrace_capture PRIVATE src/capture/forward.cpp src/capture/forward_queue.cpp src/capture/remote_grant.cpp)
 endif()
 target_link_libraries(etrace_app PUBLIC etrace_analysis etrace_capture)
 

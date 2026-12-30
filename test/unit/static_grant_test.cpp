@@ -1,13 +1,17 @@
 #include <gtest/gtest.h>
 
+#include <unistd.h>
 #include <atomic>
+#include <fstream>
 #include <sstream>
 #include <thread>
 
 #include <nlohmann/json.hpp>
 
 #include "agent/policy/capture.h"
+#include "agent/source/process_scope.h"
 #include "analysis/probe_plan.h"
+#include "app/agent.h"
 #include "app/local_agent.h"
 #include "capture/local_plan.h"
 #include "platform/digest.h"
@@ -71,6 +75,74 @@ public:
 		return gate.consume(30s, 0, INT64_MAX, from_unix(second), start);
 	}
 };
+
+TEST_F(StaticGrant, RemoteAgentsOptIntoTheSameAuthorityExplicitly) {
+	const auto raw = R"({"plan_permits":{"directory":"/run/etrace/grants","tenant":"lab",
+		"authority":"ops","site":"west","cluster_uid":"c1","rack":"rack1",
+		"domains":["power"],"topology_version":5,"resident_binding":"binding",
+		"resident_generation":34,"resident_attempt":"a"}})";
+	app::agent::Config agent;
+	etrace::config::Fields fields(etrace::config::parse_text(raw), "");
+	app::agent::decode_fields(fields, agent);
+	EXPECT_NO_THROW(fields.done());
+	auto& permits = agent.plan_permits;
+	ASSERT_TRUE(permits.enabled);
+	ASSERT_NO_THROW(permits.validate(true));
+	EXPECT_THROW(permits.validate(false), Error);
+	permits.resident.id = "../other";
+	EXPECT_THROW(permits.validate(true), Error);
+	permits.resident = {};
+	ASSERT_NO_THROW(permits.validate(false));
+	EXPECT_THROW(permits.validate(true), Error);
+}
+
+TEST_F(StaticGrant, RemoteBindsActualProcessSharesSpendAndHonorsWithdrawal) {
+	path = dir / "binding.json";
+	const auto pid = ::getpid();
+	const auto birth = agent::birth_ns("/proc/" + std::to_string(pid));
+	ASSERT_NE(birth, 0u);
+	std::string boot;
+	ASSERT_TRUE(std::ifstream("/proc/sys/kernel/random/boot_id") >> boot);
+	auto& facts = config.facts;
+	facts.target_pid = pid;
+	facts.adaptive = true;
+	facts.max_export_bytes_per_second = 2;
+	grant["boot_id"] = boot;
+	grant["target_pid"] = pid;
+	grant["process_birth"] = birth;
+	grant["not_before_ns"] = unix_nano(now() - 5s);
+	grant["not_after_ns"] = unix_nano(now() + 30s);
+	sync(unix_nano(now()) / 1000000000);
+	install();
+	PermitIssuer issuer{
+	        {true, dir.string(), "lab", "ops", "west", "c1", "rack1", facts.clock_file, {"power"}, 5, {}},
+	        config.host_id,
+	        "/proc",
+	        dir.string(),
+	        2097152};
+	PlanBinding binding{"binding", "a", 34, birth};
+	EXPECT_THROW((void)issuer.bind(facts, {}), Error);
+	EXPECT_THROW((void)issuer.bind(facts, {"binding", "a", 34, birth + 1}), Error);
+	auto permit = issuer.bind(facts, binding);
+	ASSERT_TRUE(permit);
+	EXPECT_FALSE(permit->current());
+	EXPECT_THROW(permit->acquire(30s), Error);
+	grant["resource_vector"]["export_bytes_per_second"] = 2;
+	install();
+	const auto before = steady_clock::now();
+	const auto deadline = permit->acquire(30s);
+	EXPECT_GE(deadline, before + 20s);
+	EXPECT_LE(deadline, steady_clock::now() + 20s);
+	EXPECT_TRUE(permit->current());
+	EXPECT_THROW(issuer.bind(facts, binding)->acquire(30s), Error);
+	config.static_grant.file = path.string();
+	StaticGrantGate local(config, boot, std::to_string(birth));
+	EXPECT_THROW((void)local.consume(30s, 0, INT64_MAX, now(), before), Error);
+	ASSERT_TRUE(fs::remove(path));
+	EXPECT_FALSE(permit->current());
+	facts.adaptive = false;
+	EXPECT_FALSE(issuer.bind(facts, {}));
+}
 
 TEST_F(StaticGrant, OneShotAcrossRestartAndClockRollback) {
 	install();

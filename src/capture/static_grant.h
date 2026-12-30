@@ -5,12 +5,16 @@
 #include <string>
 #include <vector>
 
-#include "agent/policy/session_budget.h"
+#include "agent/policy/host_budget.h"
 #include "platform/time.h"
 
 namespace etrace::capture {
 
 struct LocalConfig;
+
+void validate_grant_site(const std::string& authority, const std::string& site, const std::string& cluster,
+                         const std::string& rack, const std::vector<std::string>& domains, int64_t version);
+bool valid_grant_identifier(const std::string& id);
 
 struct StaticGrantPolicy {
 	bool enabled = false;
@@ -30,15 +34,23 @@ struct PermitWindow {
 	std::string grant_id;
 };
 
+struct GrantScope {
+	const StaticGrantPolicy& static_grant;
+	const agent::FactOptions& facts;
+	std::string host_id, tenant, directory;
+	agent::policy::HostResources demand;
+};
+
 class StaticGrantGate {
 public:
+	StaticGrantGate(GrantScope scope, std::string boot_id, std::string process_birth);
 	StaticGrantGate(const LocalConfig&, std::string boot_id, std::string process_birth);
 	[[nodiscard]] PermitWindow consume(Duration requested, uint64_t previous_fence, int64_t trigger_deadline_ns,
 	                                   Time now, std::chrono::steady_clock::time_point monotonic) const;
 	[[nodiscard]] bool installed(const std::string& grant_id, Time wall) const;
 
 private:
-	const LocalConfig& config_;
+	GrantScope config_;
 	std::string boot_id_, process_birth_;
 };
 

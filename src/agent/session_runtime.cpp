@@ -30,12 +30,13 @@ std::string session_spool(const SessionOptions& options, const std::string& root
 class FactRuntimeSession final : public DynamicSession {
 public:
 	FactRuntimeSession(const SessionOptions& opts, const grpcexp::Options& transport, const std::string& host,
-	                   const std::string& spool_dir, int64_t max_bytes, const backoff::Policy& retry, Deps deps)
+	                   const std::string& spool_dir, int64_t max_bytes, const backoff::Policy& retry, Deps deps,
+	                   std::unique_ptr<policy::ActivationPermit> permit)
 	    : lease_(opts.lease),
 	      runtime_(opts, std::make_unique<grpcexp::Exporter>(transport), host, session_spool(opts, spool_dir),
 	               max_bytes, retry, {deps.log, metrics_, deps.proc_root}, nullptr,
 	               lease_ ? ProcessCheck{[lease = lease_] { return lease->active(); }} : ProcessCheck{},
-	               opts.probe_pool),
+	               opts.probe_pool, std::move(permit)),
 	      log_(deps.log) {
 		try {
 			launch(&FactRuntime::collect);
@@ -105,9 +106,11 @@ private:
 }  // namespace
 
 SessionFactory ControlServer::make_runtime_factory(grpcexp::Options transport, std::string host, std::string spool_dir,
-                                                   int64_t max_bytes, backoff::Policy retry, Deps deps) {
+                                                   int64_t max_bytes, backoff::Policy retry, Deps deps,
+                                                   PermitFactory permits) {
 	return [=](const SessionOptions& opts) -> std::unique_ptr<DynamicSession> {
-		return std::make_unique<FactRuntimeSession>(opts, transport, host, spool_dir, max_bytes, retry, deps);
+		return std::make_unique<FactRuntimeSession>(opts, transport, host, spool_dir, max_bytes, retry, deps,
+		                                            permits ? permits(opts) : nullptr);
 	};
 }
 

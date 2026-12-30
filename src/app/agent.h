@@ -10,6 +10,7 @@
 #include "agent/policy/host_budget.h"
 #include "app/common.h"
 #include "capture/forward.h"
+#include "capture/remote_grant.h"
 #include "platform/backoff.h"
 #include "platform/config.h"
 
@@ -35,6 +36,7 @@ struct Config {
 	etrace::agent::FactOptions causality;
 	etrace::agent::ControlConfig control;
 	capture::ForwardOptions archive_and_forward;
+	capture::PlanPermits plan_permits;
 	etrace::agent::policy::HostBudgetConfig host_budget;
 
 	Config() { common.admin.listen = ":9431"; }

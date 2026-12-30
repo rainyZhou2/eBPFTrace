@@ -26,12 +26,6 @@ namespace io = recorder::io;
 using Json = nlohmann::json;
 using namespace std::chrono;
 
-bool identifier(const std::string& id) {
-	return !id.empty() && id.size() <= 128 && id != "." && id != ".." &&
-	       id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") ==
-	               std::string::npos;
-}
-
 Json read_document(const fs::path& path, const std::string& lease_uid = {}) {
 	auto raw = read_authority_file(path, 16384);
 	if (raw.back() == '\n')
@@ -76,7 +70,7 @@ int64_t positive(const Json& obj, const char* key) {
 	return value.get<int64_t>();
 }
 
-void check_resources(const Json& limits, const LocalConfig& config) {
+void check_resources(const Json& limits, const agent::policy::HostResources& demand) {
 	if (!limits.is_object() || limits.size() != 7)
 		throw Error("invalid static grant resource vector");
 	auto limit = [&](const char* key) { return static_cast<uint64_t>(positive(limits, key)); };
@@ -84,7 +78,7 @@ void check_resources(const Json& limits, const LocalConfig& config) {
 	        {limit("events_per_second"), limit("export_bytes_per_second"), limit("rss_bytes"), limit("map_bytes"),
 	         limit("cpu_millis"), limit("bpf_cpu_millis")},
 	        limit("write_bytes_per_second")};
-	if (!config.host_demand().exceeds(capacity).empty())
+	if (!demand.exceeds(capacity).empty())
 		throw Error("static grant below session reservation");
 }
 
@@ -134,22 +128,44 @@ void decode_fields(config::Fields& f, StaticGrantPolicy& p) {
 	f("lease_uid", p.lease_uid);
 }
 
+bool valid_grant_identifier(const std::string& id) {
+	return !id.empty() && id.size() <= 128 && id != "." && id != ".." &&
+	       id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-") ==
+	               std::string::npos;
+}
+
+void validate_grant_site(const std::string& authority, const std::string& site, const std::string& cluster,
+                         const std::string& rack, const std::vector<std::string>& domains, int64_t version) {
+	if (version < 1 || domains.size() > 32 ||
+	    std::set<std::string>(domains.begin(), domains.end()).size() != domains.size() ||
+	    !std::ranges::all_of(domains, valid_grant_identifier))
+		throw Error("invalid grant topology");
+	for (const auto* value : {&authority, &site, &cluster, &rack})
+		if (!valid_grant_identifier(*value))
+			throw Error("missing or invalid grant site");
+}
+
 void StaticGrantPolicy::validate() const {
 	if (!enabled)
 		return;
+	validate_grant_site(authority, site, cluster_uid, rack, domains, topology_version);
 	const fs::path path(file);
 	if (!path.is_absolute() || !path.has_filename() || path.lexically_normal() != path ||
-	    file.find('\0') != std::string::npos || topology_version < 1 || binding_generation < 1 ||
-	    domains.size() > 32 || std::set<std::string>(domains.begin(), domains.end()).size() != domains.size() ||
-	    !std::ranges::all_of(domains, identifier) || (!lease_uid.empty() && !identifier(lease_uid)))
+	    file.find('\0') != std::string::npos || binding_generation < 1 ||
+	    (!lease_uid.empty() && !valid_grant_identifier(lease_uid)))
 		throw Error("invalid static grant policy");
-	for (const auto* value : {&authority, &site, &cluster_uid, &rack, &job_attempt, &binding_id})
-		if (!identifier(*value))
+	for (const auto* value : {&job_attempt, &binding_id})
+		if (!valid_grant_identifier(*value))
 			throw Error("missing or invalid static grant scope");
 }
 
 StaticGrantGate::StaticGrantGate(const LocalConfig& config, std::string boot_id, std::string process_birth)
-    : config_(config), boot_id_(std::move(boot_id)), process_birth_(std::move(process_birth)) {}
+    : StaticGrantGate({config.static_grant, config.facts, config.host_id, config.tenant, config.host_budget.directory,
+                       config.host_demand()},
+                      std::move(boot_id), std::move(process_birth)) {}
+
+StaticGrantGate::StaticGrantGate(GrantScope scope, std::string boot_id, std::string process_birth)
+    : config_(std::move(scope)), boot_id_(std::move(boot_id)), process_birth_(std::move(process_birth)) {}
 
 PermitWindow StaticGrantGate::consume(Duration requested, uint64_t previous_fence, int64_t trigger_deadline_ns,
                                       Time now, steady_clock::time_point monotonic) const {
@@ -161,7 +177,7 @@ PermitWindow StaticGrantGate::consume(Duration requested, uint64_t previous_fenc
 	PermitWindow result{monotonic + requested, start, start + requested.count(), previous_fence + 1, {}};
 	if (policy.enabled) {
 		policy.validate();
-		if (config_.host_budget.directory.empty() || !identifier(boot_id_) || process_birth_.empty() ||
+		if (config_.directory.empty() || !valid_grant_identifier(boot_id_) || process_birth_.empty() ||
 		    agent::freeze_state(config_.facts.kill_file) != agent::FreezeState::active)
 			throw Error("static enhancement unavailable");
 		const auto doc = read_document(policy.file, policy.lease_uid);
@@ -177,7 +193,7 @@ PermitWindow StaticGrantGate::consume(Duration requested, uint64_t previous_fenc
 		    positive(doc, "target_pid") != config_.facts.target_pid ||
 		    std::to_string(positive(doc, "process_birth")) != process_birth_)
 			throw Error("static grant identity mismatch");
-		check_resources(doc.at("resource_vector"), config_);
+		check_resources(doc.at("resource_vector"), config_.demand);
 		const auto ttl = positive(doc, "max_ttl_seconds");
 		const auto error = positive(doc, "clock_error_ns");
 		const auto begin = positive(doc, "not_before_ns");
@@ -196,7 +212,7 @@ PermitWindow StaticGrantGate::consume(Duration requested, uint64_t previous_fenc
 		result.fence = std::max(result.fence, static_cast<uint64_t>(fence));
 		if (trigger_deadline_ns <= result.expires_ns)
 			throw Error("trigger too old to authorize plan");
-		commit(config_.host_budget.directory, doc);
+		commit(config_.directory, doc);
 	} else if (trigger_deadline_ns <= result.expires_ns) {
 		throw Error("trigger too old to authorize plan");
 	}

@@ -18,6 +18,7 @@
 
 #include "agent/bindings.h"
 #include "agent/fact_options.h"
+#include "agent/policy/activation_permit.h"
 #include "agent/policy/session_budget.h"
 #include "platform/auth.h"
 #include "platform/config.h"
@@ -52,6 +53,12 @@ struct ControlConfig {
 	std::string default_cluster_tier = "medium";
 	policy::SessionResources session_budget;
 	std::string socket_dir = "/var/run/etrace/jobs";
+	// Effective runtime values are supplied only by the composition root.
+	struct {
+		uint64_t recovery_bytes_per_second = 0;
+		int64_t permit_topology_version = 0;
+		std::string permit_scope_digest;
+	} activation;
 
 	ControlConfig() { http.listen.clear(); }
 	bool enabled() const noexcept { return !http.listen.empty(); }
@@ -94,10 +101,13 @@ public:
 
 struct SessionOptions : FactOptions {
 	std::string partition;
+	std::string binding_id, attempt_id;
+	uint64_t generation = 0, process_birth = 0;
 	std::shared_ptr<BindingLease> lease;
 	std::shared_ptr<linux_source::ProbePool> probe_pool;
 };
 
+using PermitFactory = std::function<std::unique_ptr<policy::ActivationPermit>(const SessionOptions&)>;
 using SessionFactory = std::function<std::unique_ptr<DynamicSession>(const SessionOptions&)>;
 
 // ControlServer exposes an authenticated node-local control plane for
@@ -123,7 +133,8 @@ public:
 	size_t active_session_count() const;
 
 	static SessionFactory make_runtime_factory(grpcexp::Options transport, std::string host, std::string spool_dir,
-	                                           int64_t max_bytes, backoff::Policy retry, Deps deps);
+	                                           int64_t max_bytes, backoff::Policy retry, Deps deps,
+	                                           PermitFactory permits = {});
 
 private:
 	struct SessionChange {

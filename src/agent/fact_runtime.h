@@ -8,6 +8,7 @@
 #include "agent/delivery/mirror.h"
 #include "agent/fact_options.h"
 #include "agent/plugin.h"
+#include "agent/policy/activation_permit.h"
 #include "agent/policy/capture.h"
 #include "agent/policy/control_loop.h"
 #include "agent/source/fact_pipeline.h"
@@ -25,7 +26,8 @@ public:
 	FactRuntime(FactOptions options, std::unique_ptr<delivery::Facts> transport, std::string host,
 	            const std::string& dir, int64_t max_bytes, const backoff::Policy& retry, Deps deps,
 	            delivery::Mirror* mirror = nullptr, std::function<bool()> admission = {},
-	            std::shared_ptr<linux_source::ProbePool> probe_pool = {});
+	            std::shared_ptr<linux_source::ProbePool> probe_pool = {},
+	            std::unique_ptr<policy::ActivationPermit> permit = {});
 	void collect(std::stop_token stop);
 	void ship(std::stop_token stop);
 	void publish_capabilities(std::stop_token stop);
@@ -75,6 +77,8 @@ private:
 	spool::Spool outcomes_;
 	std::unique_ptr<delivery::Facts> transport_;
 	delivery::Mirror* mirror_;
+	std::unique_ptr<policy::ActivationPermit> permit_;
+	std::function<bool()> admitted_;
 	FactPipeline pipeline_;
 	policy::ControlLoop controller_;
 	policy::Capture capture_;

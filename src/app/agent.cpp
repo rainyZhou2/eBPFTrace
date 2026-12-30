@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <filesystem>
 #include <format>
+#include <nlohmann/json.hpp>
 #include <optional>
 
 #include "agent/exporter/grpc.h"
@@ -14,6 +15,7 @@
 #include "agent/plugin.h"
 #include "agent/source/offcpu/budget.h"
 #include "agent/source/offcpu/source.h"
+#include "platform/digest.h"
 #include "platform/hex.h"
 #include "platform/lifecycle.h"
 #include "platform/spool.h"
@@ -77,7 +79,7 @@ void decode_fields(config::Fields& f, SpoolConfig& c) {
 
 void decode_fields(config::Fields& f, Config& c) {
 	decode_common(f, c.common);
-	f("host_budget", c.host_budget);
+	f("host_budget", c.host_budget)("plan_permits", c.plan_permits);
 	f("node", c.node)("labels", c.labels)("proc_root", c.proc_root)("interval", c.interval)("spool", c.spool)(
 	        "retry", c.retry)("sources", c.sources)("processors", c.processors)("exporter", c.exporter)(
 	        "causality", c.causality)("control", c.control)("archive_and_forward", c.archive_and_forward);
@@ -138,6 +140,18 @@ void Config::validate() {
 		throw Error("spool.dir is required");
 	}
 	control.validate();
+	plan_permits.validate(causality.adaptive);
+	if (plan_permits.enabled) {
+		if (!host_budget.enabled() || (!control.enabled() && !causality.adaptive) ||
+		    (causality.adaptive && !causality.target_pid) ||
+		    (control.enabled() && (!control.multi_bindings || control.tenant != plan_permits.tenant ||
+		                           control.cluster_uid != plan_permits.cluster_uid)) ||
+		    plan_permits.directory == host_budget.directory || plan_permits.directory == spool.dir)
+			throw Error("plan_permits require host budget and matching scoped adaptive sessions");
+		if (archive_and_forward.enabled && archive_and_forward.history.write_bytes_per_second >
+		                                           UINT64_MAX - host_budget.base.write_bytes_per_second)
+			throw Error("plan_permits write reservation overflow");
+	}
 	if (archive_and_forward.enabled) {
 		archive_and_forward.validate();
 		if (control.enabled() || causality.job_id.empty() || !causality.target_pid ||
@@ -200,6 +214,14 @@ void run(std::stop_token st, const Config& cfg) {
 	        cfg.spool.recovery_bytes_per_second
 	                ? std::make_shared<etrace::agent::delivery::RecoveryBudget>(cfg.spool.recovery_bytes_per_second)
 	                : nullptr;
+	if (recovery) {
+		reg.counter_func("etrace_agent_recovery_charged_bytes_total", "WAL replay bytes including retries",
+		                 [recovery] { return static_cast<double>(recovery->charged_bytes()); });
+		reg.gauge_func("etrace_agent_recovery_bytes_per_second", "Configured replay rate",
+		               [rate = cfg.spool.recovery_bytes_per_second] { return static_cast<double>(rate); });
+	}
+	reg.gauge_func("etrace_agent_plan_permits_required", "External activation permits required",
+	               [required = cfg.plan_permits.enabled] { return required ? 1.0 : 0.0; });
 	auto transport_options = [&] {
 		auto opts = cfg.exporter.options_as<etrace::agent::grpcexp::Options>();
 		opts.traffic = traffic;
@@ -227,6 +249,10 @@ void run(std::stop_token st, const Config& cfg) {
 	pc.recovery = recovery;
 	pc.retry = cfg.retry;
 	pc.log = log;
+	capture::PermitIssuer issuer{
+	        cfg.plan_permits, cfg.node, cfg.proc_root, cfg.host_budget.directory,
+	        cfg.host_budget.base.write_bytes_per_second +
+	                (cfg.archive_and_forward.enabled ? cfg.archive_and_forward.history.write_bytes_per_second : 0)};
 	std::unique_ptr<etrace::agent::FactRuntime> facts;
 	if (!cfg.causality.job_id.empty()) {
 		auto causal_cfg = cfg.causality;
@@ -235,7 +261,9 @@ void run(std::stop_token st, const Config& cfg) {
 		}
 		facts = std::make_unique<etrace::agent::FactRuntime>(
 		        causal_cfg, std::make_unique<etrace::agent::grpcexp::Exporter>(transport_options()), cfg.node,
-		        cfg.spool.dir, cfg.spool.max_bytes, cfg.retry, deps, archive.get());
+		        cfg.spool.dir, cfg.spool.max_bytes, cfg.retry, deps, archive.get(), std::function<bool()>{},
+		        std::shared_ptr<etrace::agent::linux_source::ProbePool>{},
+		        issuer.bind(causal_cfg, cfg.plan_permits.resident));
 
 		admin.add_readiness_check("fact-spool", [&facts](Duration) {
 			if (facts->saturated())
@@ -247,9 +275,23 @@ void run(std::stop_token st, const Config& cfg) {
 		auto transport = transport_options();
 		const int transport_limit = transport.max_send_msg_bytes;
 		auto factory = etrace::agent::ControlServer::make_runtime_factory(
-		        std::move(transport), cfg.node, cfg.spool.dir, cfg.spool.max_bytes, cfg.retry, deps);
+		        std::move(transport), cfg.node, cfg.spool.dir, cfg.spool.max_bytes, cfg.retry, deps,
+		        [issuer](const etrace::agent::SessionOptions& opts) {
+			        return issuer.bind(
+			                opts, {opts.binding_id, opts.attempt_id, opts.generation, opts.process_birth});
+		        });
+		auto control = cfg.control;
+		control.activation.recovery_bytes_per_second = cfg.spool.recovery_bytes_per_second;
+		const auto& scope = cfg.plan_permits;
+		if (scope.enabled) {
+			control.activation.permit_topology_version = scope.topology_version;
+			control.activation.permit_scope_digest = sha256_hex(
+			        nlohmann::json::array({scope.authority, scope.tenant, scope.site, scope.cluster_uid,
+			                               scope.rack, scope.domains, scope.topology_version})
+			                .dump());
+		}
 		control_srv = std::make_unique<etrace::agent::ControlServer>(
-		        cfg.control, cfg.node, cfg.spool.dir,
+		        std::move(control), cfg.node, cfg.spool.dir,
 		        [&queue, &facts] {
 			        uint64_t total = static_cast<uint64_t>(std::max<int64_t>(0, queue.bytes()));
 			        if (facts) {

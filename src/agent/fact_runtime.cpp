@@ -89,7 +89,8 @@ v1::Event catalog(causality::CapabilitySet caps, const FactOptions& options) {
 FactRuntime::FactRuntime(FactOptions options, std::unique_ptr<delivery::Facts> transport, std::string host,
                          const std::string& dir, int64_t max_bytes, const backoff::Policy& retry, Deps deps,
                          delivery::Mirror* mirror, std::function<bool()> admission,
-                         std::shared_ptr<linux_source::ProbePool> probe_pool)
+                         std::shared_ptr<linux_source::ProbePool> probe_pool,
+                         std::unique_ptr<policy::ActivationPermit> permit)
     : options_(std::move(options)),
       host_(std::move(host)),
       proc_root_(deps.proc_root),
@@ -102,6 +103,8 @@ FactRuntime::FactRuntime(FactOptions options, std::unique_ptr<delivery::Facts> t
                 std::min<int64_t>(max_bytes, 4 << 20)),
       transport_(std::move(transport)),
       mirror_(mirror),
+      permit_(std::move(permit)),
+      admitted_(admission),
       pipeline_({.host_id = host_,
                  .job_id = options_.job_id,
                  .max_batch_events = options_.batch.max_events,
@@ -855,7 +858,9 @@ void FactRuntime::control(std::stop_token stop) {
 		}
 	};
 	auto sample = [&](Clock::time_point t) {
-		health.kill_switch = freeze_state(options_.kill_file) != FreezeState::active;
+		health.kill_switch = (admitted_ && !admitted_()) ||
+		                     freeze_state(options_.kill_file) != FreezeState::active ||
+		                     (active.has_plan() && permit_ && !permit_->current());
 		health.queue_saturation =
 		        std::max(static_cast<double>(queue_.bytes()) / max_bytes_,
 		                 static_cast<double>(outcomes_.bytes()) / std::min<int64_t>(max_bytes_, 4 << 20));
@@ -1011,7 +1016,21 @@ void FactRuntime::control(std::stop_token stop) {
 			audit(assigned, "REJECTED", "local_policy_mismatch");
 			continue;
 		}
-		source_->grant_deadline(received + std::chrono::seconds(remaining));
+		auto deadline = received + std::chrono::seconds(remaining);
+		if (permit_) {
+			try {
+				deadline = std::min(deadline, permit_->acquire(std::chrono::seconds(remaining)));
+			} catch (const std::exception&) {
+				audit(assigned, "REJECTED", "activation_permit_denied");
+				continue;
+			}
+			if (stop.stop_requested() || (admitted_ && !admitted_()) || !permit_->current() ||
+			    Clock::now() >= deadline) {
+				audit(assigned, "REJECTED", "activation_permit_withdrawn");
+				continue;
+			}
+		}
+		source_->grant_deadline(deadline);
 		audit(assigned, "ACCEPTED", "local_policy_verified");
 		initial_programs = source_->program_timings();
 		for (const auto& capability : capabilities.capabilities().sources())
@@ -1041,7 +1060,8 @@ void FactRuntime::control(std::stop_token stop) {
 		before = health;
 		accounting_.start(assigned, capabilities.capabilities());
 		const auto probes = source_->capabilities();
-		if (!std::ranges::all_of(allowed->sources(), [&](auto& name) {
+		if (stop.stop_requested() || (admitted_ && !admitted_()) || (permit_ && !permit_->current()) ||
+		    !std::ranges::all_of(allowed->sources(), [&](auto& name) {
 			    return std::ranges::any_of(probes.sources,
 			                               [&](auto& c) { return c.name() == name && c.active(); });
 		    })) {

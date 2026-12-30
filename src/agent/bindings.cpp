@@ -218,14 +218,16 @@ void ControlServer::register_binding_routes(httplib::Server& server) {
 		if (!cfg_.multi_bindings)
 			return http::write_json(res, 501, R"({"error":"binding_sets_v2_disabled"})");
 		const auto& budget = cfg_.session_budget;
-		const auto digest =
-		        sha256_hex(Json::array({cfg_.tenant, cfg_.cluster_uid, cfg_.node_uid, cfg_.max_sessions,
-		                                cfg_.allowed_probes, cfg_.socket_dir, cfg_.default_cluster_tier,
-		                                cfg_.sdk_receive_batch, cfg_.batch.max_events, cfg_.batch.max_bytes,
-		                                cfg_.batch.max_delay.count(), budget.events_per_second,
-		                                budget.export_bytes_per_second, budget.rss_bytes, budget.map_bytes,
-		                                budget.cpu_millis, budget.bpf_cpu_millis})
-		                           .dump());
+		auto effective = Json::array({cfg_.tenant, cfg_.cluster_uid, cfg_.node_uid, cfg_.max_sessions,
+		                              cfg_.allowed_probes, cfg_.socket_dir, cfg_.default_cluster_tier,
+		                              cfg_.sdk_receive_batch, cfg_.batch.max_events, cfg_.batch.max_bytes,
+		                              cfg_.batch.max_delay.count(), budget.events_per_second,
+		                              budget.export_bytes_per_second, budget.rss_bytes, budget.map_bytes,
+		                              budget.cpu_millis, budget.bpf_cpu_millis});
+		const auto& activation = cfg_.activation;
+		if (activation.recovery_bytes_per_second || activation.permit_topology_version)
+			effective.push_back({activation.recovery_bytes_per_second, activation.permit_scope_digest});
+		const auto digest = sha256_hex(effective.dump());
 		Json response{{"node", node_},
 		              {"node_uid", cfg_.node_uid},
 		              {"agent_instance", agent_instance_},
@@ -239,6 +241,16 @@ void ControlServer::register_binding_routes(httplib::Server& server) {
 		                {"lease_seconds", binding_ttl.count()}}},
 		              {"config_digest", digest},
 		              {"reason_codes", Json::array()}};
+		if (activation.recovery_bytes_per_second) {
+			response["supported_features"].push_back("recovery_lanes");
+			response["effective_limits"]["recovery_bytes_per_second"] =
+			        activation.recovery_bytes_per_second;
+		}
+		if (activation.permit_topology_version) {
+			response["supported_features"].push_back("plan_permits_required");
+			response["effective_limits"]["permit_topology_version"] = activation.permit_topology_version;
+			response["permit_scope_digest"] = activation.permit_scope_digest;
+		}
 		{
 			std::lock_guard lock(mu_);
 			if (closed_)
@@ -315,6 +327,10 @@ void ControlServer::update_binding(BindingCommand command, const Json& item, Jso
 		spec.job_id = identity.job_id;
 		spec.process_birth = identity.process_birth;
 		options = parse_session(item, spec, true);
+		options.binding_id = id;
+		options.generation = generation;
+		options.attempt_id = identity.attempt_id;
+		options.process_birth = identity.process_birth;
 		if (!options.linux_events && options.sdk_socket.empty())
 			return reject("source_required");
 		if (options.linux_events && linux_source::ProbePool::compatible(

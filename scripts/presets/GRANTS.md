@@ -109,3 +109,24 @@ python3 -m scripts.presets grant-watch --name etrace-grants --uid "$LEDGER_UID" 
 监督者每 500 ms 检查授权，按本机单调时钟发布最多 3 秒的有效脉冲。启用监督的 Agent 会拒绝普通许可、过期脉冲和其他 Lease 的脉冲。一次消费仍由本机持久账本约束，Linux 探针同时检查计划的单调截止。API 分区、时钟失效、显式撤销或许可过期时，监督者先原子写入撤销标志，然后停止自己的子进程。2 秒未退出时强制结束该子进程。观察退出并写入本地日志后才可向专用 Lease 写回执。重新启动基础采集会有短暂间断，强制退出前未同步的记录可能丢失。监督者意外退出后若无法确认旧进程状态，禁止重启发放或自动释放。必须核实进程和内核探针，再由管理员按恢复流程处置。
 
 回滚时先保持续约，撤回并释放现有许可。核对各宿主退出回执、积压数据及剩余时窗，再停用调剂者和监督者。保留旧账本和回执。真实 API 回归可运行 `bash test/presets/run-grant-leases.sh`，使用隔离的 Kubernetes API、etcd 和可暂停的测试子进程。该回归不验证生产 BPF 探针、真实校时精度或多机架断网。
+
+### 远端和 Fleet 的静态许可
+
+在远端 Agent 根配置增加下列可选字段。Collector 的计划、探针白名单、预算与会话租约继续生效。启用后，Agent 在真正切换探针前还须消费同一静态分配者发给该进程的许可。没有许可的会话可以保持基线。使用同一拓扑清单、受控下发和同一台机器的持久 `host_budget.directory`，账本目录由服务 UID 独占、权限 0700。下发者把签发输出中对应的文件原子安装为 `directory/<binding_id>.json`，不能以可写共享卷或符号链接发布。Agent 不会请求外部授权或续期。
+
+```yaml
+plan_permits:
+  directory: /run/etrace/grants
+  authority: ops
+  tenant: lab
+  site: west
+  cluster_uid: c1
+  rack: rack1
+  domains: [power]
+  topology_version: 5
+  clock_file: /run/etrace/clock.json
+```
+
+Fleet 需开启多绑定 v2，租户和集群须一致。绑定 ID、attempt、generation 和进程出生时间取自核验后的请求。旧接口不能创建缺少身份的增强会话。若另有静态常驻自适应会话，还需给出 `resident_binding`、`resident_generation`、`resident_attempt` 和目标 PID。未指定许可时钟文件时使用会话的受信校时源，只有配置值的会话改查内核。授权误差须覆盖基础误差、实测误差和时差绝对值。资源核算包含会话的出口上限、宿主写入预留以及启用的本地归档写入预算。
+
+通过 v2 status 的 `plan_permits_required`、拓扑版本与 `permit_scope_digest` 回读生效范围。摘要按 authority、tenant、site、cluster_uid、rack、domains、topology_version 的紧凑 JSON 数组计算。许可更换、撤销、身份变化和过期会停止追采，未完成的分配仍占据原时窗。远端接入仅支持静态方案。上面的 Lease 监督和释放协议仅覆盖受监督的本地实例。混布时需把未接入的采集器分离到独立配额，回滚前先冻结增强并确认撤回，保留本机账本。

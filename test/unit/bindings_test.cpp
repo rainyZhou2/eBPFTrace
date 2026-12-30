@@ -113,6 +113,7 @@ class BindingSets : public ::testing::Test {
 protected:
 	void SetUp() override {
 		auto cfg = binding_config();
+		cfg.activation = {10000, 3, std::string(64, 'a')};
 		cfg.allowed_probes.push_back("pthread_lock");
 		cfg.socket_dir = tmp / "jobs";
 		control = std::make_unique<ControlServer>(
@@ -146,6 +147,9 @@ protected:
 		auto status = Json::parse(result->body);
 		instance = status.at("agent_instance");
 		EXPECT_EQ(status.at("effective_limits").at("lease_seconds"), 90);
+		EXPECT_EQ(status.at("effective_limits").at("recovery_bytes_per_second"), 10000);
+		EXPECT_EQ(status.at("effective_limits").at("permit_topology_version"), 3);
+		EXPECT_EQ(status.at("permit_scope_digest"), std::string(64, 'a'));
 		EXPECT_EQ(status.at("node_uid"), "node-uid");
 		EXPECT_EQ(status.at("config_digest").get<std::string>().size(), 64u);
 	}
@@ -211,6 +215,10 @@ TEST_F(BindingSets, MultiPodIsolationAndGenerationFences) {
 		std::lock_guard lock(mutex);
 		ASSERT_EQ(sessions.size(), 2u);
 		EXPECT_EQ(sessions[0].job_id, sessions[1].job_id);
+		EXPECT_EQ(sessions[0].binding_id, identity(100).digest());
+		EXPECT_EQ(sessions[0].attempt_id, identity(100).attempt_id);
+		EXPECT_EQ(sessions[0].generation, 1u);
+		EXPECT_EQ(sessions[0].process_birth, identity(100).process_birth);
 		EXPECT_NE(sessions[0].partition, sessions[1].partition);
 		EXPECT_NE(sessions[0].sdk_socket, sessions[1].sdk_socket);
 		EXPECT_EQ(sessions[0].sdk_peer_pid, 100u);

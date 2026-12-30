@@ -1,0 +1,6 @@
+ETRACE_1.0 {
+    global: et_abi_version; et_ctx_create_v1; et_request_create_v1;
+            et_analyze_fd_v1; et_analyze_bytes_v1; et_request_cancel_v1;
+            et_request_release_v1; et_buffer_free_v1; et_ctx_release_v1;
+    local: *;
+};

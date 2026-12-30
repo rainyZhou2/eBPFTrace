@@ -5,16 +5,19 @@
 #include <string>
 
 #include "analysis/chakra.h"
-#include "app/causality.h"
+#include "app/replay.h"
+#include "causality/attribution_path.h"
 #include "causality/collective_graph.h"
 #include "causality/engine.h"
 #include "causality/incremental.h"
 #include "causality/manifest.h"
+#include "causality/partition/collective_reduction.h"
 #include "causality/partition/execution.h"
 #include "causality/solver_policy.h"
 #include "causality/stage_replay.h"
 #include "core/causality/facts.h"
 #include "platform/digest.h"
+#include "report/result.h"
 #include "testutil.h"
 
 namespace etrace::causality {
@@ -77,6 +80,104 @@ protected:
 		resource->set_scope(event.job_id());
 	}
 };
+
+TEST_F(CollectiveGraphTest, ReverseAttributionAuthenticatesEveryInputOfTheReplayedGate) {
+	phase(0, v1::DEVICE_READY, 2);
+	phase(1, v1::DEVICE_READY, 2);
+	phase(0, v1::DEVICE_COMPLETE, 2);
+	const auto report = solve(input);
+	ASSERT_EQ(report.aggregate_nodes_size(), 1);
+	ASSERT_EQ(report.aggregate_edges_size(), 3);
+	const auto& gate = report.aggregate_nodes(0);
+	v1::ImpactPath path;
+	*path.add_refs()->mutable_event() = input.events(0).id();
+	path.add_refs()->set_aggregate_id(gate.aggregate_id());
+	*path.add_refs()->mutable_event() = input.target();
+	auto direct = attribution_path(input, report, {});
+	ASSERT_EQ(direct.gates.size(), 1);
+	EXPECT_EQ(direct.gates.front().inputs.size(), 2);
+	auto reverse = attribution_path(input, report, {}, &path);
+	EXPECT_TRUE(reverse.blockers.empty());
+	EXPECT_EQ(reverse.gates.size(), 1);
+	const auto view = etrace::report::attribution(input, report, {});
+	EXPECT_EQ(view.at("collective_witnesses").at(0).at("inputs").size(), 2);
+	SolveBudget tiny;
+	tiny.max_result_bytes = 16;
+	const auto limited = etrace::report::attribution(input, report, tiny);
+	EXPECT_TRUE(limited.at("truncated").get<bool>());
+	EXPECT_TRUE(limited.at("collective_witnesses").empty());
+	auto reject = [&](const v1::Diagnosis& altered) {
+		auto result = attribution_path(input, altered, {}, &path);
+		EXPECT_FALSE(result.blockers.empty());
+		EXPECT_TRUE(result.gates.empty());
+	};
+	auto changed = report;
+	changed.mutable_aggregate_edges(1)->set_grade(v1::CONFLICT);
+	reject(changed);
+	changed = report;
+	changed.mutable_aggregate_nodes(0)->mutable_members(1)->set_rank(0);
+	reject(changed);
+	changed = report;
+	changed.mutable_aggregate_nodes(0)->set_complete(false);
+	reject(changed);
+	changed = report;
+	changed.mutable_aggregate_nodes(0)->mutable_members(1)->set_earliest_ns(0);
+	reject(changed);
+	changed = report;
+	changed.mutable_aggregate_nodes(0)->set_required_member_digest("other");
+	reject(changed);
+	changed = report;
+	auto& altered = *changed.mutable_aggregate_nodes(0);
+	altered.mutable_members()->RemoveLast();
+	altered.set_ready_bitmap(std::string(1, 1));
+	v1::CollectiveActivity subset;
+	subset.add_members(0);
+	altered.set_required_member_digest(sha256_hex(subset.SerializeAsString()));
+	changed.mutable_aggregate_edges()->DeleteSubrange(1, 1);
+	reject(changed);
+	changed = report;
+	*changed.add_aggregate_nodes() = gate;
+	reject(changed);
+	changed = report;
+	changed.mutable_aggregate_edges()->RemoveLast();
+	reject(changed);
+	path.mutable_refs(1)->set_aggregate_id("another-attempt");
+	reject(report);
+	path.mutable_refs(1)->set_aggregate_id(gate.aggregate_id());
+	input.mutable_events(1)->mutable_collective()->mutable_operation()->set_name("broadcast");
+	reject(report);
+	input.mutable_events(1)->mutable_collective()->mutable_operation()->set_name("all_reduce");
+	input.mutable_events(1)->mutable_collective()->set_membership_epoch(7);
+	reject(report);
+}
+
+TEST_F(CollectiveGraphTest, ImpactProjectionResolvesCollectiveWithoutRelyingOnSummaryEdges) {
+	auto first = phase(0, v1::DEVICE_READY, 2).id();
+	phase(1, v1::DEVICE_READY, 2);
+	auto target = phase(0, v1::DEVICE_COMPLETE, 2).id();
+	input.set_input_cutoff_ns(100000);
+	pin_solver_policy(input, {});
+	seal_snapshot(input, 100000);
+	const auto full = solve(input);
+	ASSERT_EQ(full.aggregate_nodes_size(), 1);
+	v1::Diagnosis summary;
+	auto* match = summary.mutable_impact_summary()->add_targets();
+	*match->mutable_target() = target;
+	auto* path = match->add_paths();
+	*path->add_refs()->mutable_event() = first;
+	path->add_refs()->set_aggregate_id(full.aggregate_nodes(0).aggregate_id());
+	*path->add_refs()->mutable_event() = target;
+	input.clear_target();
+	auto check = [&] {
+		auto result = etrace::report::attribution(input, summary, {});
+		return result.at("derived_reverse_checks").at(0).at("paths").at(0);
+	};
+	auto proof = check();
+	EXPECT_TRUE(proof.at("path_reproduced").get<bool>());
+	EXPECT_EQ(proof.at("collective_witnesses").size(), 1);
+	path->mutable_refs(1)->set_aggregate_id("unrelated");
+	EXPECT_FALSE(check().at("path_reproduced").get<bool>());
+}
 
 TEST_F(CollectiveGraphTest, LegacyTorchRanksRemainGlobalDuringRollingUpgrade) {
 	phase(0, v1::DEVICE_READY, 2);
@@ -815,6 +916,21 @@ TEST_F(CollectiveGraphTest, AllReducePreservesLastMemberAcrossPowerOfTwoBoundari
 		EXPECT_EQ(result.aggregate_edges_size(), size + 1);
 		EXPECT_FALSE(result.truncated());
 	}
+}
+
+TEST_F(CollectiveGraphTest, HierarchicalShadowChecksOriginalMemberAndPartitionDigests) {
+	for (uint32_t i = 0; i < 257; ++i)
+		phase(i, v1::DEVICE_READY, 257);
+	phase(0, v1::DEVICE_COMPLETE, 257);
+	partition::Trial trial{8};
+	auto report = partition::compare(input, {}, trial);
+	ASSERT_EQ(trial.status, partition::Status::ok);
+	ASSERT_EQ(report.aggregate_nodes_size(), 1);
+	auto& gate = *report.mutable_aggregate_nodes(0);
+	ASSERT_EQ(gate.partitions_size(), 2);
+	EXPECT_EQ(partition::check_collective(gate, {}), partition::Status::ok);
+	gate.mutable_partitions(0)->set_input_digest(sha256_hex("wrong partition"));
+	EXPECT_EQ(partition::check_collective(gate, {}), partition::Status::mismatch);
 }
 
 TEST_F(CollectiveGraphTest, UncertaintyAndIncompleteReadySetRemainVisible) {

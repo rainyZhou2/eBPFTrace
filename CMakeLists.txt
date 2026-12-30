@@ -104,16 +104,35 @@ add_custom_command(
 add_library(etrace_causality_proto STATIC ${PROTO_OUT}/${PARTITION_PROTO}.pb.cc ${CAUSALITY_PROTO_SRCS} ${CAUSALITY_PROTO_OUT}/shadow.pb.cc)
 target_include_directories(etrace_causality_proto PUBLIC ${PROTO_OUT})
 target_link_libraries(etrace_causality_proto PUBLIC protobuf::libprotobuf)
-set(PROTO_SRCS ${PROTO_OUT}/etrace/v1/ingest.pb.cc ${PROTO_OUT}/etrace/v1/ingest.grpc.pb.cc)
+function(etrace_messages target)
+  set(inputs)
+  set(outputs)
+  foreach(stem IN LISTS ARGN)
+    list(APPEND inputs ${PROTO_DIR}/${stem}.proto)
+    list(APPEND outputs ${PROTO_OUT}/${stem}.pb.h ${PROTO_OUT}/${stem}.pb.cc)
+  endforeach()
+  add_custom_command(OUTPUT ${outputs}
+    COMMAND $<TARGET_FILE:protobuf::protoc> -I ${PROTO_DIR} --cpp_out=${PROTO_OUT} ${inputs}
+    DEPENDS ${inputs} ${CAUSALITY_PROTO_FILES} VERBATIM)
+  add_library(${target} STATIC ${outputs})
+  target_include_directories(${target} PUBLIC ${PROTO_OUT})
+  target_link_libraries(${target} PUBLIC protobuf::libprotobuf)
+endfunction()
+
+etrace_messages(etrace_ingest_proto etrace/v1/ingest)
+target_link_libraries(etrace_ingest_proto PUBLIC etrace_causality_proto)
+etrace_messages(etrace_archive_proto etrace/archive/v1/archive etrace/archive/v1/history)
+
+set(PROTO_SRCS ${PROTO_OUT}/etrace/v1/ingest.grpc.pb.cc)
 add_custom_command(
-  OUTPUT ${PROTO_SRCS} ${PROTO_OUT}/etrace/v1/ingest.pb.h ${PROTO_OUT}/etrace/v1/ingest.grpc.pb.h
-  COMMAND $<TARGET_FILE:protobuf::protoc> -I ${PROTO_DIR} --cpp_out=${PROTO_OUT} --grpc_out=${PROTO_OUT}
+  OUTPUT ${PROTO_SRCS} ${PROTO_OUT}/etrace/v1/ingest.grpc.pb.h
+  COMMAND $<TARGET_FILE:protobuf::protoc> -I ${PROTO_DIR} --grpc_out=${PROTO_OUT}
           --plugin=protoc-gen-grpc=$<TARGET_FILE:gRPC::grpc_cpp_plugin> ${PROTO_DIR}/etrace/v1/ingest.proto
   DEPENDS ${PROTO_DIR}/etrace/v1/ingest.proto ${CAUSALITY_PROTO_FILES}
   VERBATIM)
 add_library(etrace_proto STATIC ${PROTO_SRCS})
 target_include_directories(etrace_proto PUBLIC ${PROTO_OUT})
-target_link_libraries(etrace_proto PUBLIC etrace_causality_proto protobuf::libprotobuf gRPC::grpc++)
+target_link_libraries(etrace_proto PUBLIC etrace_ingest_proto protobuf::libprotobuf gRPC::grpc++)
 
 set(OTLP_MSG_PROTOS
   etrace/interop/tempo.proto
@@ -271,9 +290,13 @@ etrace_library(etrace_doctor
 etrace_library(etrace_graph_worker
   SOURCES src/graph_worker/batch.cpp src/graph_worker/window_work.cpp src/graph_worker/shard_work.cpp src/graph_worker/publication.cpp src/graph_worker/device_inventory.cpp src/graph_worker/worker.cpp src/graph_worker/shadow.cpp src/graph_worker/evidence_metrics.cpp src/graph_worker/lease.cpp src/graph_worker/heartbeat.cpp src/graph_worker/k8s_lease.cpp
   DEPS etrace_causality etrace_platform)
+set(ETRACE_FULL ON)
+etrace_library(etrace_replay SOURCES src/toolkit/replay_service.cpp DEPS etrace_causality)
+include(cmake/analysis.cmake)
+
 etrace_library(etrace_app
-  SOURCES src/app/common.cpp src/app/agent.cpp src/app/collector.cpp src/app/migrate.cpp src/app/query.cpp src/app/doctor.cpp src/app/graph_worker.cpp src/app/causality.cpp
-  DEPS etrace_agent etrace_collector etrace_query etrace_doctor etrace_storage_drivers etrace_graph_worker)
+  SOURCES src/app/common.cpp src/app/agent.cpp src/app/collector.cpp src/app/migrate.cpp src/app/query.cpp src/app/doctor.cpp src/app/graph_worker.cpp src/app/causality.cpp src/app/causality_push.cpp
+  DEPS etrace_agent etrace_collector etrace_query etrace_doctor etrace_storage_drivers etrace_graph_worker etrace_analysis)
 target_compile_definitions(etrace_app PRIVATE ETRACE_VERSION="${ETRACE_VERSION}")
 
 add_executable(etrace src/main.cpp)

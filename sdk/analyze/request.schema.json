@@ -1,0 +1,32 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "eTrace analysis request v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema", "mode", "input_kind"],
+  "properties": {
+    "schema": {"const": "etrace.analyze/v1"},
+    "mode": {"enum": ["exact", "derive"]},
+    "input_kind": {"enum": ["archive", "window_pb", "impact_pb"]},
+    "format": {"const": "json"},
+    "window": {"type": "integer", "minimum": 0, "maximum": 65535},
+    "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000},
+    "target": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_instance", "sequence"],
+      "properties": {
+        "source_instance": {"type": "string", "minLength": 1, "maxLength": 256},
+        "sequence": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"}
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {"properties": {"mode": {"const": "derive"}}},
+      "then": {"properties": {"input_kind": {"const": "archive"}}, "not": {"required": ["window"]}},
+      "else": {"not": {"required": ["target"]}}
+    },
+    {"if": {"required": ["window"]}, "then": {"properties": {"input_kind": {"const": "archive"}}}}
+  ]
+}

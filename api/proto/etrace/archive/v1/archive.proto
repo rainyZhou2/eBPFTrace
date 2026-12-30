@@ -1,0 +1,228 @@
+syntax = "proto3";
+
+package etrace.archive.v1;
+
+enum FrameKind {
+  FRAME_UNSPECIFIED = 0;
+  CAPTURE_METADATA = 1;
+  BATCH = 2;
+  FACT_BATCH = 3;
+  CLOCK_EVIDENCE = 4;
+  COVERAGE_LEDGER = 5;
+  WINDOW_INPUT = 6;
+  IMPACT_REPLAY = 7;
+  PLAN_JOURNAL = 8;
+  SYMBOL_TABLE = 9;
+  DIAGNOSIS = 10;
+  OPEN_WAIT_SNAPSHOT = 11;
+  RUN_INVENTORY = 12;
+  MERGE_PROVENANCE = 13;
+  EXPLANATION_INDEX = 14;
+  REPLAY_RECEIPT = 15;
+  ARCHIVE_INDEX = 255;
+}
+
+message FrameEntry {
+  uint64 ordinal = 1;
+  uint64 offset = 2;
+  FrameKind kind = 3;
+  string stream_id = 4;
+  uint64 generation = 5;
+  string batch_or_object_id = 6;
+  uint64 stored_len = 7;
+  uint64 raw_len = 8;
+  bytes sha256 = 9;
+  bool required = 10;
+  int64 received_begin_ns = 11;
+  int64 received_end_ns = 12;
+  int64 event_begin_ns = 13;
+  int64 event_end_ns = 14;
+  uint64 first_seq = 15;
+  uint64 last_seq = 16;
+  string index_quality = 17;
+  string segment_id = 18;
+  string session_id = 19;
+}
+
+message ArchiveIndex {
+  repeated FrameEntry frames = 1;
+  string archive_uuid = 2;
+  string tenant = 3;
+  string job_id = 4;
+  string run_id = 5;
+  repeated string parent_digests = 6;
+  repeated string expected_sources = 7;
+  repeated string window_ids = 8;
+  repeated string segment_ids = 9;
+}
+
+message CaptureMetadata {
+  string archive_uuid = 1;
+  string tenant = 2;
+  string job_id = 3;
+  string run_id = 4;
+  string session_id = 5;
+  string host_id = 6;
+  string boot_id = 7;
+  string process_generation = 8;
+  string scope = 9;
+  string build_version = 10;
+  string requested_policy = 11;
+  string effective_policy = 12;
+  repeated string expected_sources = 13;
+  repeated string gaps = 14;
+  bool interrupted = 15;
+  bool profile_only = 16;
+  uint32 target_pid = 17;
+  string inventory_digest = 18;
+  optional uint32 rank = 19;
+  repeated string parent_digests = 20;
+  repeated string window_ids = 21;
+  repeated string segment_ids = 22;
+  string incident_id = 23;
+  string request_id = 24;
+  uint64 revision = 25;
+  uint64 available_before_ms = 26;
+  uint64 actual_after_ms = 27;
+  repeated string missing_sources = 28;
+  int64 trigger_unix_ns = 29;
+  int64 trigger_monotonic_ns = 30;
+  string target = 31;
+  string reason = 32;
+}
+
+message ClockEvidence {
+  string host_id = 1;
+  string boot_id = 2;
+  string source = 3;
+  uint64 epoch = 4;
+  int64 monotonic_ns = 5;
+  int64 unix_ns = 6;
+  int64 offset_ns = 7;
+  uint64 error_ns = 8;
+  bool synchronized = 9;
+}
+
+message StreamCoverage {
+  string stream_id = 1;
+  uint64 generation = 2;
+  uint64 first_seq = 3;
+  uint64 last_seq = 4;
+  uint64 lost = 5;
+  string termination = 6;
+  int64 cutoff_ns = 7;
+  bool continuous = 8;
+  string session_id = 9;
+  optional uint64 persisted_through = 10;
+  optional uint64 clock_epoch = 11;
+}
+
+message CoverageLedger {
+  repeated StreamCoverage streams = 1;
+  repeated string gaps = 2;
+  uint64 persisted = 3;
+  uint64 archived = 4;
+  uint64 exported = 5;
+  bool interrupted = 6;
+  uint64 evicted = 7;
+}
+
+message PlanJournal {
+  bytes outcome = 1;
+  uint64 correction_seq = 2;
+  string plan_id = 3;
+  string event_kind = 4;
+  repeated string active_probes = 5;
+  string authorization_ref = 6;
+}
+
+message SymbolTable {
+  message Symbol {
+    string build_id = 1;
+    uint64 module_offset = 2;
+    string function = 3;
+    string module = 4;
+  }
+  repeated Symbol symbols = 1;
+}
+
+message OpenWaitSnapshot {
+  bytes batch = 1;
+  bool open_wait = 2;
+  uint64 lower_bound_ns = 3;
+}
+
+message Member {
+  uint32 rank = 1;
+  string host_id = 2;
+  string boot_id = 3;
+  string process_generation = 4;
+  string device = 5;
+  string generation = 6;
+  string authorization_ref = 7;
+  string archive_digest = 8;
+}
+
+message RunInventory {
+  string tenant = 1;
+  string job_id = 2;
+  string run_id = 3;
+  string group_uuid = 4;
+  string membership_epoch = 5;
+  string inventory_digest = 6;
+  repeated uint32 expected_ranks = 7;
+  repeated Member members = 8;
+}
+
+message MergeProvenance {
+  repeated string parent_digests = 1;
+  repeated uint32 missing_ranks = 2;
+  repeated string conflicts = 3;
+  uint64 duplicates = 4;
+  int64 cutoff_ns = 5;
+  repeated string gaps = 6;
+  CoverageIntersection coverage = 7;
+  uint64 revision = 8;
+  string previous_archive_id = 9;
+  repeated uint32 revised_ranks = 10;
+  bool receipt_changed = 11;
+}
+
+message CoverageIntersection {
+  message Interval {
+    int64 begin_ns = 1;
+    int64 end_ns = 2;
+  }
+  string receipt_sha256 = 1;
+  string observer = 2;
+  int64 received_cutoff_ns = 3;
+  uint32 required_streams = 4;
+  uint32 matched_streams = 5;
+  repeated Interval intervals = 6;
+  repeated string blockers = 7;
+  string scope = 8;
+}
+
+message ExplanationIndex {
+  message Reference {
+    string source_instance = 1;
+    uint64 sequence = 2;
+    string edge_id = 3;
+    uint64 frame_ordinal = 4;
+    uint64 frame_offset = 5;
+    string batch_id = 6;
+    string path_id = 7;
+  }
+  string window_id = 1;
+  repeated Reference references = 2;
+}
+
+message ReplayReceipt {
+  string window_id = 1;
+  string algorithm_build = 2;
+  string policy_digest = 3;
+  string view_version = 4;
+  string claimed_scope = 5;
+  string solve_status = 6;
+  string normalized_result_digest = 7;
+}

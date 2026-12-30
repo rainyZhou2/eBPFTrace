@@ -1,0 +1,33 @@
+syntax = "proto3";
+
+package etrace.recorder.internal;
+
+import "etrace/archive/v1/archive.proto";
+
+message Generation {
+  uint64 writer = 1;
+  string boot_id = 2;
+  string tenant = 3;
+  string job_id = 4;
+  string host_id = 5;
+}
+
+message Record {
+  uint64 writer = 1;
+  uint64 ingest_seq = 2;
+  string boot_id = 3;
+  string process_generation = 4;
+  string run_id = 5;
+  int64 monotonic_ns = 6;
+  etrace.archive.v1.FrameEntry entry = 7;
+  bytes body = 8;
+  string scope_key = 9;
+}
+
+message Pin {
+  etrace.archive.v1.CaptureMetadata metadata = 1;
+  int64 begin_ns = 2;
+  int64 end_ns = 3;
+  repeated string segments = 4;
+  bool sealed = 5;
+}

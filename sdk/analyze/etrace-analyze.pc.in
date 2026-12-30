@@ -1,0 +1,9 @@
+prefix=${pcfiledir}/../..
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: etrace-analyze
+Description: Offline eTrace analysis
+Version: 1.0.0
+Libs: -L${libdir} -letrace_analyze
+Cflags: -I${includedir}

@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "eTrace offline result v1",
+  "type": "object",
+  "required": ["schema", "status", "kind", "job_id", "tenant", "source_trust", "provenance_verified",
+               "claims", "observations", "metrics", "missing_evidence", "next_actions"],
+  "$defs": {
+    "decimal": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,19})$"},
+    "duration": {"oneOf": [{"$ref": "#/$defs/decimal"}, {"type": "null"}]},
+    "sha": {"type": "string", "pattern": "^[a-f0-9]{64}$"}
+  },
+  "properties": {
+    "schema": {"const": "etrace.result/v1"},
+    "kind": {"enum": ["overview", "diagnosis", "impact"]},
+    "job_id": {"type": "string"},
+    "tenant": {"type": "string"},
+    "status": {"enum": ["COMPLETE", "PARTIAL"]},
+    "provenance_verified": {"const": false},
+    "source_trust": {"const": "unverified"},
+    "archive_id": {"$ref": "#/$defs/sha"},
+    "input_digest": {"$ref": "#/$defs/sha"},
+    "window_digest": {"$ref": "#/$defs/sha"},
+    "policy_digest": {"$ref": "#/$defs/sha"},
+    "revision": {"$ref": "#/$defs/decimal"},
+    "derived": {"type": "boolean"},
+    "truncated": {"type": "boolean"},
+    "metric_semantics_version": {"type": "integer", "minimum": 0},
+    "windows": {"type": "array", "maxItems": 3, "items": {"$ref": "#"}},
+    "claims": {"type": "array", "items": {"type": "object"}},
+    "observations": {"type": "array", "items": {
+      "type": "object",
+      "required": ["type", "source_instance", "sequence", "duration_ns"],
+      "properties": {"sequence": {"$ref": "#/$defs/decimal"}, "duration_ns": {"$ref": "#/$defs/duration"}}
+    }},
+    "missing_evidence": {"type": "array", "items": {"type": "string"}},
+    "next_actions": {"type": "array", "items": {"type": ["string", "object"]}},
+    "metrics": {
+      "type": "object",
+      "required": ["thread_blocked_ns", "critical_path_delay_ns", "peer_gpu_impact_ns", "recoverable_idle_ns"],
+      "properties": {
+        "thread_blocked_ns": {"$ref": "#/$defs/duration"},
+        "critical_path_delay_ns": {"$ref": "#/$defs/duration"},
+        "peer_gpu_impact_ns": {"$ref": "#/$defs/duration"},
+        "peer_partition_impact_ns": {"$ref": "#/$defs/duration"},
+        "recoverable_idle_ns": {"$ref": "#/$defs/duration"}
+      }
+    }
+  }
+}

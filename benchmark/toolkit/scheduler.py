@@ -28,12 +28,21 @@ HEADERS = (
     "max_capture_bytes",
     "max_clock_error_ns",
 )
+GROUP_FIELDS = {"group_uuid", "membership_epoch"}
+DEVICE_FIELDS = {"device", "generation", "authorization_ref"}
 
 
 def validate(plan, duration):
+    membership = set(plan) & GROUP_FIELDS
     require(
-        set(plan) == {*HEADERS, "nodes"} and plan["schema"] == "etrace.cluster/v1", "unsupported cluster plan"
+        set(plan) == {*HEADERS, "nodes", *membership}
+        and (not membership or membership == GROUP_FIELDS)
+        and plan["schema"] == "etrace.cluster/v1",
+        "unsupported cluster plan",
     )
+    if membership:
+        identity(plan, "group_uuid")
+        number(plan["membership_epoch"], "membership epoch", 1, (1 << 64) - 1)
     identity(plan, "run_id", "attempt_id", "allocation_id", "tenant")
     require(re.fullmatch("[A-Za-z0-9][A-Za-z0-9_.-]{0,126}", plan["job_id"]), "invalid job")
     sha(plan["config_digest"])
@@ -44,11 +53,20 @@ def validate(plan, duration):
     hosts = plan["nodes"]
     require(isinstance(hosts, list) and 0 < len(hosts) <= 1024, "invalid node count")
     ranks, nodes, boots, processes, names = set(), {}, {}, set(), {}
+    devices = set()
     for item in hosts:
         require(
-            set(item) - {"host_id"} == {"node_uid", "boot_id", "host_tgid", "process_birth", "rank"},
+            set(item) - {"host_id", "sdk", *DEVICE_FIELDS}
+            == {"node_uid", "boot_id", "host_tgid", "process_birth", "rank"},
             "unknown node field",
         )
+        require(type(item.get("sdk", False)) is bool, "invalid SDK setting")
+        if DEVICE_FIELDS.intersection(item):
+            require(membership and DEVICE_FIELDS.issubset(item), "incomplete GPU authority")
+            device, _ = identity(item, "device", "authorization_ref")
+            number(item["generation"], "device generation", 1, (1 << 64) - 1)
+            require(device not in devices, "device requires exclusive ownership")
+            devices.add(device)
         if "host_id" in item:
             identity(item, "host_id")
         node, boot = identity(item, "node_uid", "boot_id")
@@ -121,6 +139,8 @@ def receive(connection, deadline):
 
 def request_for(plan, target, duration, phase, plan_digest, **fields):
     request = {field: plan[field] for field in HEADERS}
+    if "group_uuid" in plan:
+        request.update(group_uuid=plan["group_uuid"], membership_epoch=plan["membership_epoch"])
     request.update(target=target, duration_s=duration, phase=phase, plan_digest=plan_digest, **fields)
     request["request_id"] = digest(encoded(request))
     return request
@@ -164,22 +184,29 @@ def exchange(root, request, deadline, allocation=None):
 
 def inventory(plan):
     members = sorted(plan["nodes"], key=lambda node: node["rank"])
+    inputs = []
+    for row in members:
+        entry = dict(
+            host_id=row.get("host_id", row["node_uid"]),
+            rank=row["rank"],
+            boot_id=row["boot_id"],
+            process_generation=str(row["process_birth"]),
+            file=f"rank-{row['rank']}.etrace",
+        )
+        if "device" in row:
+            entry.update(
+                device=row["device"],
+                generation=str(row["generation"]),
+                authorization_ref=row["authorization_ref"],
+            )
+        inputs.append(entry)
     return dict(
         schema="etrace.run/v1",
         tenant=plan["tenant"],
         job_id=plan["job_id"],
         run_id=plan["run_id"],
-        group_uuid=plan["attempt_id"],
-        membership_epoch="1",
+        group_uuid=plan.get("group_uuid", plan["attempt_id"]),
+        membership_epoch=str(plan.get("membership_epoch", 1)),
         expected_ranks=[item["rank"] for item in members],
-        inputs=[
-            dict(
-                host_id=row.get("host_id", row["node_uid"]),
-                rank=row["rank"],
-                boot_id=row["boot_id"],
-                process_generation=str(row["process_birth"]),
-                file=f"rank-{row['rank']}.etrace",
-            )
-            for row in members
-        ],
+        inputs=inputs,
     )

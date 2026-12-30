@@ -13,13 +13,17 @@ import time
 
 from scheduler import PHASES, exchange, request_for, validate, inventory, slot
 from scheduler_tls import Endpoints
+from kubernetes_job import KubernetesJobs
 from bundle_transfer import MAX_TOTAL, PROTOCOL, retrieve
 from allocation import private
 from assurance import digest, encoded, number, parse, publish, read, require, save
 
 
-def coordinate(plan, duration, directory, root, *, fetch_ranks=(), max_fetch_bytes=MAX_TOTAL, tls=None):
+def coordinate(
+    plan, duration, directory, root, *, fetch_ranks=(), max_fetch_bytes=MAX_TOTAL, tls=None, jobs=None
+):
     validate(plan, duration)
+    require(jobs is None or tls is not None, "Kubernetes Jobs require pinned TLS endpoints")
     number(max_fetch_bytes, "fetch budget", 1, MAX_TOTAL)
     targets = {host["rank"]: host for host in plan["nodes"]}
     selected = [number(rank, "fetch rank", 0, len(targets) - 1) for rank in fetch_ranks]
@@ -29,6 +33,8 @@ def coordinate(plan, duration, directory, root, *, fetch_ranks=(), max_fetch_byt
     require(len(slots) == len(targets), "ambiguous endpoint")
     key = digest(encoded(plan))
     root = Endpoints(tls, key, slots, server=False) if tls else private(root)
+    kubernetes = KubernetesJobs(jobs, key, root, plan["expires_ns"]) if jobs else None
+    checks = {}
     directory.mkdir(mode=0o700)
     if selected:
         directory = private(directory.absolute())
@@ -48,6 +54,30 @@ def coordinate(plan, duration, directory, root, *, fetch_ranks=(), max_fetch_byt
         errors.append(
             dict(phase=name, node_uid=slots[allocation]["node_uid"], slot=allocation, reason=reason)
         )
+
+    def verify_jobs(name):
+        deadline = min(stop - cleanup, time.monotonic() + 20)
+        checks[name] = {}
+        with ThreadPoolExecutor(max_workers=min(4, len(slots))) as queries:
+            pending = {
+                node: queries.submit(kubernetes.verify, node, host, deadline)
+                for node, host in slots.items()
+                if node not in failed
+            }
+            for node, future in pending.items():
+                try:
+                    checks[name][node] = future.result()
+                except (
+                    AttributeError,
+                    KeyError,
+                    TypeError,
+                    ValueError,
+                    OSError,
+                    RecursionError,
+                    OverflowError,
+                ) as error:
+                    fail(name, node, type(error).__name__)
+        return len(checks[name]) == len(pending)
 
     def phase(pool, name):
         ceiling = stop if name == "Close" else stop - cleanup
@@ -111,6 +141,8 @@ def coordinate(plan, duration, directory, root, *, fetch_ranks=(), max_fetch_byt
     with ThreadPoolExecutor(max_workers=min(32, len(plan["nodes"]))) as pool:
         try:
             for name in PHASES[:-1]:
+                if kubernetes and name in ("Capture", "Collect") and not verify_jobs(name):
+                    break
                 phase(pool, name)
                 if errors and (not selected or name in ("Prepare", "Arm")):
                     break
@@ -135,6 +167,13 @@ def coordinate(plan, duration, directory, root, *, fetch_ranks=(), max_fetch_byt
                 receipts_digest=receipts_digest,
                 restored=not any(e["phase"] == "Close" for e in errors),
             )
+            if kubernetes:
+                evidence = dict(plan_digest=key, namespace=kubernetes.namespace, checks=checks)
+                matched = set(checks.get("Capture", {})) & set(checks.get("Collect", {}))
+                result["kubernetes"] = dict(
+                    verified_slots=len(matched),
+                    digest=save(directory / "kubernetes.json", evidence),
+                )
             if selected:
                 retrieval = dict(
                     schema="etrace.retrieval/v1",
@@ -159,12 +198,17 @@ def main():
     parser.add_argument("--out-dir", type=Path, required=True)
     parser.add_argument("--scheduler-tls", type=Path, help="private plan-bound TLS endpoint configuration")
     parser.add_argument(
+        "--kubernetes-jobs", type=Path, help="private bindings for pre-authorized Kubernetes Jobs"
+    )
+    parser.add_argument(
         "--fetch-rank", action="append", type=int, default=[], help="retrieve this rank (repeatable)"
     )
     parser.add_argument("--fetch-max-bytes", type=int, default=MAX_TOTAL, help="total verified file budget")
     args = parser.parse_args()
     if not re.fullmatch(r"[1-9][0-9]{0,3}s", args.duration):
         parser.error("duration must be 1s to 3600s")
+    if args.kubernetes_jobs and not args.scheduler_tls:
+        parser.error("--kubernetes-jobs requires --scheduler-tls")
     if not args.scheduler_tls and "ETRACE_SCHEDULER_ROOT" not in os.environ:
         print("ETRACE_SCHEDULER_ROOT is required", file=sys.stderr)
         return 3
@@ -178,6 +222,7 @@ def main():
             fetch_ranks=args.fetch_rank,
             max_fetch_bytes=args.fetch_max_bytes,
             tls=args.scheduler_tls,
+            jobs=args.kubernetes_jobs,
         )
     except (ValueError, TypeError, KeyError, RecursionError) as error:
         parser.error(str(error))

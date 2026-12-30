@@ -10,6 +10,7 @@ import resource
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -25,6 +26,28 @@ from assurance import digest, encoded, file_digest, number, parse, read, require
 def process_birth(pid):
     ticks = int(Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[19])
     return ticks * 1000000000 // os.sysconf("SC_CLK_TCK")
+
+
+def sdk_endpoint(target, lease):
+    enabled = target.get("sdk", False)
+    require(enabled == ("sdk_directory" in lease), "SDK authorization mismatch")
+    if not enabled:
+        return None
+    directory = Path(lease["sdk_directory"])
+    info = directory.lstat()
+    require(
+        directory.is_absolute()
+        and directory.resolve(strict=True) == directory
+        and stat.S_ISDIR(info.st_mode)
+        and info.st_uid == os.geteuid()
+        and stat.S_IMODE(info.st_mode) in (0o700, 0o710),
+        "untrusted SDK directory",
+    )
+    path = directory / f"rank-{target['rank']}.sock"
+    require(len(os.fsencode(path)) < 108, "SDK socket path too long")
+    for suffix in ("", ".lock", ".capabilities"):
+        require(not os.path.lexists(str(path) + suffix), "SDK path already occupied")
+    return path, info.st_dev, info.st_ino
 
 
 class Recorder:
@@ -58,6 +81,7 @@ class Recorder:
             local = [item for item in local if item["rank"] == rank]
         require(len(local) == 1, "missing or ambiguous allocation")
         self.target = local[0]
+        self.sdk = sdk_endpoint(self.target, self.lease)
         self.slot = slot(plan, self.target)
         self.prefix = self.key if self.local_count == 1 else self.key + f".rank-{self.target['rank']}"
         self.budget = None
@@ -97,6 +121,8 @@ class Recorder:
     def start(self):
         self.validate_target()
         self.check_budget()
+        require(self.sdk == sdk_endpoint(self.target, self.lease), "SDK directory changed")
+        sdk_flags = ["--sdk-socket", str(self.sdk[0]), "--require-source", "sdk"] if self.sdk else []
         require(time.monotonic() + self.duration + 1 < self.deadline, "insufficient lease")
         limit = self.plan["max_capture_bytes"]
         previous = resource.getrlimit(resource.RLIMIT_FSIZE)
@@ -117,6 +143,7 @@ class Recorder:
                     str(self.manifest),
                     "--rank",
                     str(self.target["rank"]),
+                    *sdk_flags,
                     *(["--host-budget", str(self.budget)] if self.budget else []),
                     "--out",
                     str(self.bundle),
@@ -162,10 +189,16 @@ class Recorder:
             and meta["host_id"] == self.target.get("host_id", self.node)
             and meta["boot_id"] == self.target["boot_id"]
             and number(meta["rank"], "rank") == self.target["rank"]
+            and number(meta["target_pid"], "pid") == self.target["host_tgid"]
             and str(meta["process_generation"]) == str(self.target["process_birth"])
             and meta["inventory_digest"] == self.inventory_digest == file_digest(self.manifest),
             "archive identity mismatch",
         )
+        if self.sdk:
+            require(
+                "sdk" in meta["expected_sources"] and "sdk" not in meta.get("missing_sources", []),
+                "required SDK source unavailable",
+            )
         self.sealed = dict(
             verified=True,
             bundle_digest=file_digest(self.bundle, self.plan["max_capture_bytes"]),

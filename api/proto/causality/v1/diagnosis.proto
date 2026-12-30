@@ -346,6 +346,8 @@ message Diagnosis {
   optional uint64 peer_partition_impact_ns = 44;
   optional uint64 peer_gpu_impact_upper_ns = 45;
   optional uint64 peer_partition_impact_upper_ns = 46;
+  optional uint64 candidate_scans = 54;
+  optional uint64 witness_bytes = 55;
 }
 
 message Intervention {

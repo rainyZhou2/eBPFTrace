@@ -113,6 +113,15 @@ TEST(Toolkit, ReverseCheckRequiresMatchingSemanticEvidence) {
 		return result.at("explanations").at(0);
 	};
 	EXPECT_EQ(explanation().at("decision"), "dependency");
+	const auto projected = report::project(w, d, w.SerializeAsString(), false);
+	const auto bytes = std::stoull(projected.at("witness_bytes").get<std::string>());
+	ASSERT_GT(bytes, 0u);
+	SolveBudget reduced;
+	reduced.max_witness_bytes = bytes - 1;
+	const auto clipped = report::project(w, d, w.SerializeAsString(), false, reduced);
+	EXPECT_LE(std::stoull(clipped.at("witness_bytes").get<std::string>()), reduced.max_witness_bytes);
+	EXPECT_TRUE(clipped.at("explanations_truncated").get<bool>());
+	EXPECT_TRUE(clipped.at("explanations").size() < projected.at("explanations").size());
 	f::ImpactPath path;
 	*path.add_refs()->mutable_event() = cause->id();
 	*path.add_refs()->mutable_event() = w.target();

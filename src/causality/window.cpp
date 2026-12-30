@@ -1,5 +1,6 @@
 #include "causality/window.h"
 
+#include <google/protobuf/io/coded_stream.h>
 #include <algorithm>
 
 namespace etrace::causality {
@@ -321,6 +322,37 @@ Window::Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diag
 	coverage.set_accepted_events(static_cast<uint32_t>(events.size()));
 	coverage.set_conflicting_ids(static_cast<uint32_t>(conflicts.size()));
 	coverage.set_sources_with_gaps(static_cast<uint32_t>(gaps.size()));
+}
+
+bool Window::scan_candidates(size_t count) const {
+	if (stopped())
+		return false;
+	if (count > scans_left()) {
+		limit_reason_ = "candidate_scan_budget_exhausted";
+		return false;
+	}
+	candidate_scans_ += count;
+	return true;
+}
+
+size_t witness_size(int field, const google::protobuf::MessageLite& message) {
+	using google::protobuf::io::CodedOutputStream;
+	const auto bytes = message.ByteSizeLong();
+	return CodedOutputStream::VarintSize32(static_cast<uint32_t>(field) << 3) +
+	       CodedOutputStream::VarintSize64(bytes) + bytes;
+}
+
+bool Window::admit_witness(int field, const google::protobuf::MessageLite& message) const {
+	if (interrupted())
+		return false;
+	const auto bytes = witness_size(field, message);
+	if (bytes > budget_.witness_limit() - witness_bytes_) {
+		if (limit_reason_.empty())
+			limit_reason_ = "witness_byte_budget_exhausted";
+		return false;
+	}
+	witness_bytes_ += bytes;
+	return true;
 }
 
 void Window::record_lifecycle(const v1::Event& event) {

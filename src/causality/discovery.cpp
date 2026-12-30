@@ -258,6 +258,8 @@ DependencyIndex::Match DependencyIndex::quota_overlap(const v1::Event& e, const 
 	--sample;
 	Match result;
 	for (const auto* service : {sample->second.first, sample->second.second}) {
+		if (service && !window_.scan_candidates())
+			return {};
 		if (service && service->execution().end().normalized_ns() > start(e).normalized_ns()) {
 			result.add(*service);
 		}
@@ -314,6 +316,8 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 		*binding.mutable_prerequisite() = parent->id();
 	};
 	auto use = [&](const Match& match, const v1::Identity& r, v1::Relation relation) {
+		if (!window_.scan_candidates(match.second ? 2 : 1))
+			return;
 		if (match.second) {
 			reasons.insert("ambiguous_prerequisite");
 			append(match.first, r, v1::OBSERVED_ASSOCIATION);
@@ -346,6 +350,8 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 		                                       [](const auto& item) { return start(*item.event).raw_ns(); });
 		bool found = false;
 		while (before != timeline.begin()) {
+			if (!window_.scan_candidates())
+				break;
 			const auto& item = *--before;
 			const auto& candidate = *item.event;
 			const auto begin = start(candidate).raw_ns();
@@ -355,7 +361,7 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 			      type != LinuxObservation::gpu_driver && type != LinuxObservation::gpu_uvm_fault) ||
 			     item.latest_end <= start(e).raw_ns()))
 				break;
-			if (!remaining || window_.interrupted()) {
+			if (!remaining) {
 				reasons.insert("discovery_budget_exhausted");
 				break;
 			}
@@ -450,6 +456,8 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 			return result;
 		}
 		for (const auto& r : e.wait().prerequisites()) {
+			if (window_.stopped())
+				break;
 			auto rel = e.wait().completion_relation();
 			if (rel == v1::SCHED_WAKE || rel == v1::LOCK_RELEASE) {
 				find(r, rel, e.wait().wait_id());
@@ -488,6 +496,8 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 	}
 	const v1::Identity* group = nullptr;
 	identities(e, [&](const v1::Identity& r) {
+		if (window_.stopped())
+			return;
 		if (r.kind() == "cgroup_cpu" && e.execution().kind() == v1::CPU_RUNNABLE) {
 			const auto samples = quota_overlap(e, r);
 			append(samples.first, r, v1::INFERRED_ASSOCIATION);
@@ -516,6 +526,8 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 		} else if (r.kind() == "cuda_stream" && device_work(e)) {
 			const auto seq = e.activity().stream_sequence();
 			for (const auto& gate : stream_gates(e, r, reasons)) {
+				if (!window_.scan_candidates())
+					return;
 				const auto first = result.size();
 				if (!find(*gate.record, v1::CUDA_EVENT_RECORD)) {
 					reasons.insert("missing_cuda_event_record");
@@ -560,7 +572,7 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 			const auto* match = candidates.size() == 2
 			                            ? (candidates[0] == &e ? candidates[1] : candidates[0])
 			                            : nullptr;
-			if (match && window_.collective_binds(*match, e, r))
+			if (match && window_.scan_candidates() && window_.collective_binds(*match, e, r))
 				append(match, r, v1::COLLECTIVE_PHASE);
 			else
 				reasons.insert("unverified_collective_bridge");
@@ -569,13 +581,18 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 			if (records.size() > 65) {
 				reasons.insert("discovery_budget_exhausted");
 			} else {
-				for (const auto* work : records)
+				for (const auto* work : records) {
+					if (!window_.scan_candidates())
+						return;
 					if (work->activity().activity_kind() == "communication_progress")
 						append(work, r, v1::EXECUTION_ORDER);
+				}
 			}
 		} else if (r.kind() == "communication_progress" && e.has_collective()) {
 			const auto& c = e.collective();
 			auto service = [&](const v1::EventId& ref) {
+				if (!window_.scan_candidates())
+					return;
 				if (const auto* work = window_.find_event(key(ref)))
 					append(work, r, v1::EXECUTION_ORDER);
 				else
@@ -586,13 +603,18 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 			else if (c.progress_services().empty())
 				reasons.insert("communication_progress_unknown");
 			else
-				for (const auto& ref : c.progress_services())
+				for (const auto& ref : c.progress_services()) {
+					if (window_.stopped())
+						return;
 					service(ref);
+				}
 		} else if ((r.kind() == "rdma_transfer" || r.kind() == "rdma_receive") && e.has_collective()) {
 			auto candidates = window_.events_for_resource(key(r));
 			bool matched = false;
 			if (candidates.size() <= 256)
 				for (auto* event : candidates) {
+					if (!window_.scan_candidates())
+						return;
 					const auto& t = event->transfer_segment();
 					if (t.stage() != v1::TransferSegment::REMOTE_CONSUME ||
 					    t.channel() != e.collective().channel() ||
@@ -623,12 +645,16 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 			group = &r;
 		}
 	});
-	if (group) {
+	if (group && !window_.stopped()) {
 		bool truncated = false;
 		const auto* operation = window_.collectives.find(e.collective());
 		const bool pair = operation && operation->operation == Collectives::Operation::pair;
-		for (const auto* parent : window_.collectives.predecessors(
-		             e, !peer_binding && !(pair && transfer_declared), truncated, window_.candidate_limit())) {
+		const auto limit = std::min(window_.candidate_limit(), window_.scans_left());
+		const auto parents = window_.collectives.predecessors(e, !peer_binding && !(pair && transfer_declared),
+		                                                      truncated, limit);
+		for (const auto* parent : parents) {
+			if (!window_.scan_candidates())
+				break;
 			if (parent->collective().rank() == e.collective().rank() || pair) {
 				append(parent, *group, v1::COLLECTIVE_PHASE);
 			} else {
@@ -637,6 +663,8 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 			}
 		}
 		if (truncated) {
+			if (!window_.scans_left() && !window_.scan_candidates())
+				return result;
 			reasons.insert("discovery_budget_exhausted");
 		}
 	}
@@ -647,6 +675,8 @@ void DependencyIndex::append_peer_context(v1::Diagnosis& report, std::set<EventK
 	std::set<EventKey> seen;
 	std::vector<const v1::Event*> peers;
 	for (const auto& link : report.edges()) {
+		if (window_.stopped())
+			return;
 		if (link.grade() != v1::OBSERVED || link.relation() != v1::OBSERVED_ASSOCIATION) {
 			continue;
 		}
@@ -659,14 +689,18 @@ void DependencyIndex::append_peer_context(v1::Diagnosis& report, std::set<EventK
 	}
 	std::set<std::string> gaps;
 	for (size_t i = 0; i < peers.size(); ++i) {
-		if (window_.interrupted())
+		if (window_.stopped())
 			return;
 		const auto& event = *peers[i];
 		auto bindings = discover(event, gaps);
 		for (const auto& binding : event.dependencies()) {
+			if (!window_.scan_candidates())
+				return;
 			bindings.push_back(binding);
 		}
 		for (const auto& binding : bindings) {
+			if (window_.stopped())
+				return;
 			if (static_cast<size_t>(report.edges_size()) >= max_edges) {
 				report.set_truncated(true);
 				return;
@@ -683,6 +717,8 @@ void DependencyIndex::append_peer_context(v1::Diagnosis& report, std::set<EventK
 			}
 			edge.set_grade(v1::OBSERVED);
 			edge.set_reason("peer_candidate_context");
+			if (!window_.admit_witness(v1::Diagnosis::kEdgesFieldNumber, edge))
+				return;
 			for (const auto& id : edge.evidence_refs()) {
 				evidence.insert(key(id));
 			}

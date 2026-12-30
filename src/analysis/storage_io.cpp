@@ -228,6 +228,8 @@ std::vector<v1::Dependency> storage_dependencies(const Window& window, const v1:
 			reasons.insert("failed_storage_attempt");
 		if (!io.has_retry_after())
 			return {};
+		if (!window.scan_candidates())
+			return {};
 		const auto* failed = window.find_event(key(io.retry_after()));
 		if (!failed || !window.contains_interval(*failed) ||
 		    window.gaps.contains(io.retry_after().source_instance()))
@@ -258,6 +260,8 @@ std::vector<v1::Dependency> storage_dependencies(const Window& window, const v1:
 	std::set<ResourceKey> targets;
 	std::set<std::string_view> fragments;
 	for (const auto& id : io.accepted()) {
+		if (!window.scan_candidates())
+			return {};
 		const auto* parent = window.find_event(key(id));
 		if (!parent || !parent->has_storage_io() || window.gaps.contains(id.source_instance()) ||
 		    !window.contains_interval(*parent))

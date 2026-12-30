@@ -159,14 +159,15 @@ static NodeBindings resolve(const Window& window, const DependencyIndex& index, 
 		bindings.push_back(&binding);
 	}
 	const auto discovered = index.discover(event, reasons);
+	if (window.stopped())
+		return resolved;
 	std::set<const v1::Dependency*> indexed;
 	for (const auto& binding : discovered) {
 		if (gated && binding.relation() == v1::COLLECTIVE_PHASE &&
 		    window.events.at(key(binding.prerequisite()))->collective().phase() == v1::DEVICE_READY &&
 		    binding.resource().kind() == "collective_group")
 			continue;
-		if (window.incomplete_candidates)
-			indexed.insert(&binding);
+		indexed.insert(&binding);
 		bindings.push_back(&binding);
 	}
 	std::ranges::sort(bindings, [](const auto* a, const auto* b) {
@@ -184,8 +185,13 @@ static NodeBindings resolve(const Window& window, const DependencyIndex& index, 
 			mark_boundary(out, binding->prerequisite(), "edge_budget_exhausted");
 			break;
 		}
+		const bool generated = indexed.contains(binding);
+		if (window.stopped() || (!generated && !window.scan_candidates()))
+			break;
 		auto edge = evaluate(window, event, *binding);
-		if (edge.grade() == v1::SEMANTIC && indexed.contains(binding)) {
+		if (window.stopped())
+			break;
+		if (edge.grade() == v1::SEMANTIC && window.incomplete_candidates && generated) {
 			edge.set_grade(v1::OBSERVED);
 			edge.set_reason("incomplete_candidate_index");
 		}
@@ -220,28 +226,12 @@ static NodeBindings resolve(const Window& window, const DependencyIndex& index, 
 	return resolved;
 }
 
-static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budget, GraphCache* cache,
-                          const v1::ImpactFilter* impact, partition::Trial* trial) {
-	Solved result;
+static void build_graph(Solved& result, const Window& window, const v1::WindowInput& input, const SolveBudget& budget,
+                        GraphCache* cache, const v1::ImpactFilter* impact, partition::Trial* trial) {
 	auto& out = result.diagnosis;
-	out.set_status("PARTIAL");
-	out.set_metric_semantics_version(2);
-	out.set_graph_revision(input.revision());
-	out.set_tenant(input.tenant());
-	out.set_job_id(input.job_id());
-	if (input.has_stage_read())
-		*out.mutable_stage_read() = input.stage_read();
-	out.set_clock_quality("unknown");
-	*out.mutable_target() = input.target();
-	if (!bounded_scope(input, impact)) {
-		out.set_status("FAILED");
-		out.add_unknown_reasons("invalid_window");
-		return result;
-	}
-	const Window window(input, budget, out);
 	if (budget.interrupted()) {
 		interrupt_report(out, budget);
-		return result;
+		return;
 	}
 	std::set<std::string> reasons;
 	if (out.coverage().conflicting_ids()) {
@@ -262,7 +252,7 @@ static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budge
 		for (const auto& reason : reasons) {
 			out.add_unknown_reasons(reason);
 		}
-		return result;
+		return;
 	}
 
 	if (cache && !cache->prepare(input, window, budget))
@@ -279,10 +269,14 @@ static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budge
 		evidence.insert(key(e->id()));
 	};
 	if (impact) {
-		for (const auto& [_, event] : window.events)
+		*out.mutable_impact_summary()->mutable_filter() = *impact;
+		for (const auto& [_, event] : window.events) {
+			if (!window.scan_candidates())
+				return;
 			if (impact_target(*event) || event->has_topology_binding() ||
 			    has_resource(*event, impact->resource()))
 				enqueue(event);
+		}
 	} else {
 		enqueue(target->second);
 	}
@@ -293,7 +287,7 @@ static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budge
 		const auto& event = *queue[i];
 		if (budget.interrupted()) {
 			interrupt_report(out, budget);
-			return result;
+			return;
 		}
 		normalized += time_range(start(event)).has_value() && (!end(event) || time_range(*end(event)));
 		auto length = duration(event, reasons);
@@ -325,18 +319,24 @@ static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budge
 			result.calibrated_dag_replayable = false;
 		}
 		const bool gated = aggregates.discover(i);
+		if (window.stopped())
+			return;
 		const auto remaining = aggregates.remaining_edges();
 		const auto* cached = cache && !event.has_workload_phase() && event.collective().bridge_id().empty()
 		                             ? cache->lookup(event)
 		                             : nullptr;
 		NodeBindings fresh;
-		if (!cached || cached->edges.size() > remaining) {
+		if (!cached || cached->edges.size() > remaining || cached->candidate_scans > window.scans_left()) {
+			const auto before = window.candidate_scans();
 			fresh = event.has_workload_phase() ? workloads.resolve(event, remaining)
 			                                   : resolve(window, index, event, remaining, out, gated);
+			fresh.candidate_scans = window.candidate_scans() - before;
 			if (cache && !event.has_workload_phase() && event.collective().bridge_id().empty() &&
-			    !out.truncated())
+			    !out.truncated() && !window.stopped())
 				cache->remember(event, fresh, budget.max_result_bytes);
 			cached = &fresh;
+		} else if (!window.scan_candidates(cached->candidate_scans)) {
+			return;
 		}
 		reasons.insert(cached->reasons.begin(), cached->reasons.end());
 		for (const auto& reason : cached->reasons) {
@@ -405,6 +405,9 @@ static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budge
 		}
 		std::set<size_t> unique_parents;
 		for (const auto& resolved : cached->edges) {
+			if (window.interrupted() ||
+			    (!impact && !window.admit_witness(v1::Diagnosis::kEdgesFieldNumber, resolved)))
+				return;
 			auto& edge = *out.add_edges();
 			edge = resolved;
 			for (const auto& id : edge.evidence_refs())
@@ -421,15 +424,19 @@ static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budge
 			}
 			unique_parents.insert(parent->second);
 		}
+		if (window.stopped())
+			return;
 		result.graph[i].prerequisites.assign(unique_parents.begin(), unique_parents.end());
 	}
 
 	aggregates.link();
 	if (impact) {
 		finish_impact(result, window, *impact, reasons, budget);
-		return result;
+		return;
 	}
 	index.append_peer_context(out, evidence, budget.max_edges - out.aggregate_edges_size());
+	if (window.stopped())
+		return;
 	if (reasons.contains("discovery_budget_exhausted") || reasons.contains("cuda_gate_budget_exhausted")) {
 		mark_boundary(out, input.target(), "discovery_budget_exhausted");
 	}
@@ -449,6 +456,8 @@ static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budge
 
 	ResourceGraph rg;
 	rg.build(window, aggregates.remaining_edges(), &reached);
+	if (window.stopped())
+		return;
 	if (rg.truncated())
 		mark_boundary(out, input.target(), "resource_graph_budget_exhausted");
 	for (const auto& cycle : rg.detect_cycles(trial ? trial->shards : 0)) {
@@ -462,11 +471,13 @@ static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budge
 			*detail->add_evidence_refs() = window.events.at(id)->id();
 			evidence.insert(id);
 		}
+		if (!window.admit_witness(v1::Diagnosis::kWaitCyclesFieldNumber, *detail))
+			return;
 		reasons.insert(cycle.confirmed ? "confirmed_wait_for_cycle" : "candidate_wait_for_cycle");
 	}
 	if (budget.interrupted()) {
 		interrupt_report(out, budget);
-		return result;
+		return;
 	}
 	if (out.truncated()) {
 		reasons.insert("budget_exhausted");
@@ -484,7 +495,7 @@ static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budge
 		path = trial->dispatch ? trial->dispatch(result.graph, 0, owners, budget, *trial)
 		                       : partition::execute(result.graph, 0, owners, budget, *trial);
 		if (trial->status != partition::Status::ok)
-			return result;
+			return;
 	} else {
 		path = cache ? cache->paths.refresh(result.graph, 0) : critical_path(result.graph, 0);
 	}
@@ -576,13 +587,29 @@ static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budge
 		out.clear_peer_partition_impact_upper_ns();
 	}
 	finish_report(result, window, path, evidence, reasons, budget);
-	return result;
 }
 
 Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache* cache, const v1::ImpactFilter* impact,
              partition::Trial* trial) {
-	auto solved = build_graph(input, budget, cache, impact, trial);
+	Solved solved;
 	auto& out = solved.diagnosis;
+	out.set_status("PARTIAL");
+	out.set_metric_semantics_version(2);
+	out.set_graph_revision(input.revision());
+	out.set_tenant(input.tenant());
+	out.set_job_id(input.job_id());
+	if (input.has_stage_read())
+		*out.mutable_stage_read() = input.stage_read();
+	out.set_clock_quality("unknown");
+	*out.mutable_target() = input.target();
+	if (!bounded_scope(input, impact)) {
+		out.set_status("FAILED");
+		out.add_unknown_reasons("invalid_window");
+		return solved;
+	}
+	const Window window(input, budget, out);
+	build_graph(solved, window, input, budget, cache, impact, trial);
+	bound_report(out, window, budget, impact);
 	if (budget.interrupted() || out.unknown_reasons().empty())
 		return solved;
 	size_t remaining = budget.max_result_bytes - std::min(budget.max_result_bytes, out.ByteSizeLong());

@@ -26,6 +26,8 @@ bool verified_winners(const Window& window, const v1::Event& event, v1::ImpactTa
 	const v1::Event* alternative = nullptr;
 	std::set<std::string> reasons;
 	for (const auto& id : gate.candidates()) {
+		if (!window.scan_candidates())
+			return false;
 		const auto* ack = window.find_event(key(id));
 		if (!ack || !equivalent_ack(window, *ack, event) || !exact(ack->stamp()) ||
 		    !targets.insert(key(ack->storage_io().target())).second ||
@@ -73,6 +75,8 @@ bool verified_wait(const Solved& result, const Window& window, size_t child, v1:
 	int64_t latest = INT64_MIN;
 	const v1::Event* alternative = nullptr;
 	for (const auto& ref : gate.candidates()) {
+		if (!window.scan_candidates())
+			return false;
 		const auto* e = window.find_event(key(ref));
 		if (!e || e->host_id() != event.host_id() || e->job_id() != event.job_id() ||
 		    !window.contains_interval(*e) || e->has_replay_resource() || e->replay_release_ns() ||
@@ -181,7 +185,7 @@ bool equivalent(const Window& window, const v1::Event& a, const v1::Event& b) {
 	       window.contains_interval(b) && !window.gaps.contains(b.id().source_instance());
 }
 
-std::optional<int64_t> completion(const Solved& result, size_t index) {
+std::optional<int64_t> completion(const Solved& result, const Window& window, size_t index) {
 	if (index < result.events.size()) {
 		const auto& when = dependency_time(*result.events[index], true);
 		if (exact(when))
@@ -203,6 +207,8 @@ std::optional<int64_t> completion(const Solved& result, size_t index) {
 	std::vector<int64_t> readiness;
 	// CollectiveGraph::link preserves the rank-ordered member positions of each materialized gate.
 	for (int i = 0; i < gate.members_size(); ++i) {
+		if (!window.scan_candidates())
+			return {};
 		const auto& member = gate.members(i);
 		const auto position = result.graph[index].prerequisites[i];
 		if (position >= result.events.size() || !member.has_earliest_ns() || !member.has_latest_ns() ||
@@ -241,7 +247,7 @@ bool verified_schedule(const Window& window, const v1::Event& event) {
 	if (members.empty() || members.size() > window.candidate_limit())
 		return false;
 	for (const auto* member : members) {
-		if (window.interrupted() || !verified_pool_member(*member) || !window.contains_interval(*member) ||
+		if (!window.scan_candidates() || !verified_pool_member(*member) || !window.contains_interval(*member) ||
 		    !window.lifecycle_allows(*member, spec.pool()) ||
 		    window.gaps.contains(member->id().source_instance()) ||
 		    member->replay_resource().capacity() != spec.capacity() ||
@@ -344,7 +350,7 @@ bool independent_controls(const Window& window, const v1::Event& seed, const v1:
 	if (automatic) {
 		// Use the entire eligible cohort. Selecting the fastest samples biases both bounds.
 		for (const auto& [id, e] : window.events) {
-			if (window.interrupted())
+			if (!window.scan_candidates())
 				return missing("incomplete_impact_graph", nullptr);
 			if (&seed == e || !controls(*e).independent() ||
 			    controls(*e).context_digest() != c.context_digest() ||
@@ -363,7 +369,7 @@ bool independent_controls(const Window& window, const v1::Event& seed, const v1:
 		}
 	} else {
 		for (const auto* ref : {&c.before(), &c.local(), &c.peer(), &c.healthy_device()})
-			if (!include(window.find_event(key(*ref)), ref))
+			if (!window.scan_candidates() || !include(window.find_event(key(*ref)), ref))
 				return false;
 	}
 	if (!prior || !local || remote.size() < 2 || !cap)
@@ -399,7 +405,7 @@ void assess_delay(const Solved& result, const Window& window, const std::vector<
 	participants.insert(key(seed.id()));
 	for (size_t j = 1; j < path.size(); ++j) {
 		const auto child_index = path[j - 1];
-		const auto before = completion(result, path[j]);
+		const auto before = completion(result, window, path[j]);
 		if (!before)
 			return missing("unverified_delay_path");
 		const auto& parents = result.graph[child_index].prerequisites;
@@ -433,16 +439,18 @@ void assess_delay(const Solved& result, const Window& window, const std::vector<
 			for (auto& ref : s.replay_gate().candidates())
 				participants.insert(key(ref));
 		} else {
-			const auto ready = completion(result, child_index);
+			const auto ready = completion(result, window, child_index);
 			if (!ready)
 				return missing("unverified_aggregate");
 			if (*ready != *before)
 				return missing("noncritical_branch");
 		}
 		for (auto other : parents) {
+			if (!window.scan_candidates())
+				return;
 			if (other == path[j])
 				continue;
-			const auto t = completion(result, other);
+			const auto t = completion(result, window, other);
 			if (!t)
 				return missing("unverified_alternatives");
 			if (other < result.events.size())
@@ -462,6 +470,8 @@ void assess_delay(const Solved& result, const Window& window, const std::vector<
 	if (!origin)
 		return missing("unverified_resource");
 	for (auto* other : window.events_for_resource(key(*origin))) {
+		if (!window.scan_candidates())
+			return;
 		if (!participants.contains(key(other->id())) && overlapping_work(seed, *other)) {
 			if (seed.has_replay_resource() && other->has_replay_resource() &&
 			    key(seed.replay_resource().pool()) == key(other->replay_resource().pool()) &&

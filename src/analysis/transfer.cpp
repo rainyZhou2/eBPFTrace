@@ -123,6 +123,8 @@ std::vector<v1::Dependency> transfer_dependencies(const Window& window, const v1
 	}
 	if (t.stage() == Transfer::LOCAL_POST)
 		return {};
+	if (!window.scan_candidates())
+		return {};
 	const auto* r = transfer_token(event);
 	if (!r || !window.find_event(key(t.previous()))) {
 		reasons.insert("missing_remote_transfer");
@@ -162,7 +164,10 @@ bool transfer_binding(const ResourceView& view, const v1::Event& from, const v1:
 	const auto events = view.events_for_resource(key(r));
 	if (events.size() > 256)
 		return false;
+	const auto* window = dynamic_cast<const Window*>(&view);
 	return std::ranges::none_of(events, [&](const auto* other) {
+		if (window && !window->scan_candidates())
+			return true;
 		const auto& t = other->transfer_segment();
 		return other != &from && other != &to && t.channel() == a.channel() && t.segment() == a.segment() &&
 		       (t.stage() == a.stage() || t.stage() == b.stage());

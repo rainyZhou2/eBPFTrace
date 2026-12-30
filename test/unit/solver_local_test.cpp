@@ -7,8 +7,10 @@
 #include "causality/engine.h"
 #include "causality/impact.h"
 #include "causality/incremental.h"
+#include "causality/manifest.h"
 #include "causality/partition/execution.h"
 #include "causality/partition/window_graph.h"
+#include "causality/solver_policy.h"
 #include "core/causality/facts.h"
 #include "platform/digest.h"
 
@@ -831,6 +833,18 @@ TEST_F(LocalSolver, MultipathImpactPreservesSlowerCompetitorAndBoundsDelay) {
 	EXPECT_EQ(t.paths_size(), 2);
 	EXPECT_EQ(t.strongest_claim(), "L2") << t.DebugString();
 	EXPECT_EQ(t.delay_ns().upper_ns(), 20);
+	ASSERT_GT(out.candidate_scans(), static_cast<size_t>(input.events_size()));
+	ASSERT_GT(out.witness_bytes(), 0u);
+	for (const auto& budget : {SolveBudget{.max_candidate_scans = out.candidate_scans() - 1},
+	                           SolveBudget{.max_witness_bytes = out.witness_bytes() - 1}}) {
+		const auto partial = solve_impact(input, filter, budget);
+		EXPECT_TRUE(partial.truncated());
+		EXPECT_EQ(partial.status(), "PARTIAL");
+		EXPECT_EQ(partial.impact_summary().filter().SerializeAsString(), filter.SerializeAsString());
+		EXPECT_TRUE(partial.impact_summary().targets().empty());
+		EXPECT_LE(partial.candidate_scans(), budget.max_candidate_scans);
+		EXPECT_LE(partial.witness_bytes(), budget.witness_limit());
+	}
 	controls.set_independent(false);
 	EXPECT_EQ(solve_impact(input, filter, {}).impact_summary().targets(0).strongest_claim(), "L1");
 }
@@ -1056,6 +1070,97 @@ TEST_F(LocalSolver, QuotaIntervalLookupIncludesNestedOverlapsAndExcludesLaterWor
 	EXPECT_EQ(out.edges(0).grade(), v1::INFERRED);
 }
 
+TEST_F(LocalSolver, CandidateScansSpanNodesAndWarmCacheWithoutPublishingAPartialWinner) {
+	auto& root = slice("root", 10, 20);
+	auto& branch = slice("branch", 20, 30);
+	auto& target = slice("target", 30, 40);
+	after(branch, root);
+	after(target, branch);
+	IncrementalSolver solver;
+	const auto complete = solver.solve(input, {.max_candidate_scans = 2});
+	ASSERT_EQ(complete.status(), "COMPLETE");
+	EXPECT_EQ(complete.candidate_scans(), 2u);
+	const SolveBudget tiny{.max_candidate_scans = 1};
+	const auto out = solver.solve(input, tiny);
+	EXPECT_EQ(out.SerializeAsString(), solve(input, tiny).SerializeAsString());
+	EXPECT_EQ(out.candidate_scans(), 1u);
+	EXPECT_TRUE(out.truncated());
+	EXPECT_TRUE(reason(out, "candidate_scan_budget_exhausted"));
+	EXPECT_EQ(out.status(), "PARTIAL");
+	EXPECT_FALSE(out.boundaries().empty());
+	EXPECT_FALSE(out.evidence_gaps().empty());
+	EXPECT_FALSE(out.has_critical_path());
+	EXPECT_TRUE(out.root_candidates().empty());
+	ASSERT_EQ(out.edges_size(), 1);
+	EXPECT_EQ(key(out.edges(0).dependent()), key(target.id()));
+	EXPECT_EQ(out.edges(0).grade(), v1::OBSERVED);
+	EXPECT_EQ(solver.solve(input).SerializeAsString(), complete.SerializeAsString());
+}
+
+TEST_F(LocalSolver, RejectedOverlapsConsumeCandidateBudgetBeforeEdgeEmission) {
+	for (int i = 0; i < 24; ++i) {
+		auto& request = slice("block" + std::to_string(i), 30, 50);
+		*request.mutable_resources(0) = identity("block_request", "q:30");
+		*request.add_resources() = identity("bio", "op");
+	}
+	auto& service = slice("bio_wait", 20, 60);
+	*service.mutable_resources(0) = identity("bio", "op");
+	const auto report = solve(input, {.max_candidate_scans = 3});
+	EXPECT_TRUE(reason(report, "candidate_scan_budget_exhausted"));
+	EXPECT_EQ(report.candidate_scans(), 3u);
+	EXPECT_FALSE(report.has_critical_path());
+	ASSERT_FALSE(report.nodes().empty());
+	EXPECT_EQ(key(report.nodes(0).event()), key(service.id()));
+	std::reverse(input.mutable_events()->begin(), input.mutable_events()->end());
+	EXPECT_EQ(solve(input, {.max_candidate_scans = 3}).SerializeAsString(), report.SerializeAsString());
+}
+
+TEST_F(LocalSolver, ProofLimitCountsBranchesAndPreservesOnlyObservedDirectEvidence) {
+	auto& root = slice("root", 10, 20);
+	auto& target = slice("target", 20, 30);
+	after(target, root);
+	const auto full = solve(input);
+	ASSERT_GT(full.witness_bytes(), full.edges(0).ByteSizeLong());
+	EXPECT_EQ(solve(input, {.max_witness_bytes = full.witness_bytes()}).SerializeAsString(),
+	          full.SerializeAsString());
+	const auto out = solve(input, {.max_witness_bytes = full.witness_bytes() - 1});
+	EXPECT_TRUE(reason(out, "witness_byte_budget_exhausted"));
+	EXPECT_LT(out.witness_bytes(), full.witness_bytes());
+	EXPECT_TRUE(out.truncated());
+	EXPECT_FALSE(out.has_critical_path());
+	ASSERT_EQ(out.edges_size(), 1);
+	EXPECT_EQ(out.edges(0).grade(), v1::OBSERVED);
+	EXPECT_FALSE(out.edges(0).has_separation());
+	const auto zero = solve(input, {.max_witness_bytes = 0});
+	EXPECT_TRUE(reason(zero, "witness_byte_budget_exhausted"));
+	EXPECT_EQ(zero.witness_bytes(), 0u);
+	EXPECT_TRUE(zero.edges().empty());
+	EXPECT_EQ(zero.candidate_scans(), 1u);
+}
+
+TEST_F(LocalSolver, SealedScanAndWitnessLimitsCannotExpandReaderCaps) {
+	slice("root", 10, 20);
+	SolveBudget pinned{.max_candidate_scans = 17, .max_witness_bytes = 123};
+	pin_solver_policy(input, pinned);
+	seal_snapshot(input, input.end_ns());
+	SolveBudget reader;
+	ASSERT_TRUE(restore_solver_policy(input, reader));
+	EXPECT_EQ(reader.max_candidate_scans, 17u);
+	EXPECT_EQ(reader.witness_limit(), 123u);
+	reader.max_candidate_scans = 16;
+	EXPECT_FALSE(restore_solver_policy(input, reader));
+	reader = pinned;
+	reader.max_witness_bytes = 122;
+	EXPECT_FALSE(restore_solver_policy(input, reader));
+	input.mutable_solver_policy()->clear_max_candidate_scans();
+	input.mutable_solver_policy()->clear_max_witness_bytes();
+	seal_snapshot(input, input.end_ns());
+	ASSERT_TRUE(restore_solver_policy(input, reader));
+	EXPECT_EQ(reader.witness_limit(), 122u);
+	EXPECT_EQ(SolveBudget{}.witness_limit(), 2u << 20);
+	EXPECT_EQ(SolveBudget{}.max_candidate_scans, 400000u);
+}
+
 TEST_F(LocalSolver, ResultByteBudgetKeepsConnectedEvidenceAndNoCompleteMetrics) {
 	auto& root = slice("root", 10, 20);
 	const v1::Event* previous = &root;
@@ -1067,6 +1172,7 @@ TEST_F(LocalSolver, ResultByteBudgetKeepsConnectedEvidenceAndNoCompleteMetrics) 
 	auto out = solve(input, {.reference_baseline_ns = 50, .reference_model = "v1", .max_result_bytes = 2048});
 	EXPECT_EQ(out.status(), "PARTIAL");
 	EXPECT_LE(out.ByteSizeLong(), 2048u);
+	EXPECT_LE(out.witness_bytes(), 512u);
 	EXPECT_TRUE(out.truncated());
 	EXPECT_FALSE(out.has_critical_path_delay_ns());
 	ASSERT_GT(out.edges_size(), 0);

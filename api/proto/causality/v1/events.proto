@@ -692,6 +692,8 @@ message SolverPolicy {
   uint32 previous_semantic_edges = 15;
   repeated string trusted_memberships = 22;
   string probe_rotation_seed = 23;
+  optional uint64 max_candidate_scans = 24;
+  optional uint64 max_witness_bytes = 25;
 }
 
 message ProbeCost {

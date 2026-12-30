@@ -23,7 +23,7 @@ void append_branches(Solved& result, const Path& path, const SolveBudget& budget
 	};
 	std::vector<Frame> stack{{0}};
 	size_t remaining = 8192;
-	while (!stack.empty()) {
+	while (!stack.empty() && !budget.interrupted()) {
 		auto& frame = stack.back();
 		const auto& parents = path.critical_parents[frame.node];
 		if (parents.empty()) {
@@ -134,7 +134,7 @@ void rank_causes(Solved& result, const Window& window, const Path& path, bool co
 		if (candidate.duration)
 			ranked->set_attributable_ns(*candidate.duration);
 		auto id = candidate.event;
-		while (id.second && remaining) {
+		while (id.second && remaining && !budget.interrupted()) {
 			*ranked->add_path() = window.events.at(id)->id();
 			--remaining;
 			const auto& witness = links.at(id);
@@ -374,9 +374,46 @@ void describe(v1::GraphNode& node, const v1::Event& event) {
 	}
 }
 
-void trim_report(v1::Diagnosis& out, size_t limit) {
-	if (out.ByteSizeLong() <= limit)
-		return;
+// Count encoded proof fields including their protobuf tags and lengths. The event catalog and
+// operational metadata are covered by the independent total result limit.
+size_t proof_bytes(const v1::Diagnosis& out) {
+	size_t total = 0;
+	auto add = [&](int field, const auto& messages) {
+		for (const auto& message : messages)
+			total += witness_size(field, message);
+	};
+	using D = v1::Diagnosis;
+	add(D::kEdgesFieldNumber, out.edges());
+	add(D::kAggregateEdgesFieldNumber, out.aggregate_edges());
+	add(D::kAggregateNodesFieldNumber, out.aggregate_nodes());
+	add(D::kCollectivesFieldNumber, out.collectives());
+	add(D::kWaitCyclesFieldNumber, out.wait_cycles());
+	add(D::kClaimsFieldNumber, out.claims());
+	add(D::kCoverageAssessmentsFieldNumber, out.coverage_assessments());
+	add(D::kRootCandidatesFieldNumber, out.root_candidates());
+	add(D::kRankedCausesFieldNumber, out.ranked_causes());
+	add(v1::ImpactSummary::kTargetsFieldNumber, out.impact_summary().targets());
+	if (out.has_critical_path())
+		total += witness_size(D::kCriticalPathFieldNumber, out.critical_path());
+	return total;
+}
+
+}  // namespace
+
+void bound_report(v1::Diagnosis& out, const Window& window, const SolveBudget& budget, const v1::ImpactFilter* impact) {
+	const auto limit = budget.max_result_bytes;
+	const auto allowance = budget.witness_limit();
+	auto reason = window.limit_reason();
+	out.set_candidate_scans(window.candidate_scans());
+	if (reason.empty() && !window.interrupted()) {
+		out.set_witness_bytes(proof_bytes(out));
+		if (out.witness_bytes() > allowance)
+			reason = "witness_byte_budget_exhausted";
+		else if (out.ByteSizeLong() > limit)
+			reason = "result_byte_budget_exhausted";
+		else if (!window.interrupted())
+			return;
+	}
 	v1::Diagnosis partial;
 	partial.set_status("PARTIAL");
 	partial.set_metric_semantics_version(out.metric_semantics_version());
@@ -384,44 +421,83 @@ void trim_report(v1::Diagnosis& out, size_t limit) {
 	partial.set_job_id(out.job_id());
 	partial.set_clock_quality(out.clock_quality());
 	partial.set_graph_revision(out.graph_revision());
+	partial.set_candidate_scans(window.candidate_scans());
+	partial.set_witness_bytes(0);
 	*partial.mutable_target() = out.target();
 	*partial.mutable_coverage() = out.coverage();
-	partial.add_unknown_reasons("result_byte_budget_exhausted");
-	mark_boundary(partial, out.target(), "result_byte_budget_exhausted");
-	std::map<EventKey, const v1::GraphNode*> nodes;
-	for (const auto& node : out.nodes())
-		nodes.emplace(key(node.event()), &node);
+	if (impact)
+		*partial.mutable_impact_summary()->mutable_filter() = *impact;
+	if (window.interrupted()) {
+		interrupt_report(partial, budget);
+		out.Swap(&partial);
+		return;
+	}
+	partial.add_unknown_reasons(std::string(reason));
+	mark_boundary(partial, out.target(), reason);
+	if (partial.ByteSizeLong() > limit) {
+		partial.clear_coverage();
+		partial.clear_impact_summary();
+		partial.clear_boundaries();
+		partial.clear_clock_quality();
+		if (partial.ByteSizeLong() > limit) {
+			partial.clear_tenant();
+			partial.clear_job_id();
+			partial.clear_target();
+		}
+		if (partial.ByteSizeLong() > limit) {
+			partial.Clear();
+			partial.set_status("PARTIAL");
+			partial.set_truncated(true);
+			if (partial.ByteSizeLong() > limit)
+				partial.clear_status();
+			if (partial.ByteSizeLong() > limit)
+				partial.Clear();
+		}
+	}
 	std::set<EventKey> included;
-	size_t bytes = partial.ByteSizeLong();
+	// Reserve the largest possible varint growth for the byte counter.
+	size_t bytes = partial.ByteSizeLong() + 9;
 	auto include = [&](const v1::EventId& id) {
 		if (included.contains(key(id)))
 			return true;
-		auto node = nodes.find(key(id));
-		if (node == nodes.end())
+		const auto* event = window.find_event(key(id));
+		if (!event)
 			return false;
-		const auto size = node->second->ByteSizeLong() + id.ByteSizeLong() + 16;
+		v1::GraphNode node;
+		describe(node, *event);
+		const auto size = witness_size(v1::Diagnosis::kNodesFieldNumber, node) +
+		                  witness_size(v1::Diagnosis::kEvidenceRefsFieldNumber, id);
 		if (bytes > limit || size > limit - bytes)
 			return false;
 		bytes += size;
-		*partial.add_nodes() = *node->second;
-		partial.mutable_nodes(partial.nodes_size() - 1)->clear_slack_ns();
+		*partial.add_nodes() = std::move(node);
 		*partial.add_evidence_refs() = id;
 		included.insert(key(id));
 		return true;
 	};
-	if (include(out.target())) {
+	if (!impact && include(out.target())) {
 		for (const auto& edge : out.edges()) {
-			const auto size = edge.ByteSizeLong() + 8;
-			if (!std::ranges::all_of(edge.evidence_refs(), include) || size > limit - bytes)
+			if (window.interrupted())
 				break;
-			*partial.add_edges() = edge;
+			auto retained = edge;
+			if (retained.grade() == v1::SEMANTIC) {
+				retained.set_grade(v1::OBSERVED);
+				retained.set_reason(std::string(reason));
+				retained.clear_separation();
+			}
+			const auto size = witness_size(v1::Diagnosis::kEdgesFieldNumber, retained);
+			if (size > allowance - partial.witness_bytes() ||
+			    !std::ranges::all_of(retained.evidence_refs(), include) || size > limit - bytes)
+				break;
+			*partial.add_edges() = std::move(retained);
 			bytes += size;
+			partial.set_witness_bytes(partial.witness_bytes() + size);
 		}
 	}
+	if (window.interrupted())
+		interrupt_report(partial, budget);
 	out.Swap(&partial);
 }
-
-}  // namespace
 
 void interrupt_report(v1::Diagnosis& out, const SolveBudget& budget) {
 	const bool cancelled = budget.stop.stop_requested();
@@ -496,7 +572,6 @@ void finish_report(Solved& result, const Window& window, const Path& path, std::
 				                      static_cast<double>(delay));
 		}
 	}
-	trim_report(out, budget.max_result_bytes);
 	if (budget.interrupted())
 		interrupt_report(out, budget);
 }

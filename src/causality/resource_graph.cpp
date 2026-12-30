@@ -163,7 +163,7 @@ void ResourceGraph::build(const Window& window, size_t edge_limit, const std::se
 			if (res.kind() != "lock" && res.kind() != "mutex" && res.kind() != "exclusive_lease" &&
 			    res.kind() != "exclusive_slot")
 				continue;
-			if (!history_limit) {
+			if (!history_limit || !window.scan_candidates()) {
 				truncated_ = has_gaps_ = true;
 				return;
 			}
@@ -192,7 +192,7 @@ void ResourceGraph::build(const Window& window, size_t edge_limit, const std::se
 			                      window.contains_interval(*ev) && alive(*ev, ev->actor()) &&
 			                      well_formed(ev->wait()) && !ev->wait().has_timeout_ns();
 			for (const auto& prereq : ev->wait().prerequisites()) {
-				if (edge_count_ >= edge_limit) {
+				if (edge_count_ >= edge_limit || !window.scan_candidates()) {
 					truncated_ = has_gaps_ = true;
 					return;
 				}

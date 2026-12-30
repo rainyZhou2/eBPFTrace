@@ -22,6 +22,7 @@ struct Solved {
 struct NodeBindings {
 	std::set<std::string> reasons;
 	std::vector<v1::DependencyEdge> edges;
+	size_t candidate_scans = 0;
 };
 
 struct GraphCache {
@@ -42,5 +43,6 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 void finish_report(Solved& result, const Window& window, const Path& path, std::set<EventKey>& evidence,
                    const std::set<std::string>& reasons, const SolveBudget& budget);
 void interrupt_report(v1::Diagnosis& out, const SolveBudget& budget);
+void bound_report(v1::Diagnosis& out, const Window& window, const SolveBudget& budget, const v1::ImpactFilter* impact);
 
 }  // namespace etrace::causality::detail

@@ -47,6 +47,8 @@ void pin_solver_policy(v1::WindowInput& input, const SolveBudget& b) {
 	p.set_max_result_bytes(b.max_result_bytes);
 	p.set_max_branches(b.max_branches);
 	p.set_max_ranked_causes(b.max_ranked_causes);
+	p.set_max_candidate_scans(b.max_candidate_scans);
+	p.set_max_witness_bytes(b.witness_limit());
 	if (b.reference_baseline_ns)
 		p.set_reference_baseline_ns(*b.reference_baseline_ns);
 	p.set_reference_model(b.reference_model);
@@ -88,6 +90,8 @@ bool restore_solver_policy(const v1::WindowInput& input, SolveBudget& budget) {
 	    !p.max_input_bytes() || p.max_input_bytes() > budget.max_input_bytes || !p.max_result_bytes() ||
 	    p.max_result_bytes() > budget.max_result_bytes || !p.max_branches() ||
 	    p.max_branches() > budget.max_branches || !p.max_ranked_causes() ||
+	    p.max_candidate_scans() > budget.max_candidate_scans ||
+	    p.max_witness_bytes() > std::min<uint64_t>(budget.max_witness_bytes, p.max_result_bytes() / 4) ||
 	    p.max_ranked_causes() > budget.max_ranked_causes || p.reference_model().size() > 128 ||
 	    p.probe_rotation_seed().size() > 128 || p.devices_size() > 256 || p.previous_unproductive_rounds() > 2 ||
 	    p.previous_gaps_size() > 64 ||
@@ -100,6 +104,10 @@ bool restore_solver_policy(const v1::WindowInput& input, SolveBudget& budget) {
 	b.max_result_bytes = p.max_result_bytes();
 	b.max_branches = p.max_branches();
 	b.max_ranked_causes = p.max_ranked_causes();
+	if (p.has_max_candidate_scans())
+		b.max_candidate_scans = p.max_candidate_scans();
+	if (p.has_max_witness_bytes())
+		b.max_witness_bytes = p.max_witness_bytes();
 	b.reference_baseline_ns.reset();
 	if (p.has_reference_baseline_ns())
 		b.reference_baseline_ns = p.reference_baseline_ns();

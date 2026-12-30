@@ -16,6 +16,31 @@ Json entry(bool present, uint64_t value) {
 }
 }  // namespace
 
+WitnessOutput::WitnessOutput(const causality::v1::WindowInput& window, const causality::v1::Diagnosis& d,
+                             const causality::SolveBudget& budget)
+    : used_(d.witness_bytes()),
+      section_limit_(std::min<size_t>(budget.max_result_bytes / 8, 256 * 1024)),
+      section_(section_limit_) {
+	const auto& policy = window.solver_policy();
+	auto limit = budget.witness_limit();
+	if (policy.max_result_bytes())
+		limit = std::min<uint64_t>(limit, policy.max_result_bytes() / 4);
+	if (policy.has_max_witness_bytes())
+		limit = std::min<uint64_t>(limit, policy.max_witness_bytes());
+	remaining_ = limit - std::min(limit, used_);
+}
+
+bool WitnessOutput::append(Json& array, Json row) {
+	const auto size = row.dump().size() + !array.empty();
+	if (size > remaining())
+		return false;
+	remaining_ -= size;
+	section_ -= size;
+	used_ += size;
+	array.push_back(std::move(row));
+	return true;
+}
+
 Json project(const causality::v1::WindowInput& window, const causality::v1::Diagnosis& d, std::string_view encoded,
              bool impact, const causality::SolveBudget& budget) {
 	auto raw = Json::parse(toolkit::proto_json(d));
@@ -113,8 +138,12 @@ Json project(const causality::v1::WindowInput& window, const causality::v1::Diag
 		if (d.status() == "COMPLETE")
 			result["status"] = "PARTIAL";
 	}
-	result["attribution"] = attribution(window, d, budget);
-	explain(result, window, d, budget);
+	WitnessOutput witnesses(window, d, budget);
+	result["attribution"] = attribution(window, d, budget, witnesses);
+	witnesses.next_section();
+	explain(result, window, d, budget, witnesses);
+	result["candidate_scans"] = entry(d.has_candidate_scans(), d.candidate_scans());
+	result["witness_bytes"] = std::to_string(witnesses.used());
 	if (result.at("next_actions").empty() && result.at("status") == "PARTIAL") {
 		if (std::ranges::find(result.at("missing_evidence"), "clock_uncertainty_unknown") !=
 		    result.at("missing_evidence").end())

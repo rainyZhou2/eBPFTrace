@@ -16,6 +16,7 @@
 namespace etrace::causality {
 
 void mark_boundary(v1::Diagnosis& out, const v1::EventId& event, std::string_view reason);
+size_t witness_size(int field, const google::protobuf::MessageLite& message);
 
 struct Window : public ResourceView {
 	Window(const v1::WindowInput& input, const SolveBudget& budget, v1::Diagnosis& diagnosis);
@@ -46,9 +47,19 @@ struct Window : public ResourceView {
 	bool unique_bio_pair(const ResourceKey& resource) const;
 	size_t candidate_limit() const noexcept { return budget_.max_edges; }
 	[[nodiscard]] bool interrupted() const noexcept { return budget_.interrupted(); }
+	[[nodiscard]] bool scan_candidates(size_t count = 1) const;
+	[[nodiscard]] bool admit_witness(int field, const google::protobuf::MessageLite& message) const;
+	[[nodiscard]] bool stopped() const { return !limit_reason_.empty() || interrupted(); }
+	std::string_view limit_reason() const { return limit_reason_; }
+	size_t candidate_scans() const { return candidate_scans_; }
+	size_t scans_left() const { return budget_.max_candidate_scans - candidate_scans_; }
 
 private:
 	SolveBudget budget_;
+	// A Window belongs to one synchronous traversal. Only the input and indices are immutable.
+	mutable size_t candidate_scans_ = 0;
+	mutable size_t witness_bytes_ = 0;
+	mutable std::string_view limit_reason_;
 	int64_t begin_ns_;
 	int64_t end_ns_;
 	absl::flat_hash_set<ResourceKey> omitted_bios_;

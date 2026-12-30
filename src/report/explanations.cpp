@@ -21,7 +21,14 @@ Json reference(const f::EventId& id) {
 }
 }  // namespace
 void explain(Json& result, const f::WindowInput& window, const f::Diagnosis& d, const causality::SolveBudget& budget) {
+	WitnessOutput output(window, d, budget);
+	explain(result, window, d, budget, output);
+}
+
+void explain(Json& result, const f::WindowInput& window, const f::Diagnosis& d, const causality::SolveBudget& budget,
+             WitnessOutput& output) {
 	Json explanations = Json::array();
+	bool truncated = false;
 	auto scope = Json{{"tenant", window.tenant()},
 	                  {"job_id", window.job_id()},
 	                  {"revision", std::to_string(window.revision())}};
@@ -29,19 +36,22 @@ void explain(Json& result, const f::WindowInput& window, const f::Diagnosis& d, 
 		if (observation["duration_ns"].is_null())
 			continue;
 		auto id = sha256_hex(window.target().SerializeAsString());
-		explanations.push_back({{"claim_id", id},
-		                        {"scope", scope},
-		                        {"rule_id", "interval"},
-		                        {"rule_version", "1"},
-		                        {"predicate", observation["type"]},
-		                        {"prerequisite", nullptr},
-		                        {"dependent", result.at("target")},
-		                        {"evidence_refs", Json::array({result.at("target")})},
-		                        {"alternatives", Json::array()},
-		                        {"contradicting_refs", Json::array()},
-		                        {"missing", Json::array()},
-		                        {"grade", "OBSERVED"},
-		                        {"decision", "interval_only"}});
+		if (!output.append(explanations, {{"claim_id", id},
+		                                  {"scope", scope},
+		                                  {"rule_id", "interval"},
+		                                  {"rule_version", "1"},
+		                                  {"predicate", observation["type"]},
+		                                  {"prerequisite", nullptr},
+		                                  {"dependent", result.at("target")},
+		                                  {"evidence_refs", Json::array({result.at("target")})},
+		                                  {"alternatives", Json::array()},
+		                                  {"contradicting_refs", Json::array()},
+		                                  {"missing", Json::array()},
+		                                  {"grade", "OBSERVED"},
+		                                  {"decision", "interval_only"}})) {
+			truncated = true;
+			break;
+		}
 	}
 	std::map<Group, Evidence> groups;
 	std::set<std::pair<causality::EventKey, causality::EventKey>> conflicting_arcs;
@@ -54,7 +64,7 @@ void explain(Json& result, const f::WindowInput& window, const f::Diagnosis& d, 
 			ambiguous = true;
 	}
 	const auto cap = std::min<size_t>(budget.max_ranked_causes, 64);
-	bool truncated = static_cast<size_t>(d.edges_size()) > cap;
+	truncated |= static_cast<size_t>(d.edges_size()) > cap;
 	auto group = [](const f::DependencyEdge& edge) {
 		return Group{causality::key(edge.dependent()), edge.relation()};
 	};
@@ -73,12 +83,11 @@ void explain(Json& result, const f::WindowInput& window, const f::Diagnosis& d, 
 		else
 			g.truncated = true;
 	}
-	size_t remaining = std::min<size_t>(budget.max_result_bytes / 8, 256 * 1024);
 	for (size_t i = 0; i < std::min<size_t>(cap, d.edges_size()); ++i) {
 		toolkit::checkpoint(budget);
 		const auto& edge = d.edges(i);
 		const auto& g = groups.at(group(edge));
-		if (edge.ByteSizeLong() > remaining) {
+		if (edge.ByteSizeLong() > output.remaining()) {
 			truncated = true;
 			break;
 		}
@@ -132,13 +141,10 @@ void explain(Json& result, const f::WindowInput& window, const f::Diagnosis& d, 
 		            {"grade", f::EvidenceGrade_Name(edge.grade())},
 		            {"reason", edge.reason()},
 		            {"decision", decision}};
-		const auto size = row.dump().size();
-		if (size > remaining) {
+		if (!output.append(explanations, std::move(row))) {
 			truncated = true;
 			break;
 		}
-		remaining -= size;
-		explanations.push_back(std::move(row));
 	}
 	result["explanations"] = std::move(explanations);
 	result["explanations_truncated"] = truncated;

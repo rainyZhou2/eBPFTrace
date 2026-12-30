@@ -67,7 +67,6 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
                    const SolveBudget& budget) {
 	auto& out = result.diagnosis;
 	auto& summary = *out.mutable_impact_summary();
-	*summary.mutable_filter() = filter;
 	const auto n = result.graph.size(), count = result.events.size();
 	const bool incomplete = out.truncated() || window.incomplete_index || !window.gaps.empty() ||
 	                        out.coverage().conflicting_ids() || out.coverage().rejected_events();
@@ -77,6 +76,8 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 	std::deque<size_t> ready;
 	std::vector<size_t> seeds;
 	for (size_t i = 0; i < n; ++i) {
+		if (window.stopped())
+			return;
 		if (i < count && seed(*result.events[i], filter.resource())) {
 			seeds.push_back(i);
 			if (!incomplete && strong_seed(*result.events[i], window, filter.resource()))
@@ -132,6 +133,8 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 	size_t work = budget.max_edges;
 	size_t assessments = budget.max_edges;
 	auto emit = [&](size_t target, bool dependency) {
+		if (window.stopped())
+			return;
 		v1::ImpactTarget match;
 		*match.mutable_target() = result.events[target]->id();
 		auto trace = [&](const std::vector<size_t>& path) {
@@ -190,6 +193,8 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 				*branch.add_competing_refs() = id;
 			};
 			for (auto it = path.rbegin(); it != path.rend(); ++it) {
+				if (window.stopped())
+					return;
 				auto& ref = *branch.add_refs();
 				if (*it < count)
 					*ref.mutable_event() = result.events[*it]->id();
@@ -200,6 +205,8 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 					continue;
 				const auto next_node = *(it + 1);
 				for (auto other : result.graph[next_node].prerequisites) {
+					if (!window.scan_candidates())
+						return;
 					if (other == *it || other >= count)
 						continue;
 					competitor(result.events[other]->id());
@@ -211,6 +218,8 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 					const auto& gate = child.has_wait() ? child.wait().replay_gate()
 					                                    : child.storage_io().replay_gate();
 					for (const auto& candidate : gate.candidates()) {
+						if (!window.scan_candidates())
+							return;
 						auto* e = window.find_event(key(candidate));
 						if (e && (*it >= count || e != result.events[*it]))
 							competitor(e->id());
@@ -245,10 +254,8 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 				match.set_redundancy(window.redundancy(result.events[target]->topology_binding()));
 		}
 		while (dependency && !path.empty()) {
-			if (budget.interrupted()) {
-				interrupt_report(out, budget);
+			if (window.stopped())
 				return;
-			}
 			const auto node = path.back();
 			if (!next.back() && node != target && origins[node]) {
 				if (static_cast<size_t>(match.paths_size()) >= budget.max_branches) {
@@ -268,6 +275,8 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 				break;
 			}
 			--work;
+			if (!window.scan_candidates())
+				return;
 			auto parent = parents[next.back()++];
 			if (reachable[parent]) {
 				path.push_back(parent);
@@ -287,9 +296,12 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 			mark_boundary(out, result.events[target]->id(), "impact_target_budget");
 			return;
 		}
-		*summary.add_targets() = std::move(match);
+		if (!window.stopped() && window.admit_witness(v1::ImpactSummary::kTargetsFieldNumber, match))
+			*summary.add_targets() = std::move(match);
 	};
 	for (size_t i = 0; i < count; ++i) {
+		if (window.stopped())
+			return;
 		if (degree[i])
 			reasons.insert("cyclic_dependency");
 		else if (reachable[i] && impact_target(*result.events[i]) &&
@@ -297,9 +309,12 @@ void finish_impact(Solved& result, const Window& window, const v1::ImpactFilter&
 			emit(i, true);
 	}
 	if (filter.include_exposures())
-		for (auto i : seeds)
+		for (auto i : seeds) {
+			if (window.stopped())
+				return;
 			if (!consumed.contains(i))
 				emit(i, false);
+		}
 	for (auto& ref : topology)
 		summary.add_topology_refs(ref);
 	if (out.truncated() || !reasons.empty())

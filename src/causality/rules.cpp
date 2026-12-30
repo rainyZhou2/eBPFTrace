@@ -505,7 +505,10 @@ bool peer_copy_service(const ResourceView& view, const v1::Event& done, const v1
 	const v1::Identity* endpoint = nullptr;
 	std::set<uint64_t> commands;
 	uint64_t bytes = 0;
+	const auto* window = dynamic_cast<const Window*>(&view);
 	for (const auto* operation : records) {
+		if (window && !window->scan_candidates())
+			return false;
 		if (operation == &done)
 			continue;
 		const auto& activity = operation->activity();
@@ -609,6 +612,8 @@ void RuleRegistry::generate_candidates(const Window& window, const v1::Event& de
 			if (emitted >= max_per_resource) {
 				break;
 			}
+			if (!window.scan_candidates())
+				return;
 			const auto cand_key = key(candidate->id());
 			if (cand_key == dep_key || explicit_prereqs.contains(cand_key)) {
 				continue;

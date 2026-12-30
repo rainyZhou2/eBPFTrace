@@ -1,7 +1,9 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <cstddef>
+#include <limits>
 #include <optional>
 #include <stop_token>
 #include <string>
@@ -41,6 +43,12 @@ struct SolveBudget {
 	size_t max_ranked_causes = 64;
 	std::vector<DeviceSource> device_sources;
 	std::vector<std::string> trusted_memberships;
+	size_t max_candidate_scans = 400'000;
+	size_t max_witness_bytes = std::numeric_limits<size_t>::max();
+
+	[[nodiscard]] size_t witness_limit() const noexcept {
+		return std::min(max_witness_bytes, max_result_bytes / 4);
+	}
 
 	[[nodiscard]] bool interrupted() const noexcept {
 		return stop.stop_requested() || (deadline != std::chrono::steady_clock::time_point::max() &&

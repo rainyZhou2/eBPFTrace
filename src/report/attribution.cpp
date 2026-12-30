@@ -7,11 +7,10 @@
 namespace etrace::report {
 namespace {
 Json trace(const causality::v1::WindowInput& w, const causality::v1::Diagnosis& d, const causality::SolveBudget& budget,
-           const causality::v1::ImpactPath* path) {
+           const causality::v1::ImpactPath* path, WitnessOutput& witnesses) {
 	auto a = causality::attribution_path(w, d, budget, path);
 	Json steps = Json::array();
 	Json gates = Json::array();
-	size_t remaining = std::min<size_t>(budget.max_result_bytes / 8, 256 * 1024);
 	for (const auto& witness : a.gates) {
 		toolkit::checkpoint(budget);
 		const auto& node = d.aggregate_nodes(witness.node);
@@ -19,28 +18,33 @@ Json trace(const causality::v1::WindowInput& w, const causality::v1::Diagnosis& 
 		size_t bytes = node.ByteSizeLong() + output.ByteSizeLong();
 		for (auto i : witness.inputs)
 			bytes += d.aggregate_edges(i).ByteSizeLong();
-		if (bytes > remaining) {
+		if (bytes > witnesses.remaining()) {
 			a.truncated = true;
 			a.blockers.emplace_back("collective_witness_byte_limit");
 			break;
 		}
-		remaining -= bytes;
 		Json inputs = Json::array();
-		for (auto i : witness.inputs)
+		for (auto i : witness.inputs) {
+			toolkit::checkpoint(budget);
 			inputs.push_back(Json::parse(toolkit::proto_json(d.aggregate_edges(i))));
-		gates.push_back({{"node", Json::parse(toolkit::proto_json(node))},
-		                 {"inputs", std::move(inputs)},
-		                 {"output", Json::parse(toolkit::proto_json(output))}});
+		}
+		if (!witnesses.append(gates, {{"node", Json::parse(toolkit::proto_json(node))},
+		                              {"inputs", std::move(inputs)},
+		                              {"output", Json::parse(toolkit::proto_json(output))}})) {
+			a.truncated = true;
+			a.blockers.emplace_back("collective_witness_byte_limit");
+			break;
+		}
 	}
 	for (auto i : a.edges) {
 		const auto& edge = d.edges(i);
-		if (edge.ByteSizeLong() > remaining) {
+		toolkit::checkpoint(budget);
+		if (edge.ByteSizeLong() > witnesses.remaining() ||
+		    !witnesses.append(steps, Json::parse(toolkit::proto_json(edge)))) {
 			a.truncated = true;
 			a.blockers.emplace_back("evidence_byte_limit");
 			break;
 		}
-		remaining -= edge.ByteSizeLong();
-		steps.push_back(Json::parse(toolkit::proto_json(edge)));
 	}
 	Json result = {{"target", Json::parse(toolkit::proto_json(w.target()))},
 	               {"cutoff_ns", std::to_string(w.input_cutoff_ns())},
@@ -56,8 +60,14 @@ Json trace(const causality::v1::WindowInput& w, const causality::v1::Diagnosis& 
 
 Json attribution(const causality::v1::WindowInput& w, const causality::v1::Diagnosis& d,
                  const causality::SolveBudget& budget) {
+	WitnessOutput output(w, d, budget);
+	return attribution(w, d, budget, output);
+}
+
+Json attribution(const causality::v1::WindowInput& w, const causality::v1::Diagnosis& d,
+                 const causality::SolveBudget& budget, WitnessOutput& output) {
 	if (!d.has_impact_summary())
-		return trace(w, d, budget, nullptr);
+		return trace(w, d, budget, nullptr, output);
 	Json checks = Json::array();
 	size_t paths = 0;
 	bool truncated = false;
@@ -65,7 +75,7 @@ Json attribution(const causality::v1::WindowInput& w, const causality::v1::Diagn
 	for (const auto& target : d.impact_summary().targets()) {
 		if (target.paths().empty())
 			continue;
-		if (checks.size() >= 3 || paths >= budget.max_branches) {
+		if (checks.size() >= 3 || paths >= budget.max_branches || !output.remaining()) {
 			truncated = true;
 			break;
 		}
@@ -80,7 +90,7 @@ Json attribution(const causality::v1::WindowInput& w, const causality::v1::Diagn
 				break;
 			}
 			++paths;
-			auto witness = trace(reverse, replayed, budget, &path);
+			auto witness = trace(reverse, replayed, budget, &path, output);
 			incomplete |= witness.at("truncated").get<bool>();
 			witnesses.push_back(std::move(witness));
 		}

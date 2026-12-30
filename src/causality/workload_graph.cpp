@@ -241,6 +241,8 @@ bool WorkloadIndex::bind_operations(const v1::Event& owner, const v1::Event& tar
 	std::set<uint64_t> contributors;
 	size_t joined = 0;
 	for (const auto& id : w.required_operations()) {
+		if (!window_.scan_candidates())
+			return false;
 		const auto* record = operation(w, id);
 		if (!record)
 			return false;
@@ -375,6 +377,8 @@ NodeBindings WorkloadIndex::cache_branch(const v1::Event& e) const {
 	phases.push_back("KV_CONSUME");
 	const v1::Event* previous = nullptr;
 	for (auto phase : phases) {
+		if (!window_.scan_candidates())
+			return reject();
 		const auto remote = consumed.producer_epoch() && phase == "KV_TRANSFER_START";
 		const v1::Event* record = nullptr;
 		if (remote) {
@@ -503,6 +507,8 @@ NodeBindings WorkloadIndex::resolve(const v1::Event& event, size_t remaining) {
 	};
 	std::set<EventKey> anchors;
 	auto bind = [&](const v1::Event& owner, const v1::EventId& ref, const v1::Event* batch) {
+		if (!window_.scan_candidates())
+			return false;
 		const auto* anchor = window_.find_event(key(ref));
 		if (!anchor || !valid_anchor(*anchor) || anchor->host_id() != owner.host_id() ||
 		    !window_.contains_interval(*anchor) || window_.gaps.contains(ref.source_instance()) ||
@@ -549,7 +555,7 @@ NodeBindings WorkloadIndex::resolve(const v1::Event& event, size_t remaining) {
 		std::set<Text> sources;
 		for (auto* member : it->second) {
 			const auto& m = member->workload_phase();
-			if (window_.interrupted() || !capacity(m))
+			if (!window_.scan_candidates() || !capacity(m))
 				return fail("discovery_budget_exhausted");
 			if (!m.has_rank() || m.rank() >= w.world_size() || !seen.insert(m.rank()).second ||
 			    !sources.insert(member->id().source_instance()).second ||
@@ -578,11 +584,18 @@ NodeBindings WorkloadIndex::resolve(const v1::Event& event, size_t remaining) {
 			return fail("unverified_batch_membership");
 		batch = it->second;
 		const auto& b = batch->batch_membership();
-		if (b.result() != v1::SATISFIED || !elapsed(b.end(), w.end()) ||
-		    !std::ranges::any_of(b.members(), [&](const auto& m) {
-			    return m.unit_key() == w.unit_key() && m.branch() == w.branch() &&
-			           m.attempt() == w.attempt();
-		    }))
+		if (b.result() != v1::SATISFIED || !elapsed(b.end(), w.end()))
+			return fail("unverified_batch_membership");
+		bool member = false;
+		for (const auto& m : b.members()) {
+			if (!window_.scan_candidates())
+				return fail("discovery_budget_exhausted");
+			if (m.unit_key() == w.unit_key() && m.branch() == w.branch() && m.attempt() == w.attempt()) {
+				member = true;
+				break;
+			}
+		}
+		if (!member)
 			return fail("unverified_batch_membership");
 		if (b.has_boundary_ref()) {
 			if (ref && key(*ref) != key(b.boundary_ref()))

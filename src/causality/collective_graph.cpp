@@ -44,6 +44,8 @@ bool exchange_peers(const Group& group, const v1::CollectiveActivity& c, std::se
 bool select_winners(const Group& group, const Window& window, v1::AggregateNode& node, std::set<uint32_t>& ranks) {
 	std::vector<std::tuple<int64_t, int64_t, uint32_t>> eligible;
 	for (auto rank : group.members()) {
+		if (window.interrupted())
+			return false;
 		const auto* ready = group.ready(rank);
 		if (!ready || !covered(window, *ready) || ready->collective().outcome() == v1::OUTCOME_UNSPECIFIED)
 			return false;
@@ -212,13 +214,17 @@ void identify(v1::AggregateNode& node, const Solved& result, const v1::Collectiv
 	node.set_aggregate_id(sha256_hex(std::to_string(prefix.size()) + "/" + prefix + key.SerializeAsString()));
 }
 
-void edge(v1::Diagnosis& report, v1::NodeRef before, v1::NodeRef after) {
-	auto& e = *report.add_aggregate_edges();
+bool edge(const Window& window, v1::Diagnosis& report, v1::NodeRef before, v1::NodeRef after) {
+	v1::AggregateEdge e;
 	*e.mutable_prerequisite() = std::move(before);
 	*e.mutable_dependent() = std::move(after);
 	e.set_grade(v1::SEMANTIC);
 	e.set_relation(v1::RELATION_COLLECTIVE_GATE);
 	e.set_rule("R-NCCL-02/2");
+	if (!report.has_impact_summary() && !window.admit_witness(v1::Diagnosis::kAggregateEdgesFieldNumber, e))
+		return false;
+	*report.add_aggregate_edges() = std::move(e);
+	return true;
 }
 
 }  // namespace
@@ -259,13 +265,13 @@ bool CollectiveGraph::build(const GateKey& gate_key, Gate& gate, const Group& gr
 			return false;
 		}
 		scans_ += count;
-		return true;
+		return window_.scan_candidates(count);
 	};
 	const auto op = group.operation;
 	if (op == Op::from_root) {
 		subset = {c.rank(), c.operation().root()};
 	} else if (op == Op::exchange) {
-		if (!exchange_peers(group, c, subset)) {
+		if (!window_.scan_candidates(c.exchange().receives_size()) || !exchange_peers(group, c, subset)) {
 			reasons_.insert("unverified_exchange_matrix");
 			return false;
 		}
@@ -289,6 +295,8 @@ bool CollectiveGraph::build(const GateKey& gate_key, Gate& gate, const Group& gr
 	identify(node, result_, c, required, gate_key.second);
 	if (group.snapshot) {
 		for (const auto& [_, chunk] : group.snapshot->chunks) {
+			if (window_.interrupted())
+				return false;
 			if (window_.gaps.contains(chunk->id().source_instance()))
 				node.set_reason("membership_coverage_gap");
 			*node.add_membership_refs() = chunk->id();
@@ -343,6 +351,8 @@ bool CollectiveGraph::build(const GateKey& gate_key, Gate& gate, const Group& gr
 			if (member.latest_ns() >= node.maximum_ready_ns())
 				node.add_latest_ranks(member.rank());
 	}
+	if (!out.has_impact_summary() && !window_.admit_witness(v1::Diagnosis::kAggregateNodesFieldNumber, node))
+		return false;
 	gate.index = out.aggregate_nodes_size();
 	*out.add_aggregate_nodes() = std::move(node);
 	return true;
@@ -399,6 +409,8 @@ bool CollectiveGraph::discover(size_t output) {
 	ref.set_aggregate_id(node.aggregate_id());
 	if (gate.outputs.empty()) {
 		for (const auto& member : node.members()) {
+			if (window_.interrupted())
+				return false;
 			const auto* input = window_.find_event(key(member.evidence()));
 			auto [position, fresh] = result_.positions.emplace(key(input->id()), result_.events.size());
 			if (fresh) {
@@ -407,12 +419,12 @@ bool CollectiveGraph::discover(size_t output) {
 				reached_.insert(input);
 			}
 			gate.inputs.push_back(position->second);
-			edge(out, node_ref(result_, position->second), ref);
+			if (!edge(window_, out, node_ref(result_, position->second), ref))
+				return false;
 		}
 	}
 	gate.outputs.push_back(output);
-	edge(out, ref, node_ref(result_, output));
-	return true;
+	return edge(window_, out, ref, node_ref(result_, output));
 }
 
 void CollectiveGraph::link() {

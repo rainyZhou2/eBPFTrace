@@ -82,6 +82,25 @@ class Presets(unittest.TestCase):
                         subprocess.run([os.environ["ETRACE_BINARY"], role, "-config", str(config), "-check-config"],
                                        env=env, timeout=10, check=True)
 
+    def test_local_profiles_isolate_control_and_sdk_without_backend(self):
+        for name in ("local", "local-low-overhead", "local-training", "local-inference"):
+            path = self.root / name
+            result = render(name, path, *self.args)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(sorted(p.name for p in path.iterdir()), ["inventory.json", "local-node-a.yaml"])
+            cfg = dict(configs(load_plan(path)))["local-node-a"]
+            self.assertEqual(cfg["schema"], "etrace.local/v1")
+            self.assertNotIn("exporter", cfg)
+            self.assertFalse(cfg["baseline"]["gpu_launches"])
+            self.assertFalse(cfg["causality"]["adaptive"])
+            self.assertEqual(cfg["causality"]["target_pid"], 22)
+            if name in ("local-training", "local-inference"):
+                self.assertNotEqual(cfg["control"]["socket"], cfg["causality"]["sdk_socket"])
+                self.assertEqual(cfg["causality"]["sdk_peer_pid"], 22)
+            if "ETRACE_BINARY" in os.environ:
+                subprocess.run([os.environ["ETRACE_BINARY"], "agent", "--local", "--check-config",
+                                "--config", str(path / "local-node-a.yaml")], check=True, timeout=10)
+
     def test_invalid_inventory_never_runs_checks(self):
         for plan in (dict(profile=[]), dict(profile="cpu", tenant="team", job="trial", nodes={"a": "23"}),
                      dict(profile="cpu", tenant=True, job="trial", nodes={"a": 23})):

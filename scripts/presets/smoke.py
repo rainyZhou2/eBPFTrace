@@ -7,7 +7,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable
 
-from .catalog import PORTS, PROFILES, configs, inventory
+from .catalog import LOCAL, PORTS, PROFILES, configs, inventory
 from .checks import (
     Failure,
     check_clock,
@@ -73,6 +73,34 @@ def checks(plan, root, role, node, submit):
         if submit:
             yield Check("Published diagnosis", lambda: diagnose(plan))
         return
+    if role == "local":
+        path = root / f"local-{node}.yaml"
+        config = dict(configs(plan))[path.stem]
+        binary = os.environ.get("ETRACE_BINARY", "etrace")
+
+        def validate():
+            require(read_local(path) == config, "Local configuration and inventory differ")
+            result = subprocess.run([binary, "agent", "--local", "--config", str(path), "--check-config"],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            require(result.returncode == 0, "Agent rejected the local configuration")
+
+        def status():
+            result = subprocess.run([binary, "status", "--socket", config["control"]["socket"],
+                                     "--job", plan["job"], "--format", "json"],
+                                    capture_output=True, timeout=10, check=True)
+            state = json.loads(result.stdout)
+            require(state["host"] == node and state["target_pid"] == plan["nodes"][node],
+                    "Agent scope does not match inventory")
+            require(state["state"] in ("BASELINE", "TARGETED", "COOLDOWN"), "Agent is degraded")
+            return f"Retained history {state['available_before_ms']} ms"
+
+        yield Check("Local configuration", validate, prerequisite=True)
+        yield from inspect_host(plan["nodes"][node], profile)
+        yield Check("Local capture socket", status)
+        if profile.providers:
+            yield Check("SDK socket and protocol ABI",
+                        lambda: check_socket(Path(config["causality"]["sdk_socket"]), profile))
+        return
     name = "agent-" + node if role == "agent" else role
     path = root / (name + ".yaml")
     config = next(cfg for component, cfg in configs(plan) if component == name)
@@ -109,7 +137,9 @@ def checks(plan, root, role, node, submit):
 def smoke(root, role, node, submit, output):
     plan = load_plan(root)
     if ((role == "doctor") != (plan["profile"] == "doctor") or (submit and role != "report") or
-            (role == "agent" and node not in plan.get("nodes", {})) or (role != "agent" and node)):
+            (role == "local") != (plan["profile"] in LOCAL) or
+            (role in ("agent", "local") and node not in plan.get("nodes", {})) or
+            (role not in ("agent", "local") and node)):
         raise ValueError("select a matching role, node and deployment inventory")
     rows = []
     for check in checks(plan, root, role, node, submit):

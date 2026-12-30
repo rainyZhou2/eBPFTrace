@@ -29,7 +29,14 @@ def admin(role):
 BASE = ("sched_detail", "cgroup_quota", "futex_sync", "block_io")
 GPU = ("etrace-cupti", "etrace-pytorch", "etrace-workload")
 TRAINING = GPU + ("etrace-nccl", "etrace-pytorch-fr")
+LOCAL = {
+    "local": Profile(10, 2500, BASE, ()),
+    "local-low-overhead": Profile(5, 1500, BASE, ()),
+    "local-training": Profile(5, 1500, BASE, TRAINING, (33, 35)),
+    "local-inference": Profile(5, 1500, BASE, GPU, (35, 37)),
+}
 PROFILES = {
+    **LOCAL,
     "doctor": Profile(0, 0, (), ()),
     "cpu": Profile(10, 5000, BASE + ("vm_reclaim",), ()),
     "gpu-training": Profile(10, 10000, BASE + ("nvidia_driver", "gpu_uvm"), TRAINING, (33, 35)),
@@ -52,6 +59,8 @@ def inventory(profile, tenant, job, targets, cluster):
         raise ValueError("expected tenant and job identifiers of up to 64 characters")
     if not isinstance(cluster, str) or cluster and not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]{0,127}", cluster):
         raise ValueError("invalid ClickHouse cluster")
+    if profile in LOCAL and cluster:
+        raise ValueError("local profiles do not accept a ClickHouse cluster")
     if not (2 if profile == "nccl" else 1) <= len(targets) <= 256:
         raise ValueError("expected 1-256 targets, at least two for nccl")
     nodes = {}
@@ -96,9 +105,34 @@ def agent(profile, job, host, pid, token):
                               timeout="5s", token=token, tls=dict(enabled=True, ca_file="/keys/ca.pem"))))
 
 
+def local(profile, tenant, job, host, pid):
+    run = f"/run/etrace/{job}"
+    facts = dict(job_id=job, target_pid=pid, linux_events=True, clock_mode="kernel",
+                 adaptive=False, auto_followups=False, events_per_second=profile.event_rate,
+                 batch=dict(max_events=512, max_bytes=1 << 20, max_delay="250ms"),
+                 max_cpu_ratio=0.2, max_bpf_cpu_ratio=0.05, max_rss_bytes=256 << 20,
+                 max_map_bytes=64 << 20, require_bpf_measurement=True, kill_file=f"{run}/freeze")
+    if profile.providers:
+        facts.update(sdk_socket=f"{run}/facts.sock", sdk_peer_pid=pid)
+    return dict(schema="etrace.local/v1", host_id=host, tenant=tenant,
+                state_dir=f"/var/lib/etrace/local/{tenant}/{job}",
+                control=dict(socket=f"{run}/control.sock", allowed_uids=[0]),
+                baseline=dict(interval="1s", min_block="2ms", sample_percent=profile.sample_percent,
+                              chain_depth=1, user_stacks=False, gpu_host_wait=profile.gpu, gpu_launches=False),
+                causality=facts,
+                recorder=dict(history="300s", segment_bytes=8 << 20, segment_age="5s",
+                              history_bytes=512 << 20, archive_bytes=2 << 30, archive_ttl="72h", max_pins=2),
+                limits=dict(wal_bytes_total=128 << 20, working_bytes=512 << 20, free_space_floor=1 << 30,
+                            write_bytes_per_second=2 << 20, concurrent_solves=1))
+
+
 def configs(plan):
     profile = PROFILES[plan["profile"]]
     tenant, job = plan["tenant"], plan["job"]
+    if plan["profile"] in LOCAL:
+        for host, pid in plan["nodes"].items():
+            yield "local-" + host, local(profile, tenant, job, host, pid)
+        return
     server = dict(enabled=True, cert_file="/keys/server.pem", key_file="/keys/server.key")
     database = storage(plan["cluster"])
     tokens, grants = [], []
@@ -133,7 +167,10 @@ def render(plan, out):
             script.chmod(0o700)
         else:
             for component, config in configs(plan):
-                (stage / (component + ".yaml")).write_text(json.dumps(config, indent=2) + "\n")
+                path = stage / (component + ".yaml")
+                path.write_text(json.dumps(config, indent=2) + "\n")
+                if plan["profile"] in LOCAL:
+                    path.chmod(0o600)
         stage.rename(out)
     except BaseException:
         shutil.rmtree(stage)

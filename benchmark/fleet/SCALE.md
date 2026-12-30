@@ -93,3 +93,15 @@ This recomputes scale, throughput, tail, recovery, soak and diagnosis gates usin
 Omitting `spec.bindingMode` preserves legacy single-process selection. For multi-process trials, follow the [Fleet rollout procedure](../../docs/fleet.md#同一作业的进程级多绑定). Update the CRD, RBAC and Operator first. Enable `agent.control.multiBindings` with a trusted node UID map, cluster UID, tenant, mTLS, and a dedicated control token. Only the trusted scheduler or administrator may write policies. Set `spec.bindingMode=multi` with an explicit process inventory, cluster UID, attempt ID and monotonic generation. The launcher must select the approved per-process socket before SDK startup. The Operator rejects conflicting Agent endpoints and unsupported protocol versions.
 
 Capture `GET /api/v2/control/status` for every node before the trial. Record the instance, boot ID, effective limits and configuration digest. Correlate each binding receipt with its original policy UID, binding ID, generation and request ID. Each request contains at most 64 entries and 256 KiB. The Operator persists prepare intents and rolls back newly requested bindings on incomplete activation. Verify `status.observedGeneration`, `bindingPhase=ACTIVE`, the two counts and each page digest against an independent process inventory. Exercise expiration, lost acknowledgements, a single container restart with PID reuse, stale revocation, and controller takeover. Verify unmodified peers, distinct senders and tenant isolation with independent node observations. Revoke the original generation and wait for confirmed cleanup before downgrading. Controller race tests cover orchestration and receipt handling. Hardware acceptance still requires the real sender, probe, budget and failure observations above.
+
+## Verify the progression across trials
+
+Keep the pinned register outside the attempt directories. It has schema `etrace.progression/v1`, one `commit`, `binary_digest`, `mode` and an `approvals` object mapping each step to its approval file SHA-256. Put each original plan, approval file and evidence directory at `$ROOT/<step>/plan`, `$ROOT/<step>/approval` and `$ROOT/<step>/trial/`. Preserve the private permissions required by the review.
+
+```sh
+python3 -B benchmark/fleet/progression.py "$ROOT" \
+  --register "$PINNED_REGISTER" --register-sha256 "$REGISTER_SHA256" \
+  --out "$ROOT/progression.json"
+```
+
+The verifier replays the independent reviews for F0-1, F0-10, F1-50, F1-100, F2-500, F3-2000 and F4-10000 in that order. The G0–G5 series may run independently. Each step must begin after its predecessor was reviewed. The combined trial follows both series. Missing, expired, failed or reused attempts cannot advance a series. Keep the original evidence and inspect the missing, failed and blocked steps. A successful replay still requires a separate release decision.

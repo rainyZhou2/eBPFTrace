@@ -338,7 +338,14 @@ def review(plan, directory, approval, approval_digest):
             covered = {s["capture"] for s in a["strata"].values() if s["workload"] == workload}
             if covered != {"steady", "enhanced"}:
                 missing.append("paired_capture:" + token(workload, "workload"))
-        result.update(stages=stages, approval_digest=approval_digest, files=files)
+        result.update(
+            stages=stages,
+            approval_digest=approval_digest,
+            files=files,
+            start_ns=start,
+            reviewed_ns=max((item["approved_ns"] for item in registry["approvals"]), default=end),
+            expires_ns=registry["expires_at_ns"],
+        )
         incident = directory / "incident.etrace"
         require(
             file_digest(incident) == subject["package_digest"] and incident.stat().st_size,

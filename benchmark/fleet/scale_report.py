@@ -13,6 +13,7 @@ from measurements import costs, coverage, latency, paired_costs, quantiles
 from multihost.cut_replay import common_cut
 from multihost.membership_check import membership
 from multihost.receipt_diff import audit_receipts
+from multihost.training import GPU_HOSTS
 
 FLEET = {
     "F0": ((1, 10), 1, "idle search lock burst snapshot disk_full killed restart"),
@@ -22,12 +23,12 @@ FLEET = {
     "F4": ((10000,), 14, "peak_cycle hot_rack recovery_burst independent_census"),
 }
 JOBS = {
-    "G0": (1, "host_wait stream_rebind partial_overlap full_overlap revoke"),
-    "G1": (2, "ddp swapped tied new_attempt missing_host"),
-    "G2": (8, "fsdp tp subgroup sender consumer sync_checkpoint async_checkpoint backup_ack"),
-    "G3": (32, "cross_rack late elastic boundary255 boundary256 boundary257"),
-    "G4": (64, "pages multi_group mixed_parallel missing_leaf takeover"),
-    "G5": (128, "world_all dp tp pp async_checkpoint masked branch_switch G5-a G5-b G5-c G5-d G5-e G5-f"),
+    "G0": (GPU_HOSTS["G0"], "host_wait stream_rebind partial_overlap full_overlap revoke"),
+    "G1": (GPU_HOSTS["G1"], "ddp swapped tied new_attempt missing_host"),
+    "G2": (GPU_HOSTS["G2"], "fsdp tp subgroup sender consumer sync_checkpoint async_checkpoint backup_ack"),
+    "G3": (GPU_HOSTS["G3"], "cross_rack late elastic boundary255 boundary256 boundary257"),
+    "G4": (GPU_HOSTS["G4"], "pages multi_group mixed_parallel missing_leaf takeover"),
+    "G5": (GPU_HOSTS["G5"], "world_all dp tp pp async_checkpoint masked branch_switch G5-a G5-b G5-c G5-d G5-e G5-f"),
 }
 COMBINED = "healthy other_site_burst training_site_burst receiver_loss recovery"
 MAX_NEW_VISIBLE_MS = 30000

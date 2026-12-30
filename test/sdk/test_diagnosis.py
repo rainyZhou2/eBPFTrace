@@ -6,11 +6,12 @@ import sys
 import tempfile
 import unittest
 
-ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "benchmark/diagnosis"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmark/diagnosis"))
 
 import run as controller
 import score
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 class BlindScore(unittest.TestCase):
@@ -156,6 +157,21 @@ class PerformanceAssessment(unittest.TestCase):
         self.assertNotEqual(bad["thresholds"]["status"], "PASS")
         with self.assertRaisesRegex(ValueError, "duplicate"):
             paired.compare(spec, rows + rows[:1])
+
+    def test_stricter_v2_overhead_gate_keeps_the_original_threshold(self):
+        import paired
+        import report_v2
+        spec = self.plan(30)
+        rows = self.rows(spec)
+        for row in rows:
+            if row["mode"] == "framework":
+                row["wall_ns"] = 406
+        metrics = paired.compare(spec, rows)
+        self.assertEqual(metrics["thresholds"]["status"], "PASS")
+        checks = report_v2.paired_summary(spec, metrics)["checks"]
+        self.assertEqual(checks, {"throughput_loss": "FAIL", "step_p99_growth": "PASS"})
+        partial = paired.compare(spec, rows[:-1])
+        self.assertEqual(set(report_v2.paired_summary(spec, partial)["checks"].values()), {"MISSING"})
 
     def test_paired_slowdown_and_hardware_drift(self):
         spec = self.plan(30)

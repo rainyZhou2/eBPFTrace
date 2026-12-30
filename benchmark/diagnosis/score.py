@@ -16,11 +16,23 @@ def digest(path):
     return value.hexdigest()
 
 
-def read_rows(path):
-    if path.is_symlink() or path.stat().st_size > 256 << 20:
+def check_file(path, limit=256 << 20):
+    if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
         raise ValueError("invalid artifact size or path")
+
+
+def metadata(path):
+    check_file(path, 8 << 20)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(data, dict):
+        raise ValueError("invalid metadata")
+    return data
+
+
+def read_rows(path):
+    check_file(path)
     with path.open(encoding="utf-8") as stream:
-        for line in stream:
+        while line := stream.readline((8 << 20) + 1):
             if len(line) > 8 << 20:
                 raise ValueError("oversized artifact row")
             row = json.loads(line)
@@ -307,10 +319,12 @@ def observation(row, simulation, target, level, calibration=None):
                 prediction=prediction, elapsed_ns=row["elapsed_ns"])
 
 
-def evaluate(output):
-    manifest = json.loads((output / "manifest.json").read_text(encoding="utf-8"))
-    execution = json.loads((output / "execution.json").read_text(encoding="utf-8"))
-    if execution["events_digest"] != manifest["inputs"]["events"]:
+def collect(output, *, allow_incomplete=False):
+    manifest = metadata(output / "manifest.json")
+    execution_path = output / "execution.json"
+    missing_execution = allow_incomplete and not execution_path.exists() and not execution_path.is_symlink()
+    execution = {} if missing_execution else metadata(execution_path)
+    if not missing_execution and execution.get("events_digest") != manifest["inputs"]["events"]:
         raise ValueError("solver input differs from registered events")
     if (manifest["version"] != 1 or manifest["match"] != ["run_id", "operation_id", "revision"]
             or manifest["time_tolerance_ns"] < 0 or manifest["threshold_ns"] < 0 or manifest["exclusions"]):
@@ -318,19 +332,25 @@ def evaluate(output):
     files = {}
     for name in ("truth", "coverage", "events", "diagnoses", "simulations"):
         path = output / (name + ".jsonl")
-        if name in ("truth", "coverage", "events") and digest(path) != manifest["inputs"][name]:
-            raise ValueError("modified " + name)
+        if name in ("truth", "coverage", "events"):
+            check_file(path)
+            if digest(path) != manifest["inputs"][name]:
+                raise ValueError("modified " + name)
+        elif allow_incomplete and not path.exists() and not path.is_symlink():
+            files[name] = {}
+            continue
         files[name] = indexed(path)
     calibrations = {}
     if "calibrations" in manifest["inputs"]:
         path = output / "calibrations.jsonl"
+        check_file(path)
         if digest(path) != manifest["inputs"]["calibrations"]:
             raise ValueError("modified calibrations")
         calibrations = indexed(path)
         if set(calibrations) - set(files["truth"]):
             raise ValueError("unregistered calibration")
     cases = files["truth"]
-    if not cases or sorted(cases) != sorted(manifest["run_ids"]):
+    if (not cases and not allow_incomplete) or sorted(cases) != sorted(manifest["run_ids"]):
         raise ValueError("incomplete truth manifest")
     if any(set(rows) - set(cases) for rows in files.values()):
         raise ValueError("unmatched operation")
@@ -340,6 +360,8 @@ def evaluate(output):
         reason = None
         try:
             for name, records in files.items():
+                if allow_incomplete and key not in records:
+                    raise ValueError("missing " + name)
                 if key not in records or records[key]["operation_id"] != truth["operation_id"]:
                     raise ValueError("missing or mismatched " + name)
             for name in ("diagnoses", "simulations"):
@@ -385,6 +407,12 @@ def evaluate(output):
         if reason:
             failures.append(dict(run_id=key, reason=reason))
         rows.append((truth, result))
+    return manifest, execution, files, rows, failures
+
+
+def evaluate(output):
+    manifest, execution, files, rows, failures = collect(output)
+    cases = files["truth"]
     threshold = manifest["threshold_ns"]
     groups = sorted({t["family"] for t in cases.values()})
     metrics = dict(overall=summarize(rows, threshold), execution=execution, failures=failures, release_eligible=False,

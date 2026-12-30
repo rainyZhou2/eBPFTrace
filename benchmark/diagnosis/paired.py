@@ -213,7 +213,7 @@ def audit_capture(directory, spec, rows):
             raise ValueError("injection record mismatch")
 
 
-def report(directory):
+def read_measurements(directory):
     def bounded(name, size):
         path = directory / name
         if not path.is_file() or path.is_symlink() or path.stat().st_size > size:
@@ -228,6 +228,11 @@ def report(directory):
         raise ValueError("modified training manifest")
     metrics = compare(spec, data)
     audit_capture(directory, spec, data)
+    return spec, metrics
+
+
+def report(directory):
+    _, metrics = read_measurements(directory)
     for name in ("metrics.json", "report.md"):
         if (directory / name).is_symlink():
             raise ValueError("refusing report symlink")

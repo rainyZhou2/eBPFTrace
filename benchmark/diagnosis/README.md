@@ -16,6 +16,24 @@ The manifest pins input hashes, matching fields, time tolerance, waiting thresho
 
 The report separates labels, ranked root paths, multi-root sets, affected ranks, signed predictions and replay wall time. The CPU matrix leaves `affected_ranks` and `measured_delta_ns` null and records simulations as `not_requested`. For independent experiments, include labeled rank sets and measured deltas with preregistered noise bounds, plus the corresponding revision-pinned diagnosis and validated simulation responses. Keep all raw records within the authorized environment. Hardware runs, intervention accuracy, plan expiry, process recovery, tenant isolation and operational latency require separate measurements. This scorer never grants production release.
 
+## Comparing builds with report v2
+
+Use fresh directories and the same registered inputs for both binaries. This local regression check runs the full solver twice on the candidate to check in-memory partitioning. Use the separate-worker procedure above for blind experiments.
+
+```sh
+python3 benchmark/diagnosis/run.py /tmp/ref --phase prepare --seed 71
+cp -R /tmp/ref /tmp/candidate
+python3 benchmark/diagnosis/run.py /tmp/ref --phase replay --solver /path/to/old/etrace
+python3 benchmark/diagnosis/run.py /tmp/candidate --phase replay --solver /path/to/new/etrace --partition-shards 8
+python3 benchmark/diagnosis/report_v2.py /tmp/candidate --baseline /tmp/ref
+```
+
+Keep the manifest, inputs, execution metadata, output JSONL and report together. The report groups results by family and transport. A completed run can still fail a correctness check. Missing and skipped records remain registered. Only evaluated negative controls count toward the false-confirmation bound. With zero errors, at least 299 independent controls are needed for a one-sided 95% upper bound of at most 1%. Job-level precision and recall are averaged over jobs with defined denominators.
+
+To include training overhead, preregister `paired_plan_digest` in both manifests using `score.canonical_digest` of the training plan. Pass the measurement directory with `--paired`. V2 requires 30 complete pairs and upper 95% limits of 1% throughput loss and 3% Step P99 growth. The earlier paired report keeps its original limits.
+
+Exit codes are 0 for PASS, 1 for FAIL, 2 for invalid input and 77 for MISSING. A changed diagnosis fails comparison. Identical solver hashes or incomplete comparisons cannot establish equivalence across builds. CPU fixtures lack hardware evidence and should return 77 when all regression checks pass. The report always sets `release_eligible` to false.
+
 ## Independent measurement gates
 
 `metrics.json` includes `thresholds` and `stratum_thresholds`. Missing denominators stay `MISSING`. A gate checks the exact one-sided 95% false-confirmation upper bound against 1%, Top-1 and Top-3 against 85% and 95%, impact precision and recall against 90%, unknowns against 15%, safe degradation against 100% and significant prediction P90 error against 10%. These are provisional assessment thresholds. The CPU fixture remains ineligible for release even if its deterministic assertions pass.

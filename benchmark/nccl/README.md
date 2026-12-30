@@ -2,6 +2,16 @@
 
 Status: **measured on a 4-GPU NVIDIA Tesla V100-SXM2-32GB node** (`ecs.gn6e-c12g1.12xlarge`, 48 vCPU, 368 GiB RAM, Ubuntu 22.04, Linux `5.15.0-161-generic`, NVIDIA driver `580.126.09`, PyTorch 2.x with NCCL `2.32.7+cuda12.9`).
 
+## Replaying isolated device timelines
+
+```sh
+python3 benchmark/nccl/overlap.py gemm-last.json all-reduce-last.json serial.json
+```
+
+Supply three single-rank Chrome JSON traces of up to 64 MiB each. Isolate exactly one NCCL AllReduce and one GEMM kernel on the same device in each window. Kernel records use `ph=X`, `cat=kernel`, microsecond `ts` and `dur`, and integer `args.device` and `args.stream`. The first two windows require overlapping streams with opposite completion orders. The last requires AllReduce followed by GEMM on one stream.
+
+The reader records input hashes, observed durations, overlap and order. An unexpected order fails. Incomplete or ambiguous timelines return MISSING. A GPU timeline alone leaves `exposed_wait_ns` and `recoverable_ns` null. The historical host-stack measurements below do not supply these traces.
+
 ## Environment
 
 - **Hardware**: `4 × NVIDIA Tesla V100-SXM2-32GB` (NVLink, single 48-vCPU host)

@@ -7,9 +7,9 @@ from pathlib import Path
 import platform
 import random
 import subprocess
-import tempfile
 import time
 
+from bounded import execute
 import score
 
 MS = 1_000_000
@@ -133,8 +133,13 @@ def prepare(output, seed):
     (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
 
 
-def replay(output, binary):
+def replay(output, binary, partition_shards=0):
     binary = binary.resolve(strict=True)
+    command = [str(binary), "causality-replay", "--json"]
+    if partition_shards:
+        if not 1 <= partition_shards <= 512:
+            raise ValueError("invalid partition count")
+        command.extend(["--partition-shadow", str(partition_shards)])
     results, simulations = [], []
     for row in score.read_rows(output / "events.jsonl"):
         window = row["window"]
@@ -144,14 +149,17 @@ def replay(output, binary):
         result = dict(**key)
         start = time.monotonic_ns()
         try:
-            with tempfile.TemporaryDirectory() as cwd:
-                process = subprocess.run([str(binary), "causality-replay", "--json"], cwd=cwd, env={"PATH": os.defpath},
-                                         input=json.dumps(window), capture_output=True, timeout=10, text=True)
-            if process.returncode:
-                result["error"] = "solver_exit_%d" % process.returncode
+            diagnostics = bytearray()
+            code, output_bytes = execute(command, json.dumps(window).encode(), 10, 8 << 20,
+                                         env={"PATH": os.defpath}, diagnostics=diagnostics)
+            marker = f"partition_shadow=equivalent shards={partition_shards} ".encode()
+            if code:
+                result["error"] = "solver_exit_%d" % code
+            elif partition_shards and not any(line.startswith(marker) for line in diagnostics.splitlines()):
+                result["error"] = "partition_check_missing"
             else:
-                result["report"] = json.loads(process.stdout)
-        except (subprocess.TimeoutExpired, OSError, ValueError) as error:
+                result["report"] = json.loads(output_bytes)
+        except (subprocess.TimeoutExpired, OSError, ValueError, RecursionError) as error:
             result["error"] = type(error).__name__
         result["elapsed_ns"] = time.monotonic_ns() - start
         results.append(result)
@@ -160,6 +168,8 @@ def replay(output, binary):
     write_rows(output / "simulations.jsonl", simulations)
     execution = dict(solver_sha256=score.digest(binary), events_digest=score.digest(output / "events.jsonl"),
                      solver_failures=[row["run_id"] for row in results if "error" in row])
+    if partition_shards:
+        execution["partition_shards"] = partition_shards
     with (output / "execution.json").open("x", encoding="utf-8") as stream:
         print(json.dumps(execution, indent=2), file=stream)
 
@@ -169,6 +179,7 @@ def main():
     parser.add_argument("output", type=Path)
     parser.add_argument("--solver", type=Path)
     parser.add_argument("--phase", choices=["prepare", "replay", "all"], default="all")
+    parser.add_argument("--partition-shards", type=int, default=0)
     parser.add_argument("--seed", type=int, default=20261227)
     args = parser.parse_args()
     if args.phase != "prepare" and not args.solver:
@@ -178,7 +189,7 @@ def main():
             prepare(args.output, args.seed)
         if args.phase == "prepare":
             return 0
-        replay(args.output, args.solver)
+        replay(args.output, args.solver, args.partition_shards)
         if args.phase == "replay":
             return 0
         metrics = score.evaluate(args.output)

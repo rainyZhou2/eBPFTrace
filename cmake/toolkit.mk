@@ -16,6 +16,13 @@ test-toolkit-compat: toolkit-build
 	$(TOOLKIT_BUILD) etrace_tests etrace_replay_tests && /build/etrace_replay_tests && /build/etrace_tests --gtest_filter="Toolkit.*:Doctor*.*:App*.*:Local*.*"'
 	$(IN_BUILDER) python3 test/toolkit/compat.py /build/etrace
 
+.PHONY: test-toolkit-baseline
+test-toolkit-baseline: toolkit-build
+	$(TOOLKIT_BUILD) etrace_analyze'
+	docker run --rm --network=none -v "$(CURDIR)":/src:ro -v $(BUILD_VOLUME):/build:ro -w /src \
+		-e TOOLKIT_JOBS="$(TOOLKIT_JOBS)" -e TOOLKIT_BASELINE="$(TOOLKIT_BASELINE)" $(BUILDER) \
+		bash test/toolkit/baseline.sh /build/etrace $(subst cmake -S /src -B /build,,$(CONFIGURE))
+
 test-local-no-backend: toolkit-build
 	docker run --rm --network=none --pid=host --cap-add=BPF --cap-add=PERFMON --cap-add=SYS_RESOURCE \
 		-v "$(CURDIR)":/src:ro -v $(BUILD_VOLUME):/build:ro -w /src $(BUILDER) bash test/e2e/local/run.sh /build/etrace

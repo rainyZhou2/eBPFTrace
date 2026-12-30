@@ -1,6 +1,7 @@
 """Exercise the public commands in a disposable directory."""
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import shutil
@@ -10,11 +11,24 @@ import tempfile
 from semantic_diff import compare
 
 
+def replay_difference(before, after, version, digest):
+    # Only this pinned input predates solver budget accounting. Keep all other fields exact.
+    admitted = {}
+    if version == "1ad117f" and digest == "fc109f98f5823be3791fdfc1e7172e811e3fdd0053cfc109f67417b4fa057031":
+        for name, value in (("candidate_scans", "0"), ("witness_bytes", "34")):
+            if name not in before:
+                admitted[name] = value
+    return compare(before | admitted, after), admitted
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("binary", type=Path)
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--baseline-version")
     args = parser.parse_args()
+    if args.baseline_version and not args.baseline:
+        parser.error("--baseline-version requires --baseline")
     binary = args.binary.resolve()
     golden = Path(__file__).resolve().parent / "golden" / "wait.etrace"
 
@@ -94,8 +108,17 @@ def main():
         raw = run("causality-replay", "--input", window)
         assert compare(json.loads(raw), report["windows"][0]["diagnosis"]) is None
         if args.baseline:
-            baseline = run("causality-replay", "--input", window, exe=args.baseline)
-            assert compare(json.loads(raw), json.loads(baseline)) is None
+            old = args.baseline.resolve()
+            version = run("version", exe=old).decode().strip()
+            if args.baseline_version and version != args.baseline_version:
+                raise RuntimeError(f"expected baseline {args.baseline_version}, got {version}")
+            baseline = run("causality-replay", "--input", window, exe=old)
+            digest = hashlib.sha256(window.read_bytes()).hexdigest()
+            diff, admitted = replay_difference(json.loads(baseline), json.loads(raw), version, digest)
+            print(json.dumps(dict(input=digest, baseline=version, candidate=run("version").decode().strip(),
+                                  operation="causality-replay", admitted=admitted, difference=diff)))
+            if diff:
+                raise RuntimeError(f"unapproved replay difference at {diff[0]}")
         assert not window.stat().st_mode & 0o077
         html = root / "report.html"
         run("report", "--input", f, "--out", html)

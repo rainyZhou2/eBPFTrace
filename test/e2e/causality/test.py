@@ -70,9 +70,11 @@ if os.environ.get("ETRACE_FAILURES") == "1":
                 if r.get("group") == "recovered" and int(r["time_ns"]) == captured]
 
     assert len(eventually(recovered)) == 1
-    print("PASS: persisted fact delivered after collector outage, agent crash and database restart")
+    print("PASS: persisted fact delivered after collector outage, agent crash and database restart",
+          "capture_to_query_ms", (time.time_ns() - captured) // 1_000_000)
 
 base = time.time_ns() - 1_000_000_000
+survivor_start = time.monotonic_ns()
 emit(0, "DEVICE_READY", base+10_000_000)
 if os.environ.get("ETRACE_KERNEL") == "1":
     emit(1, "HOST_ARRIVAL", base+1_000_000, group_id="parallel")
@@ -88,6 +90,11 @@ def transfer():
 
 
 request = dict(job_id="training-1", begin_ns=start, end_ns=end, target=eventually(transfer))
+if os.environ.get("ETRACE_FAILURES") == "1":
+    elapsed_ms = (time.monotonic_ns() - survivor_start) // 1_000_000
+    assert elapsed_ms < 45_000, elapsed_ms
+    assert len(recovered()) == 1
+    print("PASS: surviving Agent published a new transfer", "emit_to_query_ms", elapsed_ms)
 result = api("diagnoses", request)
 assert api("diagnoses", request)["id"] == result["id"]
 try:
@@ -142,6 +149,7 @@ if os.environ.get("ETRACE_HA") == "1":
     with open("/sockets/committed", "x", encoding="ascii") as marker:
         marker.write(first["graph_revision"])
     eventually(lambda: os.path.isfile("/sockets/replaced"))
+late_start = time.monotonic_ns()
 emit(1, "HOST_ARRIVAL", base+40_000_000)
 emit(1, "DEVICE_READY", base+45_000_000)
 
@@ -173,7 +181,26 @@ def arrived():
         return d
 
 
-final = eventually(arrived)
+def late_phases():
+    rows = api(f"targets?job_id=training-1&begin_ns={start}&end_ns={end}")["targets"]
+    return sorted((r["phase"], int(r["time_ns"]) - base) for r in rows
+                  if r.get("rank") == 1 and r.get("group") == "g1")
+
+
+try:
+    final = eventually(arrived)
+except RuntimeError:
+    latest = api(path + "/collectives")
+    state = group(latest)
+    print(json.dumps(dict(fault="late_revision_timeout", phases=late_phases(),
+                          revision=latest["graph_revision"], missing=state.get("missing_ranks"),
+                          conflict=state.get("descriptor_conflict"), reported=len(state["phases"]),
+                          gaps=[gap.get("reason") for gap in api(path).get("gaps", [])])))
+    raise
+if os.environ.get("ETRACE_FAILURES") == "1":
+    assert late_phases() == [("DEVICE_READY", 45_000_000), ("HOST_ARRIVAL", 40_000_000)]
+    print("PASS: late rank present at source and in the new revision",
+          "emit_to_revision_ms", (time.monotonic_ns() - late_start) // 1_000_000)
 assert int(final["graph_revision"]) > int(first["graph_revision"])
 if os.environ.get("ETRACE_HA") == "1":
     print(json.dumps(dict(fault="lease_disconnect", diagnosis_id=result["id"], revision=final["graph_revision"],

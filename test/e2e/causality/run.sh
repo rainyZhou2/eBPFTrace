@@ -128,6 +128,11 @@ if [ "${ETRACE_FAILURES:-0}" = 1 ]; then
             sleep .25
         done
         exit 1'
+    case "${ETRACE_OUTAGE_SECONDS:-0}" in
+        0) ;;
+        120) sleep 120 ;;
+        *) echo "ETRACE_OUTAGE_SECONDS must be 0 or 120" >&2; exit 2 ;;
+    esac
     docker compose kill -s SIGKILL agent1
     docker compose stop clickhouse
     docker compose start clickhouse

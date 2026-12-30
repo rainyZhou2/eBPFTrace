@@ -168,6 +168,10 @@ std::shared_ptr<grpc::Channel> dial(const ClientConfig& c) {
 	args.SetInt(GRPC_ARG_KEEPALIVE_TIME_MS, ms(c.keepalive_time));
 	args.SetInt(GRPC_ARG_KEEPALIVE_TIMEOUT_MS, 10000);
 	args.SetInt(GRPC_ARG_KEEPALIVE_PERMIT_WITHOUT_CALLS, 1);
+	// Bound channel recovery independently of the spool's jittered delivery backoff.
+	constexpr auto reconnect = 5s;
+	args.SetInt(GRPC_ARG_MAX_RECONNECT_BACKOFF_MS, ms(reconnect));
+	args.SetInt(GRPC_ARG_DNS_MIN_TIME_BETWEEN_RESOLUTIONS_MS, ms(reconnect));
 	std::shared_ptr<grpc::ChannelCredentials> creds;
 	if (!c.tls.enabled) {
 		creds = grpc::InsecureChannelCredentials();

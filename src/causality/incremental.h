@@ -11,7 +11,7 @@ namespace detail {
 struct GraphCache;
 }
 
-// One cache per worker. Snapshots are owned by the solver and never reference the caller's window.
+// Each execution slot owns its solver and cached snapshots.
 class IncrementalSolver {
 public:
 	IncrementalSolver();

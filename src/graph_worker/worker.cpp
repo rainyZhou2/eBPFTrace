@@ -7,6 +7,7 @@
 #include "causality/manifest.h"
 #include "causality/solver_policy.h"
 #include "causality/stage_replay.h"
+#include "graph_worker/batch.h"
 #include "graph_worker/device_inventory.h"
 #include "graph_worker/evidence_metrics.h"
 #include "graph_worker/heartbeat.h"
@@ -503,7 +504,7 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
                 Duration interval, const SolveBudget& budget, const WorkerOptions& opts, const log::Logger& log) {
 	telemetry::Registry fallback(false);
 	Metrics metrics(opts.registry ? *opts.registry : fallback, opts.pool);
-	IncrementalSolver solver;
+	WorkerBatch batch(opts.task_concurrency);
 	constexpr size_t max_backlog_polls = 3;
 	size_t backlog_polls = 0;
 	while (!stop.stop_requested()) {
@@ -513,29 +514,27 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 			const auto oldest = jobs.empty() ? 0 : jobs.front().oldest_pending_ns;
 			metrics.oldest.Set(
 			        oldest > 0 ? std::max(0., static_cast<double>(unix_nano(now()) - oldest) / 1e9) : 0.);
-			size_t confirmed = 0;
 			const auto dequeued = Clock::now();
-			for (auto& job : jobs) {
-				if (stop.stop_requested())
-					break;
+			const auto confirmed = batch.run(stop, jobs, [&](Job& job, IncrementalSolver& solver) {
 				auto started = Clock::now();
 				const double local_queue = std::chrono::duration<double>(started - dequeued).count();
 				metrics.timing("queue_after_poll", "ok", local_queue);
 				if (job.queued_ns >= 0)
 					metrics.timing("queue", "ok",
 					               static_cast<double>(job.queued_ns) / 1e9 + local_queue);
-				const auto before = confirmed;
+				bool published = false;
 				try {
-					confirmed += process_and_confirm(stop, repository, coordinator, tenant, job,
-					                                 budget, opts, solver, metrics, log);
+					published = process_and_confirm(stop, repository, coordinator, tenant, job,
+					                                budget, opts, solver, metrics, log);
 				} catch (const std::exception& e) {
 					metrics.failures.Increment();
 					log.warn("worker coordination failed", {{"diagnosis", job.id}, {"err", e}});
 				}
-				metrics.timing("total", before == confirmed ? "deferred" : "published",
+				metrics.timing("total", published ? "published" : "deferred",
 				               std::chrono::duration<double>(Clock::now() - started).count());
 				metrics.latency.Observe(std::chrono::duration<double>(Clock::now() - started).count());
-			}
+				return published;
+			});
 			// ClickHouse caps a single job at half the requested batch.
 			if (confirmed >= std::max<size_t>(1, opts.batch_limit / 2) &&
 			    backlog_polls < max_backlog_polls && !stop.stop_requested()) {

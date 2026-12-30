@@ -1,11 +1,15 @@
 #include <gtest/gtest.h>
 #include <atomic>
+#include <condition_variable>
 #include <map>
+#include <mutex>
+#include <set>
 #include <sstream>
 #include <thread>
 #include "app/causality.h"
 #include "causality/manifest.h"
 #include "causality/v1/shadow.pb.h"
+#include "graph_worker/batch.h"
 #include "graph_worker/device_inventory.h"
 #include "graph_worker/heartbeat.h"
 #include "graph_worker/shadow.h"
@@ -18,6 +22,57 @@ namespace etrace {
 namespace {
 namespace v1 = causality::v1;
 using namespace causality;
+
+TEST(WorkerBatch, BoundsParallelWorkAndOwnsIndependentSolvers) {
+	WorkerBatch batch(2);
+	std::vector<Job> jobs(8);
+	for (size_t i = 0; i < jobs.size(); ++i)
+		jobs[i].id = std::to_string(i);
+	std::set<const IncrementalSolver*> solvers;
+	std::mutex mutex;
+	std::condition_variable cv;
+	size_t started = 0, active = 0, peak = 0;
+	auto confirmed = batch.run({}, jobs, [&](Job& job, IncrementalSolver& solver) {
+		std::unique_lock lock(mutex);
+		solvers.insert(&solver);
+		++started;
+		peak = std::max(peak, ++active);
+		cv.notify_all();
+		EXPECT_TRUE(cv.wait_for(lock, 2s, [&] { return started >= 2; }));
+		--active;
+		++job.attempts;
+		return job.id != "3";
+	});
+	EXPECT_EQ(confirmed, 7u);
+	EXPECT_EQ(peak, 2u);
+	EXPECT_EQ(solvers.size(), 2u);
+	for (const auto& job : jobs)
+		EXPECT_EQ(job.attempts, 1u);
+}
+
+TEST(WorkerBatch, RejectsDuplicateJobsAndDrainsBeforeReturning) {
+	EXPECT_THROW(WorkerBatch(0), Error);
+	EXPECT_THROW(WorkerBatch(5), Error);
+	WorkerBatch batch(2);
+	std::vector<Job> jobs(10);
+	std::stop_source stop;
+	std::atomic<size_t> started = 0;
+	auto task = [&](Job&, IncrementalSolver&) {
+		++started;
+		stop.request_stop();
+		return true;
+	};
+	EXPECT_THROW(batch.run(stop.get_token(), jobs, task), Error);
+	EXPECT_EQ(started.load(), 0u);
+	for (size_t i = 0; i < jobs.size(); ++i)
+		jobs[i].id = std::to_string(i);
+	EXPECT_THROW(batch.run({}, jobs, [](Job&, IncrementalSolver&) -> bool { throw Error("failure"); }), Error);
+	auto confirmed = batch.run(stop.get_token(), jobs, task);
+	EXPECT_GE(confirmed, 1u);
+	EXPECT_LE(confirmed, 2u);
+	EXPECT_EQ(confirmed, started.load());
+	EXPECT_EQ(batch.run(stop.get_token(), jobs, task), 0u);
+}
 
 class PublicationLease final : public LeaseCoordinator {
 public:

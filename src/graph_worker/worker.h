@@ -31,6 +31,7 @@ struct WorkerOptions {
 	std::string worker_id = "worker-0";
 	Duration lease_ttl = 30s;
 	size_t batch_limit = 8;
+	size_t task_concurrency = 1;
 	uint32_t max_attempts = 5;
 	Duration timeout = 60s;
 	telemetry::Registry* registry = nullptr;

@@ -40,6 +40,7 @@ struct Config {
 	uint32_t max_attempts = 5;
 	Duration task_timeout = 60s;
 	size_t batch_limit = 8;
+	size_t task_concurrency = 1;
 	std::vector<causality::Reference> references;
 
 	Config() { common.admin.listen = ":9434"; }

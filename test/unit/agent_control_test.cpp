@@ -47,6 +47,8 @@ TEST(AgentControl, EnforcesAuthAndManagesDynamicJobSessions) {
 	cfg.http.tls.allow_insecure = true;
 	cfg.tokens = {"operator-secret"};
 	cfg.max_sessions = 2;
+	cfg.batch.max_events = 128;
+	cfg.session_budget.events_per_second = 10000;
 	cfg.allowed_probes = {"sched_detail", "cgroup_quota", "nvidia_driver", "gpu_uvm"};
 	cfg.socket_dir = sock_dir;
 	cfg.validate();
@@ -66,7 +68,7 @@ TEST(AgentControl, EnforcesAuthAndManagesDynamicJobSessions) {
 		        active = session.get();
 		        return session;
 	        },
-	        log::make(audit, log::Format::json, log::Level::info));
+	        log::make(audit, log::Format::json, log::Level::info), {}, 80 << 10);
 
 	httplib::Server srv;
 	ctrl.routes(srv);
@@ -84,6 +86,8 @@ TEST(AgentControl, EnforcesAuthAndManagesDynamicJobSessions) {
 	srv.wait_until_ready();
 
 	httplib::Client cli("http://127.0.0.1:" + std::to_string(port));
+	// A subsecond connect budget keeps this numeric loopback request off glibc's async resolver under TSan.
+	cli.set_connection_timeout(900ms);
 	const httplib::Headers auth{{"Authorization", "Bearer operator-secret"}};
 
 	// 1. Unauthenticated access must fail with 401.
@@ -114,6 +118,7 @@ TEST(AgentControl, EnforcesAuthAndManagesDynamicJobSessions) {
 	{
 		std::lock_guard lock(opts_mutex);
 		EXPECT_EQ(last_opts.job_id, "pytorch-job-1");
+		EXPECT_EQ(last_opts.batch.max_events, 128u);
 		EXPECT_EQ(last_opts.target_pid, 4242u);
 		EXPECT_EQ(last_opts.slo.step_ns, 200'000'000ULL);
 		EXPECT_EQ(last_opts.kill_file, ctrl.kill_file_path());
@@ -133,6 +138,23 @@ TEST(AgentControl, EnforcesAuthAndManagesDynamicJobSessions) {
 	invalid["target_pid"] = 4294967297ULL;
 	EXPECT_EQ(cli.Put("/api/v1/control/sessions/pytorch-job-1", auth, invalid.dump(), "application/json")->status,
 	          400);
+	auto excessive = body;
+	excessive["cluster_tier"] = "small";
+	excessive["events_per_second"] = 10001;
+	const auto denied =
+	        cli.Put("/api/v1/control/sessions/pytorch-job-1", auth, excessive.dump(), "application/json");
+	ASSERT_TRUE(denied);
+	EXPECT_EQ(denied->status, 429);
+	EXPECT_EQ(nlohmann::json::parse(denied->body)["resource"], "events_per_second");
+	EXPECT_EQ(stops.load(), 0);
+	auto oversized = body;
+	oversized["trigger_p99_ns"] = 10'000'000;
+	const auto rejected =
+	        cli.Put("/api/v1/control/sessions/pytorch-job-1", auth, oversized.dump(), "application/json");
+	ASSERT_TRUE(rejected);
+	EXPECT_EQ(rejected->status, 400);
+	EXPECT_EQ(stops.load(), 0);
+	EXPECT_EQ(ctrl.active_session_count(), 1u);
 	auto stale = auth;
 	stale.emplace("If-Match", "stale");
 	EXPECT_EQ(cli.Delete("/api/v1/control/sessions/pytorch-job-1", stale)->status, 412);
@@ -144,6 +166,8 @@ TEST(AgentControl, EnforcesAuthAndManagesDynamicJobSessions) {
 	ASSERT_EQ(st->status, 200);
 	auto st_json = nlohmann::json::parse(st->body);
 	EXPECT_EQ(st_json["node"], "gpu-node-1");
+	EXPECT_EQ(st_json["budget_rejections"], 1u);
+	EXPECT_EQ(st_json["committed_events_per_second"], 5000u);
 	EXPECT_EQ(st_json["spool_bytes"], 3072u);
 	ASSERT_EQ(st_json["active_sessions"].size(), 1u);
 	EXPECT_EQ(st_json["active_sessions"][0]["job_id"], "pytorch-job-1");
@@ -224,6 +248,8 @@ TEST(AgentControl, ConcurrentReservationAndShutdownFenceLateStartup) {
 	cfg.http.tls.allow_insecure = true;
 	cfg.tokens = {"operator-secret"};
 	cfg.allowed_probes = {"sched_detail"};
+	cfg.session_budget.events_per_second = 2500;
+	cfg.default_cluster_tier = "large";
 	cfg.validate();
 	std::atomic<int> stops{0};
 	std::promise<void> entered, release;
@@ -243,19 +269,20 @@ TEST(AgentControl, ConcurrentReservationAndShutdownFenceLateStartup) {
 	ASSERT_TRUE(server.bind_to_port(path, 80));
 	std::jthread serving([&] { server.listen_after_bind(); });
 	server.wait_until_ready();
-	auto bind = [&] {
+	auto bind = [&](std::string id) {
 		httplib::Client client(path, 80);
 		client.set_address_family(AF_UNIX);
 		client.set_read_timeout(8, 0);
-		auto res = client.Put("/api/v1/control/sessions/work", {{"Authorization", "Bearer operator-secret"}},
+		auto res = client.Put("/api/v1/control/sessions/" + id, {{"Authorization", "Bearer operator-secret"}},
 		                      R"({"target_pid":42,"allowed_probes":["sched_detail"]})", "application/json");
 		return res ? res->status : -1;
 	};
-	auto initial = std::async(std::launch::async, bind);
+	auto initial = std::async(std::launch::async, bind, "work");
 	const auto status = entered.get_future().wait_for(std::chrono::seconds(3));
 	EXPECT_EQ(status, std::future_status::ready);
 	if (status == std::future_status::ready) {
-		EXPECT_EQ(bind(), 409);
+		EXPECT_EQ(bind("work"), 409);
+		EXPECT_EQ(bind("second"), 429);
 	}
 	ctrl.close();
 	release.set_value();
@@ -264,6 +291,23 @@ TEST(AgentControl, ConcurrentReservationAndShutdownFenceLateStartup) {
 	serving.join();
 	EXPECT_EQ(stops.load(), 1);
 	EXPECT_EQ(ctrl.active_session_count(), 0u);
+}
+
+TEST(AgentControl, ReservesResourcesConservativelyAcrossTierChanges) {
+	const auto cfg = config::parse<agent::ControlConfig>(
+	        "session_budget: {rss_bytes: 536870912, map_bytes: 134217728, cpu_millis: 100, "
+	        "export_bytes_per_second: 2097152, bpf_cpu_millis: 30}");
+	agent::DynamicSessionSpec spec{
+	        .job_id = "job", .cluster_tier = "large", .target_pid = 42, .allowed_probes = {"sched_detail"}};
+	auto used = agent::policy::reservation(spec.to_fact_options("/tmp/freeze"));
+	used += used;
+	EXPECT_TRUE(used.exceeds(cfg.session_budget).empty());
+	used += agent::policy::reservation(spec.to_fact_options("/tmp/freeze"));
+	EXPECT_EQ(used.exceeds(cfg.session_budget), "export_bytes_per_second");
+	auto custom = agent::policy::reservation(agent::FactOptions{});
+	custom += used;
+	EXPECT_EQ(custom.export_bytes_per_second, UINT64_MAX);
+	EXPECT_FALSE(custom.exceeds(cfg.session_budget).empty());
 }
 
 TEST(AgentControl, DynamicBudgetCannotExceedTier) {

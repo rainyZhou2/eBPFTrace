@@ -49,8 +49,9 @@ v1::ClockStamp* finish(v1::Event& e) {
 FactPipeline::FactPipeline(FactPipelineConfig cfg)
     : cfg_(std::move(cfg)), reorder_(cfg_.reorder_window_ns, cfg_.max_buffered_events) {
 	if (cfg_.max_batch_events == 0 || cfg_.max_batch_events > causality::kFactBatchLimit ||
-	    cfg_.max_batch_bytes > causality::kFactBatchBytes || cfg_.max_batch_bytes < 65536 + 64 ||
-	    !cfg_.max_buffered_events || cfg_.max_buffered_bytes == 0) {
+	    cfg_.max_batch_bytes > causality::kFactBatchBytes ||
+	    cfg_.max_batch_bytes < FactPipelineConfig::min_batch_bytes || !cfg_.max_buffered_events ||
+	    cfg_.max_buffered_bytes == 0) {
 		throw std::invalid_argument("invalid fact pipeline budget");
 	}
 }
@@ -275,7 +276,23 @@ causality::Status FactPipeline::emit(v1::Event event) {
 	if (!reorder_.push(std::move(event)))
 		throw std::logic_error("reorder capacity changed");
 	bytes_ += size;
+	const bool was_ready = batch_ready();
+	++pending_events_;
+	pending_bytes_ += size;
+	if (!was_ready && batch_ready())
+		ready_.notify_one();
 	return Status::Ok();
+}
+
+bool FactPipeline::batch_ready() const {
+	return flush_requested_ || pending_events_ >= cfg_.max_batch_events || pending_bytes_ >= cfg_.max_batch_bytes;
+}
+
+bool FactPipeline::wait_for_batch(std::stop_token stop, std::chrono::nanoseconds delay) {
+	std::unique_lock lock(mu_);
+	if (cfg_.reorder_window_ns && (reorder_.buffered() >= cfg_.max_batch_events || bytes_ >= cfg_.max_batch_bytes))
+		delay = std::min(delay, std::chrono::nanoseconds(cfg_.reorder_window_ns));
+	return ready_.wait_for(lock, stop, delay, [this] { return batch_ready(); });
 }
 
 causality::Status FactPipeline::flush(std::stop_token stop) {
@@ -283,6 +300,7 @@ causality::Status FactPipeline::flush(std::stop_token stop) {
 		return causality::Status::Unavailable("flush cancelled");
 	std::lock_guard lock(mu_);
 	flush_requested_ = true;
+	ready_.notify_one();
 	return causality::Status::Ok();
 }
 
@@ -293,6 +311,8 @@ std::vector<v1::FactBatch> FactPipeline::drain_batches(int64_t now_ns) {
 		std::lock_guard lock(mu_);
 		ready = flush_requested_ ? reorder_.flush_all() : reorder_.drain_ready(now_ns);
 		flush_requested_ = false;
+		// A threshold can wake us before the reorder watermark permits delivery.
+		pending_events_ = pending_bytes_ = 0;
 		for (const auto& item : ready)
 			bytes_ -= item.event.ByteSizeLong();
 		gaps.swap(gaps_);

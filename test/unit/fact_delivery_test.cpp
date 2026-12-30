@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include <future>
 #include <set>
 #include <thread>
 
@@ -41,6 +42,66 @@ TEST(FactDelivery, CalibratesBothEndpointsAndFlushesTail) {
 	EXPECT_EQ(e.observation().end().normalized_ns(), 2048);
 	EXPECT_EQ(e.id().sequence(), 1u);
 	EXPECT_TRUE(p.drain_batches(2060).empty());
+}
+
+TEST(FactDelivery, BatchWakeRespectsWatermarkFlushAndCancellation) {
+	agent::FactPipeline pipeline({.host_id = "node", .job_id = "job", .max_batch_events = 2});
+	EXPECT_TRUE(pipeline.emit(wait_event("cpu", 10)).ok());
+	EXPECT_FALSE(pipeline.wait_for_batch({}, 0ns));
+	EXPECT_TRUE(pipeline.emit(wait_event("cpu", 20)).ok());
+	EXPECT_TRUE(pipeline.wait_for_batch({}, 0ns));
+	EXPECT_TRUE(pipeline.drain_batches(100).empty());
+	EXPECT_FALSE(pipeline.wait_for_batch({}, 0ns));
+	EXPECT_TRUE(pipeline.flush({}).ok());
+	EXPECT_TRUE(pipeline.wait_for_batch({}, 0ns));
+	auto batches = pipeline.drain_batches(100);
+	ASSERT_EQ(batches.size(), 1u);
+	EXPECT_EQ(batches.front().events_size(), 2);
+	std::stop_source cancel;
+	auto waiter = std::async(std::launch::async, [&] { return pipeline.wait_for_batch(cancel.get_token(), 5s); });
+	cancel.request_stop();
+	ASSERT_EQ(waiter.wait_for(1s), std::future_status::ready);
+	EXPECT_FALSE(waiter.get());
+}
+
+TEST(FactDelivery, ByteThresholdWakesOneConsumerAndBatchBudgetIsEnforced) {
+	agent::FactPipeline pipeline(
+	        {.host_id = "node", .job_id = "job", .reorder_window_ns = 0, .max_batch_bytes = 70000});
+	auto waiter = std::async(std::launch::async, [&] { return pipeline.wait_for_batch({}, 3s); });
+	for (int i = 0; i < 2; ++i) {
+		auto event = wait_event("large", i + 1);
+		event.mutable_transition()->set_reason(std::string(40000, 'x'));
+		ASSERT_TRUE(pipeline.emit(std::move(event)).ok());
+	}
+	ASSERT_EQ(waiter.wait_for(1s), std::future_status::ready);
+	EXPECT_TRUE(waiter.get());
+	auto batches = pipeline.drain_batches(100);
+	ASSERT_EQ(batches.size(), 2u);
+	for (const auto& batch : batches)
+		EXPECT_LE(batch.ByteSizeLong(), 70000u);
+	EXPECT_FALSE(pipeline.wait_for_batch({}, 1ms));
+}
+
+TEST(FactDelivery, BatchPolicyValidatesBothAgentModes) {
+	const auto opts = config::parse<agent::FactOptions>(
+	        "job_id: job\nbatch: {max_events: 128, max_bytes: 131072, max_delay: 20ms}");
+	EXPECT_EQ(opts.batch.max_events, 128u);
+	EXPECT_EQ(opts.batch.max_bytes, 131072u);
+	EXPECT_EQ(opts.batch.max_delay, 20ms);
+	EXPECT_THROW(config::parse<agent::FactOptions>("job_id: job\nbatch: {max_events: 4097}"), Error);
+	EXPECT_THROW(config::parse<agent::FactOptions>("job_id: job\nbatch: {max_bytes: 65536}"), Error);
+	EXPECT_THROW(config::parse<agent::FactOptions>("job_id: job\nbatch: {max_delay: 0ms}"), Error);
+	EXPECT_THROW(config::parse<agent::ControlConfig>("batch: {max_delay: 10s}"), Error);
+}
+
+TEST(FactDelivery, TriggerReserveCannotWrapOrExceedTransportLimit) {
+	agent::FactOptions opts{.job_id = "job", .trigger_p99_ns = 1000};
+	EXPECT_THROW(opts.batch_bytes(1), Error);
+	EXPECT_THROW(opts.batch_bytes(-1), Error);
+	EXPECT_THROW(opts.batch_bytes(65536 + 32768), Error);
+	EXPECT_EQ(opts.batch_bytes(131072), 131072u - 32768u);
+	opts.batch.max_bytes = 70000;
+	EXPECT_EQ(opts.batch_bytes(131072), 70000u);
 }
 
 TEST(FactDelivery, RejectsOtherJobAndNeverCombinesGapsFromDifferentSources) {

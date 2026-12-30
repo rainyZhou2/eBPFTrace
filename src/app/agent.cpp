@@ -74,11 +74,9 @@ void Config::validate() {
 				throw Error("control requires an absolute spool directory and a shared freeze file");
 		}
 		if (!opts.tls.enabled || opts.tls.insecure_skip_verify ||
-		    (opts.token.empty() && opts.tls.cert_file.empty()) ||
-		    opts.max_send_msg_bytes < static_cast<int>(65600 + causality.trigger_reserve()))
-			throw Error(
-			        "facts require authenticated TLS and sufficient send budget for a 64 KiB fact plus "
-			        "metadata");
+		    (opts.token.empty() && opts.tls.cert_file.empty()))
+			throw Error("facts require authenticated TLS");
+		causality.batch_bytes(opts.max_send_msg_bytes);
 		if (labels.contains("job_attempt"))
 			throw Error("job_attempt is reserved for legacy fact conversion");
 	}
@@ -93,6 +91,9 @@ void Config::validate() {
 		throw Error("spool.dir is required");
 	}
 	control.validate();
+	if (control.enabled() && !causality.job_id.empty() &&
+	    !etrace::agent::policy::reservation(causality).exceeds(control.session_budget).empty())
+		throw Error("resident causality exceeds control session budget");
 }
 
 void run(std::stop_token st, const Config& cfg) {
@@ -132,12 +133,10 @@ void run(std::stop_token st, const Config& cfg) {
 	}
 	std::unique_ptr<etrace::agent::ControlServer> control_srv;
 	if (cfg.control.enabled()) {
-		etrace::agent::SessionFactory factory;
-		if (cfg.exporter.driver == "grpc") {
-			factory = etrace::agent::ControlServer::make_runtime_factory(
-			        cfg.exporter.options_as<etrace::agent::grpcexp::Options>(), cfg.node, cfg.spool.dir,
-			        cfg.spool.max_bytes, cfg.retry, deps);
-		}
+		auto transport = cfg.exporter.options_as<etrace::agent::grpcexp::Options>();
+		const int transport_limit = transport.max_send_msg_bytes;
+		auto factory = etrace::agent::ControlServer::make_runtime_factory(
+		        std::move(transport), cfg.node, cfg.spool.dir, cfg.spool.max_bytes, cfg.retry, deps);
 		control_srv = std::make_unique<etrace::agent::ControlServer>(
 		        cfg.control, cfg.node, cfg.spool.dir,
 		        [&queue, &facts] {
@@ -147,7 +146,10 @@ void run(std::stop_token st, const Config& cfg) {
 			        }
 			        return total;
 		        },
-		        std::move(factory), log);
+		        std::move(factory), log,
+		        facts ? etrace::agent::policy::reservation(cfg.causality)
+		              : etrace::agent::policy::SessionResources{},
+		        transport_limit);
 		admin.add_readiness_check("dynamic-sessions", [&control_srv](Duration) {
 			if (!control_srv->ready())
 				throw Error("dynamic session unavailable or spool saturated");

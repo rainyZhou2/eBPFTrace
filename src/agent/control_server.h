@@ -9,20 +9,28 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <stop_token>
 #include <string>
 #include <string_view>
 #include <vector>
 
-#include "agent/fact_runtime.h"
+#include "agent/fact_options.h"
+#include "agent/policy/session_budget.h"
 #include "platform/auth.h"
 #include "platform/config.h"
 #include "platform/http.h"
 #include "platform/log.h"
-#include "platform/spool.h"
+
+namespace etrace::backoff {
+struct Policy;
+}
 
 namespace etrace::agent {
+
+struct Deps;
+namespace grpcexp {
+struct Options;
+}
 
 struct ControlConfig {
 	http::ServerConfig http;
@@ -31,6 +39,10 @@ struct ControlConfig {
 	bool require_pod_identity = false;
 	std::vector<std::string> allowed_probes;
 	uint32_t max_sessions = 16;
+	uint32_t sdk_receive_batch = 1;
+	FactBatchPolicy batch;
+	std::string default_cluster_tier = "medium";
+	policy::SessionResources session_budget;
 	std::string socket_dir = "/var/run/etrace/jobs";
 
 	ControlConfig() { http.listen.clear(); }
@@ -81,7 +93,9 @@ using SessionFactory = std::function<std::unique_ptr<DynamicSession>(const FactO
 class ControlServer {
 public:
 	ControlServer(ControlConfig cfg, std::string node, std::string spool_dir,
-	              std::function<uint64_t()> base_spool_bytes, SessionFactory factory, log::Logger log);
+	              std::function<uint64_t()> base_spool_bytes, SessionFactory factory, log::Logger log,
+	              policy::SessionResources resident = {},
+	              int transport_limit = FactPipelineConfig::default_batch_bytes);
 	~ControlServer();
 
 	void routes(httplib::Server& srv);
@@ -99,10 +113,12 @@ public:
 private:
 	struct Entry {
 		DynamicSessionSpec spec;
+		policy::SessionResources resources;
 		std::unique_ptr<DynamicSession> session;
 		std::chrono::steady_clock::time_point expires;
 	};
 
+	policy::SessionResources committed_except(std::string_view job) const;
 	void expire_sessions();
 	void audit(std::string_view operation, int status, std::string_view job = {}) const;
 	bool check_auth(const httplib::Request& req, httplib::Response& res) const;
@@ -128,7 +144,10 @@ private:
 	std::atomic_flag freeze_changing_{};
 	bool closed_ = false;
 	std::map<std::string, Entry> sessions_;
-	std::set<std::string> changing_;
+	policy::SessionResources resident_;
+	int transport_limit_;
+	std::map<std::string, policy::SessionResources> changing_;
+	uint64_t budget_rejections_ = 0;
 };
 
 }  // namespace etrace::agent

@@ -1,6 +1,8 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <map>
 #include <mutex>
@@ -18,13 +20,16 @@
 namespace etrace::agent {
 
 struct FactPipelineConfig {
+	static constexpr size_t default_batch_events = 2048;
+	static constexpr size_t default_batch_bytes = 8 << 20;
+	static constexpr size_t min_batch_bytes = 65536 + 64;
 	std::string host_id;
 	std::string job_id;
 	uint64_t reorder_window_ns = 50000000;
 	size_t max_buffered_events = 16384;
-	size_t max_batch_events = 2048;
+	size_t max_batch_events = default_batch_events;
 	size_t max_buffered_bytes = 32 << 20;
-	size_t max_batch_bytes = 8 << 20;
+	size_t max_batch_bytes = default_batch_bytes;
 	uint64_t clock_error_ns = 0;
 };
 
@@ -39,6 +44,7 @@ public:
 
 	causality::Status emit(causality::v1::Event event) override;
 	causality::Status flush(std::stop_token st) override;
+	bool wait_for_batch(std::stop_token stop, std::chrono::nanoseconds delay);
 
 	void persisted(const causality::v1::FactBatch& batch);
 	void update_persisted_counts(causality::v1::FactBatch& batch);
@@ -49,9 +55,11 @@ public:
 	uint64_t dropped_count() const noexcept { return dropped_.load(std::memory_order_relaxed); }
 
 private:
+	bool batch_ready() const;
 	void normalize(causality::v1::ClockStamp& stamp) const;
 	FactPipelineConfig cfg_;
 	mutable std::mutex mu_;
+	std::condition_variable_any ready_;
 	TimeSync sync_;
 	uint64_t sync_epoch_ = 0;
 	causality::ClockCalibrator calibrator_;
@@ -64,6 +72,7 @@ private:
 	std::atomic<uint64_t> dropped_{0};
 	std::map<std::string, causality::v1::Event> gaps_;
 	size_t bytes_ = 0;
+	size_t pending_events_ = 0, pending_bytes_ = 0;
 	bool flush_requested_ = false;
 };
 

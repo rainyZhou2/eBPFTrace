@@ -1,0 +1,95 @@
+syntax = "proto3";
+
+package etrace.causality.v2;
+
+message PlanManifest {
+  string tenant = 1;
+  string cluster_uid = 2;
+  uint64 routing_epoch = 3;
+  string diagnosis_id = 4;
+  uint64 revision = 5;
+  int64 cutoff = 6;
+  string snapshot_digest = 7;
+  string request_digest = 8;
+  repeated string shard_inputs = 9;
+  uint32 node_count = 10;
+  uint32 edge_count = 11;
+  uint32 max_events = 12;
+  uint32 max_edges = 13;
+  uint64 max_bytes = 14;
+  string algorithm = 15;
+  uint32 segment_size = 16;
+  repeated uint64 row_counts = 17;
+  repeated uint64 byte_counts = 18;
+  repeated string reuse_results = 19;
+  int64 previous_cutoff = 20;
+  string policy_digest = 21;
+  string route_digest = 22;
+  string previous_root = 23;
+}
+
+message ShardInput {
+  message Node {
+    uint32 index = 1;
+    optional uint64 duration = 2;
+    uint64 release_ns = 3;
+    repeated uint32 prerequisites = 4;
+  }
+  string snapshot_digest = 1;
+  uint32 shard = 2;
+  repeated Node nodes = 3;
+}
+
+message ShardResult {
+  string plan_digest = 1;
+  uint32 shard = 2;
+  string input_digest = 3;
+  repeated uint32 resolved = 4;
+  repeated uint64 finishes = 5;
+  repeated uint32 pending = 6;
+  uint32 boundary_edges = 7;
+}
+
+message RevisionManifest {
+  string diagnosis_id = 1;
+  uint64 revision = 2;
+  int64 cutoff = 3;
+  string request_digest = 4;
+  string snapshot_digest = 5;
+  bytes diagnosis = 6;
+  string plan_digest = 7;
+  repeated string shard_results = 8;
+  message Port {
+    string identity = 1;
+    uint64 finish_ns = 2;
+  }
+  repeated Port ports = 9;
+  uint32 reused_ports = 10;
+}
+
+message LeafGraph {
+  message Source {
+    string id = 1;
+    repeated string prerequisites = 2;
+    repeated string resources = 3;
+    bool required = 4;
+    uint64 rows = 5;
+    uint64 bytes = 6;
+    string digest = 7;
+    uint64 first = 8;
+    uint64 last = 9;
+    string producer = 10;
+  }
+  uint32 shard = 1;
+  string inventory = 2;
+  repeated Source sources = 3;
+  uint32 edges = 4;
+  message Run {
+    bytes first = 1;
+    bytes last = 2;
+    uint64 service_ns = 3;
+    uint32 rows = 4;
+  }
+  repeated Run runs = 5;
+  string evidence_digest = 6;
+}

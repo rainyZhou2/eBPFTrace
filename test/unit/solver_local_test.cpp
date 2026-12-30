@@ -1,12 +1,16 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
+#include <set>
 #include <stop_token>
 
 #include "causality/engine.h"
 #include "causality/impact.h"
 #include "causality/incremental.h"
+#include "causality/partition/execution.h"
+#include "causality/partition/window_graph.h"
 #include "core/causality/facts.h"
+#include "platform/digest.h"
 
 namespace etrace::causality {
 namespace {
@@ -433,6 +437,9 @@ TEST_F(LocalSolver, ActiveWaitCycleIncludesOwnersAndNeverCombinesDifferentHosts)
 	auto out = solve(input);
 	ASSERT_EQ(out.wait_cycles_size(), 1);
 	EXPECT_EQ(out.wait_cycles(0).evidence_refs_size(), 4);
+	partition::Trial trial{2};
+	EXPECT_EQ(partition::compare(input, {}, trial).SerializeAsString(), out.SerializeAsString());
+	EXPECT_EQ(trial.status, partition::Status::ok);
 	EXPECT_TRUE(reason(out, "confirmed_wait_for_cycle"));
 	for (auto* e : {&acquireA, &acquireB}) {
 		e->mutable_resources(0)->set_kind("exclusive_lease");
@@ -877,6 +884,102 @@ TEST_F(LocalSolver, VerifiedThrottleIsLocalEvidenceAndDoesNotDoubleCountRunnable
 	EXPECT_TRUE(solve(input).edges().empty());
 }
 
+TEST_F(LocalSolver, DistributedRunsRecoverOnlyProvenInteriorExits) {
+	auto& first = slice("a", 20, 30);
+	auto& middle = slice("a", 40, 46);
+	middle.mutable_id()->set_sequence(2);
+	after(middle, first);
+	auto& last = slice("a", 50, 59);
+	last.mutable_id()->set_sequence(3);
+	after(last, middle);
+	auto& branch = slice("a", 60, 63);
+	branch.mutable_id()->set_sequence(4);
+	after(branch, first);
+	*input.mutable_target() = branch.id();
+	auto cold = solve(input);
+	ASSERT_EQ(cold.status(), "COMPLETE");
+	auto build = [&] {
+		partition::WindowGraph graph;
+		auto part = partition::index_leaf(input, 0, 16, {});
+		partition::compress_runs(input, part, {});
+		part.set_evidence_digest(sha256_hex(input.SerializeAsString()));
+		EXPECT_TRUE(graph.append(part, {}));
+		return graph;
+	};
+	auto graph = build();
+	auto projected = input;
+	projected.clear_events();
+	EXPECT_FALSE(graph.fold(projected, {}));
+	auto load = [&](const auto&) { return input.SerializeAsString(); };
+	EXPECT_FALSE(graph.expose(input.target(), {}, load, 1));
+	EXPECT_FALSE(graph.expose(input.target(), {}, [](const auto&) { return "bad"; }, 1 << 20));
+	ASSERT_TRUE(graph.expose(input.target(), {}, load, 1 << 20));
+	auto result = graph.fold(projected, {});
+	ASSERT_TRUE(result);
+	EXPECT_EQ(result->critical_path().duration().SerializeAsString(),
+	          cold.critical_path().duration().SerializeAsString());
+	EXPECT_EQ(result->critical_path().duration().upper_ns(), 13u);
+	projected.clear_events();
+	*projected.mutable_target() = middle.id();
+	ASSERT_TRUE(graph.expose(projected.target(), {}, load, 1 << 20));
+	auto interior = graph.fold(projected, {});
+	ASSERT_TRUE(interior);
+	EXPECT_EQ(interior->critical_path().duration().upper_ns(), 16u);
+	branch.mutable_id()->set_sequence(5);
+	*input.mutable_target() = branch.id();
+	projected.clear_events();
+	*projected.mutable_target() = branch.id();
+	graph = build();
+	ASSERT_TRUE(graph.expose(input.target(), {}, load, 1 << 20));
+	EXPECT_FALSE(graph.fold(projected, {}));
+}
+
+TEST_F(LocalSolver, DistributedRunsPreserveAllTiedWinnersAcrossLayouts) {
+	auto& left = slice("a", 20, 30);
+	auto& right = slice("b", 20, 30);
+	auto& join = slice("c", 40, 50);
+	after(join, left);
+	after(join, right);
+	auto& target = slice("c", 60, 64);
+	target.mutable_id()->set_sequence(2);
+	after(target, join);
+	*input.mutable_target() = target.id();
+	auto cold = solve(input);
+	ASSERT_EQ(cold.status(), "COMPLETE");
+	for (unsigned count : {1, 2, 8, 32, 320}) {
+		partition::WindowGraph graph;
+		std::vector<v1::WindowInput> pieces(count);
+		for (auto& piece : pieces) {
+			piece = input;
+			piece.clear_events();
+		}
+		for (int i = 0; i < input.events_size(); ++i)
+			*pieces[(i * 13 + 1) % count].add_events() = input.events(i);
+		for (unsigned i = 0; i < count; ++i) {
+			auto leaf = partition::index_leaf(pieces[i], i, 1, {});
+			partition::compress_runs(pieces[i], leaf, {});
+			ASSERT_TRUE(graph.append(leaf, {}));
+		}
+		auto projected = input;
+		projected.clear_events();
+		auto out = graph.fold(projected, {});
+		ASSERT_TRUE(out) << count;
+		EXPECT_EQ(out->clock_quality(), cold.clock_quality());
+		EXPECT_EQ(out->critical_path().duration().SerializeAsString(),
+		          cold.critical_path().duration().SerializeAsString());
+		EXPECT_EQ(out->root_candidates_size(), 2);
+		EXPECT_EQ(out->root_candidates_size(), cold.root_candidates_size());
+		std::set<std::string> roots;
+		for (auto& root : out->root_candidates())
+			roots.insert(root.SerializeAsString());
+		for (auto& root : cold.root_candidates())
+			EXPECT_TRUE(roots.contains(root.SerializeAsString()));
+	}
+	target.mutable_stamp()->set_uncertainty_ns(1);
+	auto leaf = partition::index_leaf(input, 0, 1, {});
+	partition::compress_runs(input, leaf, {});
+	EXPECT_TRUE(leaf.runs().empty());
+}
 TEST_F(LocalSolver, WarmCacheMatchesColdSolveAfterScopedChangesAndLateLoss) {
 	auto& left = slice("left", 20, 30);
 	auto& right = slice("right", 30, 40);

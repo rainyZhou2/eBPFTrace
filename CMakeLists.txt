@@ -95,7 +95,13 @@ add_custom_command(
   COMMAND $<TARGET_FILE:protobuf::protoc> -I ${PROTO_DIR} --cpp_out=${PROTO_OUT} ${CAUSALITY_PROTO_DIR}/shadow.proto
   DEPENDS ${CAUSALITY_PROTO_DIR}/shadow.proto ${CAUSALITY_PROTO_FILES}
   VERBATIM)
-add_library(etrace_causality_proto STATIC ${CAUSALITY_PROTO_SRCS} ${CAUSALITY_PROTO_OUT}/shadow.pb.cc)
+set(PARTITION_PROTO causality/v2/partition)
+add_custom_command(
+  OUTPUT ${PROTO_OUT}/${PARTITION_PROTO}.pb.cc ${PROTO_OUT}/${PARTITION_PROTO}.pb.h
+  COMMAND $<TARGET_FILE:protobuf::protoc> -I ${PROTO_DIR} --cpp_out=${PROTO_OUT} ${PROTO_DIR}/${PARTITION_PROTO}.proto
+  DEPENDS ${PROTO_DIR}/${PARTITION_PROTO}.proto
+  VERBATIM)
+add_library(etrace_causality_proto STATIC ${PROTO_OUT}/${PARTITION_PROTO}.pb.cc ${CAUSALITY_PROTO_SRCS} ${CAUSALITY_PROTO_OUT}/shadow.pb.cc)
 target_include_directories(etrace_causality_proto PUBLIC ${PROTO_OUT})
 target_link_libraries(etrace_causality_proto PUBLIC protobuf::libprotobuf)
 set(PROTO_SRCS ${PROTO_OUT}/etrace/v1/ingest.pb.cc ${PROTO_OUT}/etrace/v1/ingest.grpc.pb.cc)
@@ -209,7 +215,8 @@ etrace_library(etrace_platform
 etrace_library(etrace_causality
   SOURCES src/core/causality/facts.cpp src/core/causality/evidence.cpp src/core/causality/clock.cpp
           src/causality/workload_graph.cpp src/causality/solver_policy.cpp src/causality/incremental.cpp src/causality/report.cpp src/causality/replay.cpp src/causality/replay_evidence.cpp src/causality/window.cpp src/causality/rules.cpp src/causality/discovery.cpp src/causality/collective_graph.cpp src/causality/resource_graph.cpp
-          src/causality/partition/execution.cpp src/causality/partition/components.cpp
+          src/causality/partition/frontier.cpp src/causality/partition/run.cpp
+          src/causality/partition/window_graph.cpp src/causality/partition/shard.cpp src/causality/partition/execution.cpp src/causality/partition/components.cpp
           src/causality/manifest.cpp src/causality/stage_replay.cpp src/causality/interval_bounds.cpp src/causality/engine.cpp src/causality/impact.cpp src/causality/impact_delay.cpp
           src/analysis/collective.cpp src/analysis/membership.cpp src/analysis/critical_path.cpp src/analysis/stall.cpp src/analysis/device_coverage.cpp src/analysis/workload.cpp src/analysis/transfer.cpp src/analysis/storage_io.cpp src/analysis/topology.cpp
           src/analysis/probe_plan.cpp src/analysis/probe_plan_feedback.cpp

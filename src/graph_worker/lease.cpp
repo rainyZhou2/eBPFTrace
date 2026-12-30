@@ -10,8 +10,16 @@ bool owns(const Lease& slot, const Lease& lease) {
 	       slot.fencing_token == lease.fencing_token;
 }
 }  // namespace
+Publication LeaseCoordinator::lookup(std::string_view) const {
+	throw Error("lease discovery unsupported");
+}
+Publication LocalLeaseCoordinator::lookup(std::string_view key) const {
+	std::lock_guard lock(mu_);
+	const auto it = leases_.find(std::string(key));
+	return it == leases_.end() ? Publication{} : it->second.committed;
+}
 bool Publication::valid() const {
-	return revision && cutoff > 0 && is_lower_hex(digest, 64);
+	return revision && cutoff > 0 && is_lower_hex(digest, 64) && (root.empty() || is_lower_hex(root, 64));
 }
 bool Publication::can_follow(const Publication& previous) const {
 	return valid() && (!previous.revision || *this == previous ||

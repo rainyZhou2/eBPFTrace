@@ -16,6 +16,7 @@ struct Publication {
 	uint64_t revision = 0;
 	int64_t cutoff = 0;
 	std::string digest;
+	std::string root;
 	bool valid() const;
 	bool can_follow(const Publication& previous) const;
 	bool operator==(const Publication&) const = default;
@@ -42,6 +43,7 @@ public:
 	virtual void release(const Lease& lease) = 0;
 	virtual bool commit(const Lease& lease, const Publication&) { return valid(lease); }
 	virtual void settled(const Lease&) {}
+	virtual Publication lookup(std::string_view) const;
 };
 
 // In-process single-writer coordinator used when running a standalone worker.
@@ -53,6 +55,7 @@ public:
 	void release(const Lease& lease) override;
 	bool commit(const Lease& lease, const Publication& next) override;
 	void settled(const Lease& lease) override;
+	Publication lookup(std::string_view key) const override;
 
 private:
 	mutable std::mutex mu_;

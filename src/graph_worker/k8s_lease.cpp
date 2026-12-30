@@ -48,7 +48,7 @@ Publication publication(const Json& resource) {
 	    !record.contains("cutoff") || !record["cutoff"].is_number_unsigned() || record["cutoff"] > INT64_MAX)
 		throw Error("invalid publication metadata");
 	Publication result{record.at("revision").get<uint64_t>(), record.at("cutoff").get<int64_t>(),
-	                   record.at("digest").get<std::string>()};
+	                   record.at("digest").get<std::string>(), record.value("root", "")};
 	if (!result.valid())
 		throw Error("invalid publication metadata");
 	return result;
@@ -254,6 +254,15 @@ bool K8sLeaseCoordinator::valid(const Lease& lease) const {
 	       owns(response_object(http_.get(lease_path(lease_name(lease.partition_key)))), lease);
 }
 
+Publication K8sLeaseCoordinator::lookup(std::string_view key) const {
+	const auto response = http_.get(lease_path(lease_name(key)));
+	if (response.status == 404)
+		return {};
+	const auto resource = response_object(response);
+	if (!versioned(resource))
+		throw Error("missing lease version");
+	return publication(resource);
+}
 bool K8sLeaseCoordinator::commit(const Lease& lease, const Publication& next) {
 	if (!next.valid() || Clock::now() >= lease.expires_at)
 		return false;
@@ -270,6 +279,7 @@ bool K8sLeaseCoordinator::commit(const Lease& lease, const Publication& next) {
 	        {"revision", next.revision},
 	        {"cutoff", next.cutoff},
 	        {"digest", next.digest},
+	        {"root", next.root},
 	        {"token", lease.fencing_token}}.dump();
 	auto confirmed = response_object(http_.put(path, resource.dump()));
 	if (!versioned(confirmed) && Clock::now() < lease.expires_at)

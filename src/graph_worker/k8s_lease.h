@@ -62,6 +62,7 @@ public:
 	bool valid(const Lease& lease) const override;
 	void release(const Lease& lease) override;
 	bool commit(const Lease& lease, const Publication& next) override;
+	Publication lookup(std::string_view key) const override;
 
 private:
 	std::string lease_name(std::string_view partition_key) const;

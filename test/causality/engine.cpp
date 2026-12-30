@@ -1112,6 +1112,15 @@ void nccl_kernel_bridge_cross_stream_stall_and_calibrated_replay() {
 	require(diag.root_candidates_size() == 1 && key(diag.root_candidates(0)) == key(gemm.id()),
 	        "victim NCCL spin kernel must not steal root attribution from straggler compute kernel");
 	require(!diag.has_peer_gpu_impact_ns(), "an NCCL kernel and a legacy boolean cannot prove exposed wait");
+	auto* bound = rdy0.mutable_collective()->mutable_device();
+	bound->set_generation(gpu0.generation() + 1);
+	require(!has_edge(solve(input), nccl_k0, rdy0, v1::SEMANTIC),
+	        "external correlation cannot cross a device generation");
+	*bound = gpu0;
+	bound->set_opaque_id("other-card");
+	require(!has_edge(solve(input), nccl_k0, rdy0, v1::SEMANTIC),
+	        "external correlation cannot cross GPUs on the same host");
+	*bound = gpu0;
 
 	v1::Intervention fix;
 	*fix.mutable_event() = gemm.id();

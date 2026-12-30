@@ -6,7 +6,8 @@ etrace_library(etrace_archive_reader SOURCES src/recorder/archive.cpp src/record
   DEPS etrace_archive_io etrace_ingest_proto)
 etrace_library(etrace_analysis SOURCES src/toolkit/analyze.cpp src/toolkit/page_sort.cpp src/toolkit/paged_facts.cpp src/toolkit/compare.cpp src/report/result.cpp src/report/profile.cpp
   src/report/attribution.cpp src/report/explanations.cpp src/recorder/redact.cpp src/recorder/regression.cpp src/recorder/reduction.cpp
-  DEPS etrace_replay etrace_archive_reader etrace_wire nlohmann_json::nlohmann_json)
+  src/toolkit/device_policy.cpp
+  DEPS etrace_replay etrace_archive_reader etrace_wire etrace_inventory nlohmann_json::nlohmann_json)
 add_subdirectory(sdk/analyze)
 
 if(ETRACE_BUILD_TESTS)

@@ -76,6 +76,11 @@ Json project(const causality::v1::WindowInput& window, const causality::v1::Diag
 	          {"peer_gpu_impact_ns", entry(d.has_peer_gpu_impact_ns(), d.peer_gpu_impact_ns())},
 	          {"peer_partition_impact_ns", entry(d.has_peer_partition_impact_ns(), d.peer_partition_impact_ns())},
 	          {"recoverable_idle_ns", nullptr}}}};
+	if (d.has_peer_gpu_impact_upper_ns())
+		result["metrics"]["peer_gpu_impact_upper_ns"] = std::to_string(d.peer_gpu_impact_upper_ns());
+	if (d.has_peer_partition_impact_upper_ns())
+		result["metrics"]["peer_partition_impact_upper_ns"] =
+		        std::to_string(d.peer_partition_impact_upper_ns());
 	for (const auto& gap : d.evidence_gaps())
 		result["next_actions"].push_back(Json::parse(toolkit::proto_json(gap)));
 	if (d.coverage().conflicting_ids()) {

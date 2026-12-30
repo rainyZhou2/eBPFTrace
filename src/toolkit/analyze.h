@@ -11,6 +11,8 @@ struct Request {
 	std::optional<uint32_t> window;
 	std::optional<causality::v1::EventId> target;
 	std::optional<causality::v1::ImpactFilter> impact;
+	std::string device_policy_file;
+	std::string device_policy_sha256;
 };
 report::Json analyze(const recorder::ArchiveReader& reader, const Request& request = {});
 report::Json analyze_window(std::string_view data, bool impact, const causality::SolveBudget& budget);

@@ -134,6 +134,19 @@ python3 sdk/framework/etrace_device_coverage.py --socket /run/etrace/trusted.soc
 - The optional `--protocol` input contains `{"intervals":[...]}` from the trusted protocol instrument. Each interval needs `kind` equal to `PROTOCOL_BLOCKED`, a unique `evidence_id`, `device`, measured `begin` and `end` ClockStamps in calibrated Unix time, and `upstream_phase` and `blocked_phase` EventId references to the actual peer readiness and local completion. Without this input the verifier emits manifests only. Opaque NCCL kernel overlaps still prevent a verified lower bound.
 - Confirm that both manifests and all referenced events reached the same revision. Successful local socket writes only indicate enqueue. For rollback, stop the verifier, unset the receipt and inventory paths, and restart the workload with a fresh source identity.
 
+**Offline replay with reader-supplied registrations**
+
+An operator who has independently checked device ownership, attestor identity and the archive contents can pin the exact archive and source registrations. Keep the policy digest in a trusted channel separate from the capture. A hash supplied by the capture producer cannot authenticate ownership. Use the same trust boundary for the protocol observer and the persisted receiver counters as for live verification.
+
+```sh
+etrace analyze --input capture.etrace --derive --target completion.json \
+  --device-policy registrations.json --device-policy-sha256 "$PINNED_SHA256"
+```
+
+The policy is a JSON object containing `schema` set to `etrace.device-policy/v1`, `tenant`, `job_id`, the exact `archive_id` from `etrace inspect` and a `sources` array. Each of the 1–256 entries contains `host`, `device`, `generation`, `source`, `epoch`, `attestor` and 1–256 unique positive integer `contexts`. Use the decoded device identifier. Optional fields are `heartbeat_ttl_ns`, the pair `physical_device` and `physical_generation`, `sharing`, and the paired ownership bounds `owner_begin_ns` and `owner_end_ns`. Use canonical positive decimal strings for generations, epoch and nanoseconds. The job applies to all entries.
+
+Archive policies alone grant no authority. Missing sources, archive gaps and truncated slices withhold the device registrations. A missing heartbeat, missing protocol blocker or unresolved coverage keeps whole-window GPU impact unknown. The report preserves `provenance_verified=false` and records the supplied `device_policy_sha256`. Where verified, `peer_gpu_impact_ns` and `peer_gpu_impact_upper_ns` bound exposed wait after subtracting overlapping work. The corresponding partition fields remain separate. These durations do not establish recoverable training time. Omit both policy flags to return to untrusted replay.
+
 For shared GPUs, register every independently inventoried client in the Graph Worker's `device_sources` and attest each stream separately. Choose `sharing: mps` for MPS or `sharing: shared` for other shared contexts. Use the same value with `exclusive: false` in each attestor policy. A trusted inventory must include all clients and any MPS server work. A client cannot certify the whole card by itself. For instance, two clients with independently named CUPTI contexts may use
 
 ```yaml

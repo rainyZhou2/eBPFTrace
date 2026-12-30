@@ -482,11 +482,28 @@ bool cuda_submission(const ResourceView&, const v1::Event& a, const v1::Event& b
 	        a.activity().correlation_id() == b.activity().correlation_id());
 }
 
+bool matches_collective_device(const v1::Event& work, const v1::CollectiveActivity& phase) {
+	const v1::Identity* card = nullptr;
+	const v1::Identity* partition = nullptr;
+	for (const auto& resource : work.resources()) {
+		if (resource.kind() != "gpu" && resource.kind() != "gpu_partition")
+			continue;
+		auto& binding = resource.kind() == "gpu" ? card : partition;
+		if (binding || !stable(resource) || resource.scope() != work.host_id())
+			return false;
+		binding = &resource;
+	}
+	const auto* device = partition ? partition : card;
+	if (!device)
+		return !phase.has_device() && !work.has_execution_scope();
+	return stable(phase.device()) && key(*device) == key(phase.device());
+}
+
 bool cuda_collective(const ResourceView&, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
 	return same_runtime(a, b) && r.kind() == "cuda_external" && a.has_activity() &&
-	       a.activity().activity_kind() != "cuda_api" && b.collective().phase() == v1::DEVICE_READY &&
-	       b.collective().outcome() != v1::ERROR && b.collective().outcome() != v1::CANCELLED &&
-	       b.collective().outcome() != v1::TIMED_OUT;
+	       a.activity().activity_kind() != "cuda_api" && matches_collective_device(a, b.collective()) &&
+	       b.collective().phase() == v1::DEVICE_READY && b.collective().outcome() != v1::ERROR &&
+	       b.collective().outcome() != v1::CANCELLED && b.collective().outcome() != v1::TIMED_OUT;
 }
 
 bool peer_copy_service(const ResourceView& view, const v1::Event& done, const v1::Identity& scope) {

@@ -5,6 +5,7 @@
 #include "core/causality/facts.h"
 #include "platform/digest.h"
 #include "recorder/validate.h"
+#include "toolkit/device_policy.h"
 #include "toolkit/paged_facts.h"
 
 namespace etrace::toolkit {
@@ -98,7 +99,9 @@ Json inspect(const recorder::ArchiveReader& reader) {
 	        {"frames", std::move(counts)}};
 }
 
-Json analyze_window(std::string_view data, bool impact, const SolveBudget& budget) {
+namespace {
+Json evaluate(std::string_view data, bool impact, const SolveBudget& budget,
+              const std::vector<causality::DeviceSource>& devices) {
 	checkpoint(budget);
 	if (data.size() > budget.max_input_bytes)
 		throw Limit("window too large");
@@ -108,7 +111,9 @@ Json analyze_window(std::string_view data, bool impact, const SolveBudget& budge
 	else
 		recorder::validation::parse(*envelope.mutable_window(), data);
 	const auto& window = envelope.window();
-	auto d = replay(window, {budget, impact ? &envelope.filter() : nullptr});
+	ReplayOptions options{budget, impact ? &envelope.filter() : nullptr};
+	options.reader_devices = devices;
+	auto d = replay(window, std::move(options));
 	if (d.status() == "FAILED")
 		throw InvalidInput("solver failed");
 	if (d.ByteSizeLong() > budget.max_result_bytes)
@@ -118,6 +123,12 @@ Json analyze_window(std::string_view data, bool impact, const SolveBudget& budge
 		result["filter"] = Json::parse(proto_json(envelope.filter()));
 	checkpoint(budget);
 	return result;
+}
+
+}  // namespace
+
+Json analyze_window(std::string_view data, bool impact, const SolveBudget& budget) {
+	return evaluate(data, impact, budget, {});
 }
 
 Json analyze(const recorder::ArchiveReader& reader, const Request& req) {
@@ -153,10 +164,18 @@ Json analyze(const recorder::ArchiveReader& reader, const Request& req) {
 		gaps.push_back("interrupted");
 	if (!reader.unknown_kinds().empty())
 		gaps.push_back("unknown_optional_frames");
+	std::vector<causality::DeviceSource> devices;
+	if (!req.device_policy_file.empty() || !req.device_policy_sha256.empty()) {
+		if (!req.derive || !req.target || req.impact || req.window)
+			throw InvalidInput("device policy requires --derive and a single --target");
+		devices = read_device_policy(req.device_policy_file, req.device_policy_sha256, reader);
+		result["device_policy_sha256"] = req.device_policy_sha256;
+	}
 	auto& windows = result["windows"];
 	size_t remaining = budget.max_result_bytes;
 	auto add = [&](std::string_view bytes, bool impact) {
-		auto row = analyze_window(bytes, impact, budget);
+		auto row =
+		        gaps.empty() ? evaluate(bytes, impact, budget, devices) : analyze_window(bytes, impact, budget);
 		auto size = encode(row, budget).size();
 		if (size > remaining)
 			throw Limit("combined result too large");

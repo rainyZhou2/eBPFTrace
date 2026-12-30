@@ -13,6 +13,7 @@
 #include "causality/window.h"
 #include "core/causality/facts.h"
 #include "platform/digest.h"
+#include "toolkit/replay_service.h"
 
 namespace etrace::causality {
 namespace {
@@ -435,6 +436,30 @@ TEST_F(DeviceEvidence, BoundsSubtractInnerAndOuterWorkSeparately) {
 	EXPECT_EQ(d.peer_gpu_impact_upper_ns(), 53u);
 	ASSERT_NE(lookup(d, "exposed_wait_ns"), nullptr);
 	EXPECT_EQ(lookup(d, "exposed_wait_ns")->bounds().upper_ns(), 53u);
+}
+
+TEST_F(DeviceEvidence, OfflineAuthorityComesOnlyFromTheReader) {
+	auto& work = activity(1, 25, 35);
+	work.mutable_stamp()->set_uncertainty_ns(1);
+	work.mutable_activity()->mutable_end()->set_uncertainty_ns(2);
+	attest();
+	pin_solver_policy(input, budget);
+	seal_snapshot(input, 123);
+	EXPECT_FALSE(toolkit::replay(input).has_peer_gpu_impact_ns());
+	toolkit::ReplayOptions options;
+	options.reader_devices = budget.device_sources;
+	auto result = toolkit::replay(input, options);
+	ASSERT_TRUE(result.has_peer_gpu_impact_ns());
+	EXPECT_EQ(result.peer_gpu_impact_ns(), 47u);
+	EXPECT_EQ(result.peer_gpu_impact_upper_ns(), 53u);
+	options.reader_devices.front().generation++;
+	EXPECT_FALSE(toolkit::replay(input, options).has_peer_gpu_impact_ns());
+	options.reader_devices.front().job = "other";
+	EXPECT_THROW(toolkit::replay(input, options), toolkit::InvalidInput);
+	options.reader_devices = budget.device_sources;
+	input.set_targeted_slice(true);
+	seal_snapshot(input, 123);
+	EXPECT_FALSE(toolkit::replay(input, options).has_peer_gpu_impact_ns());
 }
 
 TEST_F(DeviceEvidence, PartialProofKeepsOnlyClosedSlicesWithoutPublishingWholeWindow) {

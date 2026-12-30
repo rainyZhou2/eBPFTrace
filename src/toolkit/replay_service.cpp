@@ -21,6 +21,13 @@ void checkpoint(const causality::SolveBudget& budget) {
 facts::Diagnosis replay(const facts::WindowInput& input, ReplayOptions options) {
 	auto& budget = options.budget;
 	checkpoint(budget);
+	if (!options.reader_devices.empty()) {
+		if (options.legacy || options.impact || options.preceding || options.shadow ||
+		    !device_source_error(options.reader_devices).empty() ||
+		    std::ranges::any_of(options.reader_devices,
+		                        [&](const auto& source) { return source.job != input.job_id(); }))
+			throw InvalidInput("invalid reader device authority");
+	}
 	if (options.shadow && (options.impact || options.preceding || options.shadow->shards == 0 ||
 	                       options.shadow->shards > causality::partition::max_shards))
 		throw InvalidInput("partition shadow requires a single execution window and at most 512 shards");
@@ -47,6 +54,8 @@ facts::Diagnosis replay(const facts::WindowInput& input, ReplayOptions options) 
 		// Imported policies describe the producer, they cannot grant the reader ownership.
 		budget.trusted_memberships.clear();
 		budget.device_sources.clear();
+		if (!input.truncated() && !input.targeted_slice())
+			budget.device_sources = std::move(options.reader_devices);
 		budget.reference_baseline_ns.reset();
 		budget.reference_model.clear();
 	}

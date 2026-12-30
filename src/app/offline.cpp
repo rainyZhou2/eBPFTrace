@@ -56,6 +56,10 @@ Options parse(const std::string& name, const std::vector<std::string>& args, std
 		fs.string("max-input-bytes", max_bytes, "lower the input size limit");
 		fs.boolean("derive", o.derive, "derive new windows from captured facts");
 		fs.string("target", o.target, "EventId ProtoJSON file");
+		fs.string("device-policy", o.request.device_policy_file,
+		          "reader device registrations for --derive --target");
+		fs.string("device-policy-sha256", o.request.device_policy_sha256,
+		          "independently pinned device policy SHA-256");
 		fs.string("impact", o.impact, "ImpactFilter ProtoJSON file for resource analysis");
 		fs.string("input-kind", o.kind, "archive, window_pb or impact_pb");
 		if (name == "report")

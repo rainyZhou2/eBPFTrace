@@ -138,6 +138,42 @@ class MergeTests(unittest.TestCase):
         self.assertNotIn("latest_rank", tie)
         self.analyze()
 
+    def test_reader_device_policy_binds_exact_archive_without_promoting_partial_capture(self):
+        self.prepare()
+        merged = self.merge()
+        target = self.root / "target.json"
+        target.write_text(json.dumps(self.analyze()["target"]))
+        policy = self.root / "devices.json"
+        source = dict(host="node-a", device="GPU-0", generation="3", epoch="1",
+                      source="activities", attestor="proof", contexts=[7])
+        body = dict(schema="etrace.device-policy/v1", tenant=self.spec["tenant"],
+                    job_id=self.spec["job_id"], archive_id=merged["archive_id"], sources=[source])
+        args = [self.cli, "analyze", "--input", self.out, "--device-policy", policy]
+        mode = ["--derive", "--target", target]
+
+        def pin(document):
+            policy.write_text(json.dumps(document))
+            return ["--device-policy-sha256", hashlib.sha256(policy.read_bytes()).hexdigest()]
+
+        valid = pin(body)
+        command(*args, *mode, code=2)
+        command(*args, *valid, code=2)
+        result = json.loads(command(*args, *mode, *valid))
+        self.assertEqual(result["device_policy_sha256"], valid[1])
+        self.assertEqual(result["status"], "PARTIAL")
+        self.assertFalse(result["provenance_verified"])
+        self.assertIsNone(result["metrics"]["peer_gpu_impact_ns"])
+        policy.write_bytes(policy.read_bytes() + b" ")
+        command(*args, *mode, *valid, code=2)
+        for override in (dict(tenant="other"), dict(job_id="other"), dict(archive_id="0"*64),
+                         dict(sources=[source, source]), dict(sources=[]), dict(extra=True),
+                         dict(sources=[dict(source, generation="01")]),
+                         dict(sources=[dict(source, contexts=[7, 7])]),
+                         dict(sources=[dict(source, contexts=[])]),
+                         dict(sources=[dict(source, contexts=[2**32])])):
+            with self.subTest(override=override):
+                command(*args, *mode, *pin(dict(body, **override)), code=2)
+
     def test_exact_retry_is_deduplicated(self):
         for mode in ("duplicate", "profile-duplicate"):
             with self.subTest(mode=mode):

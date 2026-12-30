@@ -1,5 +1,6 @@
 #pragma once
 
+#include <vector>
 #include "causality/partition/execution.h"
 #include "causality/v1/service.pb.h"
 #include "platform/error.h"
@@ -28,6 +29,7 @@ struct ReplayOptions {
 	causality::partition::Trial* shadow = nullptr;
 	const causality::v1::WindowInput* preceding = nullptr;
 	bool legacy = false;
+	std::vector<causality::DeviceSource> reader_devices{};
 };
 void checkpoint(const causality::SolveBudget& budget);
 causality::v1::Diagnosis replay(const causality::v1::WindowInput& input, ReplayOptions options = {});

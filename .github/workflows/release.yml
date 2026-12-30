@@ -46,6 +46,12 @@ jobs:
       - name: Build the binary
         run: make build VERSION="${GITHUB_REF_NAME}" BUILDER="${BUILDER_IMAGE}"
 
+      - name: Verify and package the offline tools and analysis SDK
+        run: |
+          make package-toolkit test-sdk-abi test-merge-equivalence VERSION="${GITHUB_REF_NAME}" BUILDER="${BUILDER_IMAGE}"
+          mkdir -p dist
+          cp bin/etrace-toolkit-linux-${{ matrix.arch }}.tar.gz* dist/
+
       - name: Checksum
         run: |
           mkdir -p dist

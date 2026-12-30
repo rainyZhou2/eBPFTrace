@@ -209,3 +209,5 @@ ide:
 clean:
 	rm -rf bin
 	-docker volume rm $(BUILD_VOLUME)
+
+include cmake/toolkit.mk

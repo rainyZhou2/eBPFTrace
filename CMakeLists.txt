@@ -347,3 +347,11 @@ if(ETRACE_BUILD_TESTS)
   target_compile_options(etrace_kernel_tests PRIVATE ${ETRACE_WARNINGS})
   target_link_libraries(etrace_kernel_tests PRIVATE etrace_agent GTest::gtest GTest::gtest_main -static-libstdc++ -static-libgcc)
 endif()
+
+etrace_library(etrace_recorder SOURCES src/recorder/segment.cpp src/recorder/history.cpp
+  src/recorder/pin.cpp src/recorder/recovery.cpp DEPS etrace_archive_reader)
+target_link_libraries(etrace_app PUBLIC etrace_recorder)
+if(ETRACE_BUILD_TESTS)
+  enable_testing()
+  add_subdirectory(test/recorder)
+endif()

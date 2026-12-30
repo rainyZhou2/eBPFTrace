@@ -17,6 +17,7 @@ struct StaticGrantPolicy {
 	std::string file, authority, site, cluster_uid, rack, job_attempt, binding_id;
 	std::vector<std::string> domains;
 	int64_t topology_version = 0, binding_generation = 0;
+	std::string lease_uid;
 	void validate() const;
 };
 

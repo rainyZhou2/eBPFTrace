@@ -875,6 +875,7 @@ void FactRuntime::control(std::stop_token stop) {
 		if (plan.host() != host_ || plan.provider() != "etrace-linux" || plan.sources_size() > 8)
 			continue;
 		auto capabilities = catalog(source_->capabilities(), options_);
+		const auto received = Clock::now();
 		auto remaining = (assigned.expires_ns() - unix_nano(now())) / 1000000000;
 		if (remaining <= 0 || remaining > 300)
 			continue;
@@ -887,6 +888,7 @@ void FactRuntime::control(std::stop_token stop) {
 			audit(assigned, "REJECTED", "local_policy_mismatch");
 			continue;
 		}
+		source_->grant_deadline(received + std::chrono::seconds(remaining));
 		audit(assigned, "ACCEPTED", "local_policy_verified");
 		initial_programs = source_->program_timings();
 		for (const auto& capability : capabilities.capabilities().sources())

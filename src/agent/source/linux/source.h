@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -53,6 +54,7 @@ public:
 	causality::CapabilitySet capabilities() const override;
 	Usage usage() const;
 	bool healthy() const;
+	void grant_deadline(std::chrono::steady_clock::time_point deadline);
 	void delivery_limit(uint32_t events_per_second);
 	std::map<std::string, ProgramTimings> program_timings() const;
 	causality::Status start(const causality::SourceConfig& cfg, causality::IEventSink& sink) override;

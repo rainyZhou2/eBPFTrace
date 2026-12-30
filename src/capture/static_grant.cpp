@@ -32,19 +32,33 @@ bool identifier(const std::string& id) {
 	               std::string::npos;
 }
 
-Json read_document(const fs::path& path) {
+Json read_document(const fs::path& path, const std::string& lease_uid = {}) {
 	auto raw = read_authority_file(path, 16384);
 	if (raw.back() == '\n')
 		raw.pop_back();
 	auto doc = Json::parse(
 	        raw,
 	        [](int depth, Json::parse_event_t, Json&) {
-		        if (depth > 3)
+		        if (depth > 4)
 			        throw Error("invalid static grant depth");
 		        return true;
 	        },
 	        false);
-	if (!doc.is_object() || doc.size() != 24 || doc.dump() != raw || doc.at("schema") != "etrace.static-grant/v1" ||
+	if (!doc.is_object() || doc.dump() != raw)
+		throw Error("noncanonical grant document");
+	if (!lease_uid.empty()) {
+		const auto time = duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count();
+		if (doc.size() != 4 || doc.at("schema") != "etrace.supervised-grant/v1" ||
+		    doc.at("lease_uid") != lease_uid || !doc.at("monotonic_deadline_ns").is_number_unsigned())
+			throw Error("missing independent grant supervision");
+		const auto deadline = doc.at("monotonic_deadline_ns").get<uint64_t>();
+		if (time <= 0 || deadline <= static_cast<uint64_t>(time) ||
+		    deadline - static_cast<uint64_t>(time) > 3000000000ULL)
+			throw Error("expired or invalid supervisor pulse");
+		auto permit = std::move(doc.at("permit"));
+		doc = std::move(permit);
+	}
+	if (!doc.is_object() || doc.size() != 24 || doc.at("schema") != "etrace.static-grant/v1" ||
 	    !doc.at("grant_id").is_string())
 		throw Error("noncanonical static grant");
 	const auto id = doc.at("grant_id").get<std::string>();
@@ -117,6 +131,7 @@ void decode_fields(config::Fields& f, StaticGrantPolicy& p) {
 	f("file", p.file)("authority", p.authority)("site", p.site)("cluster_uid", p.cluster_uid)("rack", p.rack)(
 	        "job_attempt", p.job_attempt)("binding_id", p.binding_id)("domains", p.domains)(
 	        "topology_version", p.topology_version)("binding_generation", p.binding_generation);
+	f("lease_uid", p.lease_uid);
 }
 
 void StaticGrantPolicy::validate() const {
@@ -126,7 +141,7 @@ void StaticGrantPolicy::validate() const {
 	if (!path.is_absolute() || !path.has_filename() || path.lexically_normal() != path ||
 	    file.find('\0') != std::string::npos || topology_version < 1 || binding_generation < 1 ||
 	    domains.size() > 32 || std::set<std::string>(domains.begin(), domains.end()).size() != domains.size() ||
-	    !std::ranges::all_of(domains, identifier))
+	    !std::ranges::all_of(domains, identifier) || (!lease_uid.empty() && !identifier(lease_uid)))
 		throw Error("invalid static grant policy");
 	for (const auto* value : {&authority, &site, &cluster_uid, &rack, &job_attempt, &binding_id})
 		if (!identifier(*value))
@@ -149,7 +164,7 @@ PermitWindow StaticGrantGate::consume(Duration requested, uint64_t previous_fenc
 		if (config_.host_budget.directory.empty() || !identifier(boot_id_) || process_birth_.empty() ||
 		    agent::freeze_state(config_.facts.kill_file) != agent::FreezeState::active)
 			throw Error("static enhancement unavailable");
-		const auto doc = read_document(policy.file);
+		const auto doc = read_document(policy.file, policy.lease_uid);
 		result.grant_id = doc.at("grant_id").get<std::string>();
 		if (doc.at("authority") != policy.authority || doc.at("tenant") != config_.tenant ||
 		    doc.at("job_id") != config_.facts.job_id || doc.at("host_id") != config_.host_id ||
@@ -194,9 +209,14 @@ bool StaticGrantGate::installed(const std::string& grant_id, Time wall) const {
 	try {
 		if (agent::freeze_state(config_.facts.kill_file) != agent::FreezeState::active)
 			return false;
-		const auto doc = read_document(config_.static_grant.file);
-		return doc.at("grant_id") == grant_id &&
-		       bounded_clock(config_.facts, unix_nano(wall), positive(doc, "clock_error_ns"));
+		const auto& policy = config_.static_grant;
+		const auto doc = read_document(policy.file, policy.lease_uid);
+		const auto observed = unix_nano(wall);
+		const auto error = positive(doc, "clock_error_ns");
+		return observed > 0 && doc.at("grant_id") == grant_id &&
+		       bounded_clock(config_.facts, observed, error) &&
+		       observed - error >= positive(doc, "not_before_ns") &&
+		       positive(doc, "not_after_ns") - observed > error;
 	} catch (const std::exception&) {
 		return false;
 	}

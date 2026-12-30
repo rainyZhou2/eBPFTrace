@@ -170,13 +170,18 @@ def group_requests(inventory, requests):
     return grouped, len(requests) - len(seen)
 
 
-def select(inventory, requests, waiting=None):
+def select(inventory, requests, waiting=None, reservations=()):
     groups, duplicates = group_requests(inventory, requests)
     waiting = waiting or {}
     queues, rejected, used, selected = defaultdict(list), Counter(), Counter(), []
     pending, covered, affected, controls = {}, set(), {}, set()
     seen, control_candidates = set(), defaultdict(list)
     observations = defaultdict(set)
+    for row in reservations:
+        for key, amount, limit in inventory.budgets(row):
+            require(amount <= limit - used[key], "existing reservations exceed " + key[0])
+            used[key] += amount
+        covered.add((row["site"], row["rack"]))
 
     def independent(row):
         primary = affected.get(scope(row))
@@ -214,7 +219,7 @@ def select(inventory, requests, waiting=None):
     active = []
     for tenant in sorted(queues):
         heappush(active, (0, queues[tenant][0], tenant, 0))
-    while active and len(selected) < inventory.total:
+    while active and used[("global",)] < inventory.total:
         _, _, tenant, count = heappop(active)
         queue = queues[tenant]
         while queue:

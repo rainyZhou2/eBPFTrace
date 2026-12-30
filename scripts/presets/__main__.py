@@ -1,5 +1,7 @@
 import argparse
+import http.client
 from pathlib import Path
+import subprocess
 
 from .catalog import PORTS, PROFILES, inventory, render
 from .checks import Failure
@@ -19,6 +21,17 @@ def main():
     issue = commands.add_parser("allocate")
     for name in ("inventory", "requests", "ledger", "out"):
         issue.add_argument("--" + name, type=Path, required=True)
+    lease = commands.add_parser("lease")
+    watch = commands.add_parser("grant-watch")
+    for command in (lease, watch):
+        command.add_argument("--name", required=True)
+        command.add_argument("--uid", required=True)
+        command.add_argument("--clock", type=Path, required=command is watch)
+    lease.add_argument("--operation", type=Path)
+    lease.add_argument("--inventory", type=Path)
+    watch.add_argument("--receipt-uid", required=True)
+    watch.add_argument("--agent", type=Path, required=True)
+    watch.add_argument("--config", type=Path, required=True)
     check = commands.add_parser("smoke")
     check.add_argument("--dir", type=Path, required=True)
     check.add_argument("--role", choices=(*PORTS, "doctor", "report", "local"), required=True)
@@ -30,11 +43,20 @@ def main():
         if args.command == "allocate":
             from .grant_store import allocate
             return allocate(args)
+        if args.command == "lease":
+            from .grant_leases import manage
+            if args.operation and (not args.inventory or not args.clock):
+                parser.error("lease updates require --inventory and --clock")
+            return manage(args)
+        if args.command == "grant-watch":
+            from .grant_watch import watch as supervise
+            return supervise(args)
         if args.command == "smoke":
             return 0 if smoke(args.dir, args.role, args.node, args.diagnose, args.html) else 1
         plan = inventory(args.profile, args.tenant, args.job, args.target, args.cluster)
         render(plan, args.out)
-    except (Failure, ValueError, OSError, RecursionError) as exc:
+    except (Failure, ValueError, OSError, RecursionError, http.client.HTTPException,
+            subprocess.TimeoutExpired) as exc:
         parser.error(str(exc))
 
 

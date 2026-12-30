@@ -65,3 +65,47 @@ static_grant:
 保留 `host_budget.directory` 下的 `static-grant-state.json` 和 `static-grant.lock`。控制进程重启时撤回未完成的计划。撤下或替换许可文件、校时失效、超压或执行 `etrace cancel --socket <路径>` 均可停止本轮增强。回滚时关闭自动追采、停发许可并核对最终回执和基础探针恢复。删除 `static_grant` 后须保证不会有遗漏的独立增强节点。
 
 本地回归可执行 `python3 -m unittest discover -s test/presets -p test_grants.py` 和 Linux 构建中的 `etrace_tests --gtest_filter='StaticGrant.*:LocalPlan.*'`。实际并发、撤回延迟和业务负载仍需在隔离环境独立观测。
+
+## 使用 Kubernetes Lease 的动态调剂
+
+此模式面向启用了 `static_grant` 的本地常驻 Agent。调剂者与独立监督进程使用同一套授权清单和 Linux 探针时限。它们通过指定 UID 的 Kubernetes Lease 协作。不要同时使用静态签发和动态签发管理同一批额度。现有 Collector、Fleet 会话和没有启用监督的单机 Agent 不自动加入这个额度域。
+
+### 准备权限与账本
+
+1. 使用前述完整 JSON 清单。所有调剂者必须使用同一份不可变清单、同一命名空间及同一个主 Lease UID。为每个调剂者实例分配新的 `holder`。调剂和监督进程读取集群内 ServiceAccount 的证书、令牌与命名空间。两者都要提供私有、受信且有界的校时文件，沿用 Agent 的 `chrony` 或 `ptp` 格式。超过 30 秒或误差与绝对偏移总和超出清单上限会拒绝授权。
+2. 管理员预建空的 `coordination.k8s.io/v1` Lease，例如 `etrace-grants`，为其设置 `etrace.io/grant-inventory` 注解。值取 `scripts.presets.allocation.digest` 计算出的清单摘要。对每个绑定另建一个空回执 Lease，名称取 `scripts.presets.grant_leases.receipt_name(主UID, binding_id)`。记录所有对象的实际 UID。运行时禁止自动创建、删除或替换这些对象。删除后按原名重建会触发 UID 校验失败。
+3. 用 namespace Role 的 `resourceNames` 限制调剂者只能 get/update 主 Lease、get 对应回执。监督者只能 get 主 Lease、get/update 自己的回执。仅授权可见整个额度域的受信节点管理员读取主 Lease，其中含活跃许可的元数据。禁止给工作负载挂载这些凭据。每个绑定只部署一个监督者，使用同一台宿主的持久私有目录及同一进程命名空间。
+4. 账本保存在 `etrace.io/grant-ledger` 注解中，每次更新携带原资源版本，校验成功应答和写入内容。单条账本最多 192 KiB，等待集合最多 1,024 个绑定。容量不足或冲突时整次拒绝。清单变更前，先撤回全部许可、核对回执并隔离旧签发者，然后切换到新 UID 和更高的分配代际。保持宿主消费账本，确保新许可的 fence 超过已消费值。
+
+```sh
+python3 -m scripts.presets lease --name etrace-grants --uid "$LEDGER_UID"
+python3 -m scripts.presets lease --name etrace-grants --uid "$LEDGER_UID" \
+  --inventory allocation.json --clock clock.json --operation operation.json
+```
+
+### 持有者与额度操作
+
+`operation.json` 为受信的单条命令。首条采用 `{"op":"claim","holder":"issuer-a","term":1,"sequence":1}`。每次成功写入后全局 `sequence` 递增 1。丢失应答时按原始命令重试，重复提交不延长原期限。若其他写入已领先，重新读回账本后核对结果。命令保留上述四个字段，按下表补充其余字段。
+
+| 操作 | 约束 |
+|---|---|
+| `claim` | 旧持有者最后一次脉冲满 15 秒并超过两倍校时误差后，新持有者更换身份并增加一代 `term`。接管操作将旧许可全部标记为撤销，继续保留资源 |
+| `renew` | 当前持有者建议每 5 秒续约。所有新提交均更新持有者脉冲。续约不延长已经发出的许可，许可到期后需撤销、释放并重新申请 |
+| `allocate` | 添加 `requests` 告警数组。先扣除全部现有预留，再按静态模式的故障域隔离和加权轮转规则选择。单张许可的有效窗不超过清单窗口与 `max_ttl_seconds + 5` 秒 |
+| `revoke` | 传入 `binding_id` 及原 `grant_id`。提交撤回状态后仍扣减原有全部资源 |
+| `release` | 同时传入 `binding_id`、`grant_id` 和预先记录的 `receipt_uid`。独立读取回执，核对主 Lease UID、主机启动代际、绑定代际、许可 ID 和 fence。仅在已撤销且观察到监督者的退出回执后释放。超时本身不能释放 |
+| `rebalance` | 添加 `from_cluster`、`to_cluster`、正整数 `slots` 和七维正整数 `resource_vector`。转出方须保留正的容量并覆盖全部存量预留。任一维失败时都不更新。父上限、机架与租户隔离保持不变 |
+
+### 独立监督和强制撤回
+
+在 Agent 的受信 JSON 配置中，为 `static_grant` 增加 `"lease_uid":"主 Lease 的实际 UID"`，使用服务账户独占的 0700 目录存放许可、锁和监督日志。监督者启动并管理自己的 Agent 子进程，替换这个绑定原有的直接启动命令。使用绝对路径。启用前先检查配置和授权挂载。
+
+```sh
+python3 -m scripts.presets grant-watch --name etrace-grants --uid "$LEDGER_UID" \
+  --receipt-uid "$STOP_UID" --clock /run/etrace/clock.json \
+  --agent /usr/local/bin/etrace --config /etc/etrace/local.json
+```
+
+监督者每 500 ms 检查授权，按本机单调时钟发布最多 3 秒的有效脉冲。启用监督的 Agent 会拒绝普通许可、过期脉冲和其他 Lease 的脉冲。一次消费仍由本机持久账本约束，Linux 探针同时检查计划的单调截止。API 分区、时钟失效、显式撤销或许可过期时，监督者先原子写入撤销标志，然后停止自己的子进程。2 秒未退出时强制结束该子进程。观察退出并写入本地日志后才可向专用 Lease 写回执。重新启动基础采集会有短暂间断，强制退出前未同步的记录可能丢失。监督者意外退出后若无法确认旧进程状态，禁止重启发放或自动释放。必须核实进程和内核探针，再由管理员按恢复流程处置。
+
+回滚时先保持续约，撤回并释放现有许可。核对各宿主退出回执、积压数据及剩余时窗，再停用调剂者和监督者。保留旧账本和回执。真实 API 回归可运行 `bash test/presets/run-grant-leases.sh`，使用隔离的 Kubernetes API、etcd 和可暂停的测试子进程。该回归不验证生产 BPF 探针、真实校时精度或多机架断网。

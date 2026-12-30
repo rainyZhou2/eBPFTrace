@@ -164,6 +164,37 @@ TEST_F(StaticGrant, FreezeOrReplacementWithdrawsWithoutRenewal) {
 	EXPECT_FALSE(gate.installed(permit.grant_id, from_unix(100)));
 }
 
+TEST_F(StaticGrant, SupervisedPermitRequiresAFreshPulseFromConfiguredLease) {
+	config.static_grant.lease_uid = "lease-id";
+	install();
+	EXPECT_THROW(consume(), Error);
+	auto pulse = [&](const std::string& uid, Duration ttl) {
+		auto permit = grant;
+		permit["grant_id"] = sha256_hex(grant.dump());
+		const auto end = steady_clock::now() + ttl;
+		io::replace(path,
+		            Json{{"schema", "etrace.supervised-grant/v1"},
+		                 {"lease_uid", uid},
+		                 {"permit", permit},
+		                 {"monotonic_deadline_ns", duration_cast<nanoseconds>(end.time_since_epoch()).count()}}
+		                    .dump());
+	};
+	pulse("another-lease", 2s);
+	EXPECT_THROW(consume(), Error);
+	pulse("lease-id", 5s);
+	EXPECT_THROW(consume(), Error);
+	pulse("lease-id", -1s);
+	EXPECT_THROW(consume(), Error);
+	pulse("lease-id", 2s);
+	auto permit = consume();
+	StaticGrantGate gate(config, "boot-id", "82333");
+	EXPECT_TRUE(gate.installed(permit.grant_id, from_unix(100)));
+	pulse("lease-id", 2s);
+	EXPECT_THROW(consume(), Error);
+	pulse("lease-id", -1s);
+	EXPECT_FALSE(gate.installed(permit.grant_id, from_unix(100)));
+}
+
 TEST_F(StaticGrant, StandaloneHasNoExternalDependency) {
 	config.static_grant = {};
 	const auto window = consume();

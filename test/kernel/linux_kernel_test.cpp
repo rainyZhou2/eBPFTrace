@@ -273,6 +273,9 @@ TEST(LinuxKernel, SharesSchedulerAndKeepsRemainingFutexSubscriberRunning) {
 	EXPECT_FALSE(repeated.start(cfg, duplicate).ok());
 	ASSERT_EQ(pool->subscribers(), 2U);
 	EXPECT_FALSE(one.reconfigure({.policy_epoch = 1, .enabled_sources = {"pthread_lock"}}).ok());
+	one.grant_deadline(std::chrono::steady_clock::now() - 1s);
+	EXPECT_FALSE(one.reconfigure({.policy_epoch = 1, .enabled_sources = {"futex_sync"}}).ok());
+	one.grant_deadline(std::chrono::steady_clock::now() + 10s);
 	for (auto* source : {&one, &two}) {
 		status = source->reconfigure({.policy_epoch = 1, .enabled_sources = {"futex_sync"}});
 		ASSERT_TRUE(status.ok()) << status.message;

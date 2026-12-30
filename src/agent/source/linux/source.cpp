@@ -1071,7 +1071,8 @@ struct Source::Runtime {
 				return Status::Unavailable(caps.sources[id].unavailable_reason());
 		}
 		if (next.enabled.count() > 1)
-			next.expires = Clock::now() + std::chrono::seconds(change.ttl_seconds);
+			next.expires =
+			        std::min(grant_deadline, Clock::now() + std::chrono::seconds(change.ttl_seconds));
 		try {
 			apply(next);
 			return Status::Ok();
@@ -1292,6 +1293,7 @@ struct Source::Runtime {
 	Ring ring{nullptr, ring_buffer__free};
 	Usage usage;
 	Policy policy, current;
+	Clock::time_point grant_deadline = Clock::time_point::max();
 	std::atomic<uint32_t> requested_cap{UINT32_MAX};
 	uint32_t delivery_cap = UINT32_MAX;
 	uint64_t observed = 0;
@@ -1315,6 +1317,14 @@ Source::~Source() {
 bool Source::healthy() const {
 	std::lock_guard lock(mutex_);
 	return runtime_ && !runtime_->closing && !(runtime_->shared && runtime_->shared->failed);
+}
+
+void Source::grant_deadline(Clock::time_point deadline) {
+	std::lock_guard lock(mutex_);
+	if (runtime_) {
+		std::lock_guard guard(runtime_->mu);
+		runtime_->grant_deadline = deadline;
+	}
 }
 
 causality::CapabilitySet Source::capabilities() const {

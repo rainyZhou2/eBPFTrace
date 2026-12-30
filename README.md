@@ -31,6 +31,21 @@
 
 ---
 
+## Diagnose without a backend
+
+Try the [synthetic 84 ms wait](test/toolkit/golden/wait.etrace) with an unprivileged Linux account. For a live recording set `PID` to an authorized process. Run the two capture commands with BPF and performance monitoring permissions on a BTF-enabled host. Keep the output directory private.
+
+```sh
+etrace analyze --input test/toolkit/golden/wait.etrace --format json
+etrace doctor -pid "$PID" -duration 30s -o wait.html -pprof wait.pprof --bundle wait.etrace
+etrace record --pid "$PID" --duration 60s --job train-42.1 --out run.etrace
+etrace inspect --input run.etrace --verify
+etrace report --input run.etrace --out report.html
+```
+
+`PARTIAL` identifies gaps in the evidence. Unmeasured impact stays `null`. [Local recorder and snapshots](scripts/presets/README.md) · [Build profiles, SDK and CLI contracts](sdk/analyze/README.md) · [Format](api/proto/etrace/archive/v1/README.md)
+
+
 **eTrace** is a production-oriented wait-time profiler and heterogeneous causality engine for Linux and GPU workloads. It records where threads block off-CPU, reconstructs multi-hop wakeup chains in kernel context, times host-blocking CUDA/NCCL calls (including CPU-spinning waits), attributes stalls to active OpenTelemetry spans, and builds evidence-graded causal graphs across OS, GPU, and distributed collectives.
 
 ```text

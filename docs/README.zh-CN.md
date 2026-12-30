@@ -31,6 +31,21 @@
 
 ---
 
+## 无后端诊断
+
+先用普通 Linux 账户分析[合成的 84 毫秒等待](../test/toolkit/golden/wait.etrace)。现场录制时，将 `PID` 设为已获授权的目标进程号。在提供 BTF 的主机上，用具备 BPF 和性能监测权限的账户执行两条采集命令，输出目录仅对授权用户开放。
+
+```sh
+etrace analyze --input test/toolkit/golden/wait.etrace --format json
+etrace doctor -pid "$PID" -duration 30s -o wait.html -pprof wait.pprof --bundle wait.etrace
+etrace record --pid "$PID" --duration 60s --job train-42.1 --out run.etrace
+etrace inspect --input run.etrace --verify
+etrace report --input run.etrace --out report.html
+```
+
+`PARTIAL` 会列出缺失证据，未测得的影响保持 `null`。[本地常驻与快照](../scripts/presets/README.md) · [构建、SDK 与输出契约](../sdk/analyze/README.md) · [归档格式](../api/proto/etrace/archive/v1/README.md) · [验收与回滚](reliability.md)
+
+
 **eTrace** 是面向 Linux 与 GPU 负载的生产级等待时间分析器与异构资源因果引擎。它不仅能捕获线程在何处离开 CPU 阻塞、在内核态实时重建多层唤醒链，还能通过 uprobe 追踪会在 CPU 上自旋的 CUDA/NCCL 等待，将等待时间精确归属到活跃的 OpenTelemetry Span，并跨越 OS、GPU 与分布式集合通信构建带证据分级的因果依赖图。
 
 ```text

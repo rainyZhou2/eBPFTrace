@@ -2,7 +2,11 @@
 {{- $fullname := include "etrace.fullname" . -}}
 {{- $ns := .Release.Namespace -}}
 {{- $replicas := int (include "etrace.collectorReplicas" .) -}}
-{{- $needsPlanLease := false }}
+{{- $slots := int .Values.collector.quotaSlots }}
+{{- if and (ne $slots 0) (or (not .Values.causality.enabled) (not .Values.tls.enabled) (not .Values.collector.tenantQuota) (lt $slots $replicas) (gt $slots 32)) }}
+{{- fail "quotaSlots requires TLS, a tenant quota and one slot per active replica up to 32" }}
+{{- end }}
+{{- $needsPlanLease := gt $slots 0 }}
 {{- if and .Values.causality.enabled .Values.tls.enabled }}
   {{- range .Values.causality.evidenceGrants }}
     {{- if eq .provider "etrace-linux" }}
@@ -56,6 +60,18 @@ data:
       {{- end }}
     causality_tenant: "${ETRACE_CAUSALITY_TENANT}"
     fact_policy:
+      {{- if $slots }}
+      quota_slots: {{ $slots }}
+      {{- end }}
+      {{- with .Values.collector.maxJobInflight }}
+      max_job_inflight: {{ . }}
+      {{- end }}
+      {{- with .Values.collector.jobQuota }}
+      job_quota: {{ toJson . }}
+      {{- end }}
+      {{- with .Values.collector.tenantQuota }}
+      tenant_quota: {{ toJson . }}
+      {{- end }}
       plan_k8s_enabled: {{ $needsPlanLease }}
       auto_diagnose: {{ .Values.causality.autoDiagnose }}
       trigger_wait_ns: {{ int64 .Values.causality.triggerWaitNs }}
@@ -89,10 +105,14 @@ data:
         addrs: {{ toJson .Values.clickhouse.addresses }}
         database: {{ .Values.clickhouse.database | quote }}
         cluster: {{ .Values.clickhouse.cluster | quote }}
+        {{- with (include "etrace.liveRoutes" .) }}{{ . | trim | nindent 8 }}{{- end }}
         username: "${CLICKHOUSE_USER}"
         password: "${CLICKHOUSE_PASSWORD}"
         ttl_days: {{ .Values.clickhouse.ttlDays }}
         fact_ttl_days: {{ .Values.clickhouse.factTtlDays }}
+        {{- if .Values.collector.retainBatchRef }}
+        retain_batch_ref: true
+        {{- end }}
         diagnosis_ttl_days: {{ .Values.clickhouse.diagnosisTtlDays }}
         causality_enabled: {{ .Values.causality.enabled }}
         auto_migrate: {{ not (or .Values.clickhouse.migrationJob.enabled .Values.clickhouse.migrationJob.managedByOperator) }}
@@ -117,7 +137,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/config: {{ printf "%s-%v-%v" .Values.global.clusterTier .Values.tls.enabled (toJson .Values.causality) | sha256sum }}
+        checksum/config: {{ printf "%s-%v-%v-%s" .Values.global.clusterTier .Values.tls.enabled (toJson .Values.causality) (toJson (pick .Values.collector "quotaSlots" "tenantQuota" "retainBatchRef")) | sha256sum }}
         checksum/storage: {{ include "etrace.clickhouseConfig" . | sha256sum }}
       labels:
         {{- include "etrace.componentLabels" (dict "root" . "component" "collector") | nindent 8 }}
@@ -313,6 +333,10 @@ spec:
 {{- end }}
 {{- $hpaEnabled := (ne .Values.collector.hpa.enabled nil) | ternary .Values.collector.hpa.enabled (ne .Values.global.clusterTier "small") -}}
 {{- if $hpaEnabled }}
+{{- $maxReplicas := int (default (ternary 24 12 (eq .Values.global.clusterTier "large")) .Values.collector.hpa.maxReplicas) }}
+{{- if and (gt $slots 0) (lt $slots $maxReplicas) }}
+{{- fail "quotaSlots must cover the Collector HPA maximum" }}
+{{- end }}
 ---
 apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
@@ -327,7 +351,7 @@ spec:
     kind: Deployment
     name: {{ $fullname }}-collector
   minReplicas: {{ if ne .Values.collector.hpa.minReplicas nil }}{{ int .Values.collector.hpa.minReplicas }}{{ else }}{{ $replicas }}{{ end }}
-  maxReplicas: {{ if ne .Values.collector.hpa.maxReplicas nil }}{{ int .Values.collector.hpa.maxReplicas }}{{ else if eq .Values.global.clusterTier "large" }}24{{ else }}12{{ end }}
+  maxReplicas: {{ $maxReplicas }}
   metrics:
     - type: Resource
       resource:

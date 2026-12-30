@@ -57,7 +57,14 @@ app.kubernetes.io/component: {{ .component }}
 {{- end -}}
 
 {{- define "etrace.clickhouseConfig" -}}
-{{- toJson (pick .Values.clickhouse "addresses" "database" "cluster" "ttlDays" "factTtlDays" "diagnosisTtlDays" "tlsCASecret" "migrationJob") -}}
+{{- toJson (pick .Values.clickhouse "addresses" "database" "cluster" "ttlDays" "factTtlDays" "diagnosisTtlDays" "tlsCASecret" "migrationJob" "liveRoutes") -}}
+{{- end -}}
+
+{{- define "etrace.liveRoutes" -}}
+{{- with .Values.clickhouse.liveRoutes }}
+{{- if not $.Values.collector.retainBatchRef }}{{ fail "live routes require collector.retainBatchRef" }}{{ end }}
+live_routes: {{ toJson . }}
+{{- end }}
 {{- end -}}
 
 {{- define "etrace.clickhouseSecretName" -}}

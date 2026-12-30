@@ -59,6 +59,14 @@ data:
       require_pod_identity: true
       allowed_probes: {{ toJson .Values.agent.control.allowedProbes }}
       max_sessions: {{ .Values.agent.control.maxSessions }}
+      sdk_receive_batch: {{ .Values.agent.control.sdkReceiveBatch }}
+      {{- with .Values.agent.control.batch }}
+      batch: {{ toJson . }}
+      {{- end }}
+      default_cluster_tier: {{ .Values.global.clusterTier | quote }}
+      {{- with .Values.agent.control.sessionBudget }}
+      session_budget: {{ toJson . }}
+      {{- end }}
       socket_dir: {{ .Values.agent.control.socketDir | quote }}
     {{- end }}
     exporter:

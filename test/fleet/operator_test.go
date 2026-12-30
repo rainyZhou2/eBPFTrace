@@ -336,6 +336,9 @@ func TestCausalityPolicyBindsRunningPodAndArchivesOnCompletion(t *testing.T) {
 	if !ok {
 		t.Fatalf("expected session to be bound on agent")
 	}
+	if sess["cluster_tier"] != "medium" {
+		t.Fatalf("explicit policy tier was lost: %v", sess["cluster_tier"])
+	}
 	if uint32(sess["target_pid"].(float64)) != 54321 {
 		t.Fatalf("expected target_pid=54321, got %v", sess["target_pid"])
 	}
@@ -346,6 +349,20 @@ func TestCausalityPolicyBindsRunningPodAndArchivesOnCompletion(t *testing.T) {
 	}
 	if len(updated.Status.ActiveBindings) != 1 || updated.Status.ActiveBindings[0].TargetPID != 54321 {
 		t.Fatalf("unexpected ActiveBindings: %+v", updated.Status.ActiveBindings)
+	}
+
+	updated.Spec.ClusterTier = ""
+	if err := cli.Update(ctx, &updated); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rec.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "ai-train", Name: "llm-probes"}}); err != nil {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	tier := boundSessions[jobID]["cluster_tier"]
+	mu.Unlock()
+	if tier != "" {
+		t.Fatalf("expected Agent tier inheritance, got %v", tier)
 	}
 
 	// 2. Pod finishes (Succeeded) -> unbinds probes on etrace-agent AND archives diagnosis snapshot!

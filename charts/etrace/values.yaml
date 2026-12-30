@@ -54,6 +54,7 @@ auth:
   controlToken: ""
 
 clickhouse:
+  liveRoutes: []
   addresses:
     - "clickhouse.etrace.svc.cluster.local:9000"
   database: etrace
@@ -121,6 +122,9 @@ agent:
     enabled: true
     port: 9435
     maxSessions: 16
+    sessionBudget: {}
+    sdkReceiveBatch: 1
+    batch: {}
     allowedProbes: [sched_detail, cgroup_quota, futex_sync, block_io, tcp_socket, nvidia_driver, gpu_uvm]
     socketDir: /var/run/etrace/jobs
   # Kernel capability preflight InitContainer verifying /sys/kernel/btf/vmlinux and cgroup v2.
@@ -140,6 +144,11 @@ agent:
 
 collector:
   enabled: true
+  maxJobInflight: 0
+  quotaSlots: 0
+  retainBatchRef: false
+  jobQuota: {}
+  tenantQuota: {}
   # null = auto-derived from global.clusterTier (small: 1, medium: 3, large: 5)
   replicas: null
   otlpHttp:
@@ -164,6 +173,16 @@ graphWorker:
   # Whenever effective replicas > 1, coordination.k8s.io/leases RBAC and lease.k8s_enabled=true are auto-wired.
   replicas: null
   pollInterval: 2s
+  taskTimeoutSeconds: 60
+  taskConcurrency: 1
+  stageResults: false
+  partition:
+    shards: 0
+    minEvents: 35000
+    clusterUID: ""
+    routingEpoch: 0
+    publish: false
+    largeWindows: false
   lease:
     ttl: 30s
     forceK8s: false
@@ -177,6 +196,7 @@ graphWorker:
 query:
   enabled: true
   scopedTokenSecrets: []
+  siteRoutes: []
   # null = auto-derived from global.clusterTier (small: 1, medium: 2, large: 3)
   replicas: null
   service:

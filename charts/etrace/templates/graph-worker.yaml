@@ -58,11 +58,30 @@ data:
       listen: ":9434"
     tenant: "${ETRACE_CAUSALITY_TENANT:?causality tenant is required}"
     poll_interval: {{ .Values.graphWorker.pollInterval }}
+    task_timeout: {{ int .Values.graphWorker.taskTimeoutSeconds }}s
+    task_concurrency: {{ int .Values.graphWorker.taskConcurrency }}
+    {{- if .Values.graphWorker.stageResults }}
+    stage_results: true
+    {{- end }}
+    {{- with .Values.graphWorker.partition }}
+    {{- if and .largeWindows (not .publish) }}{{ fail "large windows require partition publication" }}{{ end }}
+    {{- if or (ne (int .shards) 0) .publish }}
+    {{- if or (not $leaseEnabled) (not $.Values.graphWorker.stageResults) (lt (int .shards) 2) (gt (int .shards) 16) (lt (int .routingEpoch) 1) (lt (int .minEvents) 1) (gt (int .minEvents) 50000) (not (regexMatch "^[A-Za-z0-9._-]{1,128}$" .clusterUID)) }}
+    {{- fail "partition execution requires Kubernetes leases, staged results, bounded shards and a cluster route" }}
+    {{- end }}
+    partition_shards: {{ int .shards }}
+    partition_min_events: {{ int .minEvents }}
+    partition_cluster_uid: {{ .clusterUID | quote }}
+    partition_routing_epoch: {{ int .routingEpoch }}
+    partition_publish: {{ .publish }}
+    partition_large_windows: {{ .largeWindows }}
+    {{- end }}
+    {{- end }}
     lease:
       k8s_enabled: {{ $leaseEnabled }}
       ttl: {{ .Values.graphWorker.lease.ttl }}
       {{- if $leaseEnabled }}
-      namespace: {{ $ns | quote }}
+      k8s_namespace: {{ $ns | quote }}
       {{- end }}
     storage:
       driver: clickhouse
@@ -73,6 +92,11 @@ data:
         addrs: {{ toJson .Values.clickhouse.addresses }}
         database: {{ .Values.clickhouse.database | quote }}
         cluster: {{ .Values.clickhouse.cluster | quote }}
+        {{- with (include "etrace.liveRoutes" .) }}{{ . | trim | nindent 8 }}{{- end }}
+        {{- if .Values.clickhouse.liveRoutes }}
+        fact_ttl_days: {{ .Values.clickhouse.factTtlDays }}
+        retain_batch_ref: true
+        {{- end }}
         username: "${CLICKHOUSE_USER}"
         password: "${CLICKHOUSE_PASSWORD}"
         causality_enabled: true
@@ -110,7 +134,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/config: {{ printf "%s-%v-%d" .Values.global.clusterTier $leaseEnabled $replicas | sha256sum }}
+        checksum/config: {{ printf "%s-%v-%d-%s" .Values.global.clusterTier $leaseEnabled $replicas (toJson (pick .Values.graphWorker "stageResults" "partition" "taskTimeoutSeconds" "taskConcurrency" "pollInterval" "lease")) | sha256sum }}
         checksum/storage: {{ include "etrace.clickhouseConfig" . | sha256sum }}
       labels:
         {{- include "etrace.componentLabels" (dict "root" . "component" "graph-worker") | nindent 8 }}

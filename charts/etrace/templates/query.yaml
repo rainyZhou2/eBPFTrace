@@ -46,6 +46,9 @@ data:
       burst: {{ .Values.query.rateLimit.burst }}
     {{- if and .Values.causality.enabled .Values.tls.enabled }}
     causality_tenant: "${ETRACE_CAUSALITY_TENANT}"
+    {{- with .Values.query.siteRoutes }}
+    site_routes: {{ toJson . }}
+    {{- end }}
     {{- end }}
     storage:
       driver: clickhouse
@@ -56,6 +59,11 @@ data:
         addrs: {{ toJson .Values.clickhouse.addresses }}
         database: {{ .Values.clickhouse.database | quote }}
         cluster: {{ .Values.clickhouse.cluster | quote }}
+        {{- with (include "etrace.liveRoutes" .) }}{{ . | trim | nindent 8 }}{{- end }}
+        {{- if .Values.clickhouse.liveRoutes }}
+        fact_ttl_days: {{ .Values.clickhouse.factTtlDays }}
+        retain_batch_ref: true
+        {{- end }}
         username: "${CLICKHOUSE_USER}"
         password: "${CLICKHOUSE_PASSWORD}"
         max_execution_time: 30s
@@ -98,7 +106,7 @@ spec:
   template:
     metadata:
       annotations:
-        checksum/config: {{ printf "%s-%s-%v-%v" .Values.global.clusterTier .Values.query.traceBackend.driver .Values.tls.enabled .Values.query.scopedTokenSecrets | sha256sum }}
+        checksum/config: {{ printf "%s-%s-%v-%v-%s" .Values.global.clusterTier .Values.query.traceBackend.driver .Values.tls.enabled .Values.query.scopedTokenSecrets (toJson .Values.query.siteRoutes) | sha256sum }}
         checksum/storage: {{ include "etrace.clickhouseConfig" . | sha256sum }}
       labels:
         {{- include "etrace.componentLabels" (dict "root" . "component" "query") | nindent 8 }}

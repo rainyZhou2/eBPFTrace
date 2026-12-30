@@ -48,11 +48,39 @@
         }
       }
     },
+    "graphWorker": {
+      "type": "object",
+      "properties": {
+        "taskConcurrency": {"type": "integer", "minimum": 1, "maximum": 4},
+        "taskTimeoutSeconds": {"type": "integer", "minimum": 1, "maximum": 600},
+        "stageResults": {"type": "boolean"},
+        "partition": {
+          "type": "object",
+          "properties": {
+            "publish": {"type": "boolean"},
+            "largeWindows": {"type": "boolean"}
+          }
+        }
+      }
+    },
     "clickhouse": {
       "type": "object",
       "required": ["addresses", "database"],
       "properties": {
         "tlsCASecret": {"type": "string"},
+        "liveRoutes": {
+          "type": "array", "maxItems": 16,
+          "items": {
+            "type": "object",
+            "required": ["tenant", "job", "cluster_uid", "epoch", "buckets", "begin_ns", "end_ns", "events_v2_read"],
+            "properties": {
+              "begin_ns": {"type": "string", "pattern": "^[1-9][0-9]{0,18}$"},
+              "end_ns": {"type": "string", "pattern": "^[1-9][0-9]{0,18}$"},
+              "events_v2_read": {"const": true},
+              "events_v2_write": {"type": "boolean"}
+            }
+          }
+        },
         "migrationJob": {
           "type": "object",
           "properties": {

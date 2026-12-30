@@ -179,10 +179,6 @@ func (r *CausalityPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 	if sockRoot == "" {
 		sockRoot = "/var/run/etrace/jobs"
 	}
-	tier := policy.Spec.ClusterTier
-	if tier == "" {
-		tier = "medium"
-	}
 
 	for _, prev := range policy.Status.ActiveBindings {
 		if d, ok := desired[prev.PodName]; ok && d.BindingID == prev.BindingID {
@@ -220,7 +216,7 @@ func (r *CausalityPolicyReconciler) Reconcile(ctx context.Context, req ctrl.Requ
 				sdkSock = path.Join(sockRoot, jobID, "events.sock")
 			}
 			bindReq := SessionBindRequest{
-				ClusterTier: tier,
+				ClusterTier: policy.Spec.ClusterTier,
 				TargetPID:   uint32(binding.TargetPID), PodUID: binding.PodUID, ContainerID: binding.ContainerID, BindingID: binding.BindingID,
 				LinuxEvents:     true,
 				Adaptive:        true,

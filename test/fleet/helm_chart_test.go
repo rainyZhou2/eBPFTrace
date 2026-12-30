@@ -469,3 +469,199 @@ func TestFleetMountsAndSingleMigrationOwner(t *testing.T) {
 		}
 	}
 }
+
+func TestHelmFactAdmissionBudgets(t *testing.T) {
+	objects, err := renderChart(t, map[string]interface{}{
+		"global": map[string]interface{}{"clusterTier": "large"},
+		"agent": map[string]interface{}{"control": map[string]interface{}{
+			"sessionBudget":   map[string]interface{}{"events_per_second": 7500},
+			"sdkReceiveBatch": 8,
+			"batch":           map[string]interface{}{"max_events": 512, "max_bytes": 262144, "max_delay": "50ms"},
+		}},
+		"collector": map[string]interface{}{
+			"maxJobInflight": 3,
+			"jobQuota":       map[string]interface{}{"events_per_second": 8000, "burst_events": 4096},
+			"tenantQuota":    map[string]interface{}{"bytes_per_second": 16000000, "burst_bytes": 8388608},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	expected := map[string][]string{
+		"agent.yaml": {"default_cluster_tier: \"large\"", "sdk_receive_batch: 8", `session_budget: {"events_per_second":7500}`,
+			`batch: {"max_bytes":262144,"max_delay":"50ms","max_events":512}`},
+		"collector.yaml": {"max_job_inflight: 3", `job_quota: {"burst_events":4096,"events_per_second":8000}`, `tenant_quota: {"burst_bytes":8388608,"bytes_per_second":16000000}`},
+	}
+	for _, object := range objects {
+		if object.GetKind() != "ConfigMap" {
+			continue
+		}
+		for name, fragments := range expected {
+			data, found, _ := unstructured.NestedString(object.Object, "data", name)
+			if !found {
+				continue
+			}
+			for _, fragment := range fragments {
+				if !strings.Contains(data, fragment) {
+					t.Fatalf("missing %s in %s", fragment, name)
+				}
+			}
+			delete(expected, name)
+		}
+	}
+	if len(expected) != 0 {
+		t.Fatalf("missing chart configuration for %v", expected)
+	}
+}
+
+func TestPartitionWorkerRequiresLeasesAndPinnedRoute(t *testing.T) {
+	route := map[string]interface{}{"shards": 4, "clusterUID": "west-2", "routingEpoch": 3, "publish": true, "largeWindows": true}
+	worker := map[string]interface{}{"partition": route, "replicas": 2}
+	overrides := map[string]interface{}{
+		"graphWorker": worker,
+		"auth":        map[string]interface{}{"existingSecret": "vault-auth"},
+		"clickhouse":  map[string]interface{}{"existingSecret": "vault-ch"},
+	}
+	if _, err := renderChart(t, overrides); err == nil || !strings.Contains(err.Error(), "staged results") {
+		t.Fatalf("unsafe route accepted or wrong error %v", err)
+	}
+	worker["stageResults"] = true
+	worker["taskTimeoutSeconds"] = 601
+	if _, err := renderChart(t, overrides); err == nil || !strings.Contains(err.Error(), "taskTimeoutSeconds") {
+		t.Fatalf("invalid worker timeout accepted %v", err)
+	}
+	worker["taskTimeoutSeconds"] = 150
+	worker["taskConcurrency"] = 5
+	if _, err := renderChart(t, overrides); err == nil || !strings.Contains(err.Error(), "taskConcurrency") {
+		t.Fatalf("invalid worker concurrency accepted %v", err)
+	}
+	worker["taskConcurrency"] = 4
+	objects, err := renderChart(t, overrides)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, object := range objects {
+		config, ok, _ := unstructured.NestedString(object.Object, "data", "graph-worker.yaml")
+		if !ok {
+			continue
+		}
+		for _, key := range []string{"task_timeout: 150s", "task_concurrency: 4", "stage_results: true", "partition_shards: 4", "partition_routing_epoch: 3", "partition_publish: true", "partition_large_windows: true", "k8s_namespace: \"etrace\""} {
+			if !strings.Contains(config, key) {
+				t.Fatalf("missing %s", key)
+			}
+		}
+		return
+	}
+	t.Fatal("missing graph worker configuration")
+}
+
+func TestStorageCutoverChangesEveryConsumerTemplate(t *testing.T) {
+	db := map[string]interface{}{"existingSecret": "vault-ch"}
+	collector := map[string]interface{}{}
+	values := map[string]interface{}{
+		"auth":       map[string]interface{}{"existingSecret": "vault-auth"},
+		"clickhouse": db, "collector": collector,
+	}
+	checksums := func() map[string]string {
+		t.Helper()
+		objects, err := renderChart(t, values)
+		if err != nil {
+			t.Fatal(err)
+		}
+		result := map[string]string{}
+		routed := 0
+		for _, obj := range objects {
+			if routes, enabled := db["liveRoutes"]; enabled && obj.GetKind() == "ConfigMap" {
+				for _, filename := range []string{"collector.yaml", "graph-worker.yaml", "query.yaml"} {
+					document, ok, _ := unstructured.NestedString(obj.Object, "data", filename)
+					if !ok {
+						continue
+					}
+					var cfg map[string]interface{}
+					if err := sigsyaml.UnmarshalStrict([]byte(document), &cfg); err != nil {
+						t.Fatal(err)
+					}
+					live, ok, _ := unstructured.NestedSlice(cfg, "storage", "options", "live_routes")
+					want, err := json.Marshal(routes)
+					if err != nil {
+						t.Fatal(err)
+					}
+					got, err := json.Marshal(live)
+					if err != nil || !ok || !bytes.Equal(got, want) {
+						t.Fatalf("%s lost storage route precision or flags", filename)
+					}
+					routed++
+				}
+			}
+			if obj.GetKind() != "Deployment" && obj.GetKind() != "StatefulSet" {
+				continue
+			}
+			if hash, ok, _ := unstructured.NestedString(obj.Object, "spec", "template", "metadata", "annotations", "checksum/storage"); ok {
+				result[obj.GetName()] = hash
+			}
+		}
+		if _, enabled := db["liveRoutes"]; enabled && routed != 3 {
+			t.Fatalf("routed only %d consumers", routed)
+		}
+		if len(result) != 3 {
+			t.Fatalf("expected three storage consumers, got %v", result)
+		}
+		return result
+	}
+	initial := checksums()
+	route := map[string]interface{}{"tenant": "a", "job": "hot", "cluster_uid": "c", "epoch": 2, "buckets": 16, "begin_ns": "1760000000000000000", "end_ns": "1761000000000000000", "events_v2_read": true}
+	db["liveRoutes"] = []interface{}{route}
+	if _, err := renderChart(t, values); err == nil || !strings.Contains(err.Error(), "retainBatchRef") {
+		t.Fatalf("missing reverse path accepted %v", err)
+	}
+	collector["retainBatchRef"] = true
+	reads := checksums()
+	route["events_v2_write"] = true
+	writes := checksums()
+	for name, hash := range initial {
+		if hash == reads[name] || writes[name] == reads[name] {
+			t.Fatalf("%s did not roll on storage cutover", name)
+		}
+	}
+	delete(db, "liveRoutes")
+	delete(collector, "retainBatchRef")
+	for name, hash := range checksums() {
+		if initial[name] != hash {
+			t.Fatalf("%s rollback drifted", name)
+		}
+	}
+}
+
+func TestTenantSharesCoverAutoscaling(t *testing.T) {
+	collector := map[string]interface{}{"quotaSlots": 5, "retainBatchRef": true, "tenantQuota": map[string]interface{}{"events_per_second": 240000, "burst_events": 240000}}
+	opts := map[string]interface{}{
+		"global":    map[string]interface{}{"clusterTier": "large"},
+		"causality": map[string]interface{}{"planServiceAccount": "plan-budget"},
+		"collector": collector,
+		"query":     map[string]interface{}{"siteRoutes": []interface{}{map[string]interface{}{"job": "east-1", "cluster_uid": "east", "query_origin": "https://east.example.org", "routing_epoch": 1}}},
+	}
+	if _, err := renderChart(t, opts); err == nil || !strings.Contains(err.Error(), "HPA maximum") {
+		t.Fatalf("HPA capacity not checked %v", err)
+	}
+	collector["quotaSlots"] = 24
+	objs, err := renderChart(t, opts)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := 0
+	for _, obj := range objs {
+		for key, values := range map[string][]string{"collector.yaml": {"quota_slots: 24", "plan_k8s_enabled: true", "retain_batch_ref: true"}, "query.yaml": {"site_routes:", "east-1"}} {
+			if config, ok, _ := unstructured.NestedString(obj.Object, "data", key); ok {
+				for _, item := range values {
+					if !strings.Contains(config, item) {
+						t.Fatalf("missing %s", item)
+					}
+				}
+				found++
+			}
+		}
+	}
+	if found != 2 {
+		t.Fatal("missing tenant configuration")
+	}
+}

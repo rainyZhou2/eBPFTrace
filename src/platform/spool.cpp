@@ -105,7 +105,8 @@ Spool::Spool(std::string dir, int64_t max_bytes) : dir_(std::move(dir)), max_byt
 			entries_.push_back(std::move(e));
 		}
 	}
-	std::ranges::sort(entries_, {}, &Entry::name);
+	entries_.sort([](const Entry& a, const Entry& b) { return a.name < b.name; });
+	recent_ = entries_.end();
 	std::ranges::sort(bad_, {}, &Entry::name);
 	count_ = entries_.size();
 	trim_bad();
@@ -142,7 +143,9 @@ void Spool::put(std::string_view data, std::vector<Record>* losses) {
 		errno = err;
 		fail("rename", path);
 	}
-	entries_.push_back({name, static_cast<int64_t>(data.size())});
+	entries_.push_back({name, static_cast<int64_t>(data.size()), Clock::now()});
+	if (recent_ == entries_.end())
+		recent_ = std::prev(entries_.end());
 	size_ += static_cast<int64_t>(data.size());
 	count_ = entries_.size();
 	sync_dir(dir_);
@@ -177,12 +180,18 @@ std::optional<Record> Spool::read(const Entry& e) {
 	return Record{e.name, std::move(data)};
 }
 
-std::optional<Record> Spool::peek() {
+std::optional<Record> Spool::peek(Lane lane, Clock::time_point cutoff) {
 	Permit permit(io_);
+	if (lane != Lane::fifo)
+		while (recent_ != entries_.end() && recent_->queued <= cutoff)
+			++recent_;
 	while (!entries_.empty()) {
-		if (auto r = read(entries_.front()))
+		auto it = lane == Lane::recent ? recent_ : entries_.begin();
+		if (it == entries_.end() || (lane == Lane::backlog && it == recent_))
+			return {};
+		if (auto r = read(*it))
 			return r;
-		remove(0, true);
+		remove(it, true);
 	}
 	return {};
 }
@@ -195,9 +204,10 @@ void Spool::quarantine(const std::string& id) {
 }
 void Spool::erase(const std::string& id, bool damaged) {
 	Permit permit(io_);
-	auto it = std::ranges::find(entries_, id, &Entry::name);
+	auto it = recent_ != entries_.end() && recent_->name == id ? recent_
+	                                                           : std::ranges::find(entries_, id, &Entry::name);
 	if (it != entries_.end())
-		remove(static_cast<size_t>(it - entries_.begin()), damaged);
+		remove(it, damaged);
 }
 
 void Spool::trim(std::vector<Record>* losses) {
@@ -207,13 +217,13 @@ void Spool::trim(std::vector<Record>* losses) {
 		    losses->size() < 256) {
 			auto r = read(entries_.front());
 			if (!r) {
-				remove(0, true);
+				remove(entries_.begin(), true);
 				continue;
 			}
 			captured += r->data.size();
 			losses->push_back(std::move(*r));
 		}
-		remove(0, false);
+		remove(entries_.begin(), false);
 		++evicted_;
 	}
 }
@@ -228,8 +238,8 @@ void Spool::trim_bad() {
 		bad_.pop_front();
 	}
 }
-void Spool::remove(size_t i, bool damaged) {
-	const auto& e = entries_[i];
+void Spool::remove(Entries::iterator it, bool damaged) {
+	const auto& e = *it;
 	auto path = (fs::path(dir_) / e.name).string();
 	if (damaged) {
 		if (::rename(path.c_str(), (path + ".bad").c_str()))
@@ -240,7 +250,9 @@ void Spool::remove(size_t i, bool damaged) {
 	} else if (::unlink(path.c_str()))
 		fail("unlink", path);
 	size_ -= e.size;
-	entries_.erase(entries_.begin() + static_cast<std::ptrdiff_t>(i));
+	if (it == recent_)
+		++recent_;
+	entries_.erase(it);
 	count_ = entries_.size();
 	if (damaged)
 		trim_bad();

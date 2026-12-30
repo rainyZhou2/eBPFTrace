@@ -5,6 +5,8 @@
 #include "causality/v1/service.pb.h"
 
 namespace etrace::agent::delivery {
+class RecoveryBudget;
+class Dispatch;
 
 enum class Destination { collector, history };
 
@@ -13,6 +15,7 @@ enum class Destination { collector, history };
 class Facts {
 public:
 	virtual ~Facts() = default;
+	virtual RecoveryBudget* recovery_budget() const { return nullptr; }
 	virtual int payload_limit() const = 0;
 	virtual Destination destination() const = 0;
 	virtual causality::v1::ContractCapabilities capabilities(std::stop_token stop) = 0;

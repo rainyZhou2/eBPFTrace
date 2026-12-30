@@ -5,7 +5,9 @@
 #include <unistd.h>
 
 #include <fstream>
+#include <semaphore>
 
+#include "agent/delivery/dispatch.h"
 #include "agent/delivery/flow_control.h"
 #include "agent/source/process_scope.h"
 #include "app/agent.h"
@@ -49,18 +51,24 @@ TEST(LiveSchedule, RecoveryReservesTheWholeRecordAcrossRetries) {
 	EXPECT_FALSE(budget.admit(start + 2s, 100));
 	EXPECT_TRUE(budget.admit(start + 2250ms, 100));
 	EXPECT_FALSE(budget.admit(start + 3s, SIZE_MAX));
+	EXPECT_EQ(budget.charged_bytes(), 2048u + 256u + 100u);
 }
 
-class Destination final : public agent::delivery::Facts {
+class Destination : public agent::delivery::Facts {
 public:
+	agent::delivery::RecoveryBudget* recovery_budget() const override { return recovery; }
+	agent::delivery::RecoveryBudget* recovery = nullptr;
 	int payload_limit() const override { return 8 << 20; }
 	agent::delivery::Destination destination() const override { return agent::delivery::Destination::collector; }
 	v1::ContractCapabilities capabilities(std::stop_token) override { return {}; }
 	v1::PlanAssignment poll_plan(std::stop_token, const v1::PlanRequest&) override { return {}; }
 	void report_outcome(std::stop_token, const v1::PlanOutcome&) override { FAIL(); }
 	void export_facts(std::stop_token, const v1::FactBatch& batch) override {
+		if (stop)
+			stop->request_stop();
 		delivered.emplace(batch.batch_id(), batch.SerializeAsString());
 	}
+	std::stop_source* stop = nullptr;
 	std::map<std::string, std::string> delivered;
 };
 
@@ -410,6 +418,83 @@ TEST_F(Forward, OptionalProfilesCannotConsumeReservedFactAndOutcomeCapacity) {
 	EXPECT_EQ(reader.index().frames(0).kind(), pb::PLAN_JOURNAL);
 	EXPECT_EQ(reader.index().frames(1).kind(), pb::FACT_BATCH);
 	EXPECT_EQ(reader.index().frames(2).kind(), pb::BATCH);
+}
+
+TEST_F(Forward, StalledOutcomeCannotBlockFactDeliveryDuringRecovery) {
+	class WaitingDestination final : public Destination {
+	public:
+		void report_outcome(std::stop_token, const v1::PlanOutcome&) override {
+			observed = sent.try_acquire_for(2s);
+			done.release();
+		}
+		void export_facts(std::stop_token, const v1::FactBatch&) override { sent.release(); }
+		std::counting_semaphore<1024> sent{0};
+		std::binary_semaphore done{0};
+		bool observed = false;
+	};
+	const auto path = dir / "remote";
+	const auto key = sha256_hex(facts.job_id + "\n" + meta.host_id()).substr(0, 24);
+	{
+		spool::Spool queue((path / ("outcomes-" + key)).string(), 1 << 20);
+		v1::PlanOutcome outcome;
+		outcome.set_host(meta.host_id());
+		outcome.set_job_id(facts.job_id);
+		outcome.set_observed_ns(unix_nano(now()));
+		queue.put(outcome.SerializeAsString());
+	}
+	agent::delivery::RecoveryBudget budget(1024);
+	auto destination = std::make_unique<WaitingDestination>();
+	auto* remote = destination.get();
+	remote->recovery = &budget;
+	agent::FactRuntime runtime(facts, std::move(destination), meta.host_id(), path.string(), 16 << 20, {}, deps);
+	auto sample = wait();
+	runtime.observe(sample);
+	runtime.finish();
+	std::jthread sender([&](std::stop_token token) { runtime.ship(token); });
+	ASSERT_TRUE(remote->done.try_acquire_for(5s));
+	sender.request_stop();
+	sender.join();
+	EXPECT_TRUE(remote->observed);
+}
+
+TEST_F(Forward, BacklogCannotConsumeTheLiveReservation) {
+	const auto path = dir / "remote";
+	const auto wal = path / ("facts-" + sha256_hex(facts.job_id).substr(0, 24));
+	{
+		spool::Spool queue(wal.string(), 16 << 20);
+		v1::FactBatch batch;
+		batch.set_batch_id("recovered");
+		batch.add_events()->set_provider("test");
+		queue.put(batch.SerializeAsString());
+	}
+	agent::delivery::RecoveryBudget budget(1);
+	ASSERT_TRUE(budget.admit(agent::delivery::RecoveryBudget::Clock::now(), 3600));
+	auto transport = std::make_unique<Destination>();
+	auto* remote = transport.get();
+	remote->recovery = &budget;
+	std::stop_source stop;
+	remote->stop = &stop;
+	{
+		agent::FactRuntime runtime(facts, std::move(transport), meta.host_id(), path.string(), 16 << 20, {},
+		                           deps);
+		auto b = wait();
+		runtime.observe(b);
+		runtime.finish();
+		std::jthread sender([&](std::stop_token token) {
+			std::stop_callback cancel(token, [&] { stop.request_stop(); });
+			runtime.ship(stop.get_token());
+		});
+		EXPECT_TRUE(testing::wait_for([&] { return stop.stop_requested(); }));
+		sender.request_stop();
+		sender.join();
+		ASSERT_EQ(remote->delivered.size(), 1u);
+		EXPECT_FALSE(remote->delivered.contains("recovered"));
+	}
+	spool::Spool retained(wal.string(), 16 << 20);
+	ASSERT_TRUE(retained.peek());
+	v1::FactBatch old;
+	ASSERT_TRUE(old.ParseFromString(retained.peek()->data));
+	EXPECT_EQ(old.batch_id(), "recovered");
 }
 
 TEST_F(Forward, LocalSealDoesNotAcknowledgeRemoteWal) {

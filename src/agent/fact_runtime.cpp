@@ -5,10 +5,13 @@
 #include <algorithm>
 #include <cmath>
 #include <ctime>
+#include <exception>
 #include <format>
 #include <fstream>
 #include <map>
+#include <thread>
 
+#include "agent/delivery/dispatch.h"
 #include "agent/freeze_file.h"
 #include "agent/policy/cluster_profile.h"
 #include "agent/source/linux/catalog.h"
@@ -208,7 +211,9 @@ causality::Status FactRuntime::emit(v1::Event e) {
 	e.mutable_id()->set_source_instance(instance_ + e.id().source_instance());
 	const auto capture = e.capture_ref();
 	const auto source = capture.empty() ? std::string{} : e.probe_source();
-	const auto begin = capture.empty() ? std::nullopt : thread_user_ns();
+	std::optional<uint64_t> begin;
+	if (!capture.empty())
+		begin = thread_user_ns();
 	auto status = pipeline_.emit(std::move(e));
 	if (!capture.empty()) {
 		const auto finish = thread_user_ns();
@@ -353,6 +358,7 @@ void FactRuntime::persist() {
 			}
 		} catch (const Error& e) {
 			failed = true;
+			++failed_writes_;
 			dropped_.Increment(batch.events_size());
 			log_.error("fact persistence failed", {{"err", e}, {"batch", batch.batch_id()}});
 			report_batch_loss(batch, "fact_persistence_uncertain");
@@ -396,6 +402,67 @@ bool FactRuntime::saturated() const {
 	       outcomes_.bytes() >= std::min<int64_t>(max_bytes_, 4 << 20);
 }
 
+FactRuntime::SnapshotProgress FactRuntime::snapshot_barrier(std::stop_token stop, Clock::time_point deadline) {
+	if (transport_->destination() != delivery::Destination::history)
+		throw Error("snapshot barrier requires local FIFO delivery");
+	if (stop.stop_requested() || Clock::now() >= deadline)
+		return {};
+	std::unique_lock lock(barrier_.mutex);
+	if (!barrier_.changed.wait_until(lock, stop, deadline, [&] { return !barrier_.waiting; }))
+		return {};
+	auto lost_facts = [&] { return queue_.evicted() + queue_.corrupted() + pipeline_.dropped_count(); };
+	auto lost_outcomes = [&] { return outcomes_.evicted() + outcomes_.corrupted(); };
+	const auto facts_before = lost_facts(), outcomes_before = lost_outcomes();
+	const auto generation = ++barrier_.requested;
+	if (!flush(stop).ok())
+		return {};
+	barrier_.waiting = true;
+	barrier_.changed.wait_until(lock, stop, deadline, [&] {
+		return barrier_.outcomes >= generation || lost_facts() != facts_before ||
+		       lost_outcomes() != outcomes_before;
+	});
+	barrier_.waiting = false;
+	barrier_.changed.notify_all();
+	const bool fact_loss = lost_facts() != facts_before || write_error_.load();
+	const bool outcome_loss = lost_outcomes() != outcomes_before;
+	return {barrier_.facts >= generation && !fact_loss, barrier_.outcomes >= generation && !outcome_loss, fact_loss,
+	        outcome_loss};
+}
+
+void FactRuntime::advance_snapshot() {
+	const auto generation = barrier_.persisted.load();
+	if (!generation || (generation == barrier_.shipping && barrier_.completed))
+		return;
+	if (generation != barrier_.shipping) {
+		barrier_.shipping = generation;
+		barrier_.pending_facts = queue_.size();
+		barrier_.awaiting_outcomes = true;
+		barrier_.completed = false;
+	}
+	if (barrier_.pending_facts)
+		return;
+	if (barrier_.awaiting_outcomes) {
+		{
+			std::lock_guard lock(barrier_.mutex);
+			barrier_.facts = generation;
+		}
+		// ProbeAccounting bounds unsettled plans at 64. Include corrections unlocked by this fact prefix.
+		for (size_t n = 0; n < 64; ++n)
+			if (!deliver_correction())
+				break;
+		barrier_.pending_outcomes = outcomes_.size();
+		barrier_.awaiting_outcomes = false;
+	}
+	if (!barrier_.pending_outcomes) {
+		barrier_.completed = true;
+		std::lock_guard lock(barrier_.mutex);
+		if (barrier_.outcomes < generation) {
+			barrier_.outcomes = generation;
+			barrier_.changed.notify_all();
+		}
+	}
+}
+
 void FactRuntime::collect(std::stop_token stop) {
 	auto next = Clock::now();
 	heartbeat();
@@ -407,7 +474,13 @@ void FactRuntime::collect(std::stop_token stop) {
 		}
 		if (policy_changed_.exchange(false) || periodic)
 			heartbeat();
+		const auto requested = barrier_.requested.load();
+		const bool snapshot = requested != barrier_.persisted.load();
+		if (snapshot && !flush(stop).ok())
+			break;
 		persist();
+		if (snapshot && !write_error_.load())
+			barrier_.persisted = requested;
 		pipeline_.wait_for_batch(stop, options_.batch.max_delay);
 	} while (!stop.stop_requested());
 }
@@ -442,6 +515,8 @@ void FactRuntime::deliver_outcome(std::stop_token stop) {
 	try {
 		transport_->report_outcome(stop, receipt);
 		outcomes_.ack(record->id);
+		if (barrier_.pending_outcomes)
+			--barrier_.pending_outcomes;
 	} catch (const PermanentError& e) {
 		outcomes_.quarantine(record->id);
 		log_.error("rejected plan outcome", {{"err", e}, {"plan_id", receipt.plan_id()}});
@@ -454,7 +529,7 @@ uint64_t FactRuntime::losses() const {
 
 uint64_t FactRuntime::delivery_losses() const {
 	return pipeline_.dropped_count() + queue_.evicted() + queue_.corrupted() + outcomes_.evicted() +
-	       outcomes_.corrupted() + write_error_.load();
+	       outcomes_.corrupted() + failed_writes_.load();
 }
 
 v1::CaptureTelemetry FactRuntime::telemetry() {
@@ -484,15 +559,17 @@ void FactRuntime::persist_outcome(const v1::PlanOutcome& outcome) {
 	outcomes_.put(bytes);
 }
 
-void FactRuntime::deliver_correction() {
+bool FactRuntime::deliver_correction() {
 	if (auto correction = accounting_.correction()) {
 		persist_outcome(*correction);
 		accounting_.ack_correction(correction->plan_id());
+		return true;
 	}
+	return false;
 }
 
-bool FactRuntime::deliver_facts(std::stop_token stop) {
-	auto record = queue_.peek();
+bool FactRuntime::deliver_facts(std::stop_token stop, delivery::Dispatch& dispatch) {
+	auto record = dispatch.next(queue_);
 	if (!record)
 		return false;
 	v1::FactBatch batch;
@@ -522,19 +599,27 @@ bool FactRuntime::deliver_facts(std::stop_token stop) {
 		}
 	}
 	queue_.ack(record->id);
+	if (barrier_.pending_facts)
+		--barrier_.pending_facts;
 
 	return true;
 }
 
 void FactRuntime::drain(std::stop_token stop) {
+	delivery::Dispatch dispatch(transport_->recovery_budget());
 	int attempt = 0;
 	while (!stop.stop_requested()) {
 		try {
 			deliver_correction();
 			if (outcomes_.size())
 				deliver_outcome(stop);
-			if (!deliver_facts(stop) && outcomes_.size() == 0)
-				return;
+			if (!deliver_facts(stop, dispatch) && outcomes_.size() == 0) {
+				if (!queue_.size())
+					return;
+				if (++attempt > 24 || !sleep_for(stop, 100ms))
+					break;
+				continue;
+			}
 			attempt = 0;
 		} catch (const Error& e) {
 			if (++attempt > 24)
@@ -550,54 +635,92 @@ void FactRuntime::drain(std::stop_token stop) {
 }
 
 void FactRuntime::ship(std::stop_token stop) {
+	auto* recovery = transport_->recovery_budget();
+	delivery::Dispatch dispatch(recovery);
 	auto audit_retry = Clock::time_point::min();
 	int audit_attempt = 0;
+	auto refresh = Clock::time_point::min();
+	auto updates = [&](std::stop_token stop) {
+		if ((socket_ || coverage_) && Clock::now() >= refresh) {
+			refresh = Clock::now() + 30s;
+			try {
+				publish_capabilities(stop);
+			} catch (const std::exception& e) {
+				log_.warn("SDK capability publication failed", {{"err", e}});
+			}
+		}
+		if (Clock::now() >= audit_retry) {
+			try {
+				deliver_correction();
+				if (outcomes_.size())
+					deliver_outcome(stop);
+				audit_attempt = 0;
+			} catch (const std::exception& e) {
+				if (stop.stop_requested())
+					return;
+				log_.warn("retrying plan outcome", {{"err", e}});
+				audit_retry = Clock::now() + retry_.delay(audit_attempt);
+				audit_attempt = std::min(30, audit_attempt + 1);
+			}
+		}
+	};
+
+	// A stalled recovery RPC must not hold the outcome WAL. Local snapshots
+	// instead use the same FIFO owner for the two prefixes.
+	std::stop_source cancellation;
+	std::stop_callback cancel(stop, [&] { cancellation.request_stop(); });
+	const auto token = cancellation.get_token();
+	std::exception_ptr failure;
+	std::jthread receipts;
+	if (recovery && transport_->destination() == delivery::Destination::collector) {
+		receipts = std::jthread([&](std::stop_token lifetime) {
+			std::stop_callback shutdown(lifetime, [&] { cancellation.request_stop(); });
+			try {
+				while (!token.stop_requested()) {
+					updates(token);
+					if (!sleep_for(token,
+					               outcomes_.size() && Clock::now() >= audit_retry ? 1ms : 100ms))
+						break;
+				}
+			} catch (...) {
+				failure = std::current_exception();
+				cancellation.request_stop();
+			}
+		});
+	}
 	int attempt = 0;
 	uint64_t corrupt = 0;
-	auto refresh = Clock::time_point::min();
-	while (!stop.stop_requested()) {
+	while (!token.stop_requested()) {
 		try {
-			if ((socket_ || coverage_) && Clock::now() >= refresh) {
-				refresh = Clock::now() + 30s;
-				try {
-					publish_capabilities(stop);
-				} catch (const std::exception& e) {
-					log_.warn("SDK capability publication failed", {{"err", e}});
-				}
-			}
-			if (Clock::now() >= audit_retry) {
-				try {
-					deliver_correction();
-					if (outcomes_.size())
-						deliver_outcome(stop);
-					audit_attempt = 0;
-				} catch (const std::exception& e) {
-					if (stop.stop_requested())
-						return;
-					log_.warn("retrying plan outcome", {{"err", e}});
-					audit_retry = Clock::now() + retry_.delay(audit_attempt);
-					audit_attempt = std::min(30, audit_attempt + 1);
-				}
+			if (!receipts.joinable()) {
+				advance_snapshot();
+				updates(token);
 			}
 			if (auto count = queue_.corrupted(); count > corrupt) {
 				report_loss("corrupt_fact_record", count - corrupt);
 				corrupt = count;
 			}
-			if (!deliver_facts(stop)) {
-				sleep_for(stop, 100ms);
+			if (!deliver_facts(token, dispatch)) {
+				sleep_for(token, 100ms);
 				continue;
 			}
+			dispatch.delivered();
 			attempt = 0;
 		} catch (const std::exception& e) {
-			if (stop.stop_requested())
-				return;
+			if (token.stop_requested())
+				break;
 			retries_.Increment();
-			log_.warn("retrying fact delivery", {{"err", e}, {"attempt", attempt}});
-			if (!retry_.wait(stop, attempt))
-				return;
+			log_.warn("retrying fact delivery",
+			          {{"err", e}, {"attempt", attempt}, {"replay", dispatch.replaying()}});
+			dispatch.failed(retry_);
+			sleep_for(token, 10ms);
 			attempt = std::min(30, attempt + 1);
 		}
 	}
+	if (receipts.joinable())
+		receipts.join();
+	if (failure)
+		std::rethrow_exception(failure);
 }
 
 void FactRuntime::control(std::stop_token stop) {

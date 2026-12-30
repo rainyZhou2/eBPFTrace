@@ -3,6 +3,7 @@
 #include <format>
 #include <thread>
 
+#include "agent/delivery/dispatch.h"
 #include "etrace/v1/ingest.pb.h"
 #include "platform/hex.h"
 #include "wire/wire.h"
@@ -119,13 +120,17 @@ void Pipeline::collect(Time start, Time end) {
 }
 
 void Pipeline::ship(std::stop_token st) {
+	delivery::Dispatch dispatch(c_.recovery.get());
 	int attempt = 0;
 	while (!st.stop_requested()) {
 		try {
-			auto rec = c_.queue->peek();
+			constexpr size_t envelope = 6;
+			auto rec = dispatch.next(*c_.queue, envelope);
 			if (!rec) {
 				std::unique_lock lock(wake_mu_);
-				if (!wake_cv_.wait(lock, st, [this] { return wake_; })) {
+				if (c_.queue->size()) {
+					wake_cv_.wait_for(lock, st, 100ms, [this] { return wake_; });
+				} else if (!wake_cv_.wait(lock, st, [this] { return wake_; })) {
 					return;
 				}
 				wake_ = false;
@@ -134,11 +139,13 @@ void Pipeline::ship(std::stop_token st) {
 			try {
 				deliver(st, *rec);
 				c_.queue->ack(rec->id);
+				dispatch.delivered();
 				exported_.Add({{"result", "ok"}}).Increment();
 				attempt = 0;
 			} catch (const PermanentError& e) {
 				log_.error("dropping rejected batch", {{"record", rec->id}, {"err", e}});
 				c_.queue->ack(rec->id);
+				dispatch.delivered();
 				exported_.Add({{"result", "dropped"}}).Increment();
 				attempt = 0;
 			} catch (const std::exception& e) {
@@ -148,9 +155,7 @@ void Pipeline::ship(std::stop_token st) {
 				exported_.Add({{"result", "retry"}}).Increment();
 				log_.warn("export failed, will retry",
 				          {{"record", rec->id}, {"attempt", attempt}, {"err", e}});
-				if (!c_.retry.wait(st, attempt)) {
-					return;
-				}
+				dispatch.failed(c_.retry);
 				attempt = std::min(attempt + 1, 30);
 			}
 		} catch (const std::exception& e) {

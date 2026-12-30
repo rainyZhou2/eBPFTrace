@@ -27,6 +27,7 @@ void decode_fields(config::Fields& f, Options& o);
 class Exporter : public agent::Exporter, public delivery::Facts {
 public:
 	explicit Exporter(Options o);
+	delivery::RecoveryBudget* recovery_budget() const override { return opts_.recovery.get(); }
 	int payload_limit() const override { return opts_.max_send_msg_bytes; }
 	delivery::Destination destination() const override { return delivery::Destination::collector; }
 	void export_batch(std::stop_token st, const model::Batch& b) override;

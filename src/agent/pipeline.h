@@ -18,6 +18,9 @@
 #include "platform/telemetry.h"
 
 namespace etrace::agent {
+namespace delivery {
+class RecoveryBudget;
+}
 
 struct PipelineConfig {
 	model::Resource resource;
@@ -30,6 +33,7 @@ struct PipelineConfig {
 	log::Logger log = log::Logger::discard();
 	std::function<void(model::Batch&)> observe;
 	delivery::Mirror* mirror = nullptr;
+	std::shared_ptr<delivery::RecoveryBudget> recovery;
 };
 
 // Pipeline decouples collection from delivery through a durable queue:

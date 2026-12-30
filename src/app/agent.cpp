@@ -224,6 +224,7 @@ void run(std::stop_token st, const Config& cfg) {
 	else
 		pc.exporter = etrace::agent::new_exporter(cfg.exporter, deps);
 	pc.queue = &queue;
+	pc.recovery = recovery;
 	pc.retry = cfg.retry;
 	pc.log = log;
 	std::unique_ptr<etrace::agent::FactRuntime> facts;

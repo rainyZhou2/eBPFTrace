@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <functional>
 
 #include "agent/delivery/facts.h"
@@ -29,6 +30,11 @@ public:
 	void ship(std::stop_token stop);
 	void publish_capabilities(std::stop_token stop);
 	void drain(std::stop_token stop);
+	struct SnapshotProgress {
+		bool facts = false, outcomes = false;
+		bool fact_loss = false, outcome_loss = false;
+	};
+	SnapshotProgress snapshot_barrier(std::stop_token stop, std::chrono::steady_clock::time_point deadline);
 	uint64_t losses() const;
 	uint64_t delivery_losses() const;
 	causality::v1::CaptureTelemetry telemetry();
@@ -48,9 +54,10 @@ private:
 	causality::Status flush(std::stop_token stop) override;
 	void heartbeat();
 	void persist();
+	void advance_snapshot();
 	void deliver_outcome(std::stop_token stop);
-	bool deliver_facts(std::stop_token stop);
-	void deliver_correction();
+	bool deliver_facts(std::stop_token stop, delivery::Dispatch& dispatch);
+	bool deliver_correction();
 	void persist_outcome(const causality::v1::PlanOutcome& outcome);
 	void sample_clock();
 	void report_loss(std::string reason, uint64_t count);
@@ -74,12 +81,24 @@ private:
 	policy::ProbeAccounting accounting_;
 	std::atomic<bool> write_error_{false}, capture_allowed_{false}, policy_changed_{false};
 	std::atomic<uint64_t> event_count_{0}, exported_bytes_{0};
+	struct SnapshotBarrier {
+		std::atomic<uint64_t> requested{0}, persisted{0};
+		std::mutex mutex;
+		std::condition_variable_any changed;
+		uint64_t facts = 0, outcomes = 0;
+		bool waiting = false;
+		// Only the FIFO shipper owns the two outstanding prefixes and their generation.
+		uint64_t shipping = 0;
+		size_t pending_facts = 0, pending_outcomes = 0;
+		bool awaiting_outcomes = false;
+		bool completed = false;
+	} barrier_;
 	std::mutex telemetry_mutex_;
 	causality::v1::CaptureTelemetry telemetry_;
 	causality::v1::PlanAssignment feedback_;
 	prometheus::Gauge& synced_;
 	prometheus::Gauge& clock_error_;
-	std::atomic<uint64_t> gaps_{0};
+	std::atomic<uint64_t> gaps_{0}, failed_writes_{0};
 	prometheus::Family<prometheus::Histogram>& apply_latency_;
 	prometheus::Counter& persisted_;
 	prometheus::Counter& dropped_;

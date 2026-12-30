@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <mutex>
 #include <vector>
@@ -18,12 +19,15 @@ class RecoveryBudget {
 public:
 	using Clock = std::chrono::steady_clock;
 	explicit RecoveryBudget(uint64_t bytes_per_second);
+	bool ready(Clock::time_point now);
 	bool admit(Clock::time_point now, size_t bytes);
+	uint64_t charged_bytes() const noexcept { return charged_.load(std::memory_order_relaxed); }
 
 private:
 	std::mutex mutex_;
 	Clock::time_point next_{};
 	const uint64_t rate_;
+	std::atomic<uint64_t> charged_{0};
 };
 
 class FlowControl {

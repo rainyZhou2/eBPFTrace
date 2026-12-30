@@ -1,8 +1,10 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <deque>
+#include <list>
 #include <optional>
 #include <semaphore>
 #include <string>
@@ -19,9 +21,12 @@ struct Record {
 // One writer process owns each directory. Record contents remain readable by older agents.
 class Spool {
 public:
+	using Clock = std::chrono::steady_clock;
+	enum class Lane { fifo, recent, backlog };
 	Spool(std::string dir, int64_t max_bytes);
 	void put(std::string_view data, std::vector<Record>* evictions = nullptr);
-	std::optional<Record> peek();
+	// A single consumer may advance the recent cutoff. Reopened records are backlog.
+	std::optional<Record> peek(Lane lane = Lane::fifo, Clock::time_point cutoff = {});
 	void ack(const std::string& id);
 	void quarantine(const std::string& id);
 	size_t size() const { return count_.load(); }
@@ -33,8 +38,10 @@ private:
 	struct Entry {
 		std::string name;
 		int64_t size;
+		Clock::time_point queued = Clock::time_point::min();
 	};
-	void remove(size_t i, bool damaged);
+	using Entries = std::list<Entry>;
+	void remove(Entries::iterator it, bool damaged);
 	void erase(const std::string& id, bool damaged);
 	void trim(std::vector<Record>*);
 	void trim_bad();
@@ -44,7 +51,8 @@ private:
 	std::binary_semaphore io_{1};
 	std::atomic<size_t> count_{0};
 	std::atomic<int64_t> size_{0};
-	std::deque<Entry> entries_;
+	Entries entries_;
+	Entries::iterator recent_ = entries_.end();
 	std::deque<Entry> bad_;
 	int64_t bad_bytes_ = 0;
 	std::atomic<uint64_t> evicted_{0}, corrupted_{0};

@@ -83,14 +83,20 @@ RecoveryBudget::RecoveryBudget(uint64_t bytes_per_second) : rate_(bytes_per_seco
 		throw Error("invalid recovery byte rate");
 }
 
+bool RecoveryBudget::ready(Clock::time_point now) {
+	std::lock_guard lock(mutex_);
+	return now >= next_;
+}
+
 bool RecoveryBudget::admit(Clock::time_point now, size_t bytes) {
-	if (!bytes || bytes > (256ULL << 20))
+	if (!bytes || bytes > (256ULL << 20) + UINT8_MAX)
 		return false;
 	const Duration cost(1 + (uint64_t(bytes) * 1000000000 - 1) / rate_);
 	std::lock_guard lock(mutex_);
 	if (now < next_ || now > Clock::time_point::max() - cost)
 		return false;
 	next_ = now + cost;
+	charged_.fetch_add(bytes, std::memory_order_relaxed);
 	return true;
 }
 

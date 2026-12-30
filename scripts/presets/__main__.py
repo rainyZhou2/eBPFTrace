@@ -21,6 +21,13 @@ def main():
     issue = commands.add_parser("allocate")
     for name in ("inventory", "requests", "ledger", "out"):
         issue.add_argument("--" + name, type=Path, required=True)
+    revision = commands.add_parser("revision")
+    revision.add_argument("--name", required=True)
+    revision.add_argument("--uid", required=True)
+    revision.add_argument("--scope", type=Path, required=True)
+    revision.add_argument("--binary", type=Path, required=True)
+    revision.add_argument("--replica", type=Path, action="append", required=True)
+    revision.add_argument("--operation", type=Path)
     lease = commands.add_parser("lease")
     watch = commands.add_parser("grant-watch")
     for command in (lease, watch):
@@ -40,6 +47,9 @@ def main():
     check.add_argument("--html", type=Path)
     args = parser.parse_args()
     try:
+        if args.command == "revision":
+            from .revisions import publish
+            return publish(args)
         if args.command == "allocate":
             from .grant_store import allocate
             return allocate(args)

@@ -246,3 +246,43 @@ The immutable archives can form branches. An external publisher must compare
 the accepted parent ID before advancing a shared head. The CLI neither elects
 a writer nor updates a global head. To roll back, select the previous accepted
 archive ID. Retain the pinned inventories and receipts alongside both revisions.
+
+### Independent membership coverage
+
+Use `etrace.coverage/v2` with the same pinned receipt flags. Add a sixth
+top-level field `authority`. Supply these four extra fields on every stream.
+
+| Fields | Contract |
+| --- | --- |
+| `stream_id`, `generation` | Capture stream and positive decimal writer generation |
+| `received_seq`, `termination` | Received frontier between persisted and last, and `natural_completion` for a closed stream |
+
+The authority carries `tenant`, `job_id`, `run_id`, `group_uuid`, `membership_epoch`,
+`membership_ref`, `ownership_ref`, `begin_ns`, `end_ns` and `members`. The cut
+must lie within one contiguous common interval before the receipt cutoff.
+Each member supplies `rank`, `host_id`, `boot_id`, numeric `target_pid`,
+`process_generation`, `generation`, `device`, `authorization_ref`, `mode`,
+`owner_begin_ns` and `owner_end_ns`. Require exclusive ownership over the
+entire cut and corroborating device evidence for every expected rank. Keep
+the external observer separate from the producers. Authenticate the observer,
+inventory and receipt digest independently of the archive.
+
+A successful check sets `authority_checked_at_merge` on that merge invocation.
+Reopening the file still requires independent verification and preserves
+`portable_reverification_required`. Publication cannot confer trust on a file.
+
+### Large merges
+
+The reader sorts up to 50,000 events or 16 MiB of serialized rows per run,
+spilling through an anonymous temporary file. Budget up to 6 GiB of combined
+temporary reads and writes per job and isolate temporary storage. Run and page
+counts are bounded. Each selected window still observes solver budgets.
+A changed inventory, receipt or policy invalidates prior index reuse. With
+at most 30 percent changed rows, verified unchanged source indices can be
+reused. Gates, selected windows and execution proofs are recomputed.
+`pages.read_bytes` counts scratch reads only. Treat `partition_shadow` as a
+comparison result and preserve gaps when dependency closure cannot be proved.
+
+The optional `scripts.presets revision` publisher uses a dedicated Kubernetes
+Lease and verifies immutable replicas before changing the active revision.
+See the preset guide for access control, deployment and rollback.

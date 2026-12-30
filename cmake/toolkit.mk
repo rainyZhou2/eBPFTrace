@@ -31,6 +31,8 @@ test-local-probe:
 
 test-merge-equivalence: toolkit-build
 	$(TOOLKIT_BUILD) etrace_merge_fixture && python3 test/merge/equivalence.py /build/etrace /build/etrace_merge_fixture'
+	$(IN_BUILDER) python3 -B test/merge/paged.py /build/etrace /build/etrace_merge_fixture
+	$(IN_BUILDER) python3 -B test/merge/publication.py /build/etrace /build/etrace_merge_fixture
 	$(IN_BUILDER) python3 test/toolkit/compat.py /build/etrace
 	python3 -m unittest discover -s benchmark/diagnosis/multihost
 

@@ -186,6 +186,44 @@ message MergeProvenance {
   string previous_archive_id = 9;
   repeated uint32 revised_ranks = 10;
   bool receipt_changed = 11;
+  OfflinePages pages = 12;
+}
+
+message OfflinePages {
+  message Leaf {
+    string input_digest = 1;
+    uint32 rows = 2;
+    uint64 bytes = 3;
+    uint32 dependencies = 4;
+    string index_digest = 5;
+    bytes source_index = 6;
+    string domain_digest = 7;
+    optional sint64 begin_ns = 8;
+    optional sint64 end_ns = 9;
+    uint32 context_rows = 10;
+  }
+  message Selection {
+    string target_digest = 1;
+    uint32 target_page = 2;
+    repeated uint32 consulted_pages = 3;
+    repeated uint32 omitted_pages = 4;
+    bool local_slice = 5;
+  }
+  string algorithm = 1;
+  string policy_digest = 2;
+  repeated Leaf leaves = 3;
+  uint64 unique_events = 4;
+  uint64 spilled_bytes = 5;
+  uint64 changed_rows = 6;
+  uint32 reused_indices = 7;
+  string root_digest = 8;
+  repeated string gaps = 9;
+  uint32 closed_selections = 10;
+  uint64 read_bytes = 11;
+  string inventory_digest = 12;
+  uint32 device_pages = 13;
+  uint32 indexed_memberships = 14;
+  repeated Selection selections = 15;
 }
 
 message CoverageIntersection {

@@ -15,6 +15,7 @@ from scripts.presets.grant_leases import checked, receipt_name, transact
 from scripts.presets.grant_store import read, write
 from scripts.presets.grant_watch import Supervisor
 from scripts.presets.lease_store import ACCOUNT, LeaseStore, RECEIPT, RECORD
+from scripts.presets.revisions import ROUTE, SCOPE, advance
 from test_grants import workload
 
 
@@ -28,6 +29,26 @@ def provision(name, annotations):
 
 
 class KubernetesGrantLease(unittest.TestCase):
+    def test_revision_fails_on_stale_writer_and_reverses_active_only(self):
+        store = provision("etrace-publication", {SCOPE: "b" * 64})
+        snapshot, route = store.fetch(ROUTE)
+        concurrent, _ = store.fetch(ROUTE)
+        initial = dict(archive_id="1" * 64, revision=1, parent="", status="PARTIAL")
+        amend = dict(archive_id="2" * 64, revision=2, parent=initial["archive_id"], status="PARTIAL")
+        operation = dict(request_id="first", action="publish", generation=0, archive_id=initial["archive_id"])
+        store.commit(snapshot, ROUTE, advance(route, operation, initial))
+        with self.assertRaisesRegex(ValueError, "409"):
+            store.commit(concurrent, ROUTE, advance(None, dict(operation, request_id="racer"), initial))
+        doc, route = store.fetch(ROUTE)
+        self.assertEqual(advance(route, operation, initial), route)
+        operation.update(request_id="late", generation=1, archive_id=amend["archive_id"])
+        store.commit(doc, ROUTE, advance(route, operation, amend))
+        doc, route = store.fetch(ROUTE)
+        operation.update(request_id="undo", generation=2, action="rollback", archive_id=initial["archive_id"])
+        store.commit(doc, ROUTE, advance(route, operation, initial))
+        _, result = store.fetch(ROUTE)
+        self.assertEqual((result["generation"], result["active"], result["head"]), (3, initial, amend))
+
     def test_cas_partition_takeover_and_fenced_reassignment(self):
         plan, requests = workload(clusters=2)
         store = provision("etrace-grants", {"etrace.io/grant-inventory": digest(plan)})

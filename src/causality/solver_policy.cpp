@@ -9,7 +9,7 @@ namespace etrace::causality {
 std::string_view device_source_error(std::span<const DeviceSource> registrations) {
 	std::set<std::pair<std::string, std::string>> sources;
 	std::map<std::tuple<std::string, std::string, std::string>, const DeviceSource*> devices;
-	if (registrations.size() > 256)
+	if (registrations.size() > kDeviceSourceLimit)
 		return "too many device coverage sources";
 	for (const auto& d : registrations) {
 		for (const auto* field : {&d.job, &d.host, &d.device, &d.source, &d.attestor})
@@ -96,8 +96,8 @@ bool restore_solver_policy(const v1::WindowInput& input, SolveBudget& budget) {
 	    p.max_candidate_scans() > budget.max_candidate_scans ||
 	    p.max_witness_bytes() > std::min<uint64_t>(budget.max_witness_bytes, p.max_result_bytes() / 4) ||
 	    p.max_ranked_causes() > budget.max_ranked_causes || p.reference_model().size() > 128 ||
-	    p.probe_rotation_seed().size() > 128 || p.devices_size() > 256 || p.previous_unproductive_rounds() > 2 ||
-	    p.previous_gaps_size() > 64 ||
+	    p.probe_rotation_seed().size() > 128 || static_cast<size_t>(p.devices_size()) > kDeviceSourceLimit ||
+	    p.previous_unproductive_rounds() > 2 || p.previous_gaps_size() > 64 ||
 	    std::ranges::any_of(p.previous_gaps(), [](const auto& gap) { return gap.empty() || gap.size() > 128; }))
 		return false;
 	auto b = budget;
@@ -116,7 +116,8 @@ bool restore_solver_policy(const v1::WindowInput& input, SolveBudget& budget) {
 		b.reference_baseline_ns = p.reference_baseline_ns();
 	b.reference_model = p.reference_model();
 	b.device_sources.clear();
-	if (p.trusted_memberships_size() > 256 || std::ranges::any_of(p.trusted_memberships(), [](const auto& digest) {
+	if (static_cast<size_t>(p.trusted_memberships_size()) > kTrustedMembershipLimit ||
+	    std::ranges::any_of(p.trusted_memberships(), [](const auto& digest) {
 		    return digest.size() != 64 || digest.find_first_not_of("0123456789abcdef") != std::string::npos;
 	    }))
 		return false;

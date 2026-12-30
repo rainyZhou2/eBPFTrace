@@ -161,7 +161,16 @@ bool WindowGraph::verifies(const v1::WindowInput& input, const std::vector<std::
 		const auto& id = event.id().source_instance();
 		if (!std::ranges::binary_search(selected, id))
 			return false;
-		observed[id][event.id().sequence() / segment] += sha256_hex(event.SerializeAsString());
+		const auto source = sources_.find(id);
+		if (source == sources_.end())
+			return false;
+		// A byte-limited leaf may end inside a sequence segment. Each cut has its own proof.
+		const auto sequence = event.id().sequence();
+		const auto& proofs = source->second.proofs;
+		const auto next = proofs.upper_bound(sequence);
+		if (next == proofs.begin() || std::prev(next)->first / segment != sequence / segment)
+			return false;
+		observed[id][std::prev(next)->first] += sha256_hex(event.SerializeAsString());
 	}
 	for (const auto& id : selected) {
 		auto item = sources_.find(id);
@@ -174,7 +183,7 @@ bool WindowGraph::verifies(const v1::WindowInput& input, const std::vector<std::
 		if (item->second.proofs.size() != groups.size())
 			return false;
 		for (auto& [first, digest] : item->second.proofs) {
-			auto group = groups.find(first / segment);
+			auto group = groups.find(first);
 			if (group == groups.end() || sha256_hex(group->second) != digest)
 				return false;
 		}

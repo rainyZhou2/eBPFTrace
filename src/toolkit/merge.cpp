@@ -15,9 +15,9 @@
 #include "recorder/validate.h"
 #include "toolkit/coverage_receipt.h"
 #include "toolkit/merge_revision.h"
+#include "toolkit/paged_facts.h"
 #include "toolkit/replay_service.h"
 #include "toolkit/run_inventory.h"
-#include "toolkit/window_builder.h"
 #include "wire/wire.h"
 
 namespace etrace::toolkit {
@@ -25,7 +25,6 @@ namespace {
 namespace pb = recorder::pb;
 namespace f = causality::v1;
 using Gaps = std::set<std::string>;
-using Host = std::pair<std::string, std::string>;
 
 void device_binding(const f::Identity& id, const Member& expected, Gaps& gaps) {
 	if (!causality::stable(id) || expected.device.empty()) {
@@ -87,7 +86,7 @@ std::string event_digest(google::protobuf::io::CodedInputStream& input, std::str
 
 struct MemberEvidence {
 	ClockSamples clocks;
-	std::vector<f::FactBatch> batches;
+	std::set<std::string> sources;
 	bool comparable = true;
 	bool device = false;
 	bool observed = false;
@@ -99,24 +98,10 @@ struct Owner {
 	bool operator==(const Owner&) const = default;
 };
 
-struct Candidate {
-	uint64_t duration = 0;
-	f::WindowInput input;
-	explicit Candidate(f::WindowInput window) : input(std::move(window)) {
-		for (const auto& event : input.events())
-			if (causality::key(event.id()) == causality::key(input.target()) && causality::end(event)) {
-				duration = causality::elapsed(event.stamp(), *causality::end(event)).value_or(0);
-				break;
-			}
-	}
-	bool operator<(const Candidate& other) const {
-		return duration == other.duration
-		               ? causality::key(input.target()) < causality::key(other.input.target())
-		               : duration > other.duration;
-	}
-};
-
 struct MergeState {
+	MergeState(const RunInventory& run, const causality::SolveBudget& budget)
+	    : pages(run.tenant, run.job_id, budget, run.digest) {}
+	PagedFacts pages;
 	std::optional<CoverageReceipt> receipt;
 	pb::RunInventory inventory;
 	pb::MergeProvenance provenance;
@@ -124,10 +109,10 @@ struct MergeState {
 	std::set<std::string> archives;
 	std::map<std::string, std::string> boots;
 	std::map<std::string, Owner> owners;
-	std::map<std::pair<std::string, uint64_t>, std::string> events;
-	std::map<Host, std::vector<f::FactBatch>> groups;
+	std::map<std::string, std::string> domains;
+	std::set<std::string> hosts;
 	std::map<std::tuple<pb::FrameKind, std::string, std::string, std::string>, std::string> profiles;
-	size_t remaining = 128 << 20;
+	size_t owner_remaining = 8 << 20;
 	size_t metadata_remaining = 8 << 20;
 	std::optional<std::string> policy;
 	std::optional<std::string> solver;
@@ -172,7 +157,9 @@ struct MergeState {
 		pb::CoverageLedger ledger;
 		pb::StreamCoverage* stream = nullptr;
 		size_t remaining_bytes = 8 << 20;
-		for (const auto& [id, _] : events) {
+		auto domain = [&](const f::Event& event) { return domains.at(event.id().source_instance()); };
+		pages.seal({}, nullptr, domain, [&](const f::EventId& event_id) {
+			const auto id = causality::key(event_id);
 			checkpoint(budget);
 			if (!stream || stream->stream_id() != id.first) {
 				const auto bytes = id.first.size() + 96;
@@ -180,7 +167,7 @@ struct MergeState {
 					throw Limit("merge source ledger exceeds budget");
 				remaining_bytes -= bytes;
 				stream = ledger.add_streams();
-				stream->set_stream_id(id.first);
+				stream->set_stream_id(event_id.source_instance());
 				stream->set_first_seq(id.second);
 				stream->set_termination("observed_only");
 			} else if (id.second - stream->last_seq() != 1) {
@@ -188,7 +175,10 @@ struct MergeState {
 				gaps.insert("source_sequence_gap");
 			}
 			stream->set_last_seq(id.second);
-		}
+		});
+		provenance.set_duplicates(provenance.duplicates() + pages.duplicates());
+		if (hosts.size() > 1)
+			gaps.insert("isolated_clock_domains");
 		if (receipt)
 			receipt->finish(ledger, provenance, gaps);
 		if (!receipt || !receipt->verified_cut())
@@ -199,15 +189,10 @@ struct MergeState {
 	void facts(const RunInventory& run, const Member& member, const pb::CaptureMetadata& meta,
 	           const pb::FrameEntry& frame, std::string_view bytes, MemberEvidence& evidence,
 	           const causality::SolveBudget& budget) {
-		if (bytes.size() > remaining)
-			throw Limit("merge fact budget exhausted");
-		remaining -= bytes.size();
 		f::FactBatch incoming;
 		recorder::validation::parse(incoming, bytes);
 		google::protobuf::io::CodedInputStream input(reinterpret_cast<const uint8_t*>(bytes.data()),
 		                                             static_cast<int>(bytes.size()));
-		auto& batch = evidence.batches.emplace_back();
-		batch.set_batch_id(incoming.batch_id());
 		for (auto& event : *incoming.mutable_events()) {
 			checkpoint(budget);
 			evidence.observed = true;
@@ -247,17 +232,15 @@ struct MergeState {
 			auto [binding, new_source] = owners.emplace(id.source_instance(), owner);
 			if (!new_source && binding->second != owner)
 				throw InvalidInput("conflicting_source_generation");
-			auto digest = event_digest(input, bytes);
-			auto [it, added] = events.emplace(std::pair{id.source_instance(), id.sequence()}, digest);
-			if (!added) {
-				if (it->second != digest)
-					throw InvalidInput("conflicting_event_ids");
-				provenance.set_duplicates(provenance.duplicates() + 1);
-			} else {
-				if (events.size() > 200000)
-					throw Limit("merge index limit");
-				event.Swap(batch.add_events());
+			if (new_source) {
+				const auto size = id.source_instance().size() + owner.host.size() + owner.boot.size() +
+				                  owner.provider.size() + owner.process.size() + 128;
+				if (size > owner_remaining)
+					throw Limit("merge source budget exhausted");
+				owner_remaining -= size;
 			}
+			evidence.sources.insert(id.source_instance());
+			pages.add(std::move(event), event_digest(input, bytes));
 		}
 	}
 	void read(const RunInventory& run, const Member& member, const recorder::ArchiveReader& reader,
@@ -339,28 +322,14 @@ struct MergeState {
 		if (!evidence.observed)
 			gaps.insert("missing_raw_facts");
 		else {
-			const Host host = evidence.comparable ? Host{} : Host{m.host_id(), m.boot_id()};
-			auto& group = groups[host];
-			for (auto& batch : evidence.batches)
-				group.push_back(std::move(batch));
-		}
-	}
-
-	std::vector<Candidate> windows(const RunInventory& run, const causality::SolveBudget& budget) {
-		if (groups.size() > 1)
-			gaps.insert("isolated_clock_domains");
-		std::vector<Candidate> output;
-		for (const auto& [_, batches] : groups) {
-			auto local = build_windows(batches, run.tenant, run.job_id, {}, true, budget);
-			for (auto& item : local)
-				output.emplace_back(std::move(item));
-			std::sort(output.begin(), output.end());
-			if (output.size() > 3) {
-				gaps.insert("window_selection_limit");
-				output.erase(output.begin() + 3, output.end());
+			const auto domain = evidence.comparable ? std::string{} : m.host_id();
+			hosts.insert(domain);
+			for (const auto& source : evidence.sources) {
+				auto [existing, added] = domains.emplace(source, domain);
+				if (!added && existing->second != domain)
+					throw InvalidInput("ambiguous source clock domain");
 			}
 		}
-		return output;
 	}
 };
 }  // namespace
@@ -368,7 +337,7 @@ struct MergeState {
 report::Json merge(const std::filesystem::path& manifest, const std::filesystem::path& out,
                    const causality::SolveBudget& budget, const ReceiptInput& receipt, const PreviousMerge& previous) {
 	const auto run = read_inventory(manifest);
-	MergeState state;
+	MergeState state(run, budget);
 	if (receipt.file.empty() != receipt.sha256.empty())
 		throw InvalidInput("supply both coverage receipt and SHA-256");
 	if (!receipt.file.empty())
@@ -418,7 +387,6 @@ report::Json merge(const std::filesystem::path& manifest, const std::filesystem:
 	state.provenance.set_cutoff_ns(std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                                       std::chrono::system_clock::now().time_since_epoch())
 	                                       .count());
-	const auto windows = state.windows(run, budget);
 	const auto coverage = state.observed_coverage(budget);
 	const bool verified_cut = state.receipt && state.receipt->verified_cut();
 	if (!verified_cut) {
@@ -427,17 +395,21 @@ report::Json merge(const std::filesystem::path& manifest, const std::filesystem:
 	} else {
 		state.gaps.insert("portable_reverification_required");
 	}
-	bind_revision(previous, budget, inventory, state.receipt ? &*state.receipt : nullptr, state.provenance,
-	              writer.metadata());
+	const auto prior = bind_revision(previous, budget, inventory, state.receipt ? &*state.receipt : nullptr,
+	                                 state.provenance, writer.metadata());
+	const auto windows = state.pages.windows(true, prior);
+	*state.provenance.mutable_pages() = state.pages.manifest();
+	state.gaps.insert(state.pages.manifest().gaps().begin(), state.pages.manifest().gaps().end());
 	for (const auto& gap : state.gaps) {
 		writer.metadata().add_gaps(gap);
 		state.provenance.add_gaps(gap);
 	}
 	writer.append(pb::RUN_INVENTORY, inventory.SerializeAsString(), run.digest);
 	writer.append(pb::MERGE_PROVENANCE, state.provenance.SerializeAsString(), run.digest);
+	strip_page_indices(*state.provenance.mutable_pages());
 	writer.append(pb::COVERAGE_LEDGER, coverage.SerializeAsString(), run.digest, "observed_sequences");
 	for (auto& w : windows) {
-		auto encoded = w.input.SerializeAsString();
+		auto encoded = w.SerializeAsString();
 		writer.append(pb::WINDOW_INPUT, encoded, sha256_hex(encoded), "window");
 	}
 	checkpoint(budget);

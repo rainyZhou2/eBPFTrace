@@ -204,6 +204,29 @@ f::FactBatch member_archive(const fs::path& dir, const toolkit::RunInventory& ru
 		}
 		frame.set_batch_or_object_id(batch.batch_id());
 		writer.append(frame, batch.SerializeAsString());
+		if (mode == "paged") {
+			auto event = batch.events(0);
+			event.clear_actor();
+			event.clear_resources();
+			auto& execution = *event.mutable_execution();
+			execution.set_kind(f::CPU_EXECUTION);
+			execution.set_predecessors_complete(true);
+			stamp(*execution.mutable_end(), begin_ns + 84000000);
+			for (int source = 3; source >= 0; --source) {
+				event.mutable_id()->set_source_instance("background-" + std::to_string(source));
+				for (int block = 49; block >= 0; --block) {
+					f::FactBatch extra;
+					extra.set_batch_id("page-" + std::to_string(source) + "-" +
+					                   std::to_string(block));
+					for (int n = 1000; n > 0; --n) {
+						event.mutable_id()->set_sequence(block * 1000 + n);
+						*extra.add_events() = event;
+					}
+					frame.set_batch_or_object_id(extra.batch_id());
+					writer.append(frame, extra.SerializeAsString());
+				}
+			}
+		}
 		if (mode == "duplicate" || mode == "conflict") {
 			auto other = batch;
 			other.set_batch_id("retry");

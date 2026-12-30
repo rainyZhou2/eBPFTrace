@@ -48,13 +48,13 @@ bool same_binding(const pb::Member& old, const pb::Member& next) {
 }
 }  // namespace
 
-void bind_revision(const PreviousMerge& previous, const causality::SolveBudget& budget,
-                   const pb::RunInventory& inventory, const CoverageReceipt* receipt, pb::MergeProvenance& next,
-                   pb::CaptureMetadata& meta) {
+recorder::pb::OfflinePages bind_revision(const PreviousMerge& previous, const causality::SolveBudget& budget,
+                                         const pb::RunInventory& inventory, const CoverageReceipt* receipt,
+                                         pb::MergeProvenance& next, pb::CaptureMetadata& meta) {
 	if (previous.file.empty() && previous.archive_id.empty()) {
 		next.set_revision(1);
 		meta.set_revision(1);
-		return;
+		return {};
 	}
 	if (previous.file.empty() || !is_lower_hex(previous.archive_id, 64))
 		throw InvalidInput("supply a previous merge and its pinned archive_id");
@@ -122,5 +122,8 @@ void bind_revision(const PreviousMerge& previous, const causality::SolveBudget& 
 	next.add_parent_digests(reader.id());
 	meta.set_revision(next.revision());
 	meta.add_parent_digests(reader.id());
+	if (next.receipt_changed())
+		return {};
+	return std::move(*parent.mutable_pages());
 }
 }  // namespace etrace::toolkit

@@ -227,3 +227,19 @@ python3 -m scripts.presets smoke --dir deploy-42 --role report --diagnose --html
 采集时每秒读取进程 CPU、RSS 及 /proc/self/io，写入取逻辑和物理增量的较大值。网络计量含应用层 gRPC 重试的请求体，不含 TLS 和网络协议开销。容量规划需另留余量。超过整机预算立即降采，健康满 10 秒恢复，连续超限 10 秒或内存超限时停采。临时录制将撤回记入包内缺口，远端实例在限流时退出就绪并暴露 etrace_agent_host_budget_limited。账本是参与者之间的协作限额，仍需宿主机资源控制和独立 BPF 统计。
 
 先在单机启用并对照负载、丢失和撤回记录。回滚前停止新申请、排空所有参与者，再撤下预算参数，保留现有 WAL 和消费记录。
+
+### 发布与回滚合并包
+
+在受信作业域预建一个专用 Kubernetes Lease。仅给发布者授予该对象的 get 和 update 权限，读者只有 get。独立固定对象 UID，在 `etrace.io/merge-scope` 注解写入作用域 JSON 的规范化 SHA-256。作用域只包含 `tenant`、`job_id`、`run_id` 与 `inventory_digest`，值来自受信清单。规范化采用 `scripts.presets.allocation.digest`。不要与采集授权账本共用 Lease。
+
+先将不可变合并包按 `<archive_id>.etrace` 发布到 2 至 4 个独立的只读挂载目录。每份副本都必须可用且有独立文件身份才能更新指针。运维侧负责跨故障域复制、挂载超时、所有权及保留期。不同 inode 无法证明物理隔离。
+
+```sh
+python3 -m scripts.presets revision --name "$LEASE" --uid "$UID_PIN" \
+  --scope /etc/etrace/run-scope.json --binary /opt/etrace/bin/etrace \
+  --replica /srv/evidence-a --replica /srv/evidence-b --operation /run/etrace/update.json
+```
+
+操作文件只包含 `action`、`request_id`、`generation` 与 `archive_id`。初次用 `publish` 和数字 0。后续提交带上当前发布代次和新的请求标识，新修订的父摘要须匹配历史最高修订。使用 `rollback` 只能切回上一活动包，保留最高修订和递增代次。写入超时先读回，只有同一代次、请求及内容可安全重试。资源版本冲突或 UID 变化必须重新核对。保留历史包、清单、回执和父链，禁止通过删除 Lease 重置代次。
+
+去掉 `--operation` 可查询当前指针并选择通过校验的副本。使用方读取时再次固定输出的 `active.archive_id`，同时保留 `PARTIAL` 及原始证据限制。并发切换、所有副本损坏或控制面不可用时显式失败。需要脱网复核时应使用先前固定的包及摘要，并注明历史版本。

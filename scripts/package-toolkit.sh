@@ -35,9 +35,9 @@ tools="$dest/share/etrace"
 mkdir -p "$tools/scripts/presets" "$tools/benchmark/diagnosis" "$tools/benchmark/toolkit"
 install -m 644 scripts/presets/{README.md,GRANTS.md,*.py} "$tools/scripts/presets/"
 install -m 644 benchmark/diagnosis/{allocation,assurance,bounded}.py "$tools/benchmark/diagnosis/"
-install -m 644 benchmark/toolkit/{README.md,scheduler.py} "$tools/benchmark/toolkit/"
+install -m 644 benchmark/toolkit/{README.md,scheduler.py,scheduler_tls.py,bundle_transfer.py} "$tools/benchmark/toolkit/"
 install -m 755 benchmark/toolkit/{cluster_capture,cluster_node}.py "$tools/benchmark/toolkit/"
-(cd "$tools" && python3 -B -m scripts.presets --help >/dev/null && python3 -B -m scripts.presets allocate --help >/dev/null && python3 -B benchmark/toolkit/cluster_capture.py --help >/dev/null && python3 -B benchmark/toolkit/cluster_node.py --help >/dev/null)
+(cd "$tools" && python3 -B -m scripts.presets --help >/dev/null && python3 -B -m scripts.presets allocate --help >/dev/null && python3 -B -m scripts.presets revision --help >/dev/null && python3 -B benchmark/toolkit/cluster_capture.py --help >/dev/null && python3 -B benchmark/toolkit/cluster_node.py --help >/dev/null)
 (
     cd "$dest"
     bin/etrace version > VERSION

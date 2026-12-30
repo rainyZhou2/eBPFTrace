@@ -71,8 +71,7 @@ f::WindowInput select_window(const Index& events, const f::Event& target, const 
 		}
 	}
 	for (const auto& [id, e] : events)
-		if (e->has_lifecycle() || e->has_gap() || e->has_capabilities() || e->has_group_membership() ||
-		    e->has_topology_binding() || e->has_coverage_manifest())
+		if (window_context(*e))
 			include(*e);
 	for (const auto& [id, e] : events)
 		include(*e);
@@ -92,6 +91,24 @@ f::WindowInput select_window(const Index& events, const f::Event& target, const 
 	return w;
 }
 }  // namespace
+
+bool window_context(const f::Event& event) {
+	return event.has_lifecycle() || event.has_gap() || event.has_capabilities() || event.has_group_membership() ||
+	       event.has_topology_binding() || event.has_coverage_manifest();
+}
+
+std::optional<uint64_t> target_duration(const f::Event& e) {
+	if (!valid(e) || !(e.has_wait() || e.has_observation() || !latency_kind(e).empty()) || !end(e))
+		return {};
+	const auto& finish = *end(e);
+	auto a = time_range(e.stamp()), b = time_range(finish);
+	const bool local = e.stamp().has_normalized_ns() && finish.has_normalized_ns() &&
+	                   !e.stamp().has_uncertainty_ns() && !finish.has_uncertainty_ns() &&
+	                   e.stamp().normalized_ns() <= finish.normalized_ns() && finish.normalized_ns() < INT64_MAX;
+	if (!local && (!a || !b || a->earliest > b->latest || b->latest == INT64_MAX))
+		return {};
+	return elapsed(e.stamp(), finish);
+}
 
 std::vector<f::WindowInput> build_windows(const std::vector<f::FactBatch>& batches, const std::string& tenant,
                                           const std::string& job, const f::EventId& target, bool truncated,
@@ -118,18 +135,8 @@ std::vector<f::WindowInput> build_windows(const std::vector<f::FactBatch>& batch
 			if (explicit_target) {
 				if (key(e.id()) == key(target) && valid(e))
 					candidates.push_back({0, key(e.id())});
-			} else if (valid(e) && (e.has_wait() || e.has_observation() || !latency_kind(e).empty()) &&
-			           end(e)) {
-				auto d = elapsed(e.stamp(), *end(e));
-				auto a = time_range(e.stamp()), b = time_range(*end(e));
-				const auto& finish = *end(e);
-				const bool local = e.stamp().has_normalized_ns() && finish.has_normalized_ns() &&
-				                   !e.stamp().has_uncertainty_ns() && !finish.has_uncertainty_ns() &&
-				                   e.stamp().normalized_ns() <= finish.normalized_ns() &&
-				                   finish.normalized_ns() < INT64_MAX;
-				if (d && (local || (a && b && a->earliest <= b->latest && b->latest < INT64_MAX)))
-					candidates.push_back({*d, key(e.id())});
-			}
+			} else if (auto duration = target_duration(e))
+				candidates.push_back({*duration, key(e.id())});
 		}
 	if (explicit_target && candidates.empty())
 		throw InvalidInput("target_not_observed");

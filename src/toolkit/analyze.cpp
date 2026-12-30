@@ -5,7 +5,7 @@
 #include "core/causality/facts.h"
 #include "platform/digest.h"
 #include "recorder/validate.h"
-#include "toolkit/window_builder.h"
+#include "toolkit/paged_facts.h"
 
 namespace etrace::toolkit {
 namespace {
@@ -14,73 +14,46 @@ namespace f = causality::v1;
 using causality::SolveBudget;
 using report::Json;
 
-std::vector<f::FactBatch> read_facts(const recorder::ArchiveReader& reader, const SolveBudget& budget) {
-	std::vector<f::FactBatch> batches;
-	size_t remaining = 128 << 20, events = 200000;
-	for (const auto& frame : reader.index().frames()) {
-		checkpoint(budget);
-		if (frame.kind() != pb::FACT_BATCH)
-			continue;
-		if (frame.raw_len() > remaining)
-			throw Limit("derive byte budget exhausted");
-		remaining -= frame.raw_len();
-		auto& b = batches.emplace_back();
-		recorder::validation::parse(b, reader.read(frame.ordinal()));
-		if (static_cast<size_t>(b.events_size()) > events)
-			throw Limit("derive event budget exhausted");
-		events -= b.events_size();
-	}
-	return batches;
-}
-
-std::vector<f::WindowInput> derive(const recorder::ArchiveReader& reader, const Request& req) {
+std::vector<f::WindowInput> derive(const recorder::ArchiveReader& reader, const Request& req, Json& result) {
 	if (req.window || (req.target && (req.impact || !causality::valid(*req.target))))
 		throw InvalidInput("select a single derived target");
+	if (req.impact && !causality::stable(req.impact->resource()))
+		throw InvalidInput("unstable impact resource");
 	const auto& m = reader.metadata();
 	const bool isolated = std::ranges::find(m.gaps(), "isolated_clock_domains") != m.gaps().end();
 	if (isolated && !req.target)
 		throw Unsupported(
 		        "clock domains cannot be combined; select a sealed window or derive from a single host");
-	auto batches = read_facts(reader, req.budget);
-	f::EventId id = req.target.value_or(f::EventId{});
-	if (isolated) {
-		std::string host;
-		for (const auto& batch : batches) {
-			checkpoint(req.budget);
-			for (const auto& event : batch.events()) {
-				if (causality::key(event.id()) != causality::key(id))
-					continue;
-				if (event.host_id().empty() || (!host.empty() && host != event.host_id()))
-					throw InvalidInput("ambiguous clock domain for target");
-				host = event.host_id();
-			}
-		}
-		if (host.empty())
-			throw InvalidInput("unknown target");
-		std::erase_if(batches, [&](const auto& batch) {
-			checkpoint(req.budget);
-			if (batch.events().empty())
-				return true;
-			const auto& origin = batch.events(0).host_id();
-			if (std::ranges::any_of(batch.events(),
-			                        [&](const auto& event) { return event.host_id() != origin; }))
+	PagedFacts pages(m.tenant(), m.job_id(), req.budget, m.inventory_digest());
+	for (const auto& frame : reader.index().frames()) {
+		checkpoint(req.budget);
+		if (frame.kind() != pb::FACT_BATCH)
+			continue;
+		f::FactBatch batch;
+		recorder::validation::parse(batch, reader.read(frame.ordinal()));
+		if (isolated && !batch.events().empty()) {
+			const auto& host = batch.events(0).host_id();
+			if (host.empty() || std::ranges::any_of(batch.events(), [&](const auto& event) {
+				    return event.host_id() != host;
+			    }))
 				throw InvalidInput("mixed hosts in isolated batch");
-			return origin != host;
-		});
+		}
+		for (auto& event : *batch.mutable_events())
+			pages.add(std::move(event));
 	}
-	if (req.impact) {
-		if (!causality::stable(req.impact->resource()))
-			throw InvalidInput("unstable impact resource");
-		for (auto& b : batches)
-			for (auto& e : b.events())
-				if (causality::valid(e) &&
-				    (!causality::valid(id) || causality::key(e.id()) < causality::key(id)))
-					id = e.id();
-		if (!causality::valid(id))
-			throw InvalidInput("missing impact facts");
+	pages.seal(req.target.value_or(f::EventId{}), req.impact ? &*req.impact : nullptr,
+	           [isolated](const f::Event& event) { return isolated ? event.host_id() : std::string{}; });
+	auto windows = pages.windows(m.gaps_size() || m.interrupted() || m.missing_sources_size() ||
+	                             !reader.unknown_kinds().empty());
+	if (pages.manifest().leaves_size() > 1 || pages.manifest().spilled_bytes() || pages.manifest().gaps_size() ||
+	    pages.manifest().device_pages() || pages.manifest().indexed_memberships()) {
+		auto summary = pages.manifest();
+		strip_page_indices(summary);
+		result["pages"] = Json::parse(proto_json(summary));
+		if (pages.folded())
+			result["partition_shadow"] = Json::parse(proto_json(*pages.folded()));
 	}
-	return build_windows(batches, m.tenant(), m.job_id(), id,
-	                     m.gaps_size() || m.interrupted() || m.missing_sources_size(), req.budget);
+	return windows;
 }
 }  // namespace
 
@@ -189,7 +162,10 @@ Json analyze(const recorder::ArchiveReader& reader, const Request& req) {
 		windows.push_back(std::move(row));
 	};
 	if (req.derive) {
-		auto derived = derive(reader, req);
+		auto derived = derive(reader, req, result);
+		if (result.contains("pages"))
+			for (const auto& gap : result.at("pages").at("gaps"))
+				gaps.push_back(gap);
 		for (auto& window : derived) {
 			if (!req.impact)
 				add(window.SerializeAsString(), false);
@@ -246,6 +222,8 @@ Json analyze(const recorder::ArchiveReader& reader, const Request& req) {
 		if (frame.kind() == pb::MERGE_PROVENANCE) {
 			pb::MergeProvenance provenance;
 			recorder::validation::parse(provenance, reader.read(frame.ordinal()));
+			if (provenance.has_pages())
+				strip_page_indices(*provenance.mutable_pages());
 			result["merge"] = Json::parse(proto_json(provenance));
 		}
 	if (!gaps.empty())

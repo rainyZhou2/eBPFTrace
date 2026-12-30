@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")"
 export HOST_ARCH="${HOST_ARCH:-$(uname -m | sed -e 's/x86_64/amd64/' -e 's/aarch64/arm64/')}"
 selected=0
-for flag in "${ETRACE_KERNEL:-0}" "${ETRACE_CPU_BENCH:-0}" "${ETRACE_SCALE:-0}" "${ETRACE_HA:-0}" "${ETRACE_REPLICATED:-0}" "${ETRACE_FAILURES:-0}" "${ETRACE_EVIDENCE:-0}"; do
+for flag in "${ETRACE_KERNEL:-0}" "${ETRACE_CPU_BENCH:-0}" "${ETRACE_SCALE:-0}" "${ETRACE_HA:-0}" "${ETRACE_REPLICATED:-0}" "${ETRACE_SHARDED:-0}" "${ETRACE_FAILURES:-0}" "${ETRACE_EVIDENCE:-0}"; do
     case "$flag" in 1) selected=$((selected + 1)) ;; 0) ;; *) exit 2 ;; esac
 done
 if [ "$selected" -gt 1 ]; then echo "Select one causality test mode" >&2; exit 2; fi
@@ -13,6 +13,9 @@ if [ "${ETRACE_HA:-0}" = 1 ]; then export COMPOSE_FILE=compose.yaml:ha.yaml; fi
 if [ "${ETRACE_EVIDENCE:-0}" = 1 ]; then export COMPOSE_FILE=compose.yaml:evidence.yaml; fi
 if [ "${ETRACE_REPLICATED:-0}" = 1 ]; then
     export COMPOSE_FILE=compose.yaml:replicas.yaml
+fi
+if [ "${ETRACE_SHARDED:-0}" = 1 ]; then
+    export COMPOSE_FILE=compose.yaml:replicas.yaml:two-shards.yaml
 fi
 export COMPOSE_PROJECT_NAME="et-causal-$(openssl rand -hex 8)"
 plan_lease=false
@@ -25,6 +28,7 @@ if [ "${ETRACE_HA:-0}" = 1 ] || [ "${ETRACE_PLAN_LEASE:-0}" = 1 ]; then
         plan_lease=true
     else
         test "$COMPOSE_FILE" = compose.yaml:ha.yaml
+        if [ "${ETRACE_QUOTA_HA:-0}" = 1 ]; then export COMPOSE_FILE="$COMPOSE_FILE:plan-lease.yaml"; fi
     fi
 fi
 export KEYS="$(mktemp -d)"
@@ -43,8 +47,9 @@ if [ "${ETRACE_KERNEL:-0}" = 1 ]; then
     echo "  auto_followups: true" >> "$KEYS/agent.yaml"
     echo "  trigger_ttft_ns: 10000000" >> "$KEYS/agent.yaml"
 fi
-if [ "${ETRACE_REPLICATED:-0}" = 1 ]; then
+if [ "${ETRACE_REPLICATED:-0}" = 1 ] || [ "${ETRACE_SHARDED:-0}" = 1 ]; then
     cp ../../../configs/causality/graph-worker.yaml "$KEYS/worker.yaml"
+    echo "    retain_batch_ref: true" >> "$KEYS/collector.yaml"
     for service in collector query worker; do
         echo "    cluster: diagnostics" >> "$KEYS/$service.yaml"
     done
@@ -78,6 +83,11 @@ fi
             echo '  auto_diagnose: true'
             echo '  trigger_ttft_ns: 10000000'
             echo "  plan_k8s_enabled: $plan_lease"
+        fi
+        if [ "${ETRACE_HA:-0}" = 1 ] && [ "${ETRACE_QUOTA_HA:-0}" = 1 ]; then
+            echo '  plan_k8s_enabled: true'
+            echo '  quota_slots: 2'
+            echo '  tenant_quota: {bytes_per_second: 33554432, burst_bytes: 33554432, events_per_second: 20000, burst_events: 20000}'
         fi
         echo '  evidence_grants:'
     fi
@@ -169,6 +179,38 @@ read_results() {
           GROUP BY tenant,id,revision ORDER BY tenant,id,revision FORMAT JSONEachRow" "$2"
 }
 if [ "${ETRACE_HA:-0}" = 1 ]; then
+    if [ "${ETRACE_QUOTA_HA:-0}" = 1 ]; then
+        docker compose up -d --no-deps --scale collector=2 collector
+        first="$(docker compose ps -q collector | head -1)"
+        second="$(docker compose ps -q collector | tail -1)"
+        test "$first" != "$second"
+        ready() {
+            docker exec "$1" python -c '
+import http.client,sys,time
+for _ in range(35):
+    conn=http.client.HTTPConnection("127.0.0.1",9432,timeout=2)
+    try:
+        conn.request("GET","/readyz")
+        response=conn.getresponse()
+        body=response.read()
+        if response.status==int(sys.argv[1]) and (response.status==200 or b"fact-quota" in body):
+            sys.exit(0)
+    except OSError:
+        pass
+    finally:
+        conn.close()
+    time.sleep(1)
+sys.exit("Collector quota readiness timeout")' "$2"
+        }
+        ready "$first" 200
+        ready "$second" 200
+        docker network disconnect "$KIND_EXPERIMENTAL_DOCKER_NETWORK" "$first"
+        ready "$first" 503
+        ready "$second" 200
+        docker network connect "$KIND_EXPERIMENTAL_DOCKER_NETWORK" "$first"
+        ready "$first" 200
+        echo "Verified quota expiry during isolation and recovery"
+    fi
     run_client &
     client=$!
     wait_marker committed || { docker compose logs --tail 10 worker; exit 1; }
@@ -193,7 +235,7 @@ else
         exit 1
     }
 fi
-if [ "${ETRACE_HA:-0}" = 1 ] || [ "${ETRACE_REPLICATED:-0}" = 1 ] || [ "${ETRACE_FAILURES:-0}" = 1 ]; then
+if [ "${ETRACE_HA:-0}" = 1 ] || [ "${ETRACE_REPLICATED:-0}" = 1 ] || [ "${ETRACE_SHARDED:-0}" = 1 ] || [ "${ETRACE_FAILURES:-0}" = 1 ]; then
     suffix=""
     if [ "${ETRACE_REPLICATED:-0}" = 1 ]; then suffix="_local"; fi
     results="$(read_results clickhouse "$suffix")"
@@ -214,11 +256,29 @@ for group in (pinned, live):
 '
 fi
 if [ "${ETRACE_HA:-0}" = 1 ]; then
+    artifacts=""
+    if [ "${ETRACE_SHARD_HA:-0}" = 1 ]; then
+        artifacts="$(docker compose exec -T clickhouse sh -ec '
+            clickhouse-client --user etrace --password "$CLICKHOUSE_PASSWORD" --receive_timeout 20 --query "$1"
+        ' sh 'SELECT DISTINCT kind,digest FROM etrace.causality_artifacts_v1 WHERE kind IN (6,7,8,9) AND digest=lower(hex(SHA256(data))) FORMAT JSONEachRow')"
+        test -n "$artifacts"
+    fi
     kubectl --request-timeout=15s -n etrace get leases -o json | python3 -c '
 import json, sys
 items = json.load(sys.stdin)["items"]
-assert len(items) == 2
 commits = [json.loads(item["metadata"]["annotations"]["etrace.io/publication"]) for item in items]
+if sys.argv[2]:
+    artifacts = {}
+    for row in map(json.loads, sys.argv[2].splitlines()):
+        artifacts.setdefault(row["kind"], set()).add(row["digest"])
+    plans = artifacts[7]
+    assert len(plans) >= 2 and len(artifacts[9]) == 2 * len(plans)
+    assert len(artifacts[8]) >= 2
+    assert plans | artifacts[9] == {c["digest"] for c in commits if not c.get("root")}
+    commits = [c for c in commits if c.get("root")]
+    assert all(c["root"] in artifacts[6] for c in commits)
+    print("Verified plans, leased shards and staged publications",len(plans),len(artifacts[9]),len(artifacts[6]))
+assert len(commits) == 2
 latest_by_id = {}
 for row in map(json.loads, sys.argv[1].splitlines()):
     latest_by_id[row["id"]] = row
@@ -229,7 +289,7 @@ for latest in latest_by_id.values():
         assert commit["token"] >= 2
     assert commit["cutoff"] == int(latest["input_cutoff"])
 print("PASS: visible revision, cutoff and publication digest match Kubernetes Lease CAS")
-' "$results"
+' "$results" "$artifacts"
 fi
 if [ "${ETRACE_REPLICATED:-0}" = 1 ]; then
     docker compose exec -T replica sh -ec '
@@ -242,4 +302,7 @@ if [ "${ETRACE_REPLICATED:-0}" = 1 ]; then
     replica_results="$(read_results replica _local)"
     test "$results" = "$replica_results"
     echo "PASS: replicas agree on tenant, revision and all input and result digests"
+fi
+if [ "${ETRACE_REPLICATED:-0}" = 1 ] || [ "${ETRACE_SHARDED:-0}" = 1 ]; then
+    sh ./route.sh
 fi

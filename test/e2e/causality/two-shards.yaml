@@ -1,0 +1,7 @@
+services:
+  clickhouse:
+    volumes:
+      - ./two-shards.xml:/etc/clickhouse-server/config.d/cluster.xml:ro
+  replica:
+    volumes:
+      - ./two-shards.xml:/etc/clickhouse-server/config.d/cluster.xml:ro

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""H2 DDP workload task for an existing isolated torchrun allocation."""
+"""Distributed training task for an existing isolated torchrun allocation."""
 
 import argparse
 from datetime import timedelta
@@ -13,6 +13,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from allocation import read_json
 from assurance import cli, digest, encoded, number, parse, read, require, save
 from multihost.plan import validate_lease
+from multihost.training import GPU_HOSTS, layout, train_loss, training_model, visible_entry
 
 
 def check_device(entry):
@@ -20,7 +21,9 @@ def check_device(entry):
     bdf = entry["pci_bdf"].lower()
     info = Path("/proc/driver/nvidia/gpus") / bdf / "information"
     uuids = [
-        line.split(":", 1)[1].strip() for line in info.read_text().splitlines() if line.startswith("GPU UUID:")
+        line.split(":", 1)[1].strip()
+        for line in info.read_text().splitlines()
+        if line.startswith("GPU UUID:")
     ]
     require(uuids == [entry["device_uuid"]], "GPU UUID mismatch")
     numa = int((Path("/sys/bus/pci/devices") / bdf / "numa_node").read_text())
@@ -38,10 +41,9 @@ def run(lease, manifest, output):
     validate_lease(lease, workload, timeout, time.time_ns())
     require(
         manifest["allocation_digest"] == digest(encoded(lease))
-        and workload["stage"] == "H2"
-        and workload["strategy"] == "DDP"
-        and workload["injection"] in ("data_ready", "compute_complete", "none"),
-        "unsupported H2 DDP configuration",
+        and (workload["stage"] in GPU_HOSTS or (workload["stage"] == "H2" and workload["strategy"] == "DDP"))
+        and (workload["injection"] != "before_collective" or workload["strategy"] == "TP"),
+        "unsupported training configuration",
     )
     rank = int(os.environ["RANK"])
     local = int(os.environ["LOCAL_RANK"])
@@ -53,19 +55,14 @@ def run(lease, manifest, output):
         and int(os.environ["MASTER_PORT"]) == lease["master_port"],
         "unapproved rendezvous",
     )
-    (entry,) = [r for r in lease["ranks"] if r["rank"] == rank]
-    visible = os.environ["CUDA_VISIBLE_DEVICES"].split(",")
-    require(
-        local == entry["local_rank"] and local < len(visible) and visible[local] == entry["device_uuid"],
-        "CUDA allocation mismatch",
-    )
+    entry = visible_entry(lease, rank, local, os.environ["CUDA_VISIBLE_DEVICES"].split(","))
+    topology = layout(lease["groups"], workload, rank)
     check_device(entry)
     import torch
     import torch.distributed as dist
-    from torch.nn.parallel import DistributedDataParallel
 
     torch.cuda.set_device(local)
-    torch.manual_seed(workload["workload_seed"])
+    require(torch.cuda.device_count() == workload["job"]["physical_gpus_per_host"], "device count changed")
     device = torch.device("cuda", local)
     step = number(workload["delay_step"], "injection step", 0, workload["steps"] - 1)
     spans, timings = [], []
@@ -73,14 +70,10 @@ def run(lease, manifest, output):
     dist.init_process_group(backend="nccl", timeout=timedelta(seconds=timeout))
     try:
         require(dist.get_rank() == rank and dist.get_world_size() == world, "unexpected training group")
-        model = DistributedDataParallel(
-            torch.nn.Sequential(torch.nn.Linear(256, 256), torch.nn.ReLU(), torch.nn.Linear(256, 256)).to(
-                device
-            ),
-            device_ids=[local],
+        model, tensor_group = training_model(
+            torch, dist, device, topology, workload["workload_seed"], timeout
         )
         optimizer = torch.optim.SGD(model.parameters(), lr=0.001)
-        torch.manual_seed(workload["workload_seed"] + rank)
         for i in range(-workload["warmup"], workload["steps"]):
             require(time.monotonic() < deadline, "measurement deadline")
 
@@ -94,7 +87,7 @@ def run(lease, manifest, output):
             optimizer.zero_grad(set_to_none=True)
             data = torch.randn(128, 256, device=device)
             inject("data_ready")
-            loss = model(data).square().mean()
+            loss = train_loss(model, data, tensor_group, topology.width, inject)
             # The DDP reducer may interleave gradient computation with collective launches.
             loss.backward()
             inject("compute_complete")
@@ -103,7 +96,23 @@ def run(lease, manifest, output):
             if i >= 0:
                 timings.append(time.monotonic_ns() - begin)
         require(bool(spans) == (rank in workload["target_ranks"]), "injection receipt missing")
+        # Consume a world-wide result after the timed steps and outside the injection interval.
+        checksum = torch.tensor([rank + 1], device=device, dtype=torch.int64)
+        dist.all_reduce(checksum)
+        require(
+            checksum.item() == world * (world + 1) // 2 and torch.isfinite(loss).item(),
+            "incomplete collective or invalid loss",
+        )
+        require(time.monotonic() < deadline and time.time_ns() < lease["expires_ns"], "expired measurement")
         result = dict(
+            stage=workload["stage"],
+            strategy=topology.strategy,
+            groups=[dict(group_uuid=uid, membership_epoch=epoch) for uid, epoch in topology.memberships],
+            world_checksum=checksum.item(),
+            node_uid=entry["node_uid"],
+            pid=os.getpid(),
+            pid_namespace=os.stat("/proc/self/ns/pid").st_ino,
+            config_digest=lease["workload_digest"],
             run_id=manifest["run_id"],
             attempt_id=manifest["attempt_id"],
             rank=rank,

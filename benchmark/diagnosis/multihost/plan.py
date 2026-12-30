@@ -9,10 +9,11 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from multihost.membership_check import registered
+from multihost.training import GPU_HOSTS
 from allocation import read_json
 from assurance import cli, config, digest, encoded, identity, number, require, save, sha, token
 
-STAGES = {f"H{i}" for i in range(7)}
+STAGES = {f"H{i}" for i in range(7)} | set(GPU_HOSTS)
 
 
 def validate_lease(lease, workload, duration, now):
@@ -20,7 +21,9 @@ def validate_lease(lease, workload, duration, now):
         lease["isolated"] is True and lease["automatic_expiry"] is True and lease["version"] == 1,
         "dedicated expiring allocation required",
     )
-    require(number(lease["expires_ns"], "lease") >= now + duration * 10**9, "insufficient allocation lifetime")
+    require(
+        number(lease["expires_ns"], "lease") >= now + duration * 10**9, "insufficient allocation lifetime"
+    )
     require(sha(lease["workload_digest"]) == digest(encoded(workload)), "workload not authorized")
     identity(lease, "tenant", "job_id", "allocation_id", "authority", "observer", "rollback")
     require(lease["authority"] != lease["observer"], "observer must be independent")
@@ -49,6 +52,12 @@ def validate_lease(lease, workload, duration, now):
         "target outside job",
     )
     hosts = workload["job"]["hosts"]
+    if workload["stage"] in GPU_HOSTS:
+        require(
+            hosts == GPU_HOSTS[workload["stage"]] and workload["job"]["physical_gpus_per_host"] == 8,
+            "invalid physical GPU geometry",
+        )
+        require(lease.get("independent_device_monitor") is True, "missing device monitor")
     if workload["stage"] == "H2":
         require(
             hosts == 2 and workload["job"]["physical_gpus_per_host"] == 2,

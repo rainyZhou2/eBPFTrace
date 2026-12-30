@@ -125,7 +125,7 @@ jobs:
       - name: Verify portable evidence, recovery and analysis ABI
         run: |
           make test-toolkit-compat test-recorder-recovery test-archive-fuzz test-merge-equivalence test-sdk-bindings BUILDER="${BUILDER_IMAGE}"
-          for suite in benchmark/toolkit benchmark/overhead benchmark/fleet benchmark/diagnosis benchmark/diagnosis/compare; do
+          for suite in benchmark/toolkit benchmark/overhead benchmark/fleet benchmark/diagnosis benchmark/diagnosis/compare benchmark/diagnosis/multihost; do
             python3 -B -m unittest discover -s "$suite"
           done
 

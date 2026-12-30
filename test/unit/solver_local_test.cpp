@@ -933,6 +933,20 @@ TEST_F(LocalSolver, DistributedRunsRecoverOnlyProvenInteriorExits) {
 	EXPECT_EQ(result->critical_path().duration().SerializeAsString(),
 	          cold.critical_path().duration().SerializeAsString());
 	EXPECT_EQ(result->critical_path().duration().upper_ns(), 13u);
+	auto registered = projected;
+	registered.clear_events();
+	SolveBudget registry;
+	for (int i = 0; i < 1024; ++i) {
+		const auto id = std::to_string(i);
+		registry.device_sources.push_back({input.job_id(), "host-" + std::to_string(i / 8), "gpu-" + id, 1,
+		                                   "activity-" + id, 1, "owner-" + id});
+	}
+	const auto disjoint = graph.fold(registered, registry);
+	ASSERT_TRUE(disjoint);
+	EXPECT_EQ(disjoint->SerializeAsString(), result->SerializeAsString());
+	registry.device_sources.back().attestor = first.id().source_instance();
+	registered.clear_events();
+	EXPECT_FALSE(graph.fold(registered, registry));
 	projected.clear_events();
 	*projected.mutable_target() = middle.id();
 	ASSERT_TRUE(graph.expose(projected.target(), {}, load, 1 << 20));

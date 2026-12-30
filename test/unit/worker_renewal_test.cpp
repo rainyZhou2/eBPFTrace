@@ -3,11 +3,14 @@
 #include <condition_variable>
 #include <map>
 #include <mutex>
+#include <nlohmann/json.hpp>
 #include <set>
 #include <sstream>
 #include <thread>
 #include "app/causality.h"
+#include "app/graph_worker.h"
 #include "causality/manifest.h"
+#include "causality/solver_policy.h"
 #include "causality/v1/shadow.pb.h"
 #include "graph_worker/batch.h"
 #include "graph_worker/device_inventory.h"
@@ -109,6 +112,8 @@ protected:
 	std::stop_source stop;
 	std::vector<Artifact> saved, staged;
 	bool stage_results = false;
+	std::string inventory_dir;
+	PartitionOptions partition_options;
 	std::map<std::string, Artifact> shards;
 	bool fail_shard = false;
 	std::optional<v1::Diagnosis> visible, parent;
@@ -147,6 +152,8 @@ protected:
 		WorkerOptions options{
 		        .batch_limit = batch_limit, .max_attempts = 2, .registry = &metrics, .shadow = shadow};
 		options.stage_results = stage_results;
+		options.device_inventory_dir = inventory_dir;
+		options.partition = partition_options;
 		run_worker(stop.get_token(), *this, lease, "tenant", 1ms, {}, options, log::Logger::discard());
 		successes = metrics.counter("etrace_worker_publications_total").Value();
 		backlog_polls = metrics.counter("etrace_worker_backlog_polls_total").Value();
@@ -287,6 +294,75 @@ TEST(WorkerInventory, PinsOnlyAuthorizedOverlappingFramesAtTheRequestCutoff) {
 	EXPECT_TRUE(inventory_at(journal.path(), "tenant", request, 101, {}).empty());
 	std::filesystem::permissions(name, std::filesystem::perms::group_read, std::filesystem::perm_options::add);
 	EXPECT_THROW(inventory_at(journal.path(), "tenant", request, 101, {}), Error);
+}
+
+TEST_F(WorkerRenewal, PagedOwnersArePinnedAtCutoffAndLatePagesChangeOnlyNewRevisions) {
+	testing::TempDir journal;
+	inventory_dir = journal.path();
+	const auto name = inventory_dir + "/" + sha256_hex(std::string("tenant") + char(0) + "job") + ".json";
+	nlohmann::json document{{"tenant", "tenant"}, {"job", "job"}, {"version", 1}};
+	for (int i = 0; i < 1024; ++i) {
+		const auto id = std::to_string(i);
+		nlohmann::json row{{"host", "node-" + std::to_string(i / 8)},
+		                   {"job", "job"},
+		                   {"device", "gpu-" + id},
+		                   {"source", "stream-" + id},
+		                   {"attestor", "owners-" + sha256_hex(id) + "." + sha256_hex("owner-" + id)},
+		                   {"generation", 1},
+		                   {"epoch", 2},
+		                   {"contexts", {22}},
+		                   {"sharing", "mps"},
+		                   {"heartbeat_ttl_ns", 50},
+		                   {"owner_begin_ns", 20},
+		                   {"owner_end_ns", 80}};
+		document["frames"].push_back({{"begin", 10},
+		                              {"end", 100},
+		                              {"published_ns", job.input_cutoff + (i >= 257)},
+		                              {"epoch", 2},
+		                              {"sources", {row}}});
+	}
+	testing::write_file(name, document.dump());
+	std::filesystem::permissions(name, std::filesystem::perms::owner_read | std::filesystem::perms::owner_write);
+	attempt();
+	ASSERT_EQ(writes, 0);
+	ASSERT_EQ(failure, "device_registry_limit");
+	const auto config = config::parse<app::graph_worker::Config>(R"(
+tenant: tenant
+storage:
+  driver: clickhouse
+  options: {addrs: ["localhost:9000"], causality_enabled: true}
+partition_device_pages: true
+)");
+	partition_options = config.partition;
+	attempt();
+	ASSERT_EQ(writes, 1) << failure;
+	ASSERT_EQ(saved.size(), 1u);
+	v1::WindowInput prior;
+	ASSERT_TRUE(prior.ParseFromString(saved.front().data));
+	ASSERT_EQ(prior.solver_policy().devices_size(), 257);
+	job.previous_input_hash = saved.front().digest;
+	job.previous_snapshot_cutoff = job.input_cutoff++;
+	job.revision++;
+	visible.reset();
+	attempt();
+	ASSERT_EQ(writes, 2) << failure;
+	ASSERT_EQ(saved.size(), 1u);
+	v1::WindowInput latest;
+	ASSERT_TRUE(latest.ParseFromString(saved.front().data));
+	ASSERT_EQ(latest.solver_policy().devices_size(), 1024);
+	EXPECT_NE(prior.manifest().policy_digest(), latest.manifest().policy_digest());
+	SolveBudget replay;
+	ASSERT_TRUE(restore_solver_policy(prior, replay));
+	EXPECT_EQ(replay.device_sources.size(), 257u);
+	ASSERT_TRUE(restore_solver_policy(latest, replay));
+	EXPECT_EQ(replay.device_sources.size(), 1024u);
+	document["frames"][1023]["sources"][0]["source"] = document["frames"][0]["sources"][0]["attestor"];
+	testing::write_file(name, document.dump());
+	job.revision++;
+	visible.reset();
+	attempt();
+	EXPECT_EQ(writes, 2);
+	EXPECT_EQ(failure, "device_registry_conflict");
 }
 
 TEST_F(WorkerRenewal, ShadowOnlyReceivesConfirmedSealedRevisions) {

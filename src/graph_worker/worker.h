@@ -26,6 +26,7 @@ struct PartitionOptions {
 	uint64_t routing_epoch = 0;
 	bool publish = false;
 	bool large_windows = false;
+	bool device_pages = false;
 };
 struct WorkerOptions {
 	std::string worker_id = "worker-0";

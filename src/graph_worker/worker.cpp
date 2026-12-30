@@ -21,6 +21,7 @@
 namespace etrace::causality {
 namespace {
 using Clock = std::chrono::steady_clock;
+constexpr size_t snapshot_limit = 33u << 20;
 struct Metrics {
 	prometheus::Counter& failures;
 	prometheus::Counter& lost;
@@ -99,7 +100,7 @@ v1::WindowInput committed_input(Repository& repo, std::string_view tenant, const
 	if (rows.empty())
 		throw PublicationError("committed_snapshot_unavailable", true);
 	v1::WindowInput input;
-	if (rows.size() != 1 || rows.front().data.size() > (33u << 20) ||
+	if (rows.size() != 1 || rows.front().data.size() > snapshot_limit ||
 	    sha256_hex(rows.front().data) != rows.front().digest || !input.ParseFromString(rows.front().data) ||
 	    (input.has_manifest() && input.manifest().cutoff_ns() != job.input_cutoff) || input.revision() ||
 	    input.tenant() != tenant || input.job_id() != job.request.job_id() ||
@@ -226,7 +227,8 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 				}
 			if (!opts.device_inventory_dir.empty()) {
 				budget.device_sources = inventory_at(opts.device_inventory_dir, tenant, job.request,
-				                                     job.input_cutoff, budget.device_sources);
+				                                     job.input_cutoff, std::move(budget.device_sources),
+				                                     opts.partition.device_pages ? &budget : nullptr);
 			}
 			if (work && opts.partition.large_windows) {
 				if (auto selected = work->large_window(budget, frozen, receipt, committed)) {
@@ -294,9 +296,14 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 				pin_feedback(*input.mutable_solver_policy(), *parent, job.request);
 			}
 		}
+		if (static_cast<size_t>(input.solver_policy().devices_size()) > kDeviceSourceLimit &&
+		    input.solver_policy().ByteSizeLong() > budget.max_input_bytes)
+			throw PublicationError("device_registry_limit");
 		if (!pinned)
 			seal_snapshot(input, job.input_cutoff);
 		input.clear_revision();
+		if (input.ByteSizeLong() > snapshot_limit)
+			throw PublicationError("snapshot_size_limit");
 		auto bytes = input.SerializeAsString();
 		auto fingerprint = sha256_hex(bytes);
 		bool same_facts = false;

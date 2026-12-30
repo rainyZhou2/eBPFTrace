@@ -319,7 +319,8 @@ std::optional<v1::WindowInput> ShardWork::large_window(const SolveBudget& budget
 		input.set_end_ns(job_.request.end_ns());
 		input.set_revision(job_.revision);
 		*input.mutable_target() = job_.request.target();
-		if (!job_.request.round() && !budget.reference_baseline_ns && budget.device_sources.empty() &&
+		if (!job_.request.round() && !budget.reference_baseline_ns &&
+		    (budget.device_sources.empty() || opts_.partition.device_pages) &&
 		    graph.expose(
 		            input.target(), budget,
 		            [&](const std::string& proof) {

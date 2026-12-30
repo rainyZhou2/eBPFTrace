@@ -4,6 +4,7 @@
 #include <set>
 #include <tuple>
 #include "causality/manifest.h"
+#include "causality/partition/collective_reduction.h"
 
 namespace etrace::causality {
 std::string_view device_source_error(std::span<const DeviceSource> registrations) {
@@ -88,6 +89,11 @@ bool restore_solver_policy(const v1::WindowInput& input, SolveBudget& budget) {
 	if (!input.has_solver_policy())
 		return true;
 	const auto& p = input.solver_policy();
+	const auto count = static_cast<size_t>(p.devices_size());
+	const bool paged = count > kDeviceSourceLimit;
+	if (paged && (!input.has_manifest() || count > partition::max_shards * kDeviceSourceLimit ||
+	              count > p.max_events() || p.ByteSizeLong() > p.max_input_bytes()))
+		return false;
 	if (p.rule_version() != kExecutionRules || p.algorithm_version() != kSolverAlgorithm || !p.max_events() ||
 	    p.max_events() > budget.max_events || !p.max_edges() || p.max_edges() > budget.max_edges ||
 	    !p.max_input_bytes() || p.max_input_bytes() > budget.max_input_bytes || !p.max_result_bytes() ||
@@ -96,8 +102,8 @@ bool restore_solver_policy(const v1::WindowInput& input, SolveBudget& budget) {
 	    p.max_candidate_scans() > budget.max_candidate_scans ||
 	    p.max_witness_bytes() > std::min<uint64_t>(budget.max_witness_bytes, p.max_result_bytes() / 4) ||
 	    p.max_ranked_causes() > budget.max_ranked_causes || p.reference_model().size() > 128 ||
-	    p.probe_rotation_seed().size() > 128 || static_cast<size_t>(p.devices_size()) > kDeviceSourceLimit ||
-	    p.previous_unproductive_rounds() > 2 || p.previous_gaps_size() > 64 ||
+	    p.probe_rotation_seed().size() > 128 || p.previous_unproductive_rounds() > 2 ||
+	    p.previous_gaps_size() > 64 ||
 	    std::ranges::any_of(p.previous_gaps(), [](const auto& gap) { return gap.empty() || gap.size() > 128; }))
 		return false;
 	auto b = budget;
@@ -141,7 +147,10 @@ bool restore_solver_policy(const v1::WindowInput& input, SolveBudget& budget) {
 		         d.owner_begin_ns(),
 		         d.owner_end_ns()});
 	}
-	if (!device_source_error(b.device_sources).empty())
+	if (paged) {
+		if (partition::partition_inventory(b.device_sources, b).status != partition::Status::ok)
+			return false;
+	} else if (!device_source_error(b.device_sources).empty())
 		return false;
 	budget = std::move(b);
 	return true;

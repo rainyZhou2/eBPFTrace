@@ -5,6 +5,7 @@
 #include <memory>
 #include <set>
 
+#include "causality/partition/collective_reduction.h"
 #include "causality/solver_policy.h"
 #include "graph_worker/batch.h"
 #include "graph_worker/k8s_lease.h"
@@ -55,7 +56,8 @@ void decode_fields(config::Fields& f, Config& c) {
 	        "stage_results", c.stage_results)("partition_shards", c.partition.shards)(
 	        "partition_min_events", c.partition.min_events)("partition_cluster_uid", c.partition.cluster_uid)(
 	        "partition_routing_epoch", c.partition.routing_epoch)("partition_publish", c.partition.publish)(
-	        "partition_large_windows", c.partition.large_windows)("poll_interval", c.poll_interval)(
+	        "partition_large_windows", c.partition.large_windows)(
+	        "partition_device_pages", c.partition.device_pages)("poll_interval", c.poll_interval)(
 	        "max_events", c.budget.max_events)("max_edges", c.budget.max_edges)(
 	        "max_input_bytes", c.budget.max_input_bytes)("lease", c.lease)("task_timeout", c.task_timeout)(
 	        "max_attempts", c.max_attempts)("batch_limit", c.batch_limit)("task_concurrency", c.task_concurrency)(
@@ -89,7 +91,11 @@ void Config::validate() const {
 	    std::ranges::any_of(budget.trusted_memberships,
 	                        [](const auto& digest) { return !is_lower_hex(digest, 64); }))
 		throw Error("invalid trusted membership digest");
-	if (auto error = causality::device_source_error(budget.device_sources); !error.empty())
+	if (partition.device_pages && budget.device_sources.size() > causality::kDeviceSourceLimit) {
+		if (causality::partition::partition_inventory(budget.device_sources, budget).status !=
+		    causality::partition::Status::ok)
+			throw Error("invalid paged device inventory");
+	} else if (auto error = causality::device_source_error(budget.device_sources); !error.empty())
 		throw Error(std::string(error));
 	if (partition.large_windows && !partition.publish)
 		throw Error("large windows require partition publication");

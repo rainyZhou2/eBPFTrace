@@ -231,7 +231,7 @@ Status check_collective(const v1::AggregateNode& node, const SolveBudget& budget
 }
 
 InventoryPages partition_inventory(std::span<const DeviceSource> sources, const SolveBudget& budget) {
-	if (sources.size() > max_shards * page_limit || sources.size() > budget.max_events)
+	if (sources.size() > max_shards * kDeviceSourceLimit || sources.size() > budget.max_events)
 		return {Status::incomplete};
 	using Device = std::tuple<std::string_view, std::string_view, std::string_view>;
 	std::map<Device, std::vector<size_t>> groups;
@@ -272,7 +272,7 @@ InventoryPages partition_inventory(std::span<const DeviceSource> sources, const 
 		if (!added && it->second != physical)
 			return {Status::mismatch};
 		auto& group = groups[physical];
-		if (group.size() == page_limit)
+		if (group.size() == kDeviceSourceLimit)
 			return {Status::incomplete};
 		group.push_back(i);
 	}
@@ -280,7 +280,7 @@ InventoryPages partition_inventory(std::span<const DeviceSource> sources, const 
 	for (const auto& [_, indices] : groups) {
 		if (budget.interrupted())
 			return {Status::interrupted};
-		if (result.pages.empty() || result.pages.back().size() + indices.size() > page_limit) {
+		if (result.pages.empty() || result.pages.back().size() + indices.size() > kDeviceSourceLimit) {
 			if (result.pages.size() == max_shards)
 				return {Status::incomplete};
 			result.pages.emplace_back();

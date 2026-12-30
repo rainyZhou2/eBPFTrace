@@ -127,8 +127,8 @@ v1::Diagnosis compare(const v1::WindowInput& input, const SolveBudget& budget, T
 		return reference;
 	}
 	const auto inventory = partition_inventory(budget.device_sources, budget);
-	if (inventory.status != Status::ok || inventory.pages.size() > 1) {
-		trial.status = inventory.status == Status::ok ? Status::incomplete : inventory.status;
+	if (inventory.status != Status::ok) {
+		trial.status = inventory.status;
 		return reference;
 	}
 	for (const auto& node : reference.aggregate_nodes()) {

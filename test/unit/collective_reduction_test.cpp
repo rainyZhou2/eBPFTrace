@@ -190,7 +190,7 @@ TEST(CollectiveReduction, K22InventoryPagesEnforceDeviceLimitAndCrossPageIdentit
 		sources.push_back({"attempt", "host-" + std::to_string(i / 8), "device-" + suffix, 4,
 		                   "source-" + suffix, 5, "owner-" + suffix});
 	}
-	for (size_t n : {256, 257, 1024}) {
+	for (size_t n : {255, 256, 257, 1024}) {
 		auto result = partition_inventory(std::span(sources).first(n), {});
 		ASSERT_EQ(result.status, Status::ok);
 		EXPECT_EQ(result.pages.size(), (n + 255) / 256);
@@ -210,6 +210,42 @@ TEST(CollectiveReduction, K22InventoryPagesEnforceDeviceLimitAndCrossPageIdentit
 		source.physical_generation = 3;
 	}
 	EXPECT_EQ(partition_inventory(sources, {}).status, Status::incomplete);
+}
+
+TEST(CollectiveReduction, KeepsPhysicalOwnersTogetherAndRejectsCrossPageGenerationAndContextConflicts) {
+	std::vector<DeviceSource> registrations;
+	for (size_t i = 0; i < 257; ++i) {
+		const auto suffix = std::to_string(i);
+		registrations.push_back(
+		        {"job", "node", "gpu-" + suffix, 1, "activity-" + suffix, 1, "attestor-" + suffix});
+	}
+	auto& first = registrations.front();
+	auto& last = registrations.back();
+	for (auto* source : {&first, &last}) {
+		source->physical_device = "z-card";
+		source->physical_generation = 7;
+		source->contexts = {8};
+		source->sharing = "shared";
+		source->owner_begin_ns = 10;
+		source->owner_end_ns = 20;
+	}
+	EXPECT_EQ(partition_inventory(registrations, {}).status, Status::mismatch);
+	last.owner_begin_ns = 20;
+	last.owner_end_ns = 30;
+	const auto packed = partition_inventory(registrations, {});
+	ASSERT_EQ(packed.status, Status::ok);
+	ASSERT_EQ(packed.pages.size(), 2u);
+	EXPECT_EQ(packed.pages.back(), (std::vector<size_t>{0, 256}));
+	last.physical_generation++;
+	EXPECT_EQ(partition_inventory(registrations, {}).status, Status::mismatch);
+	last.physical_generation--;
+	SolveBudget limits;
+	limits.max_input_bytes = 32;
+	EXPECT_EQ(partition_inventory(registrations, limits).status, Status::incomplete);
+	std::stop_source cancelled;
+	limits.stop = cancelled.get_token();
+	cancelled.request_stop();
+	EXPECT_EQ(partition_inventory(registrations, limits).status, Status::interrupted);
 }
 
 TEST(CollectiveReduction, ShadowCrossChecksOriginalSummaryAndRejectsFalseCertainty) {

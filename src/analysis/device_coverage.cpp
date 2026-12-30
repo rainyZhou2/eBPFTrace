@@ -2,6 +2,8 @@
 
 #include <algorithm>
 
+#include "causality/partition/collective_reduction.h"
+#include "causality/solver_policy.h"
 #include "causality/window.h"
 #include "platform/digest.h"
 
@@ -386,34 +388,35 @@ std::string_view verify_segments(DeviceCoverage& coverage, CoverageStream& strea
 	}
 	return {};
 }
-}  // namespace
 
-std::map<ResourceKey, DeviceCoverage> verify_device_coverage(const v1::WindowInput& input, const Window& window,
-                                                             const SolveBudget& budget) {
-	std::map<ResourceKey, DeviceCoverage> devices;
-	for (const auto& cfg : budget.device_sources) {
-		if (cfg.job == input.job_id()) {
-			auto& d = devices[{cfg.physical_device.empty() ? "gpu" : "gpu_partition", cfg.host, cfg.device,
-			                   cfg.generation}];
-			if (!d.streams.empty()) {
-				const auto& first = *d.streams.begin()->second.registration;
-				if (cfg.sharing.empty() || cfg.sharing != first.sharing ||
-				    bool(cfg.owner_begin_ns) != bool(first.owner_begin_ns) ||
-				    cfg.physical_device != first.physical_device ||
-				    cfg.physical_generation != first.physical_generation)
-					d.conflict = true;
-			}
-			auto& stream = d.streams[cfg.source];
-			if (stream.registration || ((cfg.owner_begin_ns || cfg.owner_end_ns) &&
-			                            (!cfg.owner_begin_ns || cfg.owner_end_ns <= cfg.owner_begin_ns ||
-			                             cfg.owner_end_ns > INT64_MAX || cfg.sharing.empty())))
-				d.conflict = true;
-			stream.registration = &cfg;
-		}
+using DeviceIndex = std::map<ResourceKey, DeviceCoverage>;
+using CoveragePage = std::vector<DeviceCoverage*>;
+
+void register_owner(DeviceIndex& devices, CoveragePage& page, const DeviceSource& cfg) {
+	auto& d =
+	        devices[{cfg.physical_device.empty() ? "gpu" : "gpu_partition", cfg.host, cfg.device, cfg.generation}];
+	if (d.streams.empty()) {
+		page.push_back(&d);
+	} else {
+		const auto& first = *d.streams.begin()->second.registration;
+		if (cfg.sharing.empty() || cfg.sharing != first.sharing ||
+		    bool(cfg.owner_begin_ns) != bool(first.owner_begin_ns) ||
+		    cfg.physical_device != first.physical_device ||
+		    cfg.physical_generation != first.physical_generation)
+			d.conflict = true;
 	}
-	if (devices.empty())
-		return devices;
+	auto& stream = d.streams[cfg.source];
+	if (stream.registration || ((cfg.owner_begin_ns || cfg.owner_end_ns) &&
+	                            (!cfg.owner_begin_ns || cfg.owner_end_ns <= cfg.owner_begin_ns ||
+	                             cfg.owner_end_ns > INT64_MAX || cfg.sharing.empty())))
+		d.conflict = true;
+	stream.registration = &cfg;
+}
+
+void route_evidence(DeviceIndex& devices, const Window& window) {
 	for (const auto& [id, event] : window.events) {
+		if (window.interrupted())
+			return;
 		if (event->has_coverage_manifest()) {
 			const auto& manifest = event->coverage_manifest();
 			auto match = devices.find(key(manifest.scope()));
@@ -461,7 +464,14 @@ std::map<ResourceKey, DeviceCoverage> verify_device_coverage(const v1::WindowInp
 			}
 		}
 	}
-	for (auto& [_, d] : devices) {
+}
+
+void verify_page(const CoveragePage& page, const v1::WindowInput& input, const Window& window,
+                 const SolveBudget& budget) {
+	for (auto* device : page) {
+		if (budget.interrupted())
+			return;
+		auto& d = *device;
 		if (d.conflict) {
 			d.issue = "device_scope_conflict";
 			continue;
@@ -517,6 +527,41 @@ std::map<ResourceKey, DeviceCoverage> verify_device_coverage(const v1::WindowInp
 		}
 		for (auto field : kCoverageSlices)
 			merge_slices(d.*field);
+	}
+}
+}  // namespace
+
+std::map<ResourceKey, DeviceCoverage> verify_device_coverage(const v1::WindowInput& input, const Window& window,
+                                                             const SolveBudget& budget) {
+	if (budget.device_sources.empty() || budget.interrupted())
+		return {};
+	DeviceIndex devices;
+	// Entries stay in the same map through verification. A page owns every context of its physical devices.
+	std::vector<CoveragePage> pages;
+	if (budget.device_sources.size() > kDeviceSourceLimit) {
+		const auto layout = partition::partition_inventory(budget.device_sources, budget);
+		if (layout.status != partition::Status::ok)
+			return {};
+		for (const auto& indices : layout.pages) {
+			auto& page = pages.emplace_back();
+			for (auto i : indices) {
+				const auto& cfg = budget.device_sources[i];
+				if (cfg.job == input.job_id())
+					register_owner(devices, page, cfg);
+			}
+		}
+	} else {
+		auto& page = pages.emplace_back();
+		for (const auto& cfg : budget.device_sources)
+			if (cfg.job == input.job_id())
+				register_owner(devices, page, cfg);
+	}
+	if (!devices.empty())
+		route_evidence(devices, window);
+	for (const auto& page : pages) {
+		verify_page(page, input, window, budget);
+		if (budget.interrupted())
+			return {};
 	}
 	return devices;
 }

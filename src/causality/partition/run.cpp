@@ -1,4 +1,5 @@
 #include <algorithm>
+#include "causality/partition/collective_reduction.h"
 #include "causality/partition/frontier.h"
 #include "causality/partition/window_graph.h"
 #include "causality/rules.h"
@@ -187,9 +188,17 @@ bool WindowGraph::expose(const v1::EventId& target, const SolveBudget& budget, c
 
 std::optional<v1::Diagnosis> WindowGraph::fold(v1::WindowInput& input, const SolveBudget& budget,
                                                Frontier* frontier) const {
-	if (!fixed_ || runs_.empty() || 2 * runs_.size() > budget.max_events || !budget.device_sources.empty() ||
-	    budget.reference_baseline_ns)
+	if (!fixed_ || runs_.empty() || 2 * runs_.size() > budget.max_events || budget.reference_baseline_ns)
 		return {};
+	// The only admissible runs are execution fences. An activity or attestation source cannot double as one.
+	if (!budget.device_sources.empty()) {
+		if (partition_inventory(budget.device_sources, budget).status != Status::ok)
+			return {};
+		for (const auto& device : budget.device_sources)
+			if (device.job == input.job_id() &&
+			    (sources_.contains(device.source) || sources_.contains(device.attestor)))
+				return {};
+	}
 	struct Ends {
 		v1::Event first, last;
 	};
@@ -230,13 +239,15 @@ std::optional<v1::Diagnosis> WindowGraph::fold(v1::WindowInput& input, const Sol
 		if (seen != source->second.rows)
 			return {};
 	}
+	auto checks = budget;
+	checks.device_sources.clear();
 	for (size_t i = 0; i < runs_.size(); ++i) {
 		std::set<size_t> parents;
 		for (const auto& dep : ends[i].first.dependencies()) {
 			auto prior = exits.find(key(dep.prerequisite()));
 			if (++edges > budget.max_edges || prior == exits.end() ||
 			    !parents.insert(prior->second).second ||
-			    !boundary(intervals, ends[prior->second].last, ends[i].first, dep, budget))
+			    !boundary(intervals, ends[prior->second].last, ends[i].first, dep, checks))
 				return {};
 		}
 		graph[i].prerequisites.assign(parents.begin(), parents.end());

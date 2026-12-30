@@ -186,6 +186,46 @@ TEST_F(DeviceEvidence, FullComputeOverlapRequiresCompleteActivityEvidenceForZero
 	EXPECT_FALSE(report.has_peer_gpu_impact_ns());
 }
 
+TEST_F(DeviceEvidence, PagedDeviceCoverageMatchesSingleCardAndReplaysOnlySealedPolicies) {
+	activity(1, 25, 35);
+	attest();
+	const auto expected = solve(input, budget);
+	ASSERT_TRUE(expected.has_peer_gpu_impact_ns());
+	for (size_t n : {255, 256, 257, 1024}) {
+		SCOPED_TRACE(n);
+		while (budget.device_sources.size() < n) {
+			const auto i = budget.device_sources.size();
+			const auto suffix = std::to_string(i);
+			budget.device_sources.push_back({"job", "a-" + std::to_string(i / 8), "gpu-" + suffix, 1,
+			                                 "activities-" + suffix, 3, "proof-" + suffix});
+		}
+		partition::Trial trial{8};
+		auto report = partition::compare(input, budget, trial);
+		EXPECT_EQ(trial.status, partition::Status::ok);
+		EXPECT_EQ(report.SerializeAsString(), expected.SerializeAsString());
+		auto window = input;
+		pin_solver_policy(window, budget);
+		SolveBudget replay;
+		if (n > kDeviceSourceLimit) {
+			EXPECT_FALSE(restore_solver_policy(window, replay));
+		}
+		seal_snapshot(window, 123);
+		ASSERT_TRUE(restore_solver_policy(window, replay));
+		EXPECT_EQ(replay.device_sources.size(), n);
+		EXPECT_EQ(solve(input, replay).SerializeAsString(), expected.SerializeAsString());
+	}
+	budget.device_sources.back().source = budget.device_sources.front().attestor;
+	auto window = input;
+	pin_solver_policy(window, budget);
+	seal_snapshot(window, 123);
+	SolveBudget replay;
+	EXPECT_FALSE(restore_solver_policy(window, replay));
+	partition::Trial trial{8};
+	auto report = partition::compare(input, budget, trial);
+	EXPECT_EQ(trial.status, partition::Status::mismatch);
+	EXPECT_FALSE(report.has_peer_gpu_impact_ns());
+}
+
 TEST_F(DeviceEvidence, WorkloadBoundaryRequiresTheSameProcessContextAndStreamGeneration) {
 	input.clear_events();
 	auto& activity = add("activities", 1, 25, "etrace-cupti");

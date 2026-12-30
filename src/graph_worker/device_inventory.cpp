@@ -4,10 +4,13 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <map>
 #include <nlohmann/json.hpp>
+#include "causality/partition/collective_reduction.h"
 #include "causality/solver_policy.h"
+#include "graph_worker/publication.h"
 #include "platform/digest.h"
 #include "platform/error.h"
 #include "platform/hex.h"
@@ -89,7 +92,7 @@ DeviceSource registration(const Json& row) {
 }  // namespace
 std::vector<DeviceSource> inventory_at(const std::string& directory, std::string_view tenant,
                                        const v1::DiagnosisRequest& request, int64_t cutoff,
-                                       std::vector<DeviceSource> sources) {
+                                       std::vector<DeviceSource> sources, const SolveBudget* page_limits) {
 	const auto& job = request.job_id();
 	auto raw = read_journal(directory, sha256_hex(std::string(tenant) + char(0) + job) + ".json");
 	if (raw.empty())
@@ -106,7 +109,12 @@ std::vector<DeviceSource> inventory_at(const std::string& directory, std::string
 			throw Error("incompatible inventory");
 		using Key = std::pair<std::string, std::string>;
 		std::map<Key, std::map<uint64_t, uint64_t>> windows;
+		const size_t limit = page_limits ? std::clamp(page_limits->max_events, kDeviceSourceLimit,
+		                                              partition::max_shards * kDeviceSourceLimit)
+		                                 : kDeviceSourceLimit;
 		for (const auto& frame : frames) {
+			if (page_limits && page_limits->interrupted())
+				throw PublicationError("inventory_interrupted", true);
 			auto begin = number(frame, "begin"), end = number(frame, "end");
 			if (begin >= end || end > INT64_MAX || number(frame, "epoch") == 0)
 				throw Error("invalid inventory interval");
@@ -115,7 +123,7 @@ std::vector<DeviceSource> inventory_at(const std::string& directory, std::string
 			    static_cast<int64_t>(begin) >= request.end_ns())
 				continue;
 			const auto& rows = frame.at("sources");
-			if (!rows.is_array() || rows.empty() || rows.size() > 256)
+			if (!rows.is_array() || rows.empty() || rows.size() > kDeviceSourceLimit)
 				throw Error("invalid inventory size");
 			Key owner;
 			for (const auto& row : rows) {
@@ -128,8 +136,8 @@ std::vector<DeviceSource> inventory_at(const std::string& directory, std::string
 					throw Error("inventory scope mismatch");
 				if (static_cast<int64_t>(d.owner_end_ns) > request.begin_ns() &&
 				    static_cast<int64_t>(d.owner_begin_ns) < request.end_ns()) {
-					if (sources.size() >= 256)
-						throw Error("inventory source limit");
+					if (sources.size() >= limit)
+						throw PublicationError("device_registry_limit");
 					sources.push_back(std::move(d));
 				}
 			}
@@ -140,8 +148,16 @@ std::vector<DeviceSource> inventory_at(const std::string& directory, std::string
 				throw Error("overlapping inventory frames");
 			spans.emplace_hint(next, begin, end);
 		}
-		if (!device_source_error(sources).empty())
-			throw Error("conflicting inventory bindings");
+		if (page_limits && sources.size() > kDeviceSourceLimit) {
+			const auto status = partition::partition_inventory(sources, *page_limits).status;
+			if (status == partition::Status::interrupted)
+				throw PublicationError("inventory_interrupted", true);
+			if (status == partition::Status::incomplete)
+				throw PublicationError("device_registry_limit");
+			if (status != partition::Status::ok)
+				throw PublicationError("device_registry_conflict");
+		} else if (!device_source_error(sources).empty())
+			throw PublicationError("device_registry_conflict");
 		return sources;
 	} catch (const Json::exception&) {
 		throw Error("malformed inventory journal");

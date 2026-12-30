@@ -1,4 +1,9 @@
 {{- if .Values.agent.enabled }}
+{{- $multi := .Values.agent.control.multiBindings }}
+{{- $park := and .Values.agent.preflight.enabled (eq .Values.agent.preflight.mode "park") }}
+{{- if and $multi.enabled (or (not .Values.agent.control.enabled) (not .Values.tls.requireClientCert) (empty $multi.tenant) (empty $multi.clusterUID) (empty $multi.nodeUIDConfigMap)) }}
+{{- fail "Multi-binding control requires enabled control, mTLS, tenant, clusterUID and nodeUIDConfigMap" }}
+{{- end }}
 {{- if and .Values.agent.control.enabled (or (not .Values.tls.enabled) (empty .Values.agent.control.allowedProbes) (ne .Values.agent.exporter.driver "grpc")) }}
 {{- fail "Fleet control requires the gRPC exporter, TLS and a non-empty local probe allowlist" }}
 {{- end }}
@@ -57,6 +62,12 @@ data:
       tokens:
         - "${ETRACE_CONTROL_TOKEN:?control token is required}"
       require_pod_identity: true
+      {{- if $multi.enabled }}
+      multi_bindings: true
+      node_uid: "${ETRACE_NODE_UID:?node identity is required}"
+      cluster_uid: {{ $multi.clusterUID | quote }}
+      tenant: {{ $multi.tenant | quote }}
+      {{- end }}
       allowed_probes: {{ toJson .Values.agent.control.allowedProbes }}
       max_sessions: {{ .Values.agent.control.maxSessions }}
       sdk_receive_batch: {{ .Values.agent.control.sdkReceiveBatch }}
@@ -239,16 +250,23 @@ spec:
         - name: agent
           image: {{ include "etrace.image" . | quote }}
           imagePullPolicy: {{ .Values.image.pullPolicy }}
-          {{- if and .Values.agent.preflight.enabled (eq .Values.agent.preflight.mode "park") }}
+          {{- if or $park $multi.enabled }}
           command:
             - /bin/sh
             - -ec
             - |
+              {{- if $park }}
               if [ -f /run/etrace-preflight/incompatible ]; then
                 cat /run/etrace-preflight/incompatible >&2
                 trap 'exit 0' TERM INT
                 while :; do sleep 3600 & wait $!; done
               fi
+              {{- end }}
+              {{- if $multi.enabled }}
+              ETRACE_NODE_UID="$(cat "/run/etrace-node-ids/$NODE_NAME")"
+              case "$ETRACE_NODE_UID" in ''|*[!A-Za-z0-9_.-]*) exit 2 ;; esac
+              export ETRACE_NODE_UID
+              {{- end }}
               exec /usr/local/bin/etrace agent -config /etc/etrace/agent.yaml
           {{- else }}
           args: ["agent", "-config", "/etc/etrace/agent.yaml"]
@@ -299,6 +317,11 @@ spec:
             - name: config
               mountPath: /etc/etrace
               readOnly: true
+            {{- if $multi.enabled }}
+            - name: node-identities
+              mountPath: /run/etrace-node-ids
+              readOnly: true
+            {{- end }}
             {{- if .Values.tls.enabled }}
             - name: tls
               mountPath: /etc/etrace/tls
@@ -322,6 +345,11 @@ spec:
               readOnly: true
             {{- end }}
       volumes:
+        {{- if $multi.enabled }}
+        - name: node-identities
+          configMap:
+            name: {{ $multi.nodeUIDConfigMap | quote }}
+        {{- end }}
         - name: config
           configMap:
             name: {{ $fullname }}-agent

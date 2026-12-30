@@ -22,3 +22,9 @@ helm install etrace oci://ghcr.io/rainyzhou2/charts/etrace \
   --set auth.existingSecret=etrace-secrets \
   --set clickhouse.existingSecret=etrace-clickhouse
 ```
+
+## Multi-process controls
+
+Multi-binding is opt-in. Upgrade the CRDs, Operator and full Linux agents together using a dedicated collector tenant. Keep the controller in single mode during the upgrade. Create a versioned, immutable ConfigMap in the agent namespace with a key for each Kubernetes Node name and the corresponding Node UID as its value. Restrict writes to the infrastructure administrator. Set `agent.control.multiBindings.enabled=true`, `agent.control.multiBindings.nodeUIDConfigMap` to this ConfigMap name, `agent.control.multiBindings.clusterUID` to the trusted cluster identity, and `agent.control.multiBindings.tenant` to the tenant associated with the ingest credential. Control must use client certificates and a separate token.
+
+The agent reads only its named entry on startup and refuses to start if it is absent. Replace the map and roll the DaemonSet when a Node is recreated. Ensure the agent can see the host PID namespace and the unified cgroup hierarchy under the same paths as the host. A private cgroup namespace that obscures the workload path prevents activation. Test this on a single authorized node before enabling a multi policy. Follow [binding protocol and rollback](../../src/agent/bindings.md) and [Fleet policy guidance](../../docs/fleet.md).

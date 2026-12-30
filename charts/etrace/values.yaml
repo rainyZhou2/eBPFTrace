@@ -120,6 +120,11 @@ agent:
   # Node-local dynamic control endpoint for etrace-operator CausalityPolicy & ETraceCluster.
   control:
     enabled: true
+    multiBindings:
+      enabled: false
+      nodeUIDConfigMap: ""
+      clusterUID: ""
+      tenant: ""
     port: 9435
     maxSessions: 16
     sessionBudget: {}

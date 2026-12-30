@@ -77,6 +77,57 @@ spec:
                     matchLabels:
                       type: object
                       additionalProperties: {type: string}
+                bindingMode:
+                  type: string
+                  enum: ["single", "multi"]
+                  description: Omitted selects single. Multi requires a compatible Operator and Agent. No single-target fallback.
+                clusterUid: {type: string, minLength: 1, maxLength: 128}
+                attemptId: {type: string, minLength: 1, maxLength: 128}
+                generation:
+                  type: integer
+                  format: int64
+                  minimum: 1
+                  x-kubernetes-validations:
+                    - rule: "self >= oldSelf"
+                      message: Generation cannot decrease.
+                targets:
+                  type: array
+                  maxItems: 2048
+                  description: Explicit process identities approved by the workload owner. Pod metadata cannot grant a binding.
+                  items:
+                    type: object
+                    required: [jobId, nodeName, nodeUid, bootId, podName, podUid, containerId, targetPid, processBirth, pidNamespace]
+                    properties:
+                      jobId: {type: string, minLength: 1, maxLength: 128}
+                      nodeName: {type: string, minLength: 1, maxLength: 253}
+                      nodeUid: {type: string, minLength: 1, maxLength: 128}
+                      bootId: {type: string, minLength: 1, maxLength: 128}
+                      podName: {type: string, minLength: 1, maxLength: 253}
+                      podUid: {type: string, minLength: 1, maxLength: 128}
+                      containerId: {type: string, minLength: 1, maxLength: 128}
+                      targetPid: {type: integer, format: int32, minimum: 1}
+                      processBirth:
+                        type: integer
+                        format: int64
+                        minimum: 1
+                        description: Process start time in nanoseconds since boot, derived from /proc start ticks.
+                      pidNamespace: {type: integer, format: int64, minimum: 1}
+                      sdkSocket: {type: boolean}
+                      revokeGeneration: {type: integer, format: int64, minimum: 1}
+                      members:
+                        type: array
+                        maxItems: 64
+                        items:
+                          type: object
+                          required: [groupUuid, membershipEpoch, rank, localRank]
+                          properties:
+                            groupUuid: {type: string, minLength: 1, maxLength: 128}
+                            membershipEpoch: {type: integer, format: int64, minimum: 1}
+                            rank: {type: integer, format: int32, minimum: 0}
+                            localRank: {type: integer, format: int32, minimum: 0}
+                            deviceUuid: {type: string, minLength: 1, maxLength: 128}
+                            partition: {type: string, minLength: 1, maxLength: 128}
+                            contextGeneration: {type: integer, format: int64, minimum: 1}
                 clusterTier:
                   type: string
                   enum: ["small", "medium", "large"]
@@ -100,6 +151,23 @@ spec:
                 bindingErrors:
                   type: object
                   additionalProperties: {type: string}
+                bindingPhase: {type: string, enum: [PREPARE, ACTIVE, DRAINING, CLOSED]}
+                generation: {type: integer, format: int64, minimum: 1}
+                observedGeneration: {type: integer, format: int64, minimum: 1}
+                targetCount: {type: integer, format: int32, minimum: 0}
+                activeCount: {type: integer, format: int32, minimum: 0}
+                bindingPages:
+                  type: array
+                  maxItems: 512
+                  items:
+                    type: object
+                    required: [nodeName, nodeUid, configMap, digest, count]
+                    properties:
+                      nodeName: {type: string}
+                      nodeUid: {type: string}
+                      configMap: {type: string}
+                      digest: {type: string, pattern: '^[0-9a-f]{64}$'}
+                      count: {type: integer, format: int32, minimum: 1, maximum: 64}
                 activeBindings:
                   type: array
                   items:

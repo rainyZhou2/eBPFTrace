@@ -108,6 +108,7 @@ func main() {
 		HTTPClient:     agentClient,
 		QueryClient:    queryClient,
 		Client:         mgr.GetClient(),
+		APIReader:      mgr.GetAPIReader(),
 		ControlToken:   controlToken,
 		Tenant:         tenant,
 		QueryBaseURL:   queryURL,

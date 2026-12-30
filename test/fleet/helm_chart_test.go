@@ -665,3 +665,33 @@ func TestTenantSharesCoverAutoscaling(t *testing.T) {
 		t.Fatal("missing tenant configuration")
 	}
 }
+
+func TestHelmMultiBindingIdentity(t *testing.T) {
+	bindings := map[string]interface{}{"enabled": true}
+	preflight := map[string]interface{}{"enabled": false}
+	tls := map[string]interface{}{"requireClientCert": true}
+	opts := map[string]interface{}{"tls": tls, "agent": map[string]interface{}{"preflight": preflight, "control": map[string]interface{}{"multiBindings": bindings}}}
+	if _, err := renderChart(t, opts); err == nil {
+		t.Fatal("accepted missing node identities")
+	}
+	bindings["clusterUID"] = "cluster-a"
+	bindings["tenant"] = "lab"
+	bindings["nodeUIDConfigMap"] = "safe-node-identities"
+	for _, enabled := range []bool{false, true} {
+		preflight["enabled"] = enabled
+		objs, err := renderChart(t, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		output := string(mustJSON(t, objs))
+		for _, required := range []string{"multi_bindings: true", "node_uid:", "ETRACE_NODE_UID", "safe-node-identities", "/run/etrace-node-ids/$NODE_NAME", "cluster-a", "tenant:"} {
+			if !strings.Contains(output, required) {
+				t.Errorf("missing %s", required)
+			}
+		}
+	}
+	tls["requireClientCert"] = false
+	if _, err := renderChart(t, opts); err == nil {
+		t.Fatal("accepted non-mTLS control")
+	}
+}

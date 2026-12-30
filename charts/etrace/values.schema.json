@@ -39,6 +39,25 @@
         "reloadInterval": { "type": "string", "minLength": 2 }
       }
     },
+    "agent": {
+      "type": "object",
+      "properties": {
+        "control": {
+          "type": "object",
+          "properties": {
+            "multiBindings": {
+              "type": "object", "additionalProperties": false,
+              "properties": {
+                "enabled": {"type": "boolean"},
+                "nodeUIDConfigMap": {"type": "string", "maxLength": 253, "pattern": "^$|^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$"},
+                "clusterUID": {"type": "string", "maxLength": 128, "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9_.-]*$"},
+                "tenant": {"type": "string", "maxLength": 128, "pattern": "^$|^[A-Za-z0-9][A-Za-z0-9_.-]*$"}
+              }
+            }
+          }
+        }
+      }
+    },
     "query": {
       "type": "object",
       "properties": {

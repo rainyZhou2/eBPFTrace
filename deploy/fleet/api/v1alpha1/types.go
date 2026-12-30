@@ -41,6 +41,11 @@ type ETraceInstrumentationList struct {
 // CausalityPolicySpec binds node-local Linux/GPU causality probes to scheduled Pods
 // matching PodSelector and automatically archives a terminal diagnosis on completion.
 type CausalityPolicySpec struct {
+	BindingMode     string               `json:"bindingMode,omitempty"`
+	ClusterUID      string               `json:"clusterUid,omitempty"`
+	AttemptID       string               `json:"attemptId,omitempty"`
+	Generation      int64                `json:"generation,omitempty"`
+	Targets         []ProbeTarget        `json:"targets,omitempty"`
 	PodSelector     metav1.LabelSelector `json:"podSelector"`
 	ClusterTier     string               `json:"clusterTier,omitempty"`
 	AllowedProbes   []string             `json:"allowedProbes"`
@@ -54,6 +59,40 @@ type CausalityPolicySpec struct {
 	// ArchiveOnTerminal triggers and stores a terminal diagnosis snapshot via etrace-query
 	// when a tracked Pod transitions to Succeeded or Failed.
 	ArchiveOnTerminal bool `json:"archiveOnTerminal,omitempty"`
+}
+
+type ProbeTarget struct {
+	JobID            string          `json:"jobId"`
+	NodeName         string          `json:"nodeName"`
+	NodeUID          string          `json:"nodeUid"`
+	BootID           string          `json:"bootId"`
+	PodName          string          `json:"podName"`
+	PodUID           string          `json:"podUid"`
+	ContainerID      string          `json:"containerId"`
+	TargetPID        int32           `json:"targetPid"`
+	ProcessBirth     int64           `json:"processBirth"`
+	PIDNamespace     int64           `json:"pidNamespace"`
+	SDKSocket        bool            `json:"sdkSocket,omitempty"`
+	Members          []ProcessMember `json:"members,omitempty"`
+	RevokeGeneration int64           `json:"revokeGeneration,omitempty"`
+}
+
+type ProcessMember struct {
+	GroupUID          string `json:"groupUuid"`
+	MembershipEpoch   int64  `json:"membershipEpoch"`
+	Rank              int32  `json:"rank"`
+	LocalRank         int32  `json:"localRank"`
+	DeviceUUID        string `json:"deviceUuid,omitempty"`
+	Partition         string `json:"partition,omitempty"`
+	ContextGeneration int64  `json:"contextGeneration,omitempty"`
+}
+
+type BindingPage struct {
+	NodeName  string `json:"nodeName"`
+	NodeUID   string `json:"nodeUid"`
+	ConfigMap string `json:"configMap"`
+	Digest    string `json:"digest"`
+	Count     int32  `json:"count"`
 }
 
 type ActiveProbeBinding struct {
@@ -78,9 +117,15 @@ type ArchivedDiagnosis struct {
 }
 
 type CausalityPolicyStatus struct {
-	BindingErrors     map[string]string    `json:"bindingErrors,omitempty"`
-	ActiveBindings    []ActiveProbeBinding `json:"activeBindings,omitempty"`
-	ArchivedDiagnoses []ArchivedDiagnosis  `json:"archivedDiagnoses,omitempty"`
+	BindingPhase       string               `json:"bindingPhase,omitempty"`
+	Generation         int64                `json:"generation,omitempty"`
+	ObservedGeneration int64                `json:"observedGeneration,omitempty"`
+	TargetCount        int32                `json:"targetCount,omitempty"`
+	ActiveCount        int32                `json:"activeCount,omitempty"`
+	BindingPages       []BindingPage        `json:"bindingPages,omitempty"`
+	BindingErrors      map[string]string    `json:"bindingErrors,omitempty"`
+	ActiveBindings     []ActiveProbeBinding `json:"activeBindings,omitempty"`
+	ArchivedDiagnoses  []ArchivedDiagnosis  `json:"archivedDiagnoses,omitempty"`
 }
 
 type CausalityPolicy struct {

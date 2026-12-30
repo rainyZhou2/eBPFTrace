@@ -56,6 +56,15 @@ func (in *CausalityPolicy) DeepCopyInto(out *CausalityPolicy) {
 	out.TypeMeta = in.TypeMeta
 	in.ObjectMeta.DeepCopyInto(&out.ObjectMeta)
 	in.Spec.PodSelector.DeepCopyInto(&out.Spec.PodSelector)
+	if in.Spec.Targets != nil {
+		out.Spec.Targets = append([]ProbeTarget(nil), in.Spec.Targets...)
+		for i := range out.Spec.Targets {
+			out.Spec.Targets[i].Members = append([]ProcessMember(nil), in.Spec.Targets[i].Members...)
+		}
+	}
+	if in.Status.BindingPages != nil {
+		out.Status.BindingPages = append([]BindingPage(nil), in.Status.BindingPages...)
+	}
 	if in.Spec.AllowedProbes != nil {
 		out.Spec.AllowedProbes = append([]string(nil), in.Spec.AllowedProbes...)
 	}

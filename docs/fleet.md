@@ -21,13 +21,36 @@
 ## 目标进程和回收
 
 - Pod 使用 `etrace.io/instrument` 指定 `nccl`、`cupti`、`otel` 或组合。注入容器将选中的库复制到独立卷。SDK 镜像需提供对应版本的文件。应用只读挂载 Job Socket 目录。
-- 由可信的节点进程管理方在容器启动后填写 `etrace.io/target-pid`，值为宿主机 TGID。多容器 Pod 可用 `etrace.io/target-container` 选择容器，默认第一个。容器重启后更新 PID。同一个 Job 在一个节点只允许一个目标 Pod 和一个发送进程。多进程启动器要选择实际发布数据的进程。
+- 默认单绑定模式下，由可信的节点进程管理方在容器启动后填写 `etrace.io/target-pid`，值为宿主机 TGID。多容器 Pod 可用 `etrace.io/target-container` 选择容器，默认第一个。容器重启后更新 PID。同一个 Job 在一个节点只允许一个目标 Pod 和一个发送进程。多进程启动器要选择实际发布数据的进程。
 - `CausalityPolicy.spec.allowedProbes` 只能使用 `agent.control.allowedProbes` 授权的探针。Agent 依赖宿主 PID 命名空间和可见的 cgroup v2 路径，核对 Pod UID、完整容器 ID、进程出生时间和 Socket 对端。查看 `status.bindingErrors`、`status.activeBindings` 和 Agent 的 `/api/v1/control/status` 确认结果。需要完整收流时，在业务采集开始前确认 Socket 与能力文件已经可读。
 - 每 30 秒续约，Agent 对 90 秒未续约的 Fleet 会话执行回收。绑定变化时先按原绑定标识解绑。节点失联时检查本地 spool 积压和恢复情况。会话已释放并不能证明最后一批数据已被存储接受。
 
 启用 Agent 控制面需要 gRPC 事实出口、经验证的 TLS、独立的控制和摄取凭据，以及绝对路径的 spool 目录。仅导出 OTLP 时将 `agent.control.enabled` 设为 `false`。控制面和静态会话共用 spool 下的 `cai-freeze.sentinel`。遇到链接、异常权限或无法检查文件时，先检查目录属主和文件类型，禁止靠强制解冻推进回滚。
 
 动态会话异常或积压达到上限时就绪检查失败。会话变更期间或冻结状态不确定时，控制状态接口返回 503，Operator 应等待再次核对。spool 字节数包括待送达的计划回执。控制面审计记录操作和 HTTP 状态，节点、作业和来源标识使用 SHA-256 的前 16 个十六进制字符用于关联。短摘要不能作为授权依据。
+
+### 同一作业的进程级多绑定
+
+1. 先更新 CRD、Operator 及其 RBAC。只允许受信调度器或管理员写入 `CausalityPolicy`，限制策略命名空间内 `etrace-bind-*` ConfigMap 的读写和删除。旧控制器不理解多绑定，混合升级期间保持 `spec.bindingMode` 为空或 `single`。
+2. 在控制命名空间创建受保护的 ConfigMap。键为 Kubernetes 节点名，值为该 Node 的 `metadata.uid`。节点更换后更新映射并重启对应 Agent。设置 `agent.control.multiBindings.enabled=true`、`nodeUIDConfigMap`、`clusterUID` 和 `tenant`，后面三个字段也在 `multiBindings` 下。租户须与 Operator 的 `ETRACE_CAUSALITY_TENANT` 一致。启用 gRPC 出口、双向 TLS 和独立的控制令牌，按节点资源核对 `maxSessions`、`sessionBudget` 和探针授权。
+3. 对每个目标节点核查 `GET /api/v2/control/status`，确认 `binding_modes` 包含 `multi`、`supported_features` 包含 `binding_sets_v2`，节点 UID 和启动 ID 与集群一致。缺少兼容协议、节点身份不符或同一节点存在两个可用 Agent 时，控制器暂停新增绑定。
+4. 在现有策略中设置 `spec.bindingMode: multi`、`clusterUid`、`attemptId`、正整数 `generation` 和完整的 `targets`。调度重试使用新的 `attemptId`。每个策略最多 256 个节点、2048 个进程，还受 Kubernetes 对象大小限制。按节点和作业拆分大策略，避免选择器交叉授权。
+
+每个实际发送进程占用一行。调度器须独立确认选中 Pod 的完整进程清单。Pod 注解、SDK 声明和 Rank 不能授权绑定。
+
+| `targets[]` 字段 | 可信来源与用途 |
+|---|---|
+| `jobId`、`nodeName`、`nodeUid`、`bootId` | 作业授权、Node 名称、UID 和 `status.nodeInfo.bootID` |
+| `podName`、`podUid`、`containerId` | 同命名空间 Pod 与当前运行容器，保留运行时前缀和完整的 64 位十六进制 ID |
+| `targetPid`、`processBirth`、`pidNamespace` | 宿主机 TGID、`/proc/<TGID>/stat` 第 22 字段按 `CLK_TCK` 换算的启动后纳秒数（向下取整）、`/proc/<TGID>/ns/pid` 指向的命名空间 inode |
+| `members[]` | 每个进程最多 64 项，含 `groupUuid`、`membershipEpoch`、`rank`、`localRank`。可补充 `deviceUuid`、`partition`、`contextGeneration`。成员关系变动会更新对应绑定的代际 |
+| `sdkSocket` | 启用时，由可信启动器在每个进程启动 SDK 前覆盖 Webhook 注入的 `ETRACE_FACT_SOCKET`，默认路径为 `/var/run/etrace/jobs/<jobId>/events.<宿主机 TGID>.sock`。完整路径须短于 108 字节，挂载目录与作业一致 |
+
+控制器按节点分批调用 `bind`、`renew`、`unbind`，每批最多 64 条、256 KiB，服从 Agent 宣告的更低上限。每轮最多并行访问 8 个节点。正常续约按策略错峰，间隔不超过 30 秒，租约期为 90 秒。每条回执核对绑定 ID、代际和请求 ID。新增绑定前先持久化 `PREPARE` 意图。收到部分回执时撤销本轮新绑定，保留已验证的其他进程并重试未确认的撤销。
+
+只有 `status.observedGeneration` 等于策略的 `metadata.generation`，且 `bindingPhase=ACTIVE`、`activeCount=targetCount`、`bindingErrors` 为空时，才将本轮列出的进程视为全部就绪。仍需独立核对作业清单和实际收流。状态中的 `bindingPages` 指向带有摘要与策略所有权校验的 ConfigMap，每页最多 64 条，交替写入两个槽位。读取 `bindings.json` 时保留 64 位整数精度。`spec.generation` 是新绑定代际的下限，撤销时读取原记录的 `generation`，保留原身份字段并设置对应的 `revokeGeneration`。单纯漏列进程会停止续约并报错。容器退出或被替换后，控制器从 API 服务器复核原身份再回收。
+
+回滚时先将目标缩至单绑定模式支持的范围，再切换到 `single` 或删除策略。等待 `DRAINING` 完成、分页引用清空并释放 `fleet.etrace.io/revoke-bindings` 终结器后再降级 Agent 和 Operator。原节点失联或分页损坏会阻塞回收。先恢复连接或可信备份并核对 Agent 会话。租约超时不能证明解绑已确认或数据已入库。
 
 ## ClickHouse 迁移
 

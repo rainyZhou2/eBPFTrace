@@ -4,6 +4,7 @@
 
 #include "agent/delivery/facts.h"
 #include "agent/plugin.h"
+#include "agent/policy/host_monitor.h"
 #include "etrace/v1/ingest.grpc.pb.h"
 #include "platform/grpc.h"
 
@@ -11,6 +12,7 @@ namespace etrace::agent::grpcexp {
 
 struct Options : grpcx::ClientConfig {
 	Duration timeout = 10s;
+	std::shared_ptr<policy::Traffic> traffic;
 
 	void validate() const;
 };

@@ -21,6 +21,7 @@ struct Request {
 	agent::offcpu::Options profile;
 	bool require_linux = false, require_gpu = false;
 	std::string sdk_socket;
+	agent::policy::HostBudgetConfig host_budget;
 };
 
 struct Result {

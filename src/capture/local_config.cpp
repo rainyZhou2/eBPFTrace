@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <set>
 
+#include "agent/source/offcpu/budget.h"
 #include "platform/digest.h"
 
 namespace etrace::capture {
@@ -203,6 +204,52 @@ void LocalConfig::validate() {
 	                   i.max_rounds > 3 || i.max_active_per_host != 1 || !i.max_incidents_per_hour ||
 	                   i.max_incidents_per_hour > 3600 || !i.min_free_bytes)))
 		throw Error("invalid incident policy or missing adaptive trigger");
+}
+
+agent::policy::HostBudgetConfig standalone_budget(std::string_view raw) {
+	if (raw.size() > 65536)
+		throw Error("standalone budget exceeds 64 KiB");
+	auto root = config::parse_text(raw);
+	size_t nodes = 0;
+	check_keys(root, 0, nodes);
+	agent::policy::HostBudgetConfig budget;
+	config::decode(root, budget, "host_budget");
+	budget.validate();
+	const auto& b = budget.base;
+	if (b.events_per_second < 2 || !b.rss_bytes || !b.write_bytes_per_second || !b.cpu_millis ||
+	    !b.bpf_cpu_millis || !b.map_bytes)
+		throw Error("standalone host_budget requires explicit base resources");
+	return budget;
+}
+
+void constrain_profile(const agent::policy::HostBudgetConfig& budget, Duration interval,
+                       agent::offcpu::Options& profile, agent::FactOptions* facts) {
+	auto base = budget.base;
+	if (facts && (facts->linux_events || !facts->sdk_socket.empty())) {
+		if (base.events_per_second < 3 || base.bpf_cpu_millis < 2 || base.map_bytes < 2)
+			throw Error("insufficient standalone budget for simultaneous probes");
+		facts->events_per_second = std::min<uint64_t>(facts->events_per_second, base.events_per_second / 2);
+		base.events_per_second -= facts->events_per_second;
+		facts->max_rss_bytes = base.rss_bytes;
+		facts->max_cpu_ratio = std::min(facts->max_cpu_ratio, base.cpu_millis / 1000.0);
+		facts->max_map_bytes = base.map_bytes / 2;
+		base.map_bytes -= facts->max_map_bytes;
+		facts->max_bpf_cpu_ratio = std::min(facts->max_bpf_cpu_ratio, (base.bpf_cpu_millis / 2) / 1000.0);
+		base.bpf_cpu_millis -= base.bpf_cpu_millis / 2;
+	}
+	auto& policy = profile.policy;
+	policy.enabled = true;
+	policy.interval = 1s;
+	policy.min_events_per_interval = 1;
+	policy.max_cpu_ratio = std::min(policy.max_cpu_ratio, base.cpu_millis / 1000.0);
+	policy.max_bpf_ratio = std::min(policy.max_bpf_ratio, base.bpf_cpu_millis / 1000.0);
+	policy.target_event_rate = std::min<double>(policy.target_event_rate, base.events_per_second);
+	profile.max_events_per_interval = std::min<uint64_t>(profile.max_events_per_interval, base.events_per_second);
+	policy.max_events_per_interval = profile.max_events_per_interval;
+	policy.max_sample_percent = profile.sample_percent;
+	policy.min_sample_percent = std::min(1, profile.sample_percent);
+	agent::offcpu::apply_host_budget(std::span(&profile, 1), interval, base);
+	profile.validate();
 }
 
 LocalConfig parse_local(std::string_view raw) {

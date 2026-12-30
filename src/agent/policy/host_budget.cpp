@@ -388,6 +388,8 @@ struct HostBudget::State {
 		result.committed += usage;
 		const auto reason = result.committed.exceeds(cfg.capacity);
 		result.limited = !reason.empty();
+		result.memory_exceeded = result.committed.rss_bytes > cfg.capacity.rss_bytes ||
+		                         result.committed.map_bytes > cfg.capacity.map_bytes;
 		if (admit) {
 			if (result.limited)
 				throw Error("host budget exceeded: " + std::string(reason));

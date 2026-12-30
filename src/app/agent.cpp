@@ -17,6 +17,7 @@
 #include "platform/hex.h"
 #include "platform/lifecycle.h"
 #include "platform/spool.h"
+#include "platform/sync.h"
 #include "platform/telemetry.h"
 
 namespace etrace::app::agent {
@@ -159,6 +160,8 @@ void Config::validate() {
 		throw Error("resident causality exceeds control session budget");
 	if (host_budget.enabled()) {
 		host_budget.validate();
+		if (exporter.driver != "grpc")
+			throw Error("host_budget requires a metered grpc exporter");
 		if (host_budget.directory == spool.dir ||
 		    host_budget.directory == archive_and_forward.history.state_dir)
 			throw Error("host budget requires a dedicated directory");
@@ -186,9 +189,19 @@ void run(std::stop_token st, const Config& cfg) {
 	pc.mirror = archive.get();
 	pc.resource = model::Resource{cfg.node, agent_id(cfg.node), version, cfg.labels};
 	pc.interval = cfg.interval;
+	std::vector<etrace::agent::offcpu::Source*> monitored;
+	auto traffic = host ? std::make_shared<etrace::agent::policy::Traffic>() : nullptr;
+	auto transport_options = [&] {
+		auto opts = cfg.exporter.options_as<etrace::agent::grpcexp::Options>();
+		opts.traffic = traffic;
+		return opts;
+	};
 	if (host) {
-		for (auto& profile : host_profiles(cfg))
-			pc.sources.push_back(std::make_unique<etrace::agent::offcpu::Source>(std::move(profile), deps));
+		for (auto& profile : host_profiles(cfg)) {
+			auto source = std::make_unique<etrace::agent::offcpu::Source>(std::move(profile), deps);
+			monitored.push_back(source.get());
+			pc.sources.push_back(std::move(source));
+		}
 	} else {
 		for (const auto& sc : cfg.sources)
 			pc.sources.push_back(etrace::agent::new_source(sc, deps));
@@ -196,7 +209,10 @@ void run(std::stop_token st, const Config& cfg) {
 	for (const auto& p : cfg.processors) {
 		pc.processors.add(etrace::agent::new_processor(p, deps));
 	}
-	pc.exporter = etrace::agent::new_exporter(cfg.exporter, deps);
+	if (host)
+		pc.exporter = std::make_unique<etrace::agent::grpcexp::Exporter>(transport_options());
+	else
+		pc.exporter = etrace::agent::new_exporter(cfg.exporter, deps);
 	pc.queue = &queue;
 	pc.retry = cfg.retry;
 	pc.log = log;
@@ -207,11 +223,9 @@ void run(std::stop_token st, const Config& cfg) {
 			causal_cfg.kill_file = etrace::agent::freeze_path(cfg.spool.dir);
 		}
 		facts = std::make_unique<etrace::agent::FactRuntime>(
-		        causal_cfg,
-		        std::make_unique<etrace::agent::grpcexp::Exporter>(
-		                cfg.exporter.options_as<etrace::agent::grpcexp::Options>()),
-		        cfg.node, cfg.spool.dir, cfg.spool.max_bytes, cfg.retry, deps, archive.get());
-		pc.observe = [&facts](auto& batch) { facts->observe(batch); };
+		        causal_cfg, std::make_unique<etrace::agent::grpcexp::Exporter>(transport_options()), cfg.node,
+		        cfg.spool.dir, cfg.spool.max_bytes, cfg.retry, deps, archive.get());
+
 		admin.add_readiness_check("fact-spool", [&facts](Duration) {
 			if (facts->saturated())
 				throw Error("fact spool full");
@@ -219,7 +233,7 @@ void run(std::stop_token st, const Config& cfg) {
 	}
 	std::unique_ptr<etrace::agent::ControlServer> control_srv;
 	if (cfg.control.enabled()) {
-		auto transport = cfg.exporter.options_as<etrace::agent::grpcexp::Options>();
+		auto transport = transport_options();
 		const int transport_limit = transport.max_send_msg_bytes;
 		auto factory = etrace::agent::ControlServer::make_runtime_factory(
 		        std::move(transport), cfg.node, cfg.spool.dir, cfg.spool.max_bytes, cfg.retry, deps);
@@ -241,6 +255,13 @@ void run(std::stop_token st, const Config& cfg) {
 				throw Error("dynamic session unavailable or spool saturated");
 		});
 	}
+	if (facts || traffic)
+		pc.observe = [&](auto& batch) {
+			if (traffic)
+				traffic->events.fetch_add(batch.events.size() + batch.offcpu.size());
+			if (facts)
+				facts->observe(batch);
+		};
 	etrace::agent::Pipeline pipe(std::move(pc), reg);
 
 	auto max_bytes = cfg.spool.max_bytes;
@@ -265,7 +286,39 @@ void run(std::stop_token st, const Config& cfg) {
 	lifecycle::FuncComponent stalls("fact-coverage", [&](std::stop_token s) { facts->receive_stalls(s); });
 	lifecycle::FuncComponent control("fact-control", [&](std::stop_token s) { facts->control(s); });
 	lifecycle::FuncComponent control_http_c("control-http", [&](std::stop_token s) { control_srv->run(s); });
+	std::atomic<bool> limited{false};
+	lifecycle::FuncComponent monitor("host-budget", [&](std::stop_token token) {
+		using namespace etrace::agent::policy;
+		auto previous = process_counters(*traffic);
+		HostPressure pressure;
+		while (sleep_for(token, 1s)) {
+			auto current = process_counters(*traffic);
+			auto usage = host->observe(rates(previous, current));
+			previous = current;
+			const auto action = pressure.update(current.at, usage);
+			if (action == HostAction::withdraw)
+				throw Error("host budget withdrawn: " + std::string(usage.bottleneck));
+			const bool reduce = action == HostAction::reduce;
+			if (limited.exchange(reduce) == reduce)
+				continue;
+			for (auto* source : monitored)
+				source->delivery_pressure(reduce);
+			if (facts)
+				facts->delivery_limit(std::max(1u, cfg.causality.events_per_second / (reduce ? 8 : 1)));
+			log.warn("host budget pressure changed", {{"limited", reduce},
+			                                          {"dimension", std::string(usage.bottleneck)},
+			                                          {"utilization", usage.utilization}});
+		}
+	});
 	std::vector<lifecycle::Component*> services{&admin_c, &pipe_c};
+	if (host) {
+		reg.gauge_func("etrace_agent_host_budget_limited", "", [&] { return limited.load() ? 1.0 : 0.0; });
+		admin.add_readiness_check("host-budget", [&](Duration) {
+			if (limited.load())
+				throw Error("host budget under pressure");
+		});
+		services.push_back(&monitor);
+	}
 	if (control_srv) {
 		services.push_back(&control_http_c);
 	}

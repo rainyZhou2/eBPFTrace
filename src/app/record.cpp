@@ -6,6 +6,7 @@
 
 #include "app/common.h"
 #include "app/doctor.h"
+#include "capture/authority_file.h"
 #include "capture/session.h"
 #include "platform/flags.h"
 #include "platform/hex.h"
@@ -17,13 +18,14 @@ namespace etrace::app::record {
 int run(const std::vector<std::string>& args, std::ostream& out, std::ostream& err) {
 	capture::Request r;
 	bool all = false, complete = false;
-	std::string required, format = "text";
+	std::string required, budget_file, format = "text";
 	try {
 		flags::FlagSet fs("record", err);
 		fs.duration("duration", r.duration, "capture duration (1s to 24h)");
 		fs.unsigned32("pid", r.profile.target_pid, "target process");
 		fs.boolean("all", all, "profile all processes on the host");
 		fs.string("job", r.job, "job attempt ID");
+		fs.string("host-budget", budget_file, "private standalone host budget YAML");
 		fs.string("out", r.out, "new .etrace archive");
 		fs.string("format", format, "text or json capture receipt");
 		fs.string("sdk-socket", r.sdk_socket, "private application SDK socket");
@@ -40,6 +42,8 @@ int run(const std::vector<std::string>& args, std::ostream& out, std::ostream& e
 		    r.run_manifest.empty() != (r.rank == -1) || r.rank < -1 ||
 		    (all && (!r.sdk_socket.empty() || r.rank >= 0)))
 			throw Error("record requires --pid or --all, --out, valid duration and paired manifest/rank");
+		if (!budget_file.empty())
+			r.host_budget = capture::standalone_budget(capture::read_authority_file(budget_file, 65536));
 		r.profile.gpu.min_wait = r.profile.min_block;
 		std::istringstream names(required);
 		for (std::string name; std::getline(names, name, ',');) {

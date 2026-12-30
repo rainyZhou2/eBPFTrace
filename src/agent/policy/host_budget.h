@@ -33,6 +33,7 @@ struct HostUsage {
 	std::string_view bottleneck;
 	double utilization = 0, mean_10s = 0, mean_60s = 0;
 	uint32_t samples = 0;
+	bool memory_exceeded = false;
 };
 
 // The runtime owner acquires before starting sources, samples from one monitor, and releases after drain.

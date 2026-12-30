@@ -15,6 +15,7 @@
 
 #include "agent/delivery/flow_control.h"
 #include "agent/freeze_file.h"
+#include "agent/policy/host_monitor.h"
 #include "agent/policy/node_budget.h"
 #include "agent/processor/container.h"
 #include "agent/processor/symbolize.h"
@@ -201,16 +202,20 @@ void bind_inventory(const Request& r, pb::CaptureMetadata& meta) {
 class ResourceMeter {
 public:
 	ResourceMeter(agent::offcpu::Source& source, agent::FactRuntime& facts, agent::policy::HostBudget* host,
-	              recorder::History* history)
+	              recorder::History* history, const agent::policy::Traffic& traffic)
 	    : source_(source),
 	      facts_(facts),
 	      offcpu_(source.runtime_stats()),
 	      linux_(facts.linux_usage()),
 	      host_(host),
 	      history_(history),
-	      written_(history ? history->stats().write_bytes : 0) {}
+	      written_(history ? history->stats().write_bytes : 0),
+	      traffic_(traffic) {
+		if (host)
+			previous_ = agent::policy::process_counters(traffic);
+	}
 
-	bool over_limit(const agent::FactOptions& options, agent::policy::NodeBudget& budget, RuntimeSample& sample) {
+	bool over_limit(const agent::FactOptions& options, agent::policy::NodeBudget* budget, RuntimeSample& sample) {
 		const auto current = Clock::now();
 		if (current - last_ < 1s)
 			return limited_;
@@ -241,20 +246,27 @@ public:
 		                                               .map_bytes = sample.map_bytes,
 		                                               .cpu_millis = millis(sample.cpu_cores),
 		                                               .bpf_cpu_millis = millis(sample.bpf_cores)};
-		budget.observe(measured);
+		if (budget)
+			budget->observe(measured);
 		if (host_) {
-			const auto bytes = history_->stats().write_bytes;
+			const auto bytes = history_ ? history_->stats().write_bytes : 0;
 			const auto rate = bytes < written_
 			                          ? UINT64_MAX
 			                          : static_cast<uint64_t>(std::ceil(
 			                                    static_cast<long double>(bytes - written_) / elapsed));
 			written_ = bytes;
-			sample.host_budget = host_->observe({measured, rate});
+			auto now = agent::policy::process_counters(traffic_);
+			const auto usage = agent::policy::rates(*previous_, now);
+			previous_ = now;
+			sample.host_budget = host_->observe(usage.peak({measured, rate}));
+			action_ = pressure_.update(now.at, sample.host_budget);
 		}
-		limited_ = sample.host_budget.limited || !sample.rss_bytes || sample.cpu_cores < 0 ||
-		           !budget.committed().exceeds(agent::policy::reservation(options)).empty();
+		limited_ = action_ != agent::policy::HostAction::normal || !sample.rss_bytes || sample.cpu_cores < 0 ||
+		           (budget && !budget->committed().exceeds(agent::policy::reservation(options)).empty());
 		return limited_;
 	}
+
+	bool withdrawn() const { return action_ == agent::policy::HostAction::withdraw; }
 
 private:
 	agent::offcpu::Source& source_;
@@ -266,6 +278,10 @@ private:
 	agent::policy::HostBudget* host_;
 	recorder::History* history_;
 	uint64_t written_;
+	const agent::policy::Traffic& traffic_;
+	std::optional<agent::policy::ProcessCounters> previous_;
+	agent::policy::HostPressure pressure_;
+	agent::policy::HostAction action_ = agent::policy::HostAction::normal;
 	bool limited_ = false;
 };
 
@@ -286,10 +302,11 @@ struct CaptureSession {
 	agent::policy::NodeBudget* budget = nullptr;
 	agent::policy::HostBudget* host = nullptr;
 	recorder::History* history = nullptr;
-	bool target_lost = false, clock_gap = false;
+	bool target_lost = false, clock_gap = false, withdrawn = false;
 
 	doctor::Window run(std::stop_token stop, Duration interval, Duration duration, const Append& append) {
 		model::Resource resource{meta.host_id(), meta.session_id(), meta.build_version(), {}};
+		agent::policy::Traffic traffic;
 		doctor::Session session{source, processors, tap, resource};
 		session.interval = interval;
 		session.skip_pid = getpid();
@@ -297,6 +314,8 @@ struct CaptureSession {
 		session.valid_target = [&] { return target.valid(); };
 		session.blocked = [&] { return source.blocked(); };
 		session.observe = [&](model::Batch& batch) {
+			if (host)
+				traffic.events.fetch_add(batch.events.size() + batch.offcpu.size());
 			batch.id = random_hex(16);
 			batch.evidence_job = meta.job_id();
 			facts.observe(batch);
@@ -323,11 +342,12 @@ struct CaptureSession {
 			uint64_t lost = 0;
 			RuntimeSample sample;
 			std::optional<ResourceMeter> meter;
-			if (config)
-				meter.emplace(source, facts, host, history);
+			if (config || host)
+				meter.emplace(source, facts, host, history, traffic);
 			if (host) {
 				sample.host_budget = host->observe({});
-				server->update(sample);
+				if (server)
+					server->update(sample);
 			}
 			while (sleep_for(token, 200ms)) {
 				if (!target.valid()) {
@@ -337,14 +357,29 @@ struct CaptureSession {
 					log.warn("target exited or changed identity");
 					return;
 				}
-				if (!config)
+				if (!meter)
 					continue;
+				const bool limited =
+				        meter->over_limit(config ? config->facts : options, budget, sample);
+				if (meter->withdrawn()) {
+					withdrawn = true;
+					log.warn("capture withdrawn by host budget",
+					         {{"dimension", std::string(sample.host_budget.bottleneck)}});
+					if (config)
+						throw Error("resident capture withdrawn by host budget");
+					return;
+				}
+				if (!config) {
+					source.delivery_pressure(limited);
+					facts.delivery_limit(
+					        std::max(1u, options.events_per_second / (limited ? 8 : 1)));
+					continue;
+				}
 				const auto current = facts.delivery_losses() + tap.lost();
 				const bool kill = agent::freeze_state(options.kill_file) != agent::FreezeState::active;
 				const auto backlog = facts.spool_bytes();
 				const auto window =
 				        std::min<uint64_t>(config->fact_wal(), config->recorder.write_bytes_per_second);
-				const bool limited = meter->over_limit(config->facts, *budget, sample);
 				const auto level = pressure.update(
 				        Clock::now(), static_cast<double>(backlog) / window, limited || current != lost,
 				        kill || fs::space(config->recorder.state_dir).available <
@@ -457,6 +492,12 @@ Result record(std::stop_token stop, const Request& r, agent::Deps deps, agent::P
 	options.sdk_socket = r.sdk_socket;
 	if (!r.sdk_socket.empty())
 		options.sdk_peer_pid = pid;
+	auto profile = r.profile;
+	std::optional<agent::policy::HostBudget> host;
+	if (r.host_budget.enabled()) {
+		constrain_profile(r.host_budget, r.interval, profile, &options);
+		host.emplace(r.host_budget, recorder::scope_key(meta), agent::policy::HostResources{});
+	}
 	options.validate();
 	if (options.linux_events)
 		meta.add_expected_sources("etrace-linux");
@@ -470,10 +511,11 @@ Result record(std::stop_token stop, const Request& r, agent::Deps deps, agent::P
 	if (fs::exists(r.out) || fs::exists(wal))
 		throw Error("archive or pending capture WAL already exists");
 	recorder::ArchiveWriter writer(r.out, meta);
-	auto profile = r.profile;
 	profile.target_birth_ns = target.generation();
-	profile.stack_rate = profile.max_events_per_interval;
-	profile.trace_rate = std::max<uint32_t>(1, profile.stack_rate / 4);
+	if (!host) {
+		profile.stack_rate = profile.max_events_per_interval;
+		profile.trace_rate = std::max<uint32_t>(1, profile.stack_rate / 4);
+	}
 	agent::offcpu::Source source(profile, deps);
 	start_source(source, r.require_gpu);
 	if (::mkdir(wal.c_str(), 0700))
@@ -514,12 +556,15 @@ Result record(std::stop_token stop, const Request& r, agent::Deps deps, agent::P
 	                                                   source.unwind_mode(), source.state_store()));
 	BatchTap tap(append, limit, downstream);
 	CaptureSession session{source, processors, *facts, tap, target, options, meta, deps.log};
+	session.host = host ? &*host : nullptr;
 	clock_sample(meta, *facts, append);
 	Result result;
 	result.window = session.run(stop, r.interval, r.duration, append);
 	clock_sample(meta, *facts, append);
 	auto& final = writer.metadata();
-	final.set_interrupted(stop.stop_requested());
+	if (session.withdrawn)
+		final.add_gaps("host_budget_withdrawn");
+	final.set_interrupted(stop.stop_requested() || session.withdrawn);
 	if (final.interrupted())
 		final.add_gaps("interrupted");
 	if (session.clock_gap)

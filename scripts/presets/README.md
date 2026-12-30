@@ -219,3 +219,11 @@ python3 -m scripts.presets smoke --dir deploy-42 --role report --diagnose --html
 升级时先迁移，再灰度 Collector、Query 和 Worker，最后切换 Agent。观察拒收、丢失、队列、时钟和租约续期。回滚先停新 Agent，保留队列、扩展列、发布记录与租约，按相反顺序恢复上版二进制和配置。旧版本不解析新引用时仍可查询历史诊断。详见[可靠性约束](../../docs/reliability.md)。
 
 `make test-presets` 使用 Linux 构建镜像验证配置和检查逻辑。`make test-presets-e2e` 另需 Docker、OpenSSL、Python 3 和本地可用的 ClickHouse 24.8、kindest/node:v1.35.0 镜像，在隔离网络启动临时 etcd、Kubernetes API、ClickHouse 和四个服务，验证 SDK 事件、图版本及 Lease 发布。若测试内核时钟未知，要求心跳和安装检查一致地报告降级。在专用 Linux 测试机可用 `ETRACE_PRESET_TEST_PROFILE=cpu make test-presets-e2e` 改为采集测试进程的真实等待，校验原始 PID 和非空阻塞栈。此模式共享宿主 PID 命名空间，仅增加 BPF 和 PERFMON 能力，不能在不受控的共享主机运行。GPU 和跨节点故障演练需在对应环境执行。
+
+### 临时录制加入整机预算
+
+`record` 和 `doctor` 均可传入 `--host-budget /etc/etrace/standalone.yaml`。文件内容为常驻配置中 `host_budget` 对象本身，目录和文件必须由当前账户或 root 控制。所有参与者共用相同的账本目录、capacity、fixed 和 reserve。每个临时进程还要在 base 中明确给出事件、CPU、BPF CPU、RSS、Map、写入六项正额度。同时开启 Linux 事件时在该份额内划分事件率、Map 与 BPF 预算。预算模式下 doctor 只允许本地符号化，远端 Agent 要求 gRPC 出口。
+
+采集时每秒读取进程 CPU、RSS 及 /proc/self/io，写入取逻辑和物理增量的较大值。网络计量含应用层 gRPC 重试的请求体，不含 TLS 和网络协议开销。容量规划需另留余量。超过整机预算立即降采，健康满 10 秒恢复，连续超限 10 秒或内存超限时停采。临时录制将撤回记入包内缺口，远端实例在限流时退出就绪并暴露 etrace_agent_host_budget_limited。账本是参与者之间的协作限额，仍需宿主机资源控制和独立 BPF 统计。
+
+先在单机启用并对照负载、丢失和撤回记录。回滚前停止新申请、排空所有参与者，再撤下预算参数，保留现有 WAL 和消费记录。

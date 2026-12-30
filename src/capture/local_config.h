@@ -46,6 +46,9 @@ struct LocalConfig {
 };
 
 void decode_fields(config::Fields& fields, LocalConfig& c);
+agent::policy::HostBudgetConfig standalone_budget(std::string_view raw);
+void constrain_profile(const agent::policy::HostBudgetConfig& budget, Duration interval,
+                       agent::offcpu::Options& profile, agent::FactOptions* facts = nullptr);
 LocalConfig parse_local(std::string_view raw);
 
 }  // namespace etrace::capture

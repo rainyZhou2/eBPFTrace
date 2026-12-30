@@ -60,6 +60,8 @@ causality::v1::PlanAssignment Exporter::poll_plan(std::stop_token st, const caus
 		ctx.AddMetadata("authorization", "Bearer " + opts_.token);
 	std::stop_callback cancel(st, [&] { ctx.TryCancel(); });
 	causality::v1::PlanAssignment out;
+	if (opts_.traffic)
+		opts_.traffic->exported.fetch_add(request.ByteSizeLong());
 	auto status = stub_->PollPlan(&ctx, request, &out);
 	if (!status.ok())
 		throw Error(std::format("probe policy RPC failed ({})", static_cast<int>(status.error_code())));
@@ -73,6 +75,8 @@ void Exporter::report_outcome(std::stop_token st, const causality::v1::PlanOutco
 		ctx.AddMetadata("authorization", "Bearer " + opts_.token);
 	std::stop_callback cancel(st, [&ctx] { ctx.TryCancel(); });
 	etrace::v1::PushResponse response;
+	if (opts_.traffic)
+		opts_.traffic->exported.fetch_add(outcome.ByteSizeLong());
 	auto status = stub_->ReportPlanOutcome(&ctx, outcome, &response);
 	if (status.error_code() == grpc::StatusCode::INVALID_ARGUMENT ||
 	    status.error_code() == grpc::StatusCode::PERMISSION_DENIED)
@@ -108,6 +112,8 @@ void Exporter::export_facts(std::stop_token st, const causality::v1::FactBatch& 
 			             capabilities.payload_tags().end()))
 				throw PermanentError("unsupported_contract");
 	}
+	if (opts_.traffic)
+		opts_.traffic->events.fetch_add(batch.events_size());
 	push(st, batch, &etrace::v1::IngestService::Stub::PushFacts);
 }
 
@@ -119,6 +125,8 @@ void Exporter::push(std::stop_token st, const auto& req, auto rpc) {
 		ctx.AddMetadata("authorization", "Bearer " + opts_.token);
 	}
 	std::stop_callback cancel(st, [&ctx] { ctx.TryCancel(); });
+	if (opts_.traffic)
+		opts_.traffic->exported.fetch_add(req.ByteSizeLong());
 	auto status = ((*stub_).*rpc)(&ctx, req, &resp);
 	if (status.ok()) {
 		return;

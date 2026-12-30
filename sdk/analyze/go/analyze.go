@@ -70,12 +70,36 @@ type EventID struct {
 	SourceInstance string `json:"source_instance"`
 	Sequence       uint64 `json:"sequence,string"`
 }
+
+// ResourceIdentity names one generation of a resource. OpaqueID holds raw bytes.
+type ResourceIdentity struct {
+	Kind       string `json:"kind"`
+	Scope      string `json:"scope"`
+	OpaqueID   []byte `json:"opaque_id"`
+	Generation uint64 `json:"generation,string"`
+}
+
+// ImpactFilter selects resource impact in a derived archive. Zero cutoff uses the end of each window.
+type ImpactFilter struct {
+	Resource         ResourceIdentity `json:"resource"`
+	IncludeExposures bool             `json:"include_exposures"`
+	InputCutoffNS    int64            `json:"input_cutoff_ns,string,omitempty"`
+}
+
+func (f *ImpactFilter) valid() bool {
+	id := f.Resource
+	return f.InputCutoffNS >= 0 && id.Generation != 0 && len(id.OpaqueID) > 0 && len(id.OpaqueID) <= 256 &&
+		len(id.Kind) > 0 && len(id.Kind) <= 64 && utf8.ValidString(id.Kind) &&
+		len(id.Scope) > 0 && len(id.Scope) <= 256 && utf8.ValidString(id.Scope)
+}
+
 type Options struct {
 	Mode      string
 	InputKind string
 	Timeout   time.Duration
 	Target    *EventID
 	Window    *uint32
+	Impact    *ImpactFilter
 }
 
 const (
@@ -89,13 +113,14 @@ const (
 )
 
 type request struct {
-	Schema    string   `json:"schema"`
-	Format    string   `json:"format"`
-	Mode      string   `json:"mode"`
-	InputKind string   `json:"input_kind"`
-	TimeoutMS int64    `json:"timeout_ms"`
-	Target    *EventID `json:"target,omitempty"`
-	Window    *uint32  `json:"window,omitempty"`
+	Schema    string        `json:"schema"`
+	Format    string        `json:"format"`
+	Mode      string        `json:"mode"`
+	InputKind string        `json:"input_kind"`
+	TimeoutMS int64         `json:"timeout_ms"`
+	Target    *EventID      `json:"target,omitempty"`
+	Window    *uint32       `json:"window,omitempty"`
+	Impact    *ImpactFilter `json:"impact,omitempty"`
 }
 
 func prepare(ctx context.Context, opts Options, cfg Config) (request, error) {
@@ -109,6 +134,7 @@ func prepare(ctx context.Context, opts Options, cfg Config) (request, error) {
 		opts.InputKind = Archive
 	}
 	if opts.Mode != ExactReplay && opts.Mode != Derive || opts.Timeout < 0 ||
+		opts.Impact != nil && (opts.Mode != Derive || opts.Target != nil || !opts.Impact.valid()) ||
 		opts.Target != nil && (opts.Mode != Derive || opts.Target.Sequence == 0 || len(opts.Target.SourceInstance) == 0 ||
 			len(opts.Target.SourceInstance) > 256 || !utf8.ValidString(opts.Target.SourceInstance)) ||
 		opts.Window != nil && (opts.Mode != ExactReplay || *opts.Window >= 65536) {
@@ -133,7 +159,10 @@ func prepare(ctx context.Context, opts Options, cfg Config) (request, error) {
 	if timeout < time.Millisecond {
 		return request{}, context.DeadlineExceeded
 	}
-	return request{"etrace.analyze/v1", "json", opts.Mode, opts.InputKind, timeout.Milliseconds(), opts.Target, opts.Window}, nil
+	return request{
+		Schema: "etrace.analyze/v1", Format: "json", Mode: opts.Mode, InputKind: opts.InputKind,
+		TimeoutMS: timeout.Milliseconds(), Target: opts.Target, Window: opts.Window, Impact: opts.Impact,
+	}, nil
 }
 
 type Nanoseconds uint64

@@ -88,16 +88,20 @@ func (c *CLI) AnalyzeFile(ctx context.Context, path string, opts Options) (*Resu
 	if req.Window != nil {
 		args = append(args, "--window", strconv.FormatUint(uint64(*req.Window), 10))
 	}
-	if req.Target != nil {
-		target, err := os.CreateTemp("", "etrace-target-*")
+	if req.Target != nil || req.Impact != nil {
+		flag, value := "--target", any(req.Target)
+		if req.Impact != nil {
+			flag, value = "--impact", req.Impact
+		}
+		filter, err := os.CreateTemp("", "etrace-query-*")
 		if err != nil {
 			return nil, err
 		}
-		defer os.Remove(target.Name())
-		if err := errors.Join(json.NewEncoder(target).Encode(req.Target), target.Close()); err != nil {
+		defer os.Remove(filter.Name())
+		if err := errors.Join(json.NewEncoder(filter).Encode(value), filter.Close()); err != nil {
 			return nil, err
 		}
-		args = append(args, "--target", target.Name())
+		args = append(args, flag, filter.Name())
 	}
 	cmd := exec.CommandContext(ctx, c.path, args...)
 	cmd.ExtraFiles = []*os.File{input}

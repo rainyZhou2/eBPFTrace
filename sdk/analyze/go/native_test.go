@@ -60,6 +60,22 @@ func TestNativeArchive(t *testing.T) {
 		if err := json.Compact(&canonical, proc.Raw); err != nil || !bytes.Equal(result.Raw, canonical.Bytes()) {
 			t.Fatal("CLI differs from ABI", err)
 		}
+		opts := Options{Mode: Derive, Impact: &ImpactFilter{
+			Resource:      ResourceIdentity{Kind: "thread", Scope: "node-a", OpaqueID: []byte("42:43"), Generation: 7},
+			InputCutoffNS: 1100000000, IncludeExposures: true,
+		}}
+		impact, err := analyzer.AnalyzeBytes(t.Context(), data, opts)
+		if err != nil || impact.Kind != "impact" || !bytes.Contains(impact.Raw, []byte(`"input_cutoff_ns":"1100000000"`)) {
+			t.Fatal("missing impact analysis", err)
+		}
+		proc, err = cli.AnalyzeFile(t.Context(), path, opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		canonical.Reset()
+		if err := json.Compact(&canonical, proc.Raw); err != nil || !bytes.Equal(impact.Raw, canonical.Bytes()) {
+			t.Fatal("CLI impact differs from ABI", err)
+		}
 	}
 	var workers sync.WaitGroup
 	for i := 0; i < 8; i++ {

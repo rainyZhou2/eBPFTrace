@@ -131,9 +131,10 @@ class Analyzer:
         timeout_ms=30000,
         window=None,
         target=None,
+        impact=None,
         cancel=None,
     ):
-        options = request(mode, input_kind, timeout_ms, window, target)
+        options = request(mode, input_kind, timeout_ms, window, target, impact)
         if cancel is not None and not isinstance(cancel, threading.Event):
             raise TypeError("cancel must be threading.Event")
         if cancel is not None and cancel.is_set():

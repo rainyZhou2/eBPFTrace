@@ -1,0 +1,11 @@
+{
+  "resource": {
+    "kind": "thread",
+    "scope": "node-a",
+    "opaque_id": "NDI6NDM=",
+    "generation": "7",
+    "partial": false
+  },
+  "include_exposures": true,
+  "input_cutoff_ns": "1100000000"
+}

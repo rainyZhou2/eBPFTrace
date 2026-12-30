@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Versioned request and lossless result views."""
 
+import base64
 from dataclasses import dataclass
 from enum import IntEnum
 import json
@@ -37,7 +38,37 @@ def parse_u64(value):
     return checked_int(int(value), (1 << 64) - 1, 0)
 
 
-def request(mode, input_kind, timeout_ms, window, target):
+def _check_impact(impact):
+    if not isinstance(impact, dict) or impact.keys() - {"resource", "include_exposures", "input_cutoff_ns"}:
+        raise ValueError("invalid ImpactFilter")
+    resource = impact.get("resource")
+    fields = {"kind", "scope", "opaque_id", "generation"}
+    if not isinstance(resource, dict) or resource.keys() - {"partial"} != fields:
+        raise ValueError("invalid resource identity")
+    for key, maximum in (("kind", 64), ("scope", 256)):
+        if not isinstance(resource[key], str) or not 0 < len(resource[key].encode()) <= maximum:
+            raise ValueError("invalid resource " + key)
+    opaque = resource["opaque_id"]
+    if not isinstance(opaque, str) or not 0 < len(opaque) <= 344:
+        raise ValueError("invalid resource identifier")
+    raw = base64.b64decode(opaque, validate=True)
+    if not 0 < len(raw) <= 256 or base64.standard_b64encode(raw).decode() != opaque:
+        raise ValueError("invalid resource identifier")
+    generation = parse_u64(resource["generation"])
+    if (
+        resource.get("partial", False) is not False
+        or generation == 0
+        or str(generation) != resource["generation"]
+    ):
+        raise ValueError("a stable resource identity is required")
+    cutoff = impact.get("input_cutoff_ns", "0")
+    if str(checked_int(parse_u64(cutoff), (1 << 63) - 1, 0)) != cutoff:
+        raise ValueError("invalid impact cutoff")
+    if type(impact.get("include_exposures", False)) is not bool:
+        raise ValueError("invalid exposure flag")
+
+
+def request(mode, input_kind, timeout_ms, window, target, impact=None):
     if mode not in ("exact", "derive") or input_kind not in ("archive", "window_pb", "impact_pb"):
         raise ValueError("unsupported mode or input kind")
     if input_kind != "archive" and (mode != "exact" or window is not None):
@@ -64,6 +95,11 @@ def request(mode, input_kind, timeout_ms, window, target):
         ):
             raise ValueError("invalid EventId")
         options["target"] = target
+    if impact is not None:
+        if mode != "derive" or target is not None:
+            raise ValueError("impact requires an exclusive derived query")
+        _check_impact(impact)
+        options["impact"] = impact
     return json.dumps(options, allow_nan=False, separators=(",", ":")).encode()
 
 
@@ -88,7 +124,11 @@ def decode(data):
     row = json.loads(data.decode("utf-8"))
     if not isinstance(row, dict) or row.get("schema") != "etrace.result/v1":
         raise AnalysisError(Code.UNSUPPORTED)
-    if not isinstance(row.get("status"), str) or not row["status"] or not isinstance(row.get("metrics"), dict):
+    if (
+        not isinstance(row.get("status"), str)
+        or not row["status"]
+        or not isinstance(row.get("metrics"), dict)
+    ):
         raise AnalysisError(Code.INVALID)
     if not isinstance(row.get("claims"), list) or not isinstance(row.get("missing_evidence"), list):
         raise AnalysisError(Code.INVALID)

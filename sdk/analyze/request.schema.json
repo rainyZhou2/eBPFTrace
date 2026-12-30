@@ -11,6 +11,33 @@
     "format": {"const": "json"},
     "window": {"type": "integer", "minimum": 0, "maximum": 65535},
     "timeout_ms": {"type": "integer", "minimum": 1, "maximum": 300000},
+    "impact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["resource"],
+      "properties": {
+        "resource": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["kind", "scope", "opaque_id", "generation"],
+          "properties": {
+            "kind": {"type": "string", "minLength": 1, "maxLength": 64},
+            "scope": {"type": "string", "minLength": 1, "maxLength": 256},
+            "opaque_id": {
+              "type": "string",
+              "contentEncoding": "base64",
+              "minLength": 4,
+              "maxLength": 344,
+              "pattern": "^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"
+            },
+            "generation": {"type": "string", "pattern": "^[1-9][0-9]{0,19}$"},
+            "partial": {"const": false}
+          }
+        },
+        "include_exposures": {"type": "boolean"},
+        "input_cutoff_ns": {"type": "string", "pattern": "^(0|[1-9][0-9]{0,18})$"}
+      }
+    },
     "target": {
       "type": "object",
       "additionalProperties": false,
@@ -25,8 +52,9 @@
     {
       "if": {"properties": {"mode": {"const": "derive"}}},
       "then": {"properties": {"input_kind": {"const": "archive"}}, "not": {"required": ["window"]}},
-      "else": {"not": {"required": ["target"]}}
+      "else": {"not": {"anyOf": [{"required": ["target"]}, {"required": ["impact"]}]}}
     },
+    {"not": {"required": ["target", "impact"]}},
     {"if": {"required": ["window"]}, "then": {"properties": {"input_kind": {"const": "archive"}}}}
   ]
 }

@@ -10,6 +10,8 @@ import unittest
 from etrace_analyze import Analyzer, Code, AnalysisError
 from etrace_analyze.model import decode, request
 
+IMPACT = Path(__file__).resolve().parents[4] / "test/sdk/abi/impact.json"
+
 
 class ResultTests(unittest.TestCase):
     def test_presence_and_unsigned_bound(self):
@@ -38,6 +40,40 @@ class ResultTests(unittest.TestCase):
         ):
             with self.assertRaises(ValueError):
                 request(*args)
+
+    def test_invalid_impact(self):
+        impact = json.loads(IMPACT.read_text())
+        target = {"source_instance": "a-offcpu", "sequence": "1"}
+        for mode, kind, window, event in (
+            ("exact", "archive", None, None),
+            ("derive", "window_pb", None, None),
+            ("derive", "archive", 0, None),
+            ("derive", "archive", None, target),
+        ):
+            with self.assertRaises(ValueError):
+                request(mode, kind, 1000, window, event, impact=impact)
+        for field in (
+            {"generation": "0"},
+            {"generation": "07"},
+            {"generation": 7},
+            {"opaque_id": "abc*"},
+            {"partial": True},
+            {"kind": "x" * 65},
+            {"scope": ""},
+            {"unknown": True},
+        ):
+            with self.assertRaises(ValueError):
+                request(
+                    "derive", "archive", 1000, None, None, impact={"resource": impact["resource"] | field}
+                )
+        for field in (
+            {"input_cutoff_ns": str(1 << 63)},
+            {"input_cutoff_ns": -1},
+            {"include_exposures": 1},
+            {"unexpected": False},
+        ):
+            with self.assertRaises(ValueError):
+                request("derive", "archive", 1000, None, None, impact=impact | field)
 
 
 @unittest.skipUnless(os.environ.get("ETRACE_TEST_ARCHIVE"), "installed analysis library and fixture required")
@@ -97,6 +133,32 @@ class NativeTests(unittest.TestCase):
                 answers = list(pool.map(call, range(80)))
             self.assertIn("PARTIAL", answers)
             self.assertLessEqual(set(answers), {Code.BUSY, "PARTIAL"})
+
+    def test_archive_impact(self):
+        impact = json.loads(IMPACT.read_text())
+        with Analyzer() as analyzer:
+            result = analyzer.analyze_bytes(self.binary, mode="derive", impact=impact).raw
+            self.assertEqual(result["kind"], "impact")
+            self.assertEqual(result["filter"], impact)
+            self.assertTrue(result["derived"])
+            self.assertEqual(result, analyzer.analyze_file(self.path, mode="derive", impact=impact).raw)
+            with self.assertRaises(AnalysisError) as error:
+                analyzer.analyze_bytes(self.binary, mode="derive", impact=impact | {"input_cutoff_ns": "1"})
+            self.assertEqual(error.exception.code, Code.INVALID)
+        if "ETRACE_TEST_CLI" in os.environ:
+            output = subprocess.check_output(
+                [
+                    os.environ["ETRACE_TEST_CLI"],
+                    "analyze",
+                    "--input",
+                    self.path,
+                    "--derive",
+                    "--impact",
+                    IMPACT,
+                ],
+                timeout=30,
+            )
+            self.assertEqual(json.loads(output), result)
 
     def test_fork_requires_fresh_context(self):
         with Analyzer() as analyzer:

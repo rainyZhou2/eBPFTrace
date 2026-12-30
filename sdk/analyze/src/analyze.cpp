@@ -1,5 +1,6 @@
 #include "etrace_analyze.h"
 
+#include <google/protobuf/json/json.h>
 #include <atomic>
 #include <charconv>
 #include <cstring>
@@ -60,6 +61,21 @@ int32_t protect(Function fn) noexcept {
 	}
 }
 
+causality::v1::ImpactFilter parse_impact(Json input) {
+	if (!input.is_object() || !input.at("resource").is_object())
+		throw toolkit::InvalidInput("invalid impact filter");
+	input.emplace("include_exposures", false);
+	input.emplace("input_cutoff_ns", "0");
+	input.at("resource").emplace("partial", false);
+	causality::v1::ImpactFilter filter;
+	// ProtoJSON accepts aliases, bare numbers and nulls. Require the v1 SDK's lossless wire representation.
+	if (!google::protobuf::json::JsonStringToMessage(input.dump(), &filter).ok() ||
+	    !causality::stable(filter.resource()) || filter.input_cutoff_ns() < 0 ||
+	    Json::parse(toolkit::proto_json(filter)) != input)
+		throw toolkit::InvalidInput("invalid impact filter");
+	return filter;
+}
+
 Options parse(et_view data) {
 	if (!data.data || !data.size || data.size > 65536)
 		throw toolkit::InvalidInput("invalid options size");
@@ -74,7 +90,7 @@ Options parse(et_view data) {
 		throw toolkit::Unsupported("unsupported schema");
 	for (auto& [name, value] : j.items()) {
 		if (name != "mode" && name != "input_kind" && name != "timeout_ms" && name != "target" &&
-		    name != "window" && name != "schema" && name != "format")
+		    name != "window" && name != "schema" && name != "format" && name != "impact")
 			throw toolkit::InvalidInput("unknown option");
 	}
 	Options o;
@@ -113,6 +129,11 @@ Options parse(et_view data) {
 		target.set_sequence(number);
 		if (!causality::valid(target))
 			throw toolkit::InvalidInput("invalid target");
+	}
+	if (j.contains("impact")) {
+		if (!o.request.derive || o.request.target)
+			throw toolkit::InvalidInput("impact requires an exclusive derived query");
+		o.request.impact = parse_impact(std::move(j.at("impact")));
 	}
 	return o;
 }

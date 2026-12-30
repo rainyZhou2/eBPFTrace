@@ -5,6 +5,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 cmake --install "$build" --prefix "$work/install" >/dev/null
 export ETRACE_TEST_CLI="$build/etrace"
+if [[ ! -x $ETRACE_TEST_CLI ]]; then export ETRACE_TEST_CLI="$build/etrace-tool"; fi
 export ETRACE_TEST_ARCHIVE="$PWD/test/toolkit/golden/wait.etrace"
 export LD_LIBRARY_PATH="$work/install/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export PKG_CONFIG_PATH="$work/install/lib/pkgconfig"

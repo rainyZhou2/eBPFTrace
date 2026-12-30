@@ -27,6 +27,23 @@ func TestMetricPresence(t *testing.T) {
 	}
 }
 
+func TestInvalidImpact(t *testing.T) {
+	identity := ResourceIdentity{Kind: "thread", Scope: "node-a", OpaqueID: []byte("42:43"), Generation: 7}
+	filter := &ImpactFilter{Resource: identity}
+	config, _ := (Config{}).checked()
+	for _, opts := range []Options{
+		{Impact: filter}, {Mode: Derive, Impact: &ImpactFilter{}},
+		{Mode: Derive, Impact: filter, InputKind: ImpactPB},
+		{Mode: Derive, Impact: filter, Window: new(uint32)},
+		{Mode: Derive, Impact: filter, Target: &EventID{"a", 1}},
+		{Mode: Derive, Impact: &ImpactFilter{Resource: identity, InputCutoffNS: -1}},
+	} {
+		if _, err := prepare(t.Context(), opts, config); !errors.Is(err, Invalid) {
+			t.Fatalf("accepted invalid impact filter %+v (%v)", opts, err)
+		}
+	}
+}
+
 func cliFixture(t *testing.T, body string, config Config) (*CLI, string) {
 	t.Helper()
 	dir := t.TempDir()

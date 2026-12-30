@@ -15,7 +15,7 @@
 static const char options[] = "{\"schema\":\"etrace.analyze/v1\",\"mode\":\"exact\",\"input_kind\":\"archive\"}";
 
 int main(int argc, char** argv) {
-	CHECK(argc == 2);
+	CHECK(argc == 2 || argc == 3);
 	int fd = open(argv[1], O_RDONLY);
 	CHECK(fd >= 0);
 	CHECK(et_abi_version() == 1);
@@ -40,8 +40,23 @@ int main(int argc, char** argv) {
 		et_view options_view = {(const uint8_t*)input, strlen(input)};
 		CHECK(et_request_create_v1(ctx, options_view, &req) == ET_INVALID && !req);
 	}
+	const char* identities[] = {"\"generation\":7", "\"generation\":\"07\"", "\"generation\":\"0\"",
+	                            "\"generation\":\"7\",\"partial\":true", "\"generation\":\"7\",\"generation\":\"8\"",
+	                            "\"generation\":\"7\",\"extra\":true", "\"generation\":\"18446744073709551616\""};
+	for (size_t i = 0; i < sizeof(identities) / sizeof(*identities); ++i) {
+		char input[320];
+		int size = snprintf(input, sizeof(input),
+		                    "{\"schema\":\"etrace.analyze/v1\",\"input_kind\":\"archive\",\"mode\":\"derive\","
+		                    "\"impact\":{\"resource\":{\"kind\":\"thread\",\"scope\":\"node-a\","
+		                    "\"opaque_id\":\"NDI6NDM=\",%s}}}",
+		                    identities[i]);
+		CHECK(size > 0 && (size_t)size < sizeof(input));
+		et_view options_view = {(const uint8_t*)input, (size_t)size};
+		CHECK(et_request_create_v1(ctx, options_view, &req) == ET_INVALID && !req);
+	}
 	et_buffer result = {NULL, 0};
-	et_view json = {(const uint8_t*)options, sizeof(options) - 1};
+	const char* payload = argc == 3 ? argv[2] : options;
+	et_view json = {(const uint8_t*)payload, strlen(payload)};
 	CHECK(et_request_create_v1(ctx, json, &req) == ET_OK);
 	et_request_cancel_v1(req);
 	et_request_cancel_v1(req);

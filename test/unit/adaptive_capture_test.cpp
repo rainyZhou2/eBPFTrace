@@ -403,15 +403,13 @@ TEST(Capture, ManualRecommendationsBindHostAndCheckTransitivePermissionsAndConfl
 	EXPECT_EQ(result[0].reason(), "dependency_cycle");
 }
 
-TEST(Capture, TrustedCoverageAndBackpressureOverGrpc) {
+void check_coverage_backpressure(collector::FactPolicy p, size_t count) {
 	struct Sink : collector::Ingester, causality::FactWriter {
 		bool ingest(const model::Batch&) override { return true; }
 		std::atomic<unsigned> batches{0};
 		void write_facts(std::string_view, const v1::FactBatch&) override { ++batches; }
 	} sink;
-	collector::FactPolicy p;
 	telemetry::Registry registry(false);
-	p.job_rate = {true, .01, 2};
 	p.coverage_tokens = {"provider"};
 	p.evidence_grants = {{"provider", "train", "node", "etrace-device-coverage"}};
 	collector::GrpcHandler handler(sink, collector::Auth({"provider", "sdk"}, false, false), {},
@@ -441,7 +439,10 @@ TEST(Capture, TrustedCoverageAndBackpressureOverGrpc) {
 	ASSERT_TRUE(causality::valid_device_evidence(e));
 	v1::FactBatch b;
 	b.set_batch_id("delivery");
-	*b.add_events() = e;
+	for (size_t i = 0; i < count; ++i) {
+		e.mutable_id()->set_sequence(i + 1);
+		*b.add_events() = e;
+	}
 	agent::grpcexp::Options opts;
 	opts.target = "127.0.0.1:" + std::to_string(server.bound_port());
 	opts.token = "sdk";
@@ -463,7 +464,22 @@ TEST(Capture, TrustedCoverageAndBackpressureOverGrpc) {
 	EXPECT_NE(metrics.find("etrace_diagnosis_seconds_count"), std::string::npos);
 	EXPECT_NE(metrics.find("stage=\"write\""), std::string::npos);
 	EXPECT_EQ(metrics.find("job=\"train\""), std::string::npos);
+	EXPECT_NE(metrics.find("etrace_collector_fact_throttled_total 1"), std::string::npos);
 }
+
+TEST(Capture, TrustedCoverageAndBackpressureOverGrpc) {
+	collector::FactPolicy policy;
+	policy.job_rate = {true, .01, 2};
+	check_coverage_backpressure(policy, 1);
+}
+
+TEST(Capture, EventQuotaChargesOnlyAuthorizedBatchesBeforeWriting) {
+	collector::FactPolicy policy;
+	policy.job_quota.events_per_second = 1;
+	policy.job_quota.burst_events = causality::kFactBatchLimit;
+	check_coverage_backpressure(policy, causality::kFactBatchLimit);
+}
+
 TEST(Capture, KeepsFrozenStartAndRequiresNewWait) {
 	agent::policy::Capture session(0, 0, true);
 	agent::policy::HistoryRing history(2);

@@ -12,6 +12,7 @@
 #include "collector/causality/capture.h"
 #include "collector/causality/legacy.h"
 #include "core/causality/facts.h"
+#include "platform/backoff.h"
 #include "platform/digest.h"
 #include "platform/hex.h"
 #include "storage/causality.h"
@@ -80,6 +81,8 @@ void decode_fields(config::Fields& f, FactPolicy& p) {
 	auto& t = p.thresholds;
 	f("trigger_wait_ns", t.wait_ns)("trigger_p99_ns", t.p99_ns)("trigger_step_ns", t.step_ns)(
 	        "trigger_ttft_ns", t.ttft_ns)("trigger_tpot_ns", t.tpot_ns);
+	f("quota_slots", p.quota_slots)("max_job_inflight", p.max_job_inflight)("tenant_quota", p.tenant_quota)(
+	        "job_quota", p.job_quota);
 	f("max_inflight", p.max_inflight)("auto_diagnose", p.auto_diagnose)("job_rate", p.job_rate)(
 	        "tenant_rate", p.tenant_rate)("coverage_tokens", p.coverage_tokens)(
 	        "evidence_grants", p.evidence_grants)("plan_host_limit", p.plan_host_limit)("plan_k8s_enabled",
@@ -97,6 +100,12 @@ void FactPolicy::validate() const {
 		if (g.job.empty() || g.job.size() > 256 || g.host.empty() || g.host.size() > 256 || g.token.empty() ||
 		    !providers.contains(g.provider))
 			throw Error("invalid evidence grant");
+	if (quota_slots && (!plan_k8s_enabled || (!tenant_quota.bytes_per_second && !tenant_quota.events_per_second)))
+		throw Error("quota_slots requires a Kubernetes tenant budget and a tenant quota");
+	local_quota(job_quota, quota_slots);
+	local_quota(tenant_quota, quota_slots);
+	if (max_job_inflight > max_inflight)
+		throw Error("max_job_inflight exceeds max_inflight");
 	job_rate.validate();
 	tenant_rate.validate();
 	if (!max_inflight || max_inflight > 1024 || !std::isfinite(job_rate.rate) || !std::isfinite(tenant_rate.rate) ||
@@ -122,12 +131,41 @@ GrpcHandler::GrpcHandler(Ingester& ing, Auth auth, wire::Limits limits, log::Log
       coverage_(std::move(policy.coverage_tokens)),
       grants_(std::move(policy.evidence_grants)),
       throttled_(reg ? &reg->counter("etrace_collector_fact_throttled_total") : nullptr),
-      quota_(policy.plan_host_limit, leases, std::move(ns)),
+      quota_(policy.plan_host_limit, leases, ns),
       decisions_(reg ? &reg->counter_family("etrace_plan_decisions_total", "Plan grants and admission rejections")
                      : nullptr),
       timings_(reg ? &reg->histogram_family("etrace_diagnosis_seconds") : nullptr) {
+	if (policy.max_job_inflight || policy.tenant_quota.bytes_per_second || policy.tenant_quota.events_per_second ||
+	    policy.job_quota.bytes_per_second || policy.job_quota.events_per_second)
+		admission_.emplace(local_quota(policy.tenant_quota, policy.quota_slots),
+		                   local_quota(policy.job_quota, policy.quota_slots), policy.max_job_inflight);
 	if (policy.plan_k8s_enabled && !leases)
 		throw Error("missing distributed budget coordinator");
+	if (policy.quota_slots)
+		share_.emplace(*leases, ns, tenant_, policy.quota_slots,
+		               quota_scope(policy.tenant_quota, policy.job_quota));
+}
+
+bool GrpcHandler::fact_ready() const {
+	return !share_ || share_->valid(std::chrono::steady_clock::now());
+}
+
+void GrpcHandler::maintain_quota(std::stop_token stop) {
+	if (!share_)
+		return;
+	const backoff::Policy delay{.initial = 250ms, .max = 5s};
+	int attempt = 0;
+	while (!stop.stop_requested()) {
+		bool renewed = false;
+		try {
+			renewed = share_->refresh(std::chrono::steady_clock::now());
+		} catch (const std::exception&) {
+			log_.warn("fact quota refresh unavailable");
+		}
+		attempt = renewed ? 6 : std::min(6, attempt + 1);
+		if (!delay.wait(stop, attempt))
+			return;
+	}
 }
 
 bool GrpcHandler::authorized(const grpc::ServerContext& ctx) const {
@@ -429,9 +467,10 @@ grpc::Status GrpcHandler::PushFacts(grpc::ServerContext* ctx, const causality::v
 	if (!facts_) {
 		return {grpc::StatusCode::UNIMPLEMENTED, "causality ingest is disabled"};
 	}
+	const auto bytes = req->ByteSizeLong();
 	if (req->batch_id().empty() || req->batch_id().size() > 128 || req->events().empty() ||
 	    static_cast<size_t>(req->events_size()) > causality::kFactBatchLimit ||
-	    req->ByteSizeLong() > causality::kFactBatchBytes || req->trigger().ByteSizeLong() > 32768) {
+	    bytes > causality::kFactBatchBytes || req->trigger().ByteSizeLong() > 32768) {
 		return {grpc::StatusCode::INVALID_ARGUMENT, "invalid fact batch limits"};
 	}
 	const auto& first = req->events(0);
@@ -463,6 +502,17 @@ grpc::Status GrpcHandler::PushFacts(grpc::ServerContext* ctx, const causality::v
 	}
 	if (ctx->IsCancelled()) {
 		return {grpc::StatusCode::CANCELLED, "context canceled"};
+	}
+	if (!fact_ready()) {
+		if (throttled_)
+			throttled_->Increment();
+		return {grpc::StatusCode::UNAVAILABLE, "tenant quota lease unavailable"};
+	}
+	auto permit = admission_ ? admission_->acquire(first.job_id(), bytes, req->events_size()) : std::nullopt;
+	if (admission_ && !permit) {
+		if (throttled_)
+			throttled_->Increment();
+		return {grpc::StatusCode::RESOURCE_EXHAUSTED, "fact job or tenant quota"};
 	}
 	const char* stage = "ingest";
 	auto observe = [&](const char* status) {

@@ -5,8 +5,10 @@
 #include "platform/ratelimit.h"
 
 #include "collector/auth.h"
+#include "collector/causality/admission.h"
 #include "collector/causality/capture.h"
 #include "collector/causality/plan_quota.h"
+#include "collector/causality/quota_slot.h"
 #include "collector/service.h"
 #include "core/causality/ingest.h"
 #include "etrace/v1/ingest.grpc.pb.h"
@@ -27,6 +29,9 @@ struct FactPolicy {
 	bool auto_diagnose = false;
 	TriggerThresholds thresholds;
 	uint32_t max_inflight = 32;
+	uint32_t max_job_inflight = 0;
+	uint32_t quota_slots = 0;
+	FactQuota tenant_quota, job_quota;
 	ratelimit::Policy job_rate{true, 100, 200};
 	ratelimit::Policy tenant_rate{true, 500, 1000};
 	std::vector<std::string> coverage_tokens;
@@ -46,6 +51,8 @@ public:
 	            telemetry::Registry* reg = nullptr, causality::LeaseHttpClient* leases = nullptr,
 	            std::string ns = {});
 
+	bool fact_ready() const;
+	void maintain_quota(std::stop_token);
 	grpc::Status Push(grpc::ServerContext* ctx, const etrace::v1::PushRequest* req,
 	                  etrace::v1::PushResponse* resp) override;
 
@@ -70,6 +77,8 @@ private:
 	bool auto_diagnose_;
 	TriggerThresholds thresholds_;
 	std::counting_semaphore<1024> inflight_;
+	std::optional<FactAdmission> admission_;
+	std::optional<QuotaSlot> share_;
 	ratelimit::Limiter jobs_, tenant_rate_, triggers_;
 	auth::TokenSet coverage_;
 	std::vector<EvidenceGrant> grants_;

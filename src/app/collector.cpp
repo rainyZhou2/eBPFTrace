@@ -35,7 +35,7 @@ void Config::validate() const {
 	}
 	auth_config().validate();
 	fact_policy.validate();
-	if ((fact_policy.auto_diagnose || !fact_policy.coverage_tokens.empty() ||
+	if ((fact_policy.quota_slots || fact_policy.auto_diagnose || !fact_policy.coverage_tokens.empty() ||
 	     !fact_policy.evidence_grants.empty()) &&
 	    causality_tenant.empty())
 		throw Error("fact policy requires authenticated causality tenant");
@@ -91,9 +91,12 @@ void run(std::stop_token st, const Config& cfg) {
 	telemetry::Admin admin(cfg.common.admin, reg, log);
 	admin.add_readiness_check("storage", [&](Duration timeout) { store->ping(timeout); });
 
-	// The storage health watcher propagates storage health to the gRPC
-	// health service so that agents' client-side balancers route around
-	// replicas that cannot write.
+	lifecycle::FuncComponent quota("fact-quota", [&](std::stop_token s) { handler.maintain_quota(s); });
+	if (cfg.fact_policy.quota_slots)
+		admin.add_readiness_check("fact-quota", [&](Duration) {
+			if (!handler.fact_ready())
+				throw Error("tenant quota lease unavailable");
+		});
 	lifecycle::FuncComponent health("storage-health", [&](std::stop_token s) {
 		do {
 			bool ok = true;
@@ -102,13 +105,15 @@ void run(std::stop_token st, const Config& cfg) {
 			} catch (const std::exception&) {
 				ok = false;
 			}
-			srv.set_serving(ok);
+			srv.set_serving(ok && handler.fact_ready());
 		} while (sleep_for(s, 5s));
 	});
 	lifecycle::FuncComponent admin_c("admin", [&](std::stop_token s) { admin.run(s); });
 	lifecycle::FuncComponent grpc_c("grpc", [&](std::stop_token s) { srv.run(s); });
 	lifecycle::FuncComponent otlp_http_c("otlp-http", [&](std::stop_token s) { http_srv->run(s); });
 	std::vector<lifecycle::Component*> components{&admin_c, &grpc_c, &health};
+	if (cfg.fact_policy.quota_slots)
+		components.push_back(&quota);
 	if (http_srv) {
 		components.push_back(&otlp_http_c);
 	}

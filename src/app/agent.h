@@ -18,6 +18,7 @@ namespace etrace::app::agent {
 struct SpoolConfig {
 	std::string dir = "/var/lib/etrace/spool";
 	int64_t max_bytes = int64_t{512} << 20;
+	uint64_t recovery_bytes_per_second = 0;
 };
 
 struct Config {

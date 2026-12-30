@@ -33,6 +33,20 @@ size_t lane(pb::FrameKind kind) {
 }
 }  // namespace
 
+size_t LiveSchedule::next() {
+	const auto lane = schedule[cursor_];
+	cursor_ = (cursor_ + 1) % schedule.size();
+	return lane;
+}
+
+bool LiveSchedule::admits(size_t lane, uint64_t used, uint64_t cost, uint64_t capacity, size_t slots) {
+	if (lane >= kinds.size())
+		return false;
+	const auto reserve = lane == 0 ? 0 : lane == 1 ? capacity / 16 : capacity / 4;
+	const size_t limit = lane == 0 ? 4096 : lane == 1 ? 3840 : 3072;
+	return slots < limit && cost <= capacity - reserve && used <= capacity - reserve - cost;
+}
+
 ForwardQueue::ForwardQueue(const recorder::HistoryOptions& options, const pb::CaptureMetadata& meta)
     : session_(meta.session_id()),
       scope_(recorder::scope_key(meta)),
@@ -110,9 +124,7 @@ uint64_t ForwardQueue::stage(recorder::History& history, Kind kind, const std::s
 	entry.set_received_end_ns(entry.received_begin_ns());
 	recorder::validation::frame(entry, payload.size(), {});
 	const auto encoded = record.SerializeAsString();
-	const auto reserve = i == 0 ? 0 : i == 1 ? capacity_ / 16 : capacity_ / 4;
-	const size_t slots = i == 0 ? 4096 : i == 1 ? 3840 : 3072;
-	recorder::validation::limit(pending() < slots && bytes() + encoded.size() <= capacity_ - reserve,
+	recorder::validation::limit(LiveSchedule::admits(i, bytes(), encoded.size(), capacity_, pending()),
 	                            "local delivery queue exhausted");
 	history.check_delivery_write(encoded.size());
 	lanes_[i]->put(encoded);
@@ -123,8 +135,7 @@ uint64_t ForwardQueue::stage(recorder::History& history, Kind kind, const std::s
 
 bool ForwardQueue::deliver(recorder::History& history, milliseconds before) {
 	for (size_t remaining = schedule.size(); remaining; --remaining) {
-		const auto i = schedule[lane_];
-		lane_ = (lane_ + 1) % schedule.size();
+		const auto i = order_.next();
 		auto& queue = *lanes_[i];
 		auto saved = queue.peek();
 		if (!saved) {
@@ -168,11 +179,6 @@ bool ForwardQueue::deliver(recorder::History& history, milliseconds before) {
 		} catch (const recorder::ArchiveLimit&) {
 			if (!validated)
 				queue.quarantine(saved->id);
-			else
-				lane_ = (lane_ + schedule.size() - 1) % schedule.size();
-			throw;
-		} catch (...) {
-			lane_ = (lane_ + schedule.size() - 1) % schedule.size();
 			throw;
 		}
 		queue.ack(saved->id);

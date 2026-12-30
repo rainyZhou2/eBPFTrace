@@ -70,6 +70,25 @@ def main():
         assert not snapshot["provenance_verified"]
         assert compare(snapshot["diagnosis"], report["windows"][0]["diagnosis"]) is None
         assert json.loads(run("analyze", "--input", regression))["windows"] == report["windows"]
+        minimum = root / "minimum.etrace"
+        minimized = json.loads(run("export", "--input", f, "--format", "minimized-archive", "--out", minimum))
+        assert minimized["derivation"]["parent_archive_id"] == info["archive_id"]
+        assert minimized["derivation"]["removed_events"] == 0
+        diff = json.loads(run("compare", "--before", f, "--after", minimum, "--rule-diff"))
+        assert diff["same_evidence_and_budget"] and not diff["branch_switch"]
+        assert not diff["added_edges"] and not diff["removed_edges"] and not diff["downgraded_edges"]
+        reruled = root / "reruled.etrace"
+        rule_args = ["export", "--input", f, "--format", "reruled-archive", "--out", reruled]
+        run(*rule_args, "--rules", report["rules"], code=2)
+        run(*rule_args, "--rules", "unknown", "--reason", "validation", code=3)
+        assert not reruled.exists()
+        changed = json.loads(run(*rule_args, "--rules", report["rules"], "--reason", "validation"))
+        assert changed["derivation"]["parent_window_digest"] == report["window_digest"]
+        target.write_text(json.dumps(report["target"]))
+        invalid = root / "invalid.etrace"
+        run("export", "--input", f, "--format", "negative-archive", "--remove-evidence", target,
+            "--out", invalid, code=2)
+        assert not invalid.exists()
         window = root / "window.pb"
         run("export", "--input", f, "--window", "0", "--format", "window-pb", "--out", window)
         raw = run("causality-replay", "--input", window)

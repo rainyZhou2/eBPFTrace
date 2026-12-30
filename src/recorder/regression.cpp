@@ -7,6 +7,7 @@
 #include "causality/v1/shadow.pb.h"
 #include "core/causality/facts.h"
 #include "platform/digest.h"
+#include "recorder/reduction.h"
 #include "recorder/validate.h"
 #include "report/result.h"
 #include "toolkit/replay_service.h"
@@ -171,7 +172,7 @@ bool explain(const fv::WindowInput& window, const fv::Diagnosis& result, const L
 }
 
 void reproduce(ArchiveWriter& out, const pb::FrameEntry& frame, const std::string& bytes, const Locations& locations,
-               const causality::SolveBudget& budget) {
+               const causality::SolveBudget& budget, const pb::ReplayReceipt::Derivation* lineage = nullptr) {
 	const bool impact = frame.kind() == pb::IMPACT_REPLAY;
 	fv::ImpactReplay envelope;
 	if (impact)
@@ -198,6 +199,8 @@ void reproduce(ArchiveWriter& out, const pb::FrameEntry& frame, const std::strin
 	auto normalized = result.dump();
 	validation::limit(normalized.size() <= budget.max_result_bytes, "normalized result exceeds budget");
 	pb::ReplayReceipt receipt;
+	if (lineage)
+		*receipt.mutable_derivation() = *lineage;
 	receipt.set_window_id(id);
 	receipt.set_algorithm_build(std::string(causality::kSolverAlgorithm) + "/" + causality::kExecutionRules);
 	receipt.set_policy_digest(input.manifest().policy_digest());
@@ -209,7 +212,72 @@ void reproduce(ArchiveWriter& out, const pb::FrameEntry& frame, const std::strin
 	out.append(pb::EXPLANATION_INDEX, index.SerializeAsString(), id, "explanation");
 	out.append(pb::REPLAY_RECEIPT, receipt.SerializeAsString(), id, "replay");
 }
+
+bool filter_batch(pb::FrameEntry& frame, std::string& bytes, const Reduction& reduction) {
+	fv::FactBatch batch;
+	validation::parse(batch, bytes);
+	const auto& removed = reduction.removed;
+	const auto& trigger = batch.trigger();
+	validation::check(!removed.contains(key_for(trigger.target())) &&
+	                          std::ranges::none_of(trigger.samples(),
+	                                               [&](const auto& id) { return removed.contains(key_for(id)); }),
+	                  "deletion would invalidate capture trigger");
+	auto& events = *batch.mutable_events();
+	auto end = std::remove_if(events.begin(), events.end(), [&](const auto& event) {
+		auto it = removed.find(key_for(event.id()));
+		if (it == removed.end())
+			return false;
+		validation::check(it->second == sha256_hex(event.SerializeAsString()),
+		                  "removed fact conflicts with window");
+		return true;
+	});
+	if (end == events.end())
+		return true;
+	events.erase(end, events.end());
+	if (events.empty() && !batch.has_trigger())
+		return false;
+	batch.set_batch_id(sha256_hex(batch.SerializeAsString()));
+	frame.set_batch_or_object_id(batch.batch_id());
+	frame.clear_first_seq();
+	frame.clear_last_seq();
+	frame.clear_event_begin_ns();
+	frame.clear_event_end_ns();
+	frame.set_index_quality("derived");
+	bytes = batch.SerializeAsString();
+	return true;
+}
 }  // namespace
+
+DerivedArchive derive_regression(const ArchiveReader& reader, const std::filesystem::path& output,
+                                 const Derivation& options, const causality::SolveBudget& budget) {
+	auto reduction = reduce_window(reader, options, budget);
+	auto metadata = reader.metadata();
+	metadata.clear_archive_uuid();
+	metadata.add_parent_digests(reader.id());
+	if (!reduction.removed.empty())
+		metadata.add_gaps(options.remove ? "regression_evidence_removed" : "regression_evidence_reduced");
+	ArchiveWriter out(output, std::move(metadata), {}, [&](uint64_t) { toolkit::checkpoint(budget); });
+	Locations locations;
+	for (auto frame : reader.index().frames()) {
+		toolkit::checkpoint(budget);
+		if (frame.kind() == pb::CAPTURE_METADATA || frame.kind() == pb::DIAGNOSIS ||
+		    frame.kind() == pb::EXPLANATION_INDEX || frame.kind() == pb::REPLAY_RECEIPT ||
+		    frame.kind() == pb::WINDOW_INPUT || frame.kind() == pb::IMPACT_REPLAY)
+			continue;
+		if (frame.kind() == pb::MERGE_PROVENANCE)
+			throw toolkit::Unsupported("cannot derive a local regression from a merged archive");
+		auto raw = reader.read(frame.ordinal());
+		if (frame.kind() == pb::FACT_BATCH && !reduction.removed.empty() &&
+		    !filter_batch(frame, raw, reduction))
+			continue;
+		out.append(frame, raw);
+		locations.add(out.last_entry(), raw, budget);
+	}
+	const auto bytes = reduction.input.SerializeAsString();
+	out.append(pb::WINDOW_INPUT, bytes, sha256_hex(bytes));
+	reproduce(out, out.last_entry(), bytes, locations, budget, &reduction.lineage);
+	return {out.finish(), std::move(reduction.lineage)};
+}
 
 std::string regression(const ArchiveReader& reader, const std::filesystem::path& output,
                        const causality::SolveBudget& budget) {

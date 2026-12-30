@@ -72,7 +72,7 @@ etrace::agent::policy::HostResources host_demand(const Config& cfg) {
 }  // namespace
 
 void decode_fields(config::Fields& f, SpoolConfig& c) {
-	f("dir", c.dir)("max_bytes", c.max_bytes);
+	f("dir", c.dir)("max_bytes", c.max_bytes)("recovery_bytes_per_second", c.recovery_bytes_per_second);
 }
 
 void decode_fields(config::Fields& f, Config& c) {
@@ -129,6 +129,11 @@ void Config::validate() {
 	if (exporter.driver.empty()) {
 		throw Error("exporter.driver is required");
 	}
+	if (spool.recovery_bytes_per_second &&
+	    (exporter.driver != "grpc" || spool.recovery_bytes_per_second > (1ULL << 32) ||
+	     (host_budget.enabled() &&
+	      spool.recovery_bytes_per_second >= host_budget.capacity.export_bytes_per_second)))
+		throw Error("spool recovery requires grpc and spare export bandwidth");
 	if (spool.dir.empty()) {
 		throw Error("spool.dir is required");
 	}
@@ -191,9 +196,14 @@ void run(std::stop_token st, const Config& cfg) {
 	pc.interval = cfg.interval;
 	std::vector<etrace::agent::offcpu::Source*> monitored;
 	auto traffic = host ? std::make_shared<etrace::agent::policy::Traffic>() : nullptr;
+	auto recovery =
+	        cfg.spool.recovery_bytes_per_second
+	                ? std::make_shared<etrace::agent::delivery::RecoveryBudget>(cfg.spool.recovery_bytes_per_second)
+	                : nullptr;
 	auto transport_options = [&] {
 		auto opts = cfg.exporter.options_as<etrace::agent::grpcexp::Options>();
 		opts.traffic = traffic;
+		opts.recovery = recovery;
 		return opts;
 	};
 	if (host) {
@@ -209,7 +219,7 @@ void run(std::stop_token st, const Config& cfg) {
 	for (const auto& p : cfg.processors) {
 		pc.processors.add(etrace::agent::new_processor(p, deps));
 	}
-	if (host)
+	if (host || recovery)
 		pc.exporter = std::make_unique<etrace::agent::grpcexp::Exporter>(transport_options());
 	else
 		pc.exporter = etrace::agent::new_exporter(cfg.exporter, deps);

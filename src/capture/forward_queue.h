@@ -10,6 +10,15 @@
 #include "recorder/history.h"
 
 namespace etrace::capture {
+class LiveSchedule {
+public:
+	size_t next();
+	static bool admits(size_t lane, uint64_t used, uint64_t cost, uint64_t capacity, size_t slots);
+
+private:
+	size_t cursor_ = 0;
+};
+
 class ForwardQueue {
 public:
 	using Kind = recorder::pb::FrameKind;
@@ -27,7 +36,7 @@ private:
 	std::string session_, scope_;
 	uint64_t capacity_;
 	std::chrono::milliseconds history_;
-	size_t lane_ = 0;
+	LiveSchedule order_;
 };
 
 class ForwardPeriod {

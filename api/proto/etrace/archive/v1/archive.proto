@@ -225,4 +225,16 @@ message ReplayReceipt {
   string claimed_scope = 5;
   string solve_status = 6;
   string normalized_result_digest = 7;
+  message Derivation {
+    string operation = 1;
+    string parent_archive_id = 2;
+    string parent_window_digest = 3;
+    uint64 parent_revision = 4;
+    string parent_rules = 5;
+    string reason = 6;
+    uint32 removed_events = 7;
+    string removed_source = 8;
+    uint64 removed_sequence = 9;
+  }
+  Derivation derivation = 8;
 }

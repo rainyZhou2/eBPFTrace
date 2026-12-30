@@ -17,5 +17,7 @@ report::Json analyze_window(std::string_view data, bool impact, const causality:
 report::Json inspect(const recorder::ArchiveReader& reader);
 report::Json compare(const recorder::ArchiveReader& before, const recorder::ArchiveReader& after,
                      const Request& request = {});
+report::Json rule_diff(const recorder::ArchiveReader& before, const recorder::ArchiveReader& after,
+                       const Request& request = {});
 std::string encode(const report::Json& result, const causality::SolveBudget& budget);
 }  // namespace etrace::toolkit

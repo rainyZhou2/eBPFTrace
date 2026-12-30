@@ -6,6 +6,7 @@
 
 #include <fstream>
 
+#include "agent/delivery/flow_control.h"
 #include "agent/source/process_scope.h"
 #include "app/agent.h"
 #include "capture/forward.h"
@@ -22,6 +23,33 @@ namespace fs = std::filesystem;
 namespace pb = recorder::pb;
 namespace v1 = causality::v1;
 using agent::delivery::Payload;
+
+TEST(LiveSchedule, BoundsAdmissionsAndPreventsStarvation) {
+	LiveSchedule schedule;
+	std::array<int, 3> counts{};
+	for (size_t i = 0; i < 70; ++i)
+		++counts.at(schedule.next());
+	EXPECT_EQ(counts, (std::array<int, 3>{40, 20, 10}));
+	EXPECT_FALSE(LiveSchedule::admits(2, 750, 1, 1000, 0));
+	EXPECT_TRUE(LiveSchedule::admits(1, 750, 1, 1000, 0));
+	EXPECT_FALSE(LiveSchedule::admits(1, 938, 1, 1000, 0));
+	EXPECT_TRUE(LiveSchedule::admits(0, 999, 1, 1000, 4095));
+	EXPECT_FALSE(LiveSchedule::admits(0, 0, 1, 1000, 4096));
+	EXPECT_FALSE(LiveSchedule::admits(0, UINT64_MAX, 1, 1000, 0));
+}
+
+TEST(LiveSchedule, RecoveryReservesTheWholeRecordAcrossRetries) {
+	using agent::delivery::RecoveryBudget;
+	EXPECT_THROW(RecoveryBudget(0), Error);
+	RecoveryBudget budget(1024);
+	const auto start = RecoveryBudget::Clock::now();
+	ASSERT_TRUE(budget.admit(start, 2048));
+	EXPECT_FALSE(budget.admit(start + 1s, 1));
+	EXPECT_TRUE(budget.admit(start + 2s, 256));
+	EXPECT_FALSE(budget.admit(start + 2s, 100));
+	EXPECT_TRUE(budget.admit(start + 2250ms, 100));
+	EXPECT_FALSE(budget.admit(start + 3s, SIZE_MAX));
+}
 
 class Destination final : public agent::delivery::Facts {
 public:

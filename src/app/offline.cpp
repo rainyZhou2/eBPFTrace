@@ -24,6 +24,9 @@ using report::Json;
 struct Options {
 	std::string input, output, format = "json", kind = "archive", target, impact, manifest, before, after, window;
 	bool require_complete = false, verify = false, derive = false;
+	bool rule_diff = false;
+	std::string remove_evidence;
+	recorder::Derivation derivation;
 	uint32_t timeout = 30000;
 	int fd = -1;
 	recorder::ReaderLimits limits;
@@ -45,6 +48,7 @@ Options parse(const std::string& name, const std::vector<std::string>& args, std
 	} else if (name == "compare") {
 		fs.string("before", o.before, "original archive");
 		fs.string("after", o.after, "later archive");
+		fs.boolean("rule-diff", o.rule_diff, "compare execution edges, branches and metric changes");
 	} else
 		fs.string("input", o.input, "input file");
 	if (name == "analyze" || name == "report") {
@@ -59,12 +63,18 @@ Options parse(const std::string& name, const std::vector<std::string>& args, std
 	}
 	if (name == "inspect")
 		fs.boolean("verify", o.verify, "verify archive integrity");
-	if (name == "export" || name == "analyze" || name == "report")
+	if (name == "export") {
+		fs.string("remove-evidence", o.remove_evidence, "proof EventId ProtoJSON file for negative-archive");
+		fs.string("rules", o.derivation.rules, "explicit rule version for reruled-archive");
+		fs.string("reason", o.derivation.reason, "reason for rule reanalysis");
+	}
+	if (name == "export" || name == "analyze" || name == "report" || name == "compare")
 		fs.string("window", o.window, "zero-based sealed window index");
 	if (name != "merge")
-		fs.string("format", o.format,
-		          "json, html, pprof, window-pb, impact-pb, redacted-archive, regression-archive or "
-		          "diagnosis-json or saved-diagnosis-json");
+		fs.string(
+		        "format", o.format,
+		        "json, html, pprof, window-pb, impact-pb, redacted-archive, regression-archive or "
+		        "minimized-archive, negative-archive, reruled-archive, diagnosis-json or saved-diagnosis-json");
 	fs.string("out", o.output, "new output file");
 	fs.boolean("require-complete", o.require_complete, "return 5 on partial results");
 	fs.unsigned32("timeout-ms", o.timeout, "deadline in milliseconds");
@@ -100,7 +110,13 @@ Options parse(const std::string& name, const std::vector<std::string>& args, std
 	o.request.derive = o.derive;
 	if (name == "export" && o.output.empty())
 		throw toolkit::InvalidInput("export requires --out");
+	if (name == "export" && ((o.format == "negative-archive") != !o.remove_evidence.empty() ||
+	                         (o.format == "reruled-archive") != !o.derivation.rules.empty() ||
+	                         (o.format == "reruled-archive") != !o.derivation.reason.empty()))
+		throw toolkit::InvalidInput(
+		        "negative-archive needs --remove-evidence; reruled-archive needs --rules and --reason");
 	if (name == "export" && o.format != "pprof" && o.format != "window-pb" && o.format != "impact-pb" &&
+	    o.format != "minimized-archive" && o.format != "negative-archive" && o.format != "reruled-archive" &&
 	    o.format != "redacted-archive" && o.format != "regression-archive" && o.format != "diagnosis-json" &&
 	    o.format != "saved-diagnosis-json")
 		throw toolkit::InvalidInput("unknown export format");
@@ -239,8 +255,8 @@ int run(const std::string& name, const std::vector<std::string>& args, std::ostr
 		if (name == "merge")
 			result = toolkit::merge(o.manifest, o.output, b, o.coverage, o.previous);
 		else if (name == "compare")
-			result = toolkit::compare(ArchiveReader(o.before, checkpoint),
-			                          ArchiveReader(o.after, checkpoint), o.request);
+			result = (o.rule_diff ? toolkit::rule_diff : toolkit::compare)(
+			        ArchiveReader(o.before, checkpoint), ArchiveReader(o.after, checkpoint), o.request);
 		else if (o.kind != "archive")
 			result = toolkit::analyze_window(
 			        load(o.input, std::min<uint64_t>(o.limits.archive_bytes, b.max_input_bytes), o.fd),
@@ -251,6 +267,25 @@ int run(const std::string& name, const std::vector<std::string>& args, std::ostr
 			if (name == "inspect")
 				result = toolkit::inspect(reader);
 			else if (name == "export") {
+				if (o.format == "minimized-archive" || o.format == "negative-archive" ||
+				    o.format == "reruled-archive") {
+					o.derivation.window = o.request.window;
+					if (!o.remove_evidence.empty() &&
+					    !google::protobuf::json::JsonStringToMessage(load(o.remove_evidence, 65536),
+					                                                 &o.derivation.remove.emplace())
+					             .ok())
+						throw toolkit::InvalidInput("invalid proof event");
+					const auto derived =
+					        recorder::derive_regression(reader, o.output, o.derivation, b);
+					if (!(out
+					      << Json{{"archive_id", derived.archive_id},
+					              {"status", "PARTIAL"},
+					              {"derivation", Json::parse(toolkit::proto_json(derived.lineage))}}
+					                 .dump()
+					      << '\n'))
+						throw Error("cannot write output");
+					return o.require_complete ? 5 : 0;
+				}
 				if (o.format == "redacted-archive" || o.format == "regression-archive") {
 					if (o.request.window)
 						throw toolkit::InvalidInput(

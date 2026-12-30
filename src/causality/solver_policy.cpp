@@ -47,8 +47,11 @@ void pin_solver_policy(v1::WindowInput& input, const SolveBudget& b) {
 	p.set_max_result_bytes(b.max_result_bytes);
 	p.set_max_branches(b.max_branches);
 	p.set_max_ranked_causes(b.max_ranked_causes);
-	p.set_max_candidate_scans(b.max_candidate_scans);
-	p.set_max_witness_bytes(b.witness_limit());
+	// Preserve the wire fingerprint of windows using the original solver defaults.
+	if (b.max_candidate_scans != SolveBudget{}.max_candidate_scans)
+		p.set_max_candidate_scans(b.max_candidate_scans);
+	if (b.witness_limit() != b.max_result_bytes / 4)
+		p.set_max_witness_bytes(b.witness_limit());
 	if (b.reference_baseline_ns)
 		p.set_reference_baseline_ns(*b.reference_baseline_ns);
 	p.set_reference_model(b.reference_model);

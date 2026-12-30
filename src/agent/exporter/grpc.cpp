@@ -4,10 +4,20 @@
 #include <format>
 #include <vector>
 
-#include "agent/delivery/flow_control.h"
 #include "wire/wire.h"
 
 namespace etrace::agent::grpcexp {
+
+namespace {
+void pace_recovery(const Options& options, int64_t time, size_t bytes) {
+	if (!options.recovery)
+		return;
+	const auto current = now();
+	if ((time <= unix_nano(current - 10s) || time > unix_nano(current)) &&
+	    !options.recovery->admit(delivery::RecoveryBudget::Clock::now(), bytes))
+		throw Error("recovery rate limited");
+}
+}  // namespace
 
 void Options::validate() const {
 	grpcx::ClientConfig::validate();
@@ -33,6 +43,7 @@ Exporter::Exporter(Options o) : opts_(std::move(o)) {
 void Exporter::export_batch(std::stop_token st, const model::Batch& b) {
 	etrace::v1::PushRequest req;
 	wire::to_proto(b, *req.mutable_batch());
+	pace_recovery(opts_, req.batch().window_end_unix_nano(), req.ByteSizeLong());
 	auto limit = static_cast<size_t>(opts_.max_send_msg_bytes);
 	if (req.ByteSizeLong() <= limit) {
 		push(st, req);
@@ -102,6 +113,8 @@ void Exporter::export_facts(std::stop_token st, const causality::v1::FactBatch& 
 	if (batch.ByteSizeLong() > static_cast<size_t>(opts_.max_send_msg_bytes)) {
 		throw PermanentError("causality fact batch exceeds the configured send limit");
 	}
+	pace_recovery(opts_, batch.events().empty() ? 0 : batch.events(0).stamp().normalized_ns(),
+	              batch.ByteSizeLong());
 	if (std::ranges::any_of(batch.events(),
 	                        [](auto& e) { return e.contract_revision() || e.payload_case() >= 32; })) {
 		auto capabilities = this->capabilities(st);

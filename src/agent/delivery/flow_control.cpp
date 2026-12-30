@@ -2,6 +2,8 @@
 
 #include <format>
 
+#include "platform/error.h"
+
 namespace etrace::agent::delivery {
 
 // Room for the batch's field tag and length prefix in PushRequest and for the
@@ -76,6 +78,22 @@ std::vector<etrace::v1::PushRequest> split_batch(etrace::v1::Batch& full, size_t
 }  // namespace etrace::agent::delivery
 
 namespace etrace::agent::delivery {
+RecoveryBudget::RecoveryBudget(uint64_t bytes_per_second) : rate_(bytes_per_second) {
+	if (!rate_ || rate_ > (1ULL << 32))
+		throw Error("invalid recovery byte rate");
+}
+
+bool RecoveryBudget::admit(Clock::time_point now, size_t bytes) {
+	if (!bytes || bytes > (256ULL << 20))
+		return false;
+	const Duration cost(1 + (uint64_t(bytes) * 1000000000 - 1) / rate_);
+	std::lock_guard lock(mutex_);
+	if (now < next_ || now > Clock::time_point::max() - cost)
+		return false;
+	next_ = now + cost;
+	return true;
+}
+
 Pressure FlowControl::update(Clock::time_point now, double pending, bool lost, bool emergency) {
 	using namespace std::chrono_literals;
 	if (emergency || state_ == Pressure::protected_stop)

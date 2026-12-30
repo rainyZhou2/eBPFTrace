@@ -27,7 +27,9 @@ namespace v1 = causality::v1;
 namespace fs = std::filesystem;
 using namespace std::chrono;
 constexpr uint64_t max_frame = 8 << 20;
-constexpr size_t slots = 4096;
+size_t lane(Payload kind) {
+	return kind == Payload::outcome ? 0 : kind == Payload::facts ? 1 : 2;
+}
 
 struct Counters {
 	std::atomic<uint64_t> bytes{}, accepted{}, archived{}, published{}, lost{}, failures{};
@@ -174,34 +176,39 @@ struct ForwardArchive::Impl {
 	}
 
 	void reject_pending() {
-		std::deque<Frame> left;
+		decltype(queues) left;
 		{
 			std::lock_guard lock(mu);
-			left.swap(queue);
+			left.swap(queues);
 			counters->bytes = 0;
-			counters->lost += left.size();
+			counters->lost += queued;
+			queued = 0;
 		}
-		for (auto& frame : left)
-			frame.finish(ForwardReceipt::stopped);
+		for (auto& pending : left)
+			for (auto& frame : pending)
+				frame.finish(ForwardReceipt::stopped);
 	}
 
 	bool offer(Payload kind, std::string_view id, std::string_view bytes,
 	           std::unique_ptr<std::promise<ForwardReceipt>> receipt = {}) noexcept {
 		try {
-			const auto reserve = kind == Payload::outcome ? 0 : kind == Payload::facts ? 16 : 4;
-			const uint64_t capacity = options.queue_bytes - (reserve ? options.queue_bytes / reserve : 0);
-			const size_t limit = slots - (reserve ? slots / reserve : 0);
+			if (bytes.size() > options.queue_bytes || id.size() > 256) {
+				++counters->lost;
+				return false;
+			}
+			const auto index = lane(kind);
 			const uint64_t cost = sizeof(Frame) + id.size() + bytes.size() + (receipt ? 128 : 0);
 			std::unique_lock lock(mu, std::defer_lock);
 			const auto until = steady_clock::now() + 2ms;
 			while (!lock.try_lock() && steady_clock::now() < until)
 				std::this_thread::sleep_for(100us);
 			if (!lock || failed.load() || closing || id.empty() || id.size() > 256 || bytes.empty() ||
-			    queue.size() >= limit || cost > capacity || counters->bytes.load() > capacity - cost) {
+			    !LiveSchedule::admits(index, counters->bytes.load(), cost, options.queue_bytes, queued)) {
 				++counters->lost;
 				return false;
 			}
-			queue.push_back({kind, std::string(id), std::string(bytes), cost, std::move(receipt)});
+			queues[index].push_back({kind, std::string(id), std::string(bytes), cost, std::move(receipt)});
+			++queued;
 			counters->bytes += cost;
 			++counters->accepted;
 			wake.notify_one();
@@ -331,14 +338,19 @@ struct ForwardArchive::Impl {
 			{
 				std::unique_lock lock(mu);
 				const auto tick = durable.pending() ? std::min(next, retry_at) : next;
-				wake.wait_until(lock, stop, tick, [&] { return !queue.empty(); });
+				wake.wait_until(lock, stop, tick, [&] { return queued != 0; });
 				if (stop.stop_requested() &&
 				    (steady_clock::now() >= deadline ||
-				     (queue.empty() && (!durable.pending() || steady_clock::now() < retry_at))))
+				     (!queued && (!durable.pending() || steady_clock::now() < retry_at))))
 					break;
-				if (!queue.empty()) {
-					frame = std::move(queue.front());
-					queue.pop_front();
+				while (queued) {
+					auto& stream = queues[order.next()];
+					if (!stream.empty()) {
+						frame = std::move(stream.front());
+						stream.pop_front();
+						--queued;
+						break;
+					}
 				}
 			}
 			if (frame) {
@@ -366,8 +378,20 @@ struct ForwardArchive::Impl {
 	void publish(std::stop_token stop) {
 		if (::setpriority(PRIO_PROCESS, 0, 10))
 			log.warn("local archive priority unchanged");
+		agent::delivery::FlowControl control(std::min(options.archive_interval, Duration(5s)));
+		uint64_t lost = 0;
 		while (sleep_for(stop, 200ms)) {
 			try {
+				const auto current = counters->lost.load();
+				const auto pressure =
+				        std::max(static_cast<double>(counters->bytes.load()) / options.queue_bytes,
+				                 static_cast<double>(counters->pending.load()) /
+				                         (options.history.wal_bytes - options.history.segment_bytes));
+				const auto level =
+				        control.update(steady_clock::now(), pressure, current != lost, false);
+				lost = current;
+				if (level != agent::delivery::Pressure::normal || counters->oldest_ms.load() >= 10000)
+					continue;
 				for (const auto& id : history.ready()) {
 					if (stop.stop_requested())
 						return;
@@ -378,6 +402,7 @@ struct ForwardArchive::Impl {
 						gaps.emplace_back("mirror_delivery_pending");
 					history.publish(id, std::move(gaps), seal_windows, stop);
 					++counters->published;
+					break;
 				}
 			} catch (const std::exception& e) {
 				if (stop.stop_requested())
@@ -428,7 +453,9 @@ struct ForwardArchive::Impl {
 	std::mutex mu;
 	std::atomic<bool> failed{false};
 	std::condition_variable_any wake;
-	std::deque<Frame> queue;
+	std::array<std::deque<Frame>, 3> queues;
+	LiveSchedule order;
+	size_t queued = 0;
 	bool closing = false;
 	steady_clock::time_point deadline{};
 	std::jthread writer, publisher;

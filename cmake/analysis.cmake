@@ -5,7 +5,7 @@ etrace_library(etrace_inventory SOURCES src/toolkit/run_inventory.cpp src/toolki
 etrace_library(etrace_archive_reader SOURCES src/recorder/archive.cpp src/recorder/validate.cpp
   DEPS etrace_archive_io etrace_ingest_proto)
 etrace_library(etrace_analysis SOURCES src/toolkit/analyze.cpp src/toolkit/compare.cpp src/report/result.cpp src/report/profile.cpp
-  src/report/attribution.cpp src/report/explanations.cpp src/recorder/redact.cpp src/recorder/regression.cpp
+  src/report/attribution.cpp src/report/explanations.cpp src/recorder/redact.cpp src/recorder/regression.cpp src/recorder/reduction.cpp
   DEPS etrace_replay etrace_archive_reader etrace_wire nlohmann_json::nlohmann_json)
 add_subdirectory(sdk/analyze)
 

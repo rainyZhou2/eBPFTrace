@@ -4,6 +4,7 @@
 #include "causality/manifest.h"
 #include "causality/solver_policy.h"
 #include "platform/digest.h"
+#include "recorder/validate.h"
 #include "toolkit/paged_facts.h"
 #include "toolkit/replay_service.h"
 
@@ -91,6 +92,42 @@ TEST(PagedFacts, SmallWindowsMatchDirectDerivationAndAreOrderIndependent) {
 	EXPECT_EQ(forward.manifest().root_digest(), reverse.manifest().root_digest());
 	EXPECT_EQ(forward.manifest().spilled_bytes(), 0u);
 	EXPECT_THROW(forward.windows(false), InvalidInput);
+}
+
+TEST(PagedFacts, DenseEventsAreReadableAcrossPageAndWindowBoundaries) {
+	constexpr int count = 15000;
+	std::vector<f::FactBatch> batches(1);
+	PagedFacts facts("tenant", "job", {});
+	for (int i = 1; i <= count; ++i) {
+		auto event = item(i);
+		for (int j = 1; j < 32; ++j) {
+			auto& resource = *event.add_resources();
+			resource.set_kind("gpu");
+			resource.set_scope("host");
+			resource.set_opaque_id(std::to_string(j));
+			resource.set_generation(1);
+		}
+		*batches.front().add_events() = event;
+		facts.add(std::move(event));
+	}
+	const auto target = item(count).id();
+	auto check = [&](const std::vector<f::WindowInput>& windows) {
+		ASSERT_EQ(windows.size(), 1u);
+		const auto& window = windows.front();
+		EXPECT_TRUE(window.truncated());
+		EXPECT_TRUE(window.targeted_slice());
+		EXPECT_LT(window.events_size(), count);
+		ASSERT_GT(window.events_size(), 0);
+		EXPECT_EQ(window.events(window.events_size() - 1).id().sequence(), count);
+		f::WindowInput decoded;
+		ASSERT_NO_THROW(recorder::validation::parse(decoded, window.SerializeAsString()));
+		EXPECT_TRUE(verify_manifest(decoded));
+	};
+	check(build_windows(batches, "tenant", "job", target));
+	facts.seal(target);
+	EXPECT_EQ(facts.manifest().unique_events(), count);
+	EXPECT_GT(facts.manifest().leaves_size(), 1);
+	check(facts.windows(false));
 }
 
 TEST(PagedFacts, FixedServiceFoldRequiresClosedBoundaries) {

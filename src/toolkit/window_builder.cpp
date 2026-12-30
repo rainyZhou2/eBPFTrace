@@ -9,6 +9,7 @@
 #include "causality/solver_policy.h"
 #include "core/causality/facts.h"
 #include "toolkit/replay_service.h"
+#include "toolkit/window_budget.h"
 
 namespace etrace::toolkit {
 using namespace causality;
@@ -29,6 +30,9 @@ f::WindowInput select_window(const Index& events, const f::Event& target, const 
 	*w.mutable_target() = target.id();
 	w.set_revision(1);
 	pin_solver_policy(w, budget);
+	WindowBudget structure;
+	if (!structure.admit(w.target()) || !structure.admit(w.solver_policy()))
+		throw Limit("window metadata exceeds structure budget");
 	size_t used = w.ByteSizeLong() + 1024;
 	if (used >= budget.max_input_bytes)
 		throw Limit("window budget exhausted");
@@ -39,7 +43,8 @@ f::WindowInput select_window(const Index& events, const f::Event& target, const 
 		if (selected.contains(key(e.id())))
 			return;
 		auto bytes = e.ByteSizeLong() + 6;
-		if (selected.size() >= budget.max_events || bytes > budget.max_input_bytes - used) {
+		if (selected.size() >= budget.max_events || bytes > budget.max_input_bytes - used ||
+		    !structure.admit(e)) {
 			truncated = true;
 			return;
 		}

@@ -247,6 +247,14 @@ the accepted parent ID before advancing a shared head. The CLI neither elects
 a writer nor updates a global head. To roll back, select the previous accepted
 archive ID. Retain the pinned inventories and receipts alongside both revisions.
 
+### Dense replay windows
+
+The offline builder accounts for nested messages and wire tags in addition
+to event count, edges and bytes. A full page is sealed before adding the next
+event. A derived window that cannot fit all inputs preserves its target and
+sets `truncated` and `targeted_slice`. Retain the rank archives for other
+target selections. Reader limits remain in force for every page and window.
+
 ### Independent membership coverage
 
 Use `etrace.coverage/v2` with the same pinned receipt flags. Add a sixth

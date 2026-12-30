@@ -16,6 +16,7 @@
 #include "recorder/validate.h"
 #include "toolkit/page_sort.h"
 #include "toolkit/replay_service.h"
+#include "toolkit/window_budget.h"
 
 namespace etrace::toolkit {
 namespace {
@@ -155,6 +156,7 @@ struct PagedFacts::Impl {
 	std::vector<Target> targets;
 	f::WindowInput current;
 	size_t bytes = 0, edges = 0;
+	WindowBudget structure;
 	std::string domain;
 	OfflinePages manifest;
 	std::optional<f::Diagnosis> folded;
@@ -269,6 +271,7 @@ struct PagedFacts::Impl {
 		if (!keep)
 			current.Clear();
 		bytes = edges = 0;
+		structure.reset();
 	}
 
 	f::WindowInput load(size_t i) {
@@ -310,6 +313,11 @@ struct PagedFacts::Impl {
 		    static_cast<size_t>(current.events_size()) >= std::min<size_t>(budget.max_events, 50000) ||
 		    bytes + size + 1024 > capacity || edges + count > budget.max_edges)
 			close_page();
+		if (!structure.admit(event)) {
+			close_page();
+			if (!structure.admit(event))
+				throw Limit("indivisible event exceeds offline page structure budget");
+		}
 		domain = group;
 		std::optional<uint64_t> duration;
 		if (filter) {

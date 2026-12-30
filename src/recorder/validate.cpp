@@ -9,6 +9,7 @@
 #include "causality/v1/shadow.pb.h"
 #include "etrace/v1/ingest.pb.h"
 #include "platform/hex.h"
+#include "platform/protobuf_limits.h"
 
 namespace etrace::recorder::validation {
 void check(bool condition, const char* message) {
@@ -22,7 +23,6 @@ void limit(bool condition, const char* message) {
 namespace {
 namespace proto = google::protobuf;
 using CodedInput = proto::io::CodedInputStream;
-constexpr int depth_limit = 32;
 struct Budget {
 	size_t messages = 0;
 	size_t events = 0;
@@ -31,9 +31,10 @@ struct Budget {
 
 // Count length-delimited submessages before protobuf allocates repeated objects.
 void scan(CodedInput& input, const proto::Descriptor* type, int depth, Budget& budget, const ReaderLimits& limits) {
-	limit(depth <= depth_limit && ++budget.messages <= 524288, "message nesting or count exceeded");
+	limit(depth <= protobuf_limits::depth && ++budget.messages <= protobuf_limits::messages,
+	      "message nesting or count exceeded");
 	while (input.BytesUntilLimit() > 0) {
-		limit(++budget.fields <= 4000000, "too many protobuf fields");
+		limit(++budget.fields <= protobuf_limits::fields, "too many protobuf fields");
 		const auto tag = input.ReadTag();
 		check((tag >> 3) != 0, "invalid protobuf tag");
 		if ((tag & 7) != 2) {
@@ -96,7 +97,7 @@ void parse(proto::Message& into, std::string_view bytes, const ReaderLimits& lim
 	scan(preflight, into.GetDescriptor(), 0, budget, limits);
 	preflight.PopLimit(bound);
 	CodedInput input(raw, static_cast<int>(bytes.size()));
-	input.SetRecursionLimit(depth_limit);
+	input.SetRecursionLimit(protobuf_limits::depth);
 	input.SetTotalBytesLimit(static_cast<int>(bytes.size()));
 	check(into.ParseFromCodedStream(&input) && input.ConsumedEntireMessage(), "invalid protobuf payload");
 }

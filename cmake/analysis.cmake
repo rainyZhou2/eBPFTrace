@@ -1,5 +1,5 @@
 etrace_library(etrace_archive_io SOURCES src/recorder/io.cpp DEPS etrace_digest etrace_archive_proto)
-target_sources(etrace_replay PRIVATE src/toolkit/window_builder.cpp)
+target_sources(etrace_replay PRIVATE src/toolkit/window_builder.cpp src/toolkit/window_budget.cpp)
 etrace_library(etrace_inventory SOURCES src/toolkit/run_inventory.cpp src/toolkit/inventory_document.cpp
   DEPS etrace_archive_io etrace_replay nlohmann_json::nlohmann_json)
 etrace_library(etrace_archive_reader SOURCES src/recorder/archive.cpp src/recorder/validate.cpp

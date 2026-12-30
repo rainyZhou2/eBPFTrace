@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 #include <atomic>
+#include <map>
 #include <sstream>
 #include <thread>
 #include "app/causality.h"
@@ -8,6 +9,7 @@
 #include "graph_worker/device_inventory.h"
 #include "graph_worker/heartbeat.h"
 #include "graph_worker/shadow.h"
+#include "graph_worker/shard_work.h"
 #include "graph_worker/worker.h"
 #include "platform/digest.h"
 #include "platform/sync.h"
@@ -50,7 +52,10 @@ protected:
 	v1::WindowInput input;
 	PublicationLease lease;
 	std::stop_source stop;
-	std::vector<Artifact> saved;
+	std::vector<Artifact> saved, staged;
+	bool stage_results = false;
+	std::map<std::string, Artifact> shards;
+	bool fail_shard = false;
 	std::optional<v1::Diagnosis> visible, parent;
 	bool polled = false, canceled = false;
 	int loads = 0, writes = 0;
@@ -86,6 +91,7 @@ protected:
 		telemetry::Registry metrics(false);
 		WorkerOptions options{
 		        .batch_limit = batch_limit, .max_attempts = 2, .registry = &metrics, .shadow = shadow};
+		options.stage_results = stage_results;
 		run_worker(stop.get_token(), *this, lease, "tenant", 1ms, {}, options, log::Logger::discard());
 		successes = metrics.counter("etrace_worker_publications_total").Value();
 		backlog_polls = metrics.counter("etrace_worker_backlog_polls_total").Value();
@@ -110,14 +116,34 @@ protected:
 		input.set_revision(requested.revision);
 		return input;
 	}
-	void save_artifact(std::string_view, std::string_view, uint64_t, int64_t, ArtifactKind,
+	void save_artifact(std::string_view, std::string_view, uint64_t, int64_t, ArtifactKind kind,
 	                   const Artifact& item) override {
+		if (kind == ArtifactKind::plan || kind == ArtifactKind::shard_result ||
+		    kind == ArtifactKind::shard_input) {
+			if (kind == ArtifactKind::shard_result && fail_shard)
+				throw Error("unavailable result storage");
+			shards[item.digest] = item;
+			return;
+		}
+		if (kind == ArtifactKind::publication) {
+			staged = {item};
+			return;
+		}
 		saved = {item};
 		if (fault == Fault::lose_after_save)
 			lease.held = false;
 	}
-	std::vector<Artifact> artifacts(std::string_view, std::string_view, uint64_t revision, int64_t cutoff,
-	                                ArtifactKind, size_t) override {
+	std::vector<Artifact> artifacts(std::string_view, std::string_view id, uint64_t revision, int64_t cutoff,
+	                                ArtifactKind kind, size_t) override {
+		if (kind == ArtifactKind::plan || kind == ArtifactKind::shard_result ||
+		    kind == ArtifactKind::shard_input) {
+			auto it = shards.find(std::string(id));
+			if (it == shards.end())
+				return {};
+			return {it->second};
+		}
+		if (kind == ArtifactKind::publication)
+			return staged;
 		EXPECT_EQ(revision, lease.committed.revision);
 		EXPECT_EQ(cutoff, lease.committed.cutoff);
 		return saved;
@@ -353,6 +379,79 @@ TEST_F(WorkerRenewal, FollowupFreezesProgressAndStopsAfterTwoEmptyRounds) {
 	EXPECT_EQ(visible->unproductive_rounds(), 2u);
 	EXPECT_TRUE(visible->probe_plans().empty());
 }
+TEST_F(WorkerRenewal, ShardTakeoverRequiresExactlyTheFrozenInputsAndAllOutputs) {
+	LocalLeaseCoordinator coord;
+	auto logger = log::Logger::discard();
+	WorkerOptions opts;
+	opts.partition = {2, 1, "west", 1, true};
+	ShardWork primary(*this, coord, "tenant", job, opts, logger);
+	const std::vector<DagNode> graph{{4, {}}, {2, {}}, {1, {0, 1}}};
+	const std::vector<size_t> owners{1, 0, 0};
+	const auto snapshot = sha256_hex("fixed");
+	partition::Trial trial{2};
+	ShardReceipt receipt;
+	fail_shard = true;
+	EXPECT_THROW(primary.evaluate(graph, 2, owners, {}, trial, snapshot, receipt), Error);
+	ASSERT_TRUE(primary.discover().valid());
+	ASSERT_TRUE(receipt.results.empty());
+	fail_shard = false;
+	WorkerOptions other = opts;
+	other.worker_id = "next";
+	auto newer = job;
+	++newer.input_cutoff;
+	ShardWork helper(*this, coord, "tenant", newer, other, logger);
+	helper.assist({});
+	EXPECT_EQ(shards.size(), 4u);
+	newer.input_cutoff = helper.discover().cutoff;
+	ShardReceipt actual;
+	EXPECT_EQ(helper.evaluate(graph, 2, owners, {}, trial, snapshot, actual).duration, 5u);
+	ASSERT_EQ(actual.results.size(), 2u);
+	EXPECT_EQ(shards.size(), 5u);
+	EXPECT_THROW(helper.evaluate(graph, 2, owners, {}, trial, sha256_hex("late"), receipt), PublicationError);
+	auto committed = shards.extract(actual.results.front());
+	ShardReceipt missing;
+	EXPECT_THROW(helper.evaluate(graph, 2, owners, {}, trial, snapshot, missing), PublicationError);
+	EXPECT_FALSE(shards.contains(actual.results.front()));
+	committed.mapped().data += "!";
+	shards.insert(std::move(committed));
+	EXPECT_THROW(helper.evaluate(graph, 2, owners, {}, trial, snapshot, missing), InvalidSnapshot);
+}
+
+TEST_F(WorkerRenewal, ExactOutputSurvivesCommitLossAndRollBack) {
+	stage_results = true;
+	lease.lose_after_commit = true;
+	attempt();
+	ASSERT_EQ(staged.size(), 1u);
+	ASSERT_EQ(writes, 0);
+	EXPECT_EQ(lease.committed.root, staged.front().digest);
+	stage_results = false;
+	lease.lose_after_commit = false;
+	lease.held = true;
+	++job.input_cutoff;
+	attempt();
+	EXPECT_EQ(loads, 1);
+	EXPECT_EQ(successes, 1);
+	ASSERT_TRUE(visible);
+	EXPECT_EQ(sha256_hex(visible->snapshot_ref() + visible->SerializeAsString()), lease.committed.digest);
+}
+
+TEST_F(WorkerRenewal, MissingOrCorruptOutputCannotProduceAReplacement) {
+	stage_results = true;
+	attempt(Fault::hidden);
+	ASSERT_EQ(staged.size(), 1u);
+	auto copy = staged;
+	staged.clear();
+	attempt();
+	EXPECT_EQ(failure, "committed_output_unavailable");
+	EXPECT_GT(retry_at, 0);
+	staged = copy;
+	staged[0].data += "!";
+	attempt();
+	EXPECT_EQ(failure, "committed_snapshot_invalid");
+	EXPECT_EQ(writes, 1);
+	EXPECT_EQ(lease.commits, 1);
+}
+
 TEST_F(WorkerRenewal, PinsSolverInputsAcrossTakeover) {
 	attempt(Fault::hidden);
 	ASSERT_EQ(saved.size(), 1u);

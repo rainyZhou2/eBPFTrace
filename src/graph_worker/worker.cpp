@@ -10,7 +10,9 @@
 #include "graph_worker/device_inventory.h"
 #include "graph_worker/evidence_metrics.h"
 #include "graph_worker/heartbeat.h"
+#include "graph_worker/publication.h"
 #include "graph_worker/shadow.h"
+#include "graph_worker/shard_work.h"
 #include "platform/backoff.h"
 #include "platform/digest.h"
 #include "platform/sync.h"
@@ -25,6 +27,8 @@ struct Metrics {
 	prometheus::Counter& replays;
 	prometheus::Counter& backlog_polls;
 	prometheus::Counter& reused;
+	prometheus::Counter& reused_leaves;
+	prometheus::Counter& reused_ports;
 	prometheus::Gauge& pending;
 	prometheus::Histogram& latency;
 	prometheus::Histogram& load;
@@ -47,6 +51,8 @@ struct Metrics {
 	      backlog_polls(
 	              reg.counter("etrace_worker_backlog_polls_total", "Immediate polls after a confirmed batch")),
 	      reused(reg.counter("etrace_worker_reused_nodes_total")),
+	      reused_leaves(reg.counter("etrace_worker_reused_leaves_total")),
+	      reused_ports(reg.counter("etrace_worker_reused_ports_total")),
 	      pending(reg.gauge("etrace_worker_pending", "Jobs in the most recent polling batch")),
 	      latency(reg.histogram("etrace_worker_run_seconds",
 	                            {.005, .01, .025, .05, .1, .25, .5, 1, 2, 5, 10, 30, 60})),
@@ -86,12 +92,6 @@ std::string partition_key(std::string_view tenant, const Job& job) {
 	return std::format("{}:{}:{}:{}:{}", tenant, job.request.job_id(), job.request.begin_ns(), job.request.end_ns(),
 	                   job.id);
 }
-
-class PublicationError : public Error {
-public:
-	explicit PublicationError(const char* reason, bool retry = false) : Error(reason), retryable(retry) {}
-	const bool retryable;
-};
 
 v1::WindowInput committed_input(Repository& repo, std::string_view tenant, const Job& job, const SolveBudget& budget) {
 	auto rows = repo.artifacts(tenant, job.id, job.revision, job.input_cutoff, ArtifactKind::input, 2);
@@ -139,14 +139,27 @@ Visibility readback(Repository& repo, std::string_view tenant, const Job& job, c
 bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinator& coordinator, std::string_view tenant,
                          Job& job, SolveBudget budget, const WorkerOptions& opts, IncrementalSolver& solver,
                          Metrics& metrics, const log::Logger& log) {
+	std::optional<ShardWork> work;
+	if (opts.partition.shards && !job.request.has_impact())
+		work.emplace(repo, coordinator, tenant, job, opts, log);
 	auto acquired = coordinator.acquire(partition_key(tenant, job), opts.worker_id, opts.lease_ttl);
-	if (!acquired)
+	if (!acquired) {
+		if (work && !stop.stop_requested()) {
+			budget.stop = stop;
+			budget.deadline = Clock::now() + opts.timeout;
+			work->assist(budget);
+		}
 		return false;
+	}
 	LeaseHeartbeat guard(coordinator, *acquired, opts.lease_ttl, log);
 	const auto committed = acquired->committed;
 	if (committed.revision > job.revision)
 		return false;
 	const bool resuming = committed.revision == job.revision;
+	const bool sealed = resuming && !committed.root.empty();
+	const RevisionStore artifacts(repo, tenant, job);
+	ShardReceipt receipt;
+	std::string root = resuming ? committed.root : std::string{};
 	if (resuming)
 		job.input_cutoff = committed.cutoff;
 	std::stop_source cancelled;
@@ -194,14 +207,36 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 		    (latest->attempt() > job.attempts || latest->retry_after_ns() > unix_nano(now())))
 			return false;
 		const auto load_start = Clock::now();
+		const auto frozen = work && !resuming ? work->discover() : Publication{};
+		if (frozen.revision)
+			job.input_cutoff = frozen.cutoff;
+		const bool large_frozen = frozen.revision && work->large_plan(frozen);
+		const bool pinned = resuming || (frozen.revision && !large_frozen);
+		bool large = false;
 		if (recovery_expired(now()))
 			throw PublicationError("committed_recovery_timeout");
 		auto input = [&] {
-			if (resuming)
+			if (pinned)
 				return committed_input(repo, tenant, job, budget);
+			for (const auto& ref : opts.references)
+				if (ref.diagnosis_id == job.id && ref.revision == job.revision) {
+					budget.reference_baseline_ns = ref.baseline_ns;
+					budget.reference_model = ref.model;
+				}
 			if (!opts.device_inventory_dir.empty()) {
 				budget.device_sources = inventory_at(opts.device_inventory_dir, tenant, job.request,
 				                                     job.input_cutoff, budget.device_sources);
+			}
+			if (work && opts.partition.large_windows) {
+				if (auto selected = work->large_window(budget, frozen, receipt, committed)) {
+					large = true;
+					metrics.timing(
+					        "partition", "window",
+					        std::chrono::duration<double>(Clock::now() - load_start).count());
+					if (receipt.reused)
+						metrics.reused_leaves.Increment(static_cast<double>(receipt.reused));
+					return std::move(*selected);
+				}
 			}
 			auto loaded = load_worker_window(
 			        tenant, job.request, job.revision, job.input_cutoff, budget,
@@ -231,8 +266,8 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 			throw PublicationError("committed_recovery_timeout");
 		metrics.load.Observe(std::chrono::duration<double>(Clock::now() - load_start).count());
 		metrics.timing("load", "ok", std::chrono::duration<double>(Clock::now() - load_start).count());
-		if (resuming) {
-			if (!restore_solver_policy(input, budget)) {
+		if (pinned) {
+			if (!sealed && !restore_solver_policy(input, budget)) {
 				const auto& policy = input.solver_policy();
 				if (input.has_manifest() && verify_manifest(input) && !policy.rule_version().empty() &&
 				    !policy.algorithm_version().empty() &&
@@ -246,11 +281,6 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 				throw InvalidSnapshot();
 			}
 		} else {
-			for (const auto& ref : opts.references)
-				if (ref.diagnosis_id == job.id && ref.revision == job.revision) {
-					budget.reference_baseline_ns = ref.baseline_ns;
-					budget.reference_model = ref.model;
-				}
 			pin_solver_policy(input, budget);
 			input.mutable_solver_policy()->set_probe_rotation_seed(job.id);
 			if (job.request.round() && !job.request.parent_id().empty()) {
@@ -263,13 +293,13 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 				pin_feedback(*input.mutable_solver_policy(), *parent, job.request);
 			}
 		}
-		if (!resuming)
+		if (!pinned)
 			seal_snapshot(input, job.input_cutoff);
 		input.clear_revision();
 		auto bytes = input.SerializeAsString();
 		auto fingerprint = sha256_hex(bytes);
 		bool same_facts = false;
-		if (!resuming && job.previous_snapshot_cutoff > 0 && !job.previous_input_hash.empty()) {
+		if (!pinned && job.previous_snapshot_cutoff > 0 && !job.previous_input_hash.empty()) {
 			input.mutable_manifest()->set_cutoff_ns(job.previous_snapshot_cutoff);
 			same_facts = sha256_hex(input.SerializeAsString()) == job.previous_input_hash;
 			input.mutable_manifest()->set_cutoff_ns(job.input_cutoff);
@@ -278,48 +308,94 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 		if (budget.interrupted())
 			throw Error("interrupted input load");
 		bool changed = !same_facts && fingerprint != job.previous_input_hash;
-		if (resuming && !changed)
+		if (pinned && !changed)
 			throw PublicationError("committed_digest_mismatch");
 		v1::Diagnosis diagnosis;
 		std::string digest;
 		Clock::time_point persist_start;
+		const bool distributed =
+		        work && !resuming && !large &&
+		        (frozen.revision || static_cast<size_t>(input.events_size()) >= opts.partition.min_events);
 		if (changed) {
-			const auto solve_start = Clock::now();
-			if (job.request.has_impact()) {
-				if (job.input_cutoff != job.request.impact().input_cutoff_ns() || job.revision != 1)
-					throw PublicationError("invalid_impact_revision");
-				diagnosis = solve_impact(input, job.request.impact(), budget);
+			if (sealed) {
+				diagnosis = artifacts.recover(committed, input, fingerprint);
 			} else {
-				diagnosis = solver.solve(input, budget);
-				metrics.reused.Increment(static_cast<double>(solver.reused_nodes()));
-			}
-			metrics.solve.Observe(std::chrono::duration<double>(Clock::now() - solve_start).count());
-			metrics.timing("solve",
-			               budget.interrupted()
-			                       ? "interrupted"
-			                       : (diagnosis.status() == "COMPLETE"
-			                                  ? "ok"
-			                                  : (diagnosis.status() == "PARTIAL" ? "partial" : "failed")),
-			               std::chrono::duration<double>(Clock::now() - solve_start).count());
-			if (budget.interrupted())
-				throw Error("solve interrupted");
-			diagnosis.set_snapshot_ref(fingerprint);
-			if (input.has_manifest()) {
-				*diagnosis.mutable_manifest() = input.manifest();
-				diagnosis.set_snapshot_state("pinned");
-				diagnosis.set_snapshot_expires_at_ns(repo.snapshot_expiration(job.input_cutoff));
-			}
-			diagnosis.set_parent_id(job.request.parent_id());
-			diagnosis.set_capture_ref(job.request.capture_ref());
-			diagnosis.set_parent_revision(job.request.parent_revision());
-			diagnosis.set_round(job.request.round());
-			resolve_probe_trials(diagnosis, input, job.request);
-			if (diagnosis.status() == "COMPLETE" || diagnosis.unproductive_rounds() >= 2 ||
-			    job.request.round() >= 3 ||
-			    (job.request.trigger_deadline_ns() &&
-			     job.request.trigger_deadline_ns() <= job.input_cutoff)) {
-				diagnosis.clear_suggested_probe_plan();
-				diagnosis.clear_probe_plans();
+				const auto solve_start = Clock::now();
+				if (job.request.has_impact()) {
+					if (job.input_cutoff != job.request.impact().input_cutoff_ns() ||
+					    job.revision != 1)
+						throw PublicationError("invalid_impact_revision");
+					diagnosis = solve_impact(input, job.request.impact(), budget);
+				} else if (receipt.folded) {
+					metrics.reused_ports.Increment(static_cast<double>(receipt.frontier.reused));
+					diagnosis = std::move(*receipt.folded);
+					*diagnosis.mutable_stage_read() = input.stage_read();
+					metrics.timing(
+					        "partition", "folded",
+					        std::chrono::duration<double>(Clock::now() - load_start).count());
+				} else if (distributed) {
+					if (!pinned) {
+						repo.save_artifact(tenant, job.id, job.revision, job.input_cutoff,
+						                   ArtifactKind::input,
+						                   {fingerprint, std::move(bytes)});
+						auto rows = repo.artifacts(tenant, job.id, job.revision,
+						                           job.input_cutoff, ArtifactKind::input, 2);
+						if (rows.empty())
+							throw PublicationError("partition_snapshot_unavailable", true);
+						if (rows.size() != 1 || rows.front().digest != fingerprint ||
+						    sha256_hex(rows.front().data) != fingerprint)
+							throw InvalidSnapshot();
+					}
+					partition::Trial comparison{opts.partition.shards};
+					comparison.publish = opts.partition.publish;
+					comparison.dispatch = [&](const auto& graph, size_t target, auto owners,
+					                          const auto& limits, auto& trial) {
+						return work->evaluate(graph, target, owners, limits, trial, fingerprint,
+						                      receipt);
+					};
+					diagnosis = partition::compare(input, budget, comparison);
+					metrics.timing(
+					        "partition", std::string(partition::describe(comparison.status)),
+					        std::chrono::duration<double>(Clock::now() - solve_start).count());
+					if (comparison.status != partition::Status::ok &&
+					    (frozen.revision || !receipt.plan.empty()))
+						throw PublicationError("partition_semantic_conflict",
+						                       budget.interrupted());
+				} else {
+					diagnosis = solver.solve(input, budget);
+					metrics.reused.Increment(static_cast<double>(solver.reused_nodes()));
+				}
+				metrics.solve.Observe(
+				        std::chrono::duration<double>(Clock::now() - solve_start).count());
+				metrics.timing(
+				        "solve",
+				        budget.interrupted()
+				                ? "interrupted"
+				                : (diagnosis.status() == "COMPLETE"
+				                           ? "ok"
+				                           : (diagnosis.status() == "PARTIAL" ? "partial" : "failed")),
+				        std::chrono::duration<double>(Clock::now() - solve_start).count());
+				if (budget.interrupted())
+					throw Error("solve interrupted");
+				diagnosis.set_snapshot_ref(fingerprint);
+				if (input.has_manifest()) {
+					*diagnosis.mutable_manifest() = input.manifest();
+					diagnosis.set_snapshot_state("pinned");
+					diagnosis.set_snapshot_expires_at_ns(
+					        repo.snapshot_expiration(job.input_cutoff));
+				}
+				diagnosis.set_parent_id(job.request.parent_id());
+				diagnosis.set_capture_ref(job.request.capture_ref());
+				diagnosis.set_parent_revision(job.request.parent_revision());
+				diagnosis.set_round(job.request.round());
+				resolve_probe_trials(diagnosis, input, job.request);
+				if (diagnosis.status() == "COMPLETE" || diagnosis.unproductive_rounds() >= 2 ||
+				    job.request.round() >= 3 ||
+				    (job.request.trigger_deadline_ns() &&
+				     job.request.trigger_deadline_ns() <= job.input_cutoff)) {
+					diagnosis.clear_suggested_probe_plan();
+					diagnosis.clear_probe_plans();
+				}
 			}
 			digest = sha256_hex(fingerprint + diagnosis.SerializeAsString());
 			if (resuming && digest != committed.digest)
@@ -340,9 +416,11 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 			if (budget.interrupted())
 				throw Error("snapshot save interrupted");
 			persist_start = Clock::now();
-			if (!resuming)
+			if (!resuming && !distributed)
 				repo.save_artifact(tenant, job.id, job.revision, job.input_cutoff, ArtifactKind::input,
 				                   {fingerprint, std::move(bytes)});
+			if (!resuming && opts.stage_results)
+				root = artifacts.seal(diagnosis, receipt);
 		}
 		if (!guard.finish()) {
 			metrics.lost.Increment();
@@ -356,7 +434,7 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 		if (changed) {
 			bool confirmed = false;
 			try {
-				confirmed = coordinator.commit(lease, {job.revision, job.input_cutoff, digest});
+				confirmed = coordinator.commit(lease, {job.revision, job.input_cutoff, digest, root});
 			} catch (const std::exception&) {
 				metrics.lost.Increment();
 				log.warn("publication CAS unconfirmed",
@@ -370,7 +448,7 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 				return false;
 			}
 		}
-		if (stop.stop_requested() || !coordinator.valid(lease)) {
+		if (stop.stop_requested() || repo.cancelled(tenant, job.id) || !coordinator.valid(lease)) {
 			metrics.lost.Increment();
 			return false;
 		}

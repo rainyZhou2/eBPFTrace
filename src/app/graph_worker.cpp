@@ -51,7 +51,11 @@ void decode_fields(config::Fields& f, Config& c) {
 	decode_common(f, c.common);
 	f("storage", c.storage)("tenant", c.tenant)("worker_pool", c.worker_pool)(
 	        "device_inventory_dir", c.device_inventory_dir)("shadow_inbox", c.shadow_inbox)(
-	        "poll_interval", c.poll_interval)("max_events", c.budget.max_events)("max_edges", c.budget.max_edges)(
+	        "stage_results", c.stage_results)("partition_shards", c.partition.shards)(
+	        "partition_min_events", c.partition.min_events)("partition_cluster_uid", c.partition.cluster_uid)(
+	        "partition_routing_epoch", c.partition.routing_epoch)("partition_publish", c.partition.publish)(
+	        "partition_large_windows", c.partition.large_windows)("poll_interval", c.poll_interval)(
+	        "max_events", c.budget.max_events)("max_edges", c.budget.max_edges)(
 	        "max_input_bytes", c.budget.max_input_bytes)("lease", c.lease)("task_timeout", c.task_timeout)(
 	        "max_attempts", c.max_attempts)("batch_limit", c.batch_limit)("references", c.references)(
 	        "device_sources", c.budget.device_sources)("trusted_memberships", c.budget.trusted_memberships)(
@@ -86,6 +90,18 @@ void Config::validate() const {
 		throw Error("invalid trusted membership digest");
 	if (auto error = causality::device_source_error(budget.device_sources); !error.empty())
 		throw Error(std::string(error));
+	if (partition.large_windows && !partition.publish)
+		throw Error("large windows require partition publication");
+	if (partition.shards || partition.publish) {
+		if (!stage_results || !lease.k8s_enabled || partition.shards < 2 || partition.shards > 16 ||
+		    !partition.min_events || partition.min_events > budget.max_events || !partition.routing_epoch ||
+		    partition.cluster_uid.empty() || partition.cluster_uid.size() > 128 ||
+		    partition.cluster_uid.find_first_not_of(
+		            "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") != std::string::npos)
+			throw Error(
+			        "partition execution requires staged results, Kubernetes leases, bounded shards and a "
+			        "cluster route");
+	}
 	lease.validate();
 }
 
@@ -107,6 +123,8 @@ void run(std::stop_token stop, const Config& c) {
 	        .timeout = c.task_timeout,
 	        .references = c.references,
 	        .pool = c.worker_pool,
+	        .stage_results = c.stage_results,
+	        .partition = c.partition,
 	};
 
 	std::unique_ptr<causality::InClusterLeaseHttpClient> k8s_http;

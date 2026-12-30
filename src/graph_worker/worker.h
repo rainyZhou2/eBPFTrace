@@ -19,6 +19,14 @@ struct Reference {
 	uint64_t baseline_ns = 0;
 	std::string model;
 };
+struct PartitionOptions {
+	size_t shards = 0;
+	size_t min_events = 35000;
+	std::string cluster_uid;
+	uint64_t routing_epoch = 0;
+	bool publish = false;
+	bool large_windows = false;
+};
 struct WorkerOptions {
 	std::string worker_id = "worker-0";
 	Duration lease_ttl = 30s;
@@ -30,6 +38,8 @@ struct WorkerOptions {
 	std::string pool = "default";
 	ShadowInbox* shadow = nullptr;
 	std::string device_inventory_dir;
+	bool stage_results = false;
+	PartitionOptions partition;
 };
 
 void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& coordinator, std::string_view tenant,

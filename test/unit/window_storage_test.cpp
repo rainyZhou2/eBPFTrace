@@ -2,6 +2,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <filesystem>
 #include <map>
 #include <thread>
 
@@ -9,6 +10,7 @@
 #include "causality/engine.h"
 #include "causality/manifest.h"
 #include "causality/solver_policy.h"
+#include "graph_worker/shard_work.h"
 #include "model/offcpu_evidence.h"
 #include "platform/digest.h"
 #include "query/diagnosis.h"
@@ -78,10 +80,70 @@ protected:
 		*job.request.mutable_target() = make("zz", 1).id();
 		batch.set_batch_id("b");
 	}
+	v1::Event service(std::string source, uint64_t seq, int64_t at) {
+		auto event = make(std::move(source), seq, at);
+		auto& fence = *event.add_resources();
+		fence.set_kind("execution_fence");
+		fence.set_scope("node");
+		fence.set_generation(1);
+		fence.set_opaque_id("serial");
+		return event;
+	}
+	static void after(v1::Event& event, const std::string& source, uint64_t sequence) {
+		auto& link = *event.add_dependencies();
+		link.set_relation(v1::EXECUTION_ORDER);
+		*link.mutable_resource() = event.resources(0);
+		link.mutable_prerequisite()->set_source_instance(source);
+		link.mutable_prerequisite()->set_sequence(sequence);
+	}
 	void flush(size_t id) {
 		batch.set_batch_id(std::to_string(id));
 		store->write_facts("t", batch);
 		batch.clear_events();
+	}
+	void chain(size_t count) {
+		for (size_t i = 1; i <= count; ++i) {
+			auto& e = *batch.add_events();
+			e = service("owner", i, i * 10);
+			if (i > 1)
+				after(e, "owner", i - 1);
+			if (i % 1024 == 0 || i == count)
+				flush(i);
+		}
+		*job.request.mutable_target() = make("owner", count).id();
+		job.input_cutoff = unix_nano(now());
+	}
+	void fan_in(size_t depth, size_t lanes, bool missing) {
+		constexpr size_t width = 32;
+		ASSERT_EQ(lanes % width, 0u);
+		size_t written = 0;
+		auto target = service("reduce", 1, (depth + 2) * 10);
+		for (size_t group = 0; group < lanes / width; ++group) {
+			auto join = service("join-" + std::to_string(group), 1, (depth + 1) * 10);
+			for (size_t i = 0; i < width; ++i) {
+				const auto lane = group * width + i;
+				const auto source = "lane-" + std::to_string(lane);
+				for (size_t seq = 1; seq <= depth; ++seq) {
+					if (missing && lane == 0 && seq == depth)
+						continue;
+					auto& e = *batch.add_events();
+					e = service(source, seq, seq * 10);
+					if (seq > 1)
+						after(e, source, seq - 1);
+					if (batch.events_size() == 1024)
+						flush(++written);
+				}
+				after(join, source, depth);
+			}
+			after(target, join.id().source_instance(), 1);
+			*batch.add_events() = std::move(join);
+			if (batch.events_size() == 1024)
+				flush(++written);
+		}
+		*job.request.mutable_target() = target.id();
+		*batch.add_events() = std::move(target);
+		flush(++written);
+		job.input_cutoff = unix_nano(now());
 	}
 	void publish_pair(uint64_t last) {
 		store->submit("t", job.id, job.request);
@@ -112,6 +174,238 @@ protected:
 			               (settings.cluster.empty() ? "" : " ON CLUSTER diagnostics"));
 	}
 };
+
+TEST_F(WindowStorage, LargeWindowPinsInputsAndReusesUnchangedLeaves) {
+	using namespace causality;
+	for (int i = 0; i < 64; ++i) {
+		batch.clear_events();
+		batch.set_batch_id(std::to_string(i));
+		for (int j = 1; j <= 1024; ++j)
+			*batch.add_events() = make("stream-" + std::to_string(i), j, j * 10);
+		store->write_facts("t", batch);
+	}
+	batch.clear_events();
+	batch.set_batch_id("target");
+	*batch.add_events() = make("zz", 1, 30);
+	store->write_facts("t", batch);
+	job.input_cutoff = unix_nano(now());
+	LocalLeaseCoordinator lease;
+	WorkerOptions opts;
+	opts.partition = {8, 35000, "c", 1, true, true};
+	opts.stage_results = true;
+	auto logger = log::Logger::discard();
+	ShardWork work(*store, lease, "t", job, opts, logger);
+	ShardReceipt receipt;
+	auto input = work.large_window({}, {}, receipt);
+	ASSERT_TRUE(input);
+	ASSERT_FALSE(input->truncated());
+	ASSERT_EQ(input->events_size(), 1);
+	ASSERT_GE(receipt.results.size(), 8u);
+	EXPECT_EQ(solve(*input).critical_path().duration().lower_ns(), 5u);
+	auto pinned = work.discover();
+	ASSERT_EQ(pinned.revision, 1u);
+	batch.clear_events();
+	batch.set_batch_id("conflicting-version");
+	*batch.add_events() = make("zz", 1, 40);
+	store->write_facts("t", batch);
+	ShardReceipt same;
+	ASSERT_EQ(work.large_window({}, pinned, same)->SerializeAsString(), input->SerializeAsString());
+	EXPECT_EQ(same.results, receipt.results);
+	job.previous_snapshot_cutoff = job.input_cutoff;
+	job.input_cutoff = unix_nano(now());
+	job.revision++;
+	ShardWork updated(*store, lease, "t", job, opts, logger);
+	ShardReceipt revised;
+	auto next = updated.large_window({}, {}, revised);
+	ASSERT_TRUE(next);
+	EXPECT_EQ(next->events_size(), 2);
+	EXPECT_NE(solve(*next).status(), "COMPLETE");
+	EXPECT_EQ(revised.reused + 1, receipt.results.size());
+	EXPECT_NE(revised.plan, receipt.plan);
+	size_t scheduled = 0;
+	for (size_t i = 0; i < revised.results.size(); ++i) {
+		auto p = lease.lookup("shard/" + revised.plan + "/" + std::to_string(i));
+		if (p.revision)
+			++scheduled;
+		if (receipt.results[i] == revised.results[i]) {
+			EXPECT_FALSE(p.revision);
+		}
+	}
+	EXPECT_EQ(scheduled, 1u);
+}
+
+TEST_F(WindowStorage, DistributedChainRetainsEveryServiceAndFailsClosedOnMissingLeaf) {
+	using namespace causality;
+	constexpr size_t count = 65536;
+	chain(count);
+	WorkerOptions opts;
+	opts.partition = {8, 35000, "c", 1, true, true};
+	opts.stage_results = true;
+	LocalLeaseCoordinator leases;
+	auto logger = log::Logger::discard();
+	ShardWork work(*store, leases, "t", job, opts, logger);
+	ShardReceipt receipt;
+	auto input = work.large_window({}, {}, receipt);
+	ASSERT_TRUE(input);
+	ASSERT_TRUE(receipt.folded);
+	EXPECT_LT(input->events_size(), 128);
+	auto& report = *receipt.folded;
+	EXPECT_EQ(report.coverage().accepted_events(), count);
+	EXPECT_EQ(report.critical_path().duration().lower_ns(), 5 * count);
+	EXPECT_EQ(report.critical_path().duration().upper_ns(), 5 * count);
+	ASSERT_EQ(report.root_candidates_size(), 1);
+	EXPECT_EQ(report.root_candidates(0).sequence(), 1u);
+	pin_solver_policy(*input, {});
+	seal_snapshot(*input, job.input_cutoff);
+	input->clear_revision();
+	report.set_snapshot_ref(sha256_hex(input->SerializeAsString()));
+	*report.mutable_manifest() = input->manifest();
+	RevisionStore artifacts(*store, "t", job);
+	Publication commit{1, job.input_cutoff, sha256_hex(report.snapshot_ref() + report.SerializeAsString()),
+	                   artifacts.seal(report, receipt)};
+	EXPECT_EQ(artifacts.recover(commit, *input, report.snapshot_ref()).SerializeAsString(),
+	          report.SerializeAsString());
+	store->execute("ALTER TABLE " + db + ".causality_artifacts_v1 DELETE WHERE kind=9 AND digest='" +
+	               receipt.results.front() + "' SETTINGS mutations_sync=1");
+	EXPECT_THROW(artifacts.recover(commit, *input, report.snapshot_ref()), PublicationError);
+}
+
+TEST_F(WindowStorage, MissingFanInBranchCannotSealAnUpperBoundBeforeLateArrival) {
+	using namespace causality;
+	constexpr size_t lanes = 64, depth = 1024;
+	fan_in(depth, lanes, true);
+	LocalLeaseCoordinator leases;
+	auto logger = log::Logger::discard();
+	WorkerOptions opts;
+	opts.partition = {8, 35000, "c", 1, true, true};
+	opts.stage_results = true;
+	ShardReceipt first;
+	auto input = ShardWork(*store, leases, "t", job, opts, logger).large_window({}, {}, first);
+	ASSERT_TRUE(input);
+	EXPECT_FALSE(first.folded);
+	ASSERT_TRUE(input->truncated());
+	auto partial = solve(*input);
+	EXPECT_NE(partial.status(), "COMPLETE");
+	EXPECT_FALSE(partial.critical_path().duration().has_upper_ns());
+	job.previous_snapshot_cutoff = job.input_cutoff;
+	++job.revision;
+	auto late = service("lane-0", depth, depth * 10);
+	after(late, "lane-0", depth - 1);
+	*batch.add_events() = std::move(late);
+	flush(10000);
+	job.input_cutoff = unix_nano(now());
+	ShardReceipt next;
+	auto updated = ShardWork(*store, leases, "t", job, opts, logger).large_window({}, {}, next);
+	ASSERT_TRUE(updated);
+	ASSERT_TRUE(next.folded);
+	EXPECT_EQ(next.reused + 1, first.results.size());
+	EXPECT_EQ(next.folded->root_candidates_size(), lanes);
+	EXPECT_EQ(next.folded->coverage().accepted_events(), lanes * depth + 3);
+	EXPECT_EQ(next.folded->critical_path().duration().lower_ns(), (depth + 2) * 5);
+	EXPECT_EQ(next.folded->critical_path().duration().upper_ns(), (depth + 2) * 5);
+}
+
+TEST_F(WindowStorage, ConcurrentLargeRevisionAndLateDelivery) {
+	using namespace causality;
+	const bool external = std::getenv("ETRACE_LARGE_HA") != nullptr;
+	const size_t count = external ? (std::getenv("ETRACE_MILLION") ? 1048576 : 262144) : 51200;
+	job.request.set_end_ns(epoch + 20000000);
+	const bool joined = external && std::getenv("ETRACE_FAN_IN");
+	const size_t lanes = joined ? 1024 : 1;
+	const size_t depth = count / lanes;
+	const size_t rows = count + (joined ? lanes / 32 + 1 : 0);
+	const size_t duration = (depth + (joined ? 2 : 0)) * 5;
+	if (joined)
+		fan_in(depth, lanes, false);
+	else
+		chain(count);
+	LocalLeaseCoordinator leases;
+	auto logger = log::Logger::discard();
+	WorkerOptions opts;
+	opts.partition = {8, 35000, "c", 1, true, true};
+	opts.stage_results = true;
+	opts.timeout = 90s;
+	std::vector<std::jthread> workers;
+	if (!external) {
+		for (int i = 0; i < 2; ++i)
+			workers.emplace_back([&, i](std::stop_token stop) {
+				auto options = opts;
+				options.worker_id = "local-" + std::to_string(i);
+				run_worker(stop, *store, leases, "t", 100ms, {}, options, logger);
+			});
+	}
+	const auto started = std::chrono::steady_clock::now();
+	store->submit("t", job.id, job.request);
+	auto wait = [&](uint64_t revision) {
+		const auto deadline = std::chrono::steady_clock::now() + 180s;
+		while (std::chrono::steady_clock::now() < deadline) {
+			auto current = store->diagnosis("t", job.id, {});
+			if (current && (current->graph_revision() >= revision || current->status() == "FAILED"))
+				return *current;
+			std::this_thread::sleep_for(200ms);
+		}
+		return v1::Diagnosis{};
+	};
+	auto first = wait(1);
+	ASSERT_EQ(first.status(), "COMPLETE") << first.ShortDebugString().substr(0, 512);
+	ASSERT_EQ(first.graph_revision(), 1u);
+	ASSERT_EQ(first.critical_path().duration().upper_ns(), duration);
+	ASSERT_EQ(first.root_candidates_size(), lanes);
+	ASSERT_EQ(first.coverage().accepted_events(), rows);
+	const auto published = std::chrono::steady_clock::now();
+	if (external && std::getenv("ETRACE_LATE_BRANCH")) {
+		while (!std::filesystem::exists("/tmp/etrace-allow-late")) {
+			ASSERT_LT(std::chrono::steady_clock::now(), published + 45s);
+			std::this_thread::sleep_for(100ms);
+		}
+	}
+	const auto source = joined ? "lane-0" : "owner";
+	auto late = service(source, depth + 1, (depth + 1) * 10);
+	if (!external || std::getenv("ETRACE_LATE_BRANCH"))
+		after(late, source, depth / 2 + 33);
+	*batch.add_events() = late;
+	batch.set_batch_id("late");
+	const auto sent = std::chrono::steady_clock::now();
+	store->write_facts("t", batch);
+	auto next = wait(2);
+	ASSERT_EQ(next.status(), "COMPLETE") << next.ShortDebugString().substr(0, 512);
+	EXPECT_EQ(next.graph_revision(), 2u);
+	EXPECT_NE(first.snapshot_ref(), next.snapshot_ref());
+	EXPECT_EQ(next.coverage().accepted_events(), rows + 1);
+	EXPECT_EQ(next.critical_path().duration().lower_ns(), duration);
+	EXPECT_EQ(next.critical_path().duration().upper_ns(), duration);
+	EXPECT_EQ(next.root_candidates_size(), lanes);
+	size_t reused_ports = 0;
+	if (external) {
+		auto table = db + ".causality_artifacts_v1";
+		auto fetch = store->artifacts("t", job.id, 2, next.manifest().cutoff_ns(), ArtifactKind::plan, 2);
+		ASSERT_EQ(fetch.size(), 1u);
+		v2::RevisionManifest manifest;
+		ASSERT_TRUE(manifest.ParseFromString(fetch.front().data));
+		reused_ports = manifest.reused_ports();
+		EXPECT_GT(reused_ports, 0u);
+		EXPECT_LT(reused_ports, static_cast<size_t>(manifest.ports_size()));
+		store->execute("SELECT throwIf(uniqExact(digest)!=1) FROM " + table + " WHERE kind=6 AND revision=2");
+	}
+	size_t active = 0, changed = 0;
+	ASSERT_EQ(first.stage_read().slices_size(), next.stage_read().slices_size());
+	for (int i = 0; i < first.stage_read().slices_size(); ++i) {
+		active += first.stage_read().slices(i).events() != 0;
+		changed += first.stage_read().slices(i).digest() != next.stage_read().slices(i).digest();
+	}
+	EXPECT_EQ(changed, 1u);
+	const auto elapsed = std::chrono::steady_clock::now();
+	std::cout << "large_window rows=" << rows << " lanes=" << lanes << " path_ns=" << duration
+	          << " leaves=" << next.stage_read().slices_size() << " reused_ports=" << reused_ports
+	          << " active=" << active << " changed=" << changed
+	          << " first_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(published - started).count()
+	          << " late_ms=" << std::chrono::duration_cast<std::chrono::milliseconds>(elapsed - sent).count()
+	          << std::endl;
+	store->execute("SELECT throwIf(count()!=2 OR uniqExact(revision)!=2) FROM " + db +
+	               ".causality_diagnoses_v1 WHERE kind=2");
+	for (auto& worker : workers)
+		worker.request_stop();
+}
 
 TEST_F(WindowStorage, FactAuthorityRejectsHolesAndReversesNewBatches) {
 	namespace ch = storage::clickhouse;

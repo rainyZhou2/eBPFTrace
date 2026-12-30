@@ -31,6 +31,8 @@ struct Config {
 	std::string tenant;
 	std::string worker_pool = "default";
 	std::string shadow_inbox;
+	bool stage_results = false;
+	causality::PartitionOptions partition;
 	std::string device_inventory_dir;
 	Duration poll_interval = 2s;
 	causality::SolveBudget budget;

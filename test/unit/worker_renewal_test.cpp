@@ -77,6 +77,127 @@ TEST(WorkerBatch, RejectsDuplicateJobsAndDrainsBeforeReturning) {
 	EXPECT_EQ(batch.run(stop.get_token(), jobs, task), 0u);
 }
 
+TEST(WorkerBatch, DefaultsToRepositoryOrder) {
+	WorkerBatch batch(1);
+	std::vector<Job> windows;
+	for (const auto& name : {"a", "a", "a", "b", "c", "b"}) {
+		auto& job = windows.emplace_back();
+		job.id = std::to_string(windows.size());
+		job.request.set_job_id(name);
+	}
+	std::string dispatch;
+	EXPECT_EQ(batch.run({}, windows,
+	                    [&](Job& job, IncrementalSolver&) {
+		                    dispatch += job.id;
+		                    return true;
+	                    }),
+	          windows.size());
+	EXPECT_EQ(dispatch, "123456");
+}
+
+TEST(WorkerBatch, ValidatesIndependentWeightedDispatchLimits) {
+	const std::string base = R"(
+tenant: tenant
+storage:
+  driver: clickhouse
+  options: {addrs: ["localhost:9000"], causality_enabled: true}
+cost_scheduling:
+  enabled: true
+  read_bytes_per_unit: 1048576
+  cpu_us_per_unit: 5000
+)";
+	EXPECT_NO_THROW(config::parse<app::graph_worker::Config>(base + "  weights: [{job: a, weight: 3}]\n"));
+	EXPECT_THROW(config::parse<app::graph_worker::Config>(base + "  weights: [{job: a, weight: 65}]\n"), Error);
+	EXPECT_THROW(config::parse<app::graph_worker::Config>(base + "  weights: [{job: a, weight: 0}]\n"), Error);
+	EXPECT_THROW(config::parse<app::graph_worker::Config>(
+	                     base + "  weights: [{job: a, weight: 1}, {job: a, weight: 2}]\n"),
+	             Error);
+	EXPECT_THROW(config::parse<app::graph_worker::Config>(base + "  capacity: 1\n"), Error);
+}
+
+TEST(WorkerBatch, ChargesActualWindowReadsAcrossRetriesAndBoundsTheQueue) {
+	CostScheduling options{.enabled = true,
+	                       .capacity = 6,
+	                       .read_bytes_per_unit = 10,
+	                       .cpu_us_per_unit = 1000000,
+	                       .weights = {{"a", 2}}};
+	WorkerBatch batch(1, options);
+	std::vector<Job> windows(6);
+	for (size_t i = 0; i < windows.size(); ++i) {
+		windows[i].id = std::to_string(i);
+		windows[i].request.set_job_id(i < 3 ? "a" : "b");
+	}
+	std::string order;
+	const auto task = [&](Job& job, IncrementalSolver&) {
+		order += job.id;
+		if (!job.window_reads)
+			throw Error("missing accounting scope");
+		auto slice = job;
+		++slice.window_reads->queries;
+		slice.window_reads->bytes += job.id == "1" ? 100 : 10;
+		return job.id != "1";
+	};
+	EXPECT_EQ(batch.run({}, windows, task), 5u);
+	EXPECT_EQ(order, "031452");
+	EXPECT_EQ(batch.usage().read_bytes, 150u);
+	EXPECT_EQ(batch.usage().missing_reads, 0u);
+	EXPECT_EQ(batch.usage().missing_cpu, 0u);
+	for (auto& job : windows)
+		EXPECT_FALSE(job.window_reads);
+	order.clear();
+	batch.run({}, windows, task);
+	EXPECT_EQ(order, "345012");
+	windows.emplace_back();
+	EXPECT_THROW(batch.run({}, windows, task), Error);
+	EXPECT_EQ(order, "345012");
+}
+
+TEST(WorkerBatch, PreservesMissingAndSaturatedReadMeasurements) {
+	WorkerBatch batch(1, {.enabled = true});
+	std::vector<Job> windows(3);
+	for (size_t i = 0; i < windows.size(); ++i) {
+		windows[i].id = std::to_string(i);
+		windows[i].request.set_job_id("job");
+	}
+	batch.run({}, windows, [](Job& job, IncrementalSolver&) {
+		if (job.id != "2") {
+			job.window_reads->queries = 1;
+			job.window_reads->bytes = UINT64_MAX;
+		}
+		return true;
+	});
+	EXPECT_EQ(batch.usage().read_bytes, UINT64_MAX);
+	EXPECT_EQ(batch.usage().missing_reads, 1u);
+	EXPECT_GT(batch.usage().saturated, 0u);
+}
+
+TEST(WorkerBatch, ConcurrentReservationsReleaseOnThrowAndCancellation) {
+	WorkerBatch batch(2, {.enabled = true});
+	std::vector<Job> jobs(8);
+	for (size_t i = 0; i < jobs.size(); ++i) {
+		jobs[i].id = std::to_string(i);
+		jobs[i].request.set_job_id(i < 4 ? "a" : "b");
+	}
+	std::stop_source stop;
+	std::mutex lock;
+	std::condition_variable ready;
+	std::set<std::string> executing;
+	auto run = [&](Job& job, IncrementalSolver&) -> bool {
+		job.window_reads->queries = 1;
+		job.window_reads->bytes = 500;
+		std::unique_lock guard(lock);
+		executing.emplace(job.request.job_id());
+		ready.notify_all();
+		EXPECT_TRUE(ready.wait_for(guard, 3s, [&] { return executing.size() == 2; }));
+		stop.request_stop();
+		throw Error("window unavailable");
+	};
+	EXPECT_THROW(batch.run(stop.get_token(), jobs, run), Error);
+	EXPECT_EQ(batch.usage().read_bytes, 1000u);
+	for (const auto& job : jobs)
+		EXPECT_FALSE(job.window_reads);
+}
+
 class PublicationLease final : public LeaseCoordinator {
 public:
 	Publication committed;

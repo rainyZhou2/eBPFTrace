@@ -5,6 +5,7 @@
 
 #include "causality/engine.h"
 #include "graph_worker/lease.h"
+#include "graph_worker/scheduling.h"
 #include "platform/log.h"
 #include "platform/telemetry.h"
 #include "platform/time.h"
@@ -42,6 +43,7 @@ struct WorkerOptions {
 	std::string device_inventory_dir;
 	bool stage_results = false;
 	PartitionOptions partition;
+	CostScheduling cost_scheduling;
 };
 
 void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& coordinator, std::string_view tenant,

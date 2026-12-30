@@ -31,6 +31,11 @@ struct Metrics {
 	prometheus::Counter& reused;
 	prometheus::Counter& reused_leaves;
 	prometheus::Counter& reused_ports;
+	prometheus::Counter& read_bytes;
+	prometheus::Counter& cpu_us;
+	prometheus::Counter& read_unknown;
+	prometheus::Counter& cpu_unknown;
+	prometheus::Counter& saturated;
 	prometheus::Gauge& pending;
 	prometheus::Histogram& latency;
 	prometheus::Histogram& load;
@@ -55,6 +60,11 @@ struct Metrics {
 	      reused(reg.counter("etrace_worker_reused_nodes_total")),
 	      reused_leaves(reg.counter("etrace_worker_reused_leaves_total")),
 	      reused_ports(reg.counter("etrace_worker_reused_ports_total")),
+	      read_bytes(reg.counter("etrace_worker_window_read_bytes_total")),
+	      cpu_us(reg.counter("etrace_worker_dispatch_cpu_microseconds_total")),
+	      read_unknown(reg.counter("etrace_worker_unmetered_reads_total")),
+	      cpu_unknown(reg.counter("etrace_worker_unmetered_cpu_total")),
+	      saturated(reg.counter("etrace_worker_dispatch_cost_clipped_total")),
 	      pending(reg.gauge("etrace_worker_pending", "Jobs in the most recent polling batch")),
 	      latency(reg.histogram("etrace_worker_run_seconds",
 	                            {.005, .01, .025, .05, .1, .25, .5, 1, 2, 5, 10, 30, 60})),
@@ -511,7 +521,7 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
                 Duration interval, const SolveBudget& budget, const WorkerOptions& opts, const log::Logger& log) {
 	telemetry::Registry fallback(false);
 	Metrics metrics(opts.registry ? *opts.registry : fallback, opts.pool);
-	WorkerBatch batch(opts.task_concurrency);
+	WorkerBatch batch(opts.task_concurrency, opts.cost_scheduling);
 	constexpr size_t max_backlog_polls = 3;
 	size_t backlog_polls = 0;
 	while (!stop.stop_requested()) {
@@ -542,6 +552,14 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 				metrics.latency.Observe(std::chrono::duration<double>(Clock::now() - started).count());
 				return published;
 			});
+			if (opts.cost_scheduling.enabled) {
+				const auto& usage = batch.usage();
+				metrics.read_bytes.Increment(usage.read_bytes);
+				metrics.cpu_us.Increment(usage.thread_cpu_us);
+				metrics.read_unknown.Increment(usage.missing_reads);
+				metrics.cpu_unknown.Increment(usage.missing_cpu);
+				metrics.saturated.Increment(usage.saturated);
+			}
 			// ClickHouse caps a single job at half the requested batch.
 			if (confirmed >= std::max<size_t>(1, opts.batch_limit / 2) &&
 			    backlog_polls < max_backlog_polls && !stop.stop_requested()) {

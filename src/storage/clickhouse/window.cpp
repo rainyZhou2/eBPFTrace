@@ -71,6 +71,26 @@ std::string index_keys(const v1::Event& e) {
 }
 
 namespace {
+void meter(ch::Query& query, const causality::Job& job) {
+	const auto& usage = job.window_reads;
+	if (!usage)
+		return;
+	++usage->queries;
+	++usage->missing;
+	query.OnProgress([usage, first = true](const ch::Progress& delta) mutable {
+		if (first) {
+			first = false;
+			--usage->missing;
+		}
+		if (delta.bytes > UINT64_MAX - usage->bytes) {
+			usage->saturated = true;
+			usage->bytes = UINT64_MAX;
+		} else {
+			usage->bytes += delta.bytes;
+		}
+	});
+}
+
 std::string window_period(const v1::DiagnosisRequest& request) {
 	return std::format(
 	        " AND ((normalized=1 AND (event_time>={} OR event_end>{}) AND event_time<{}) OR (normalized=0 AND "
@@ -106,6 +126,7 @@ causality::Inventory Store::inventory(std::string_view tenant, const causality::
 	result.route = sha256_hex(table);
 	result.partitions.resize(shards, {0, 0, sha256_hex("")});
 	ch::Query query(sql);
+	meter(query, job);
 	query.SetParams(w.params);
 	query.OnData([&](const ch::Block& b) {
 		for (size_t i = 0; i < b.GetRowCount(); ++i) {
@@ -122,6 +143,7 @@ causality::Inventory Store::inventory(std::string_view tenant, const causality::
 	                    "event_time<{} LIMIT 1{},skip_unavailable_shards=0",
 	                    table, sql_string(tenant), sql_string(job.request.job_id()), job.input_cutoff,
 	                    job.request.begin_ns(), query_settings()));
+	meter(history, job);
 	history.OnData([&](const ch::Block& b) { result.has_lifetimes |= b.GetRowCount() > 0; });
 	c->Select(history);
 	c.done();
@@ -186,6 +208,7 @@ v1::WindowInput Store::read_window(std::string_view tenant, const causality::Job
 		        "{}{},max_block_size=1024,skip_unavailable_shards=0",
 		        filter.empty() ? "" : "DISTINCT ", table, scope, predicate, order, n + 1, query_settings());
 		ch::Query q(sql);
+		meter(q, job);
 		q.SetParams(w.params);
 		bool overflow = false;
 		size_t count = 0, scanned = 0;
@@ -255,6 +278,7 @@ v1::WindowInput Store::read_window(std::string_view tenant, const causality::Job
 		ch::Query size(std::format(
 		        "SELECT count(),sum(bytes) FROM (SELECT length(data) AS bytes FROM {} WHERE {}{} LIMIT {}){}",
 		        table, scope, period + trace, max_events + 1, query_settings()));
+		meter(size, job);
 		size.SetParams(base.params);
 		size.OnData([&](const ch::Block& block) {
 			if (block.GetRowCount())

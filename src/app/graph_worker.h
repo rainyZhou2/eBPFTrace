@@ -42,6 +42,7 @@ struct Config {
 	size_t batch_limit = 8;
 	size_t task_concurrency = 1;
 	std::vector<causality::Reference> references;
+	causality::CostScheduling cost_scheduling;
 
 	Config() { common.admin.listen = ":9434"; }
 	void validate() const;

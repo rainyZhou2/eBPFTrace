@@ -175,6 +175,27 @@ protected:
 	}
 };
 
+TEST_F(WindowStorage, MetersWindowSlicesAndInventoryUsingServerReadProgress) {
+	*batch.add_events() = make("zz", 1);
+	store->write_facts("t", batch);
+	job.window_reads = std::make_shared<causality::WindowReadUsage>();
+	auto slice = job;
+	ASSERT_EQ(store->load("t", slice, 16, 1 << 20).events_size(), 1);
+	const auto bytes = job.window_reads->bytes;
+	const auto queries = job.window_reads->queries;
+	EXPECT_GT(queries, 0u);
+	EXPECT_GT(bytes, 0u);
+	const auto inventory = store->inventory("t", job, 2, 128);
+	ASSERT_EQ(inventory.partitions.size(), 2u);
+	EXPECT_EQ(job.window_reads->queries, queries + 2);
+	EXPECT_GT(job.window_reads->bytes, bytes);
+	EXPECT_FALSE(job.window_reads->saturated);
+	job.window_reads->bytes = UINT64_MAX;
+	EXPECT_EQ(store->load("t", job, 16, 1 << 20).events_size(), 1);
+	EXPECT_EQ(job.window_reads->bytes, UINT64_MAX);
+	EXPECT_TRUE(job.window_reads->saturated);
+}
+
 TEST_F(WindowStorage, LargeWindowPinsInputsAndReusesUnchangedLeaves) {
 	using namespace causality;
 	for (int i = 0; i < 64; ++i) {

@@ -17,6 +17,15 @@
 #include "storage/drivers.h"
 
 namespace etrace::causality {
+void decode_fields(config::Fields& f, JobWeight& entry) {
+	f("job", entry.job)("weight", entry.weight);
+}
+
+void decode_fields(config::Fields& f, CostScheduling& c) {
+	f("enabled", c.enabled)("capacity", c.capacity)("read_bytes_per_unit", c.read_bytes_per_unit)(
+	        "cpu_us_per_unit", c.cpu_us_per_unit)("weights", c.weights);
+}
+
 void decode_fields(config::Fields& f, DeviceSource& d) {
 	f("job", d.job)("host", d.host)("device", d.device)("generation", d.generation)("source", d.source)(
 	        "epoch", d.epoch)("attestor", d.attestor)("physical_device", d.physical_device)(
@@ -61,11 +70,15 @@ void decode_fields(config::Fields& f, Config& c) {
 	        "max_events", c.budget.max_events)("max_edges", c.budget.max_edges)(
 	        "max_input_bytes", c.budget.max_input_bytes)("lease", c.lease)("task_timeout", c.task_timeout)(
 	        "max_attempts", c.max_attempts)("batch_limit", c.batch_limit)("task_concurrency", c.task_concurrency)(
-	        "references", c.references)("device_sources", c.budget.device_sources)(
-	        "trusted_memberships", c.budget.trusted_memberships)("max_result_bytes", c.budget.max_result_bytes);
+	        "cost_scheduling", c.cost_scheduling)("references", c.references)(
+	        "device_sources", c.budget.device_sources)("trusted_memberships", c.budget.trusted_memberships)(
+	        "max_result_bytes", c.budget.max_result_bytes);
 }
 
 void Config::validate() const {
+	cost_scheduling.validate();
+	if (cost_scheduling.enabled && batch_limit > cost_scheduling.capacity)
+		throw Error("worker batch_limit exceeds cost scheduling capacity");
 	if (worker_pool.empty() || worker_pool.size() > 64 ||
 	    worker_pool.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-") !=
 	            std::string::npos)
@@ -133,6 +146,7 @@ void run(std::stop_token stop, const Config& c) {
 	        .pool = c.worker_pool,
 	        .stage_results = c.stage_results,
 	        .partition = c.partition,
+	        .cost_scheduling = c.cost_scheduling,
 	};
 
 	std::unique_ptr<causality::InClusterLeaseHttpClient> k8s_http;

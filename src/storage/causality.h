@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -15,6 +16,14 @@ namespace etrace::causality {
 
 inline constexpr int64_t kMaxWindowNs = 3600LL * 1000000000;
 
+// Synchronous window reads on one dispatch thread share accounting across job slices.
+struct WindowReadUsage {
+	uint64_t bytes = 0;
+	uint64_t queries = 0;
+	uint64_t missing = 0;
+	bool saturated = false;
+};
+
 struct Job {
 	std::string id;
 	v1::DiagnosisRequest request;
@@ -27,6 +36,7 @@ struct Job {
 	int64_t previous_snapshot_cutoff = 0;
 	int64_t queued_ns = -1;
 	int64_t previous_cutoff = 0;
+	std::shared_ptr<WindowReadUsage> window_reads;
 };
 
 struct Followup {

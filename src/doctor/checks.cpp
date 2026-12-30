@@ -2,6 +2,7 @@
 
 #include <sys/utsname.h>
 
+#include <algorithm>
 #include <charconv>
 #include <filesystem>
 #include <format>
@@ -169,7 +170,11 @@ std::vector<Check> runtime_checks(const std::vector<prometheus::MetricFamily>& f
 	for (const auto& mf : families) {
 		for (const auto& m : mf.metric) {
 			double v = m.gauge.value + m.counter.value;
-			sums[mf.name] += v;
+			const bool identity = mf.name == "etrace_offcpu_bpf_drops" &&
+			                      std::ranges::any_of(m.label, [](const auto& label) {
+				                      return label.name == "reason" && label.value == "gpu_identity";
+			                      });
+			sums[identity ? "gpu_identity_incomplete" : mf.name] += v;
 			if (mf.name == "etrace_offcpu_user_unwinder" && v == 1) {
 				for (const auto& l : m.label) {
 					if (l.name == "mode") {
@@ -186,9 +191,13 @@ std::vector<Check> runtime_checks(const std::vector<prometheus::MetricFamily>& f
 		out.push_back({"user stacks", Status::warn,
 		               "walked with frame pointers; callers in code built without them are missing"});
 	}
+	if (auto n = sums["gpu_identity_incomplete"]; n > 0)
+		out.push_back(
+		        {"gpu_identity_incomplete", Status::warn,
+		         std::format("{:.0f} GPU identity gaps; kernel or stream associations may be missing", n)});
 	if (auto n = sums["etrace_offcpu_bpf_drops"]; n > 0) {
-		out.push_back({"kernel maps", Status::warn,
-		               std::format("{:.0f} updates dropped because BPF maps were full; totals are low", n)});
+		out.push_back(
+		        {"kernel maps", Status::warn, std::format("{:.0f} BPF drops; inspect counters by reason", n)});
 	}
 	if (auto n = sums["etrace_offcpu_events_dropped_total"]; n > 0) {
 		out.push_back({"events", Status::warn, std::format("{:.0f} slow events dropped", n)});

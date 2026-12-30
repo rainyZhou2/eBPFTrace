@@ -471,6 +471,52 @@ TEST(Kernel, GpuWaits) {
 	}
 }
 
+static void check_gpu_identity(const std::string& bin, const char* scenario, uint64_t gaps,
+                               const std::vector<std::string>& expected) {
+	Child c({bin, scenario});
+	ASSERT_FALSE(c.line().empty());
+	Options o;
+	o.target_pid = c.pid();
+	o.trace_context.enabled = false;
+	o.unwind.mode = kUnwindFramePointer;
+	o.slow_event = 20ms;
+	Harness h(o);
+	h.src->sync_gpu_probes();
+	ASSERT_EQ(h.src->gpu_libraries_probed(), 3u);
+	c.send('g');
+	ASSERT_EQ(c.line(), "done\n");
+	auto batch = h.collect();
+	symbol::ProcResolver resolver({});
+	std::vector<std::string> got;
+	for (const auto& e : batch.events)
+		if (e.reason == model::OffCPUReason::gpu && e.task.tid == c.pid())
+			got.push_back(describe_gpu_wait(e, resolver));
+	c.send('q');
+	ASSERT_EQ(c.wait().first, 0);
+	EXPECT_EQ(batch.gpu_identity_gaps, gaps);
+	EXPECT_EQ(got, expected);
+}
+
+TEST(Kernel, GpuObservedContextAfterAttachDoesNotInheritRetiredMarks) {
+	REQUIRE_BPF();
+	auto bin = env("ETRACE_SCENARIO_GPU");
+	if (bin.empty())
+		GTEST_SKIP() << "ETRACE_SCENARIO_GPU not set";
+	check_gpu_identity(bin, "late-attach", 0,
+	                   {"cudaStreamSynchronize  ncclSend 0x5500 0", "cudaStreamSynchronize  0x5500 0"});
+}
+
+TEST(Kernel, GpuEventCreationSeparatesEmptyFromUnknownAndRecorded) {
+	REQUIRE_BPF();
+	auto bin = env("ETRACE_SCENARIO_GPU");
+	if (bin.empty())
+		GTEST_SKIP() << "ETRACE_SCENARIO_GPU not set";
+	check_gpu_identity(bin, "initial-event", 0,
+	                   {"cudaEventSynchronize  0x0 0", "cudaEventSynchronize  ncclSend 0x5500 0",
+	                    "cudaEventSynchronize  0x0 0"});
+	check_gpu_identity(bin, "unknown-event", 2, {"cudaEventSynchronize  0x0 0", "cudaEventSynchronize  0x0 0"});
+}
+
 TEST(Kernel, GpuContextSwitchAndEntryWatermarks) {
 	REQUIRE_BPF();
 	auto bin = env("ETRACE_SCENARIO_GPU");

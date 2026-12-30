@@ -23,6 +23,7 @@ struct context_key {
 struct context_lifetime {
 	__u64 cookie;
 	__u64 drain;
+	__u64 generation;
 };
 
 struct context_frame {
@@ -65,12 +66,28 @@ static __always_inline __u64 next_cookie(void) {
 	return ids ? __sync_fetch_and_add(ids, 1) + 1 : 0;
 }
 
+/* Runtime device ordinals cannot be mapped back to driver handles. Reserve
+ * the null driver handle as a process fence for lifetimes first seen late. */
+static __always_inline __u64 observed_generation(const struct context_key* key, bool create) {
+	struct context_key fence = {.process_start = key->process_start, .tgid = key->tgid};
+	struct context_lifetime* current = bpf_map_lookup_elem(&gpu_contexts, &fence);
+	if (!current && create) {
+		struct context_lifetime initial = {.cookie = next_cookie()};
+		if (!initial.cookie)
+			return 0;
+		bpf_map_update_elem(&gpu_contexts, &fence, &initial, BPF_NOEXIST);
+		current = bpf_map_lookup_elem(&gpu_contexts, &fence);
+	}
+	return current ? current->cookie : 0;
+}
+
 static __always_inline struct gpu_thread* current_gpu(struct task_struct* task) {
 	__u32 tid = task->pid;
 	struct gpu_thread* state = bpf_map_lookup_elem(&gpu_threads, &tid);
 	if (state && state->birth == task->start_time && state->active.cookie) {
 		struct context_lifetime* life = bpf_map_lookup_elem(&gpu_contexts, &state->active.key);
-		if (life && life->cookie == state->active.cookie) {
+		if (life && life->cookie == state->active.cookie &&
+		    (!life->generation || life->generation == observed_generation(&state->active.key, false))) {
 			state->drain = life->drain;
 			return state;
 		}
@@ -79,13 +96,18 @@ static __always_inline struct gpu_thread* current_gpu(struct task_struct* task) 
 	return NULL;
 }
 
+static __always_inline void gpu_map_failure(void) {
+	record_drop(DROP_GPU);
+	record_drop(DROP_GPU_IDENTITY);
+}
+
 static __always_inline void invalidate_gpu(struct gpu_thread* state) {
 	if (state) {
 		struct context_lifetime* life = bpf_map_lookup_elem(&gpu_contexts, &state->active.key);
 		if (life && life->cookie == state->active.cookie)
 			bpf_map_delete_elem(&gpu_contexts, &state->active.key);
 	}
-	record_drop(DROP_GPU_IDENTITY);
+	gpu_map_failure();
 }
 
 static __always_inline void forget_gpu_thread(__u32 tid) {
@@ -113,8 +135,10 @@ int on_gpu_context_enter(void* ctx) {
 	        .action = bpf_get_attach_cookie(ctx),
 	        .depth = 1,
 	};
-	if (bpf_map_update_elem(&context_calls, &tid, &call, BPF_ANY))
+	if (bpf_map_update_elem(&context_calls, &tid, &call, BPF_ANY)) {
+		record_drop(DROP_GPU);
 		forget_gpu_thread(tid);
+	}
 	return 0;
 }
 
@@ -157,12 +181,14 @@ int on_gpu_context_exit(void* ctx) {
 		if (state)
 			record_drop(DROP_GPU_IDENTITY);
 		if (!init.owner || bpf_map_update_elem(&gpu_threads, &tid, &init, BPF_ANY))
-			goto missing;
+			goto capacity;
 		state = bpf_map_lookup_elem(&gpu_threads, &tid);
 		if (!state)
 			goto missing;
 	}
-	state->sequence++;
+	bool select = call.action == CTX_CURRENT || (call.action == CTX_SET && call.arg);
+	if (!select)
+		state->sequence++;
 	if (call.action == CTX_POP || (call.action == CTX_SET && !call.arg)) {
 		pop_context(state);
 		return 0;
@@ -178,10 +204,21 @@ int on_gpu_context_exit(void* ctx) {
 	if (key.primary)
 		key.selector = (__u32)call.arg;
 	if (call.action == CTX_CREATE || call.action == CTX_CURRENT) {
-		if (bpf_probe_read_user(&key.selector, sizeof(key.selector), (void*)call.arg) || !key.selector)
+		if (bpf_probe_read_user(&key.selector, sizeof(key.selector), (void*)call.arg))
 			goto missing;
+		if (call.action == CTX_CURRENT && !key.selector) {
+			state->active.cookie = 0;
+			state->depth = 0;
+			return 0;
+		}
 	}
+	if (!key.primary && !key.selector && call.action != CTX_RESET)
+		goto missing;
 	if (call.action == CTX_RESET || call.action == CTX_PRIMARY_RESET || call.action == CTX_DESTROY) {
+		if (call.action != CTX_DESTROY) {
+			struct context_key fence = {.process_start = key.process_start, .tgid = key.tgid};
+			bpf_map_delete_elem(&gpu_contexts, &fence);
+		}
 		if (call.action == CTX_RESET)
 			key = state->active.key;
 		struct context_lifetime* old = bpf_map_lookup_elem(&gpu_contexts, &key);
@@ -195,30 +232,43 @@ int on_gpu_context_exit(void* ctx) {
 
 	/* A process-local primary selector is never exported as a physical device ID. */
 	struct context_lifetime* id = bpf_map_lookup_elem(&gpu_contexts, &key);
-	if (call.action == CTX_CREATE || (!id && call.action == CTX_DEVICE)) {
-		struct context_lifetime life = {.cookie = next_cookie()};
-		if (id)
+	__u64 generation = 0;
+	if (!key.primary && call.action != CTX_CREATE && (!id || id->generation)) {
+		generation = observed_generation(&key, true);
+		if (!generation)
+			goto capacity;
+	}
+	bool expired = id && id->generation && id->generation != generation;
+	if (call.action == CTX_CREATE || !id || expired) {
+		struct context_lifetime life = {.cookie = next_cookie(), .generation = generation};
+		if (id && call.action == CTX_CREATE)
 			record_drop(DROP_GPU_IDENTITY);
 		if (!life.cookie)
 			goto missing;
-		if (bpf_map_update_elem(&gpu_contexts, &key, &life,
-		                        call.action == CTX_CREATE ? BPF_ANY : BPF_NOEXIST) &&
-		    call.action == CTX_CREATE)
-			goto missing;
+		const bool replace = id || call.action == CTX_CREATE;
+		long update = bpf_map_update_elem(&gpu_contexts, &key, &life, replace ? BPF_ANY : BPF_NOEXIST);
 		id = bpf_map_lookup_elem(&gpu_contexts, &key);
+		if (update && (replace || !id))
+			goto capacity;
 	}
-	if (!id)
+	if (!id || (id->generation && id->generation != generation))
 		goto missing;
 	__u64 cookie = id->cookie;
+	/* NCCL can re-select the same context inside a submission. Only a real
+	 * change invalidates the in-flight marker, even if the handle later returns. */
+	if (select && state->active.cookie != cookie)
+		state->sequence++;
 	if ((call.action == CTX_PUSH || call.action == CTX_CREATE) && state->active.cookie) {
 		struct frame_slot slot = {.owner = state->owner, .depth = state->depth};
 		if (state->depth >= 64 || bpf_map_update_elem(&gpu_frames, &slot, &state->active, BPF_ANY))
-			goto missing;
+			goto capacity;
 		state->depth++;
 	}
 	state->active.key = key;
 	state->active.cookie = cookie;
 	return 0;
+capacity:
+	record_drop(DROP_GPU);
 missing:
 	forget_gpu_thread(tid);
 	return 0;

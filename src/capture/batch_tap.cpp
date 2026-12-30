@@ -126,9 +126,18 @@ void RecordLedger::append(pb::FrameKind kind, std::string_view raw, const std::s
 	causality::v1::FactBatch batch;
 	if (!batch.ParseFromArray(raw.data(), raw.size()))
 		throw Error("cannot decode local fact batch");
-	for (const auto& event : batch.events())
+	for (const auto& event : batch.events()) {
+		if (event.has_gap()) {
+			const auto* reason = event.gap().reason() == "gpu_identity_incomplete"
+			                             ? "gpu_identity_incomplete"
+			                             : "fact_coverage_gap";
+			auto& meta = writer_.metadata();
+			if (std::ranges::find(meta.gaps(), reason) == meta.gaps().end())
+				meta.add_gaps(reason);
+		}
 		if (const auto source = recorder::observed_source(event); !source.empty())
 			observed_.emplace(source);
+	}
 	if (truncated_ || raw.size() > (16 << 20) - bytes_ || batch.events_size() > 50000 - events_) {
 		truncated_ = true;
 		return;

@@ -79,6 +79,36 @@ TEST_F(LocalCapture, ExplicitLocalSchemaAndCrossFieldLimits) {
 	EXPECT_EQ(app::doctor::parse_flags({"--bundle", "b"}, err).bundle, "b");
 }
 
+TEST_F(LocalCapture, ArchivedSourceGapKeepsDeliveryCountButBlocksContinuity) {
+	recorder::ArchiveWriter writer(path, meta);
+	RecordLedger ledger(writer);
+	v1::FactBatch facts;
+	facts.set_batch_id("gap");
+	auto* event = facts.add_events();
+	event->set_job_id(meta.job_id());
+	event->set_host_id(meta.host_id());
+	event->set_provider("etrace-agent");
+	event->mutable_id()->set_source_instance("delivery");
+	event->mutable_id()->set_sequence(1);
+	auto* gap = event->mutable_gap();
+	gap->set_first_missing(1);
+	gap->set_last_missing(4849);
+	gap->set_reason("gpu_identity_incomplete");
+	ledger.append(pb::FACT_BATCH, facts.SerializeAsString(), "gap", "facts");
+	ledger.seal(0, 0);
+	writer.finish();
+	recorder::ArchiveReader reader(path);
+	pb::CoverageLedger result;
+	for (const auto& frame : reader.index().frames())
+		if (frame.kind() == pb::COVERAGE_LEDGER)
+			ASSERT_TRUE(result.ParseFromString(reader.read(frame.ordinal())));
+	ASSERT_EQ(result.streams_size(), 1);
+	EXPECT_EQ(result.streams(0).lost(), 0u);
+	EXPECT_FALSE(result.streams(0).continuous());
+	EXPECT_NE(std::ranges::find(result.gaps(), "gpu_identity_incomplete"), result.gaps().end());
+	EXPECT_EQ(std::ranges::find(result.gaps(), "fact_delivery_loss"), result.gaps().end());
+}
+
 TEST_F(LocalCapture, RecordLedgerDoesNotCountAHeartbeatAsSourceCoverage) {
 	meta.set_interrupted(true);
 	meta.add_expected_sources("offcpu");

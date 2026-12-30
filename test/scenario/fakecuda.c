@@ -39,6 +39,12 @@ static volatile uintptr_t sink;
 #if defined(FAKE_CUDA)
 static int fail_sync;
 
+EXPORT CUresult cuCtxGetCurrent(void **out)
+{
+	*out = (void *)0xdead0000;
+	return 0;
+}
+
 EXPORT CUresult cuCtxCreate_v2(void **out, unsigned flags, int device)
 {
 	sink = flags;
@@ -169,6 +175,12 @@ EXPORT int cudaDeviceReset(void)
 	return 0;
 }
 
+EXPORT int cudaEventCreateWithFlags(CUevent *out, unsigned flags)
+{
+	*out = (CUevent)0xf2;
+	return flags == 0xff ? 1 : 0;
+}
+
 EXPORT int cudaEventDestroy(CUevent e)
 {
 	sink = (uintptr_t)e;
@@ -262,6 +274,13 @@ EXPORT int cudaGraphLaunch(CUgraphExec e, CUstream s)
 	return last_error;
 }
 #elif defined(FAKE_NCCL)
+static void (*submit_hook)(CUstream);
+
+EXPORT void set_submit_hook(void (*hook)(CUstream))
+{
+	submit_hook = hook;
+}
+
 EXPORT int ncclBroadcast(const void *send, void *recv, unsigned long count, int type, int root, void *comm, CUstream s)
 {
 	sink = (uintptr_t)send + (uintptr_t)recv + count + type + root + (uintptr_t)comm + (uintptr_t)s;
@@ -270,6 +289,8 @@ EXPORT int ncclBroadcast(const void *send, void *recv, unsigned long count, int 
 
 EXPORT int ncclSend(const void *send, unsigned long count, int type, int peer, void *comm, CUstream s)
 {
+	if (submit_hook)
+		submit_hook(s);
 	sink = (uintptr_t)send + count + type + peer + (uintptr_t)comm + (uintptr_t)s;
 	return 0;
 }

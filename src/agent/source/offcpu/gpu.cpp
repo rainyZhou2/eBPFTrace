@@ -51,6 +51,9 @@ uint64_t stream_mode(std::string_view name) {
 constexpr std::array<std::string_view, 5> kCreates = {"cudaStreamCreate", "cudaStreamCreateWithFlags",
                                                       "cudaStreamCreateWithPriority", "cuStreamCreate",
                                                       "cuStreamCreateWithPriority"};
+constexpr std::array<std::string_view, 3> kEventCreates = {"cudaEventCreate", "cudaEventCreateWithFlags",
+                                                           "cuEventCreate"};
+constexpr uint64_t kCreateEvent = 2;
 constexpr std::array<std::string_view, 4> kDestroys = {"cudaStreamDestroy", "cuStreamDestroy", "cudaEventDestroy",
                                                        "cuEventDestroy"};
 constexpr std::array<std::string_view, 9> kContextCalls = {
@@ -174,13 +177,16 @@ std::vector<uprobes::Probe> probes(const std::string& path) {
 			constexpr std::array<uint64_t, kNcclOps.size()> stream_arg = {6, 6, 7, 5, 6, 5, 5};
 			const uint64_t sarg = (name == "ncclBcast") ? 5ULL : stream_arg[op - 1];
 			out.push_back({kNcclProg, name, false, op | (sarg << 8)});
-			out.push_back({kMarkerRetProg, name, true, 0});
+			out.push_back({kMarkerRetProg, name, true, op});
 		} else if (auto action = index(kContextCalls, name, true)) {
 			out.push_back({kContextProg, name, false, action});
 			out.push_back({kContextRetProg, name, true, action});
 		} else if (auto create = index(kCreates, name, true)) {
 			out.push_back({kCreateProg, name, false, create == 1 ? 0ULL : 1ULL});
 			out.push_back({kCreateRetProg, name, true, 0});
+		} else if (auto event = index(kEventCreates, name, true)) {
+			out.push_back({kCreateProg, name, false, kCreateEvent | (event == 1 ? 0ULL : 1ULL)});
+			out.push_back({kCreateRetProg, name, true, kCreateEvent});
 		} else if (auto destroy = index(kDestroys, name, true)) {
 			out.push_back({kDestroyProg, name, false, destroy > 2 ? 1ULL : 0ULL});
 			out.push_back({kMarkerRetProg, name, true, 0});

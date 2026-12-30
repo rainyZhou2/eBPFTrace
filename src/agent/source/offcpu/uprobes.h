@@ -33,11 +33,12 @@ struct Scanner {
 	std::string proc_root;
 	std::vector<std::string> patterns;
 	std::vector<std::string> paths;
+	uint32_t target_pid = 0;
 
 	// scan returns executable mappings whose path matches a configured
 	// pattern, plus configured static paths. Paths are resolved through
 	// /proc/<pid>/root so binaries in other mount namespaces are reachable.
-	// complete is false when /proc itself could not be read.
+	// A missing scoped maps file or unreadable proc root is an incomplete scan.
 	ScanResult scan() const;
 };
 

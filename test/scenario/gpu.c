@@ -50,12 +50,23 @@ int cuGraphLaunch(void *e, void *s);
 int cudaSetDevice(int device);
 int cudaDeviceReset(void);
 int cudaEventDestroy(void *e);
+int cudaEventCreateWithFlags(void **out, unsigned flags);
 int cuCtxCreate_v2(void **out, unsigned flags, int device);
 int cuCtxDestroy_v2(void *context);
 int cuCtxSetCurrent(void *context);
+int cuCtxGetCurrent(void **out);
 int cuCtxPushCurrent_v2(void *context);
 int cuCtxPopCurrent_v2(void **out);
 void fail_next_sync(void);
+void set_submit_hook(void (*hook)(void *));
+
+static void nested_event(void *s)
+{
+	void *context;
+	cuCtxGetCurrent(&context);
+	cuCtxSetCurrent(context);
+	cudaEventRecord((void *)0xf1, s);
+}
 
 static void contexts(void)
 {
@@ -201,6 +212,48 @@ int main(int argc, char **argv)
 	if (read(0, &c, 1) != 1)
 		return 1;
 
+	if (argc > 1 && strcmp(argv[1], "initial-event") == 0) {
+		void *s = (void *)0x5500, *context, *e;
+		cuCtxGetCurrent(&context);
+		if (cudaEventCreateWithFlags(&e, 2))
+			return 1;
+		cudaStreamWaitEvent(s, e, 0);
+		cudaEventSynchronize(e);
+		ncclSend(NULL, 1, 0, 1, (void *)0xabc, s);
+		cudaEventRecord(e, s);
+		cudaEventSynchronize(e);
+		cudaEventDestroy(e);
+		if (cudaEventCreateWithFlags(&e, 2))
+			return 1;
+		cudaEventSynchronize(e);
+		goto done;
+	}
+	if (argc > 1 && strcmp(argv[1], "unknown-event") == 0) {
+		void *context, *e;
+		cuCtxGetCurrent(&context);
+		if (!cudaEventCreateWithFlags(&e, 0xff))
+			return 1;
+		cudaEventSynchronize(e);
+		if (cudaEventCreateWithFlags(&e, 6))
+			return 1;
+		cudaEventSynchronize(e);
+		goto done;
+	}
+	if (argc > 1 && strcmp(argv[1], "late-attach") == 0) {
+		void *s = (void *)0x5500, *context;
+		cuCtxGetCurrent(&context);
+		set_submit_hook(nested_event);
+		ncclSend(NULL, 1, 0, 1, (void *)0xabc, s);
+		set_submit_hook(NULL);
+		cudaStreamWaitEvent((void *)0x6600, (void *)0xf1, 0);
+		cuCtxGetCurrent(&context);
+		cudaStreamSynchronize(s);
+		ncclSend(NULL, 1, 0, 1, (void *)0xabc, s);
+		cuCtxDestroy_v2(context);
+		cuCtxGetCurrent(&context);
+		cudaStreamSynchronize(s);
+		goto done;
+	}
 	if (argc > 1 && strcmp(argv[1], "contexts") == 0) {
 		contexts();
 		goto done;

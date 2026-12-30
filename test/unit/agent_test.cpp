@@ -280,6 +280,23 @@ TEST(Uprobes, ScanReportsIncompleteProc) {
 	EXPECT_TRUE(result.targets.empty());
 }
 
+TEST(Uprobes, TargetedScanRejectsUnrelatedGpuMappings) {
+	testing::TempDir proc;
+	testing::write_file(proc / "41/maps", "100-200 r-xp 00 00:00 1 /opt/libcuda.so.1\n");
+	testing::write_file(proc / "42/maps", "100-200 r-xp 00 00:00 2 /opt/libother.so\n");
+	agent::offcpu::uprobes::Scanner scanner{proc.path(), {"libcuda.so"}, {}};
+	ASSERT_EQ(scanner.scan().targets.size(), 1u);
+	scanner.target_pid = 42;
+	EXPECT_TRUE(scanner.scan().targets.empty());
+	scanner.target_pid = 41;
+	auto result = scanner.scan();
+	ASSERT_TRUE(result.complete);
+	ASSERT_EQ(result.targets.size(), 1u);
+	EXPECT_EQ(result.targets.front().path, proc / "41/root/opt/libcuda.so.1");
+	scanner.target_pid = 43;
+	EXPECT_FALSE(scanner.scan().complete);
+}
+
 TEST(Gpu, MatchSymbols) {
 	using namespace agent::offcpu::gpu;
 	EXPECT_EQ(api_name(match_api("cuStreamSynchronize")), "cuStreamSynchronize");

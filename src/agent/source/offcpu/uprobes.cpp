@@ -71,6 +71,20 @@ ScanResult Scanner::scan() const {
 	if (patterns.empty()) {
 		return result;
 	}
+	auto scan_process = [&](const fs::path& dir) {
+		std::ifstream in(dir / "maps");
+		if (!in)
+			return false;
+		for (const auto& path : match_maps(in, patterns)) {
+			auto full = (dir / "root" / fs::path(path).relative_path()).string();
+			add(file_key(full), full);
+		}
+		return !in.bad();
+	};
+	if (target_pid) {
+		result.complete = scan_process(fs::path(proc_root) / std::to_string(target_pid));
+		return result;
+	}
 	std::error_code ec;
 	fs::directory_iterator it(proc_root, ec), end;
 	if (ec) {
@@ -86,14 +100,8 @@ ScanResult Scanner::scan() const {
 		if (name.empty() || name.find_first_not_of("0123456789") != std::string::npos || name == "0") {
 			continue;
 		}
-		std::ifstream in(it->path() / "maps");
-		if (!in) {
-			continue;
-		}
-		for (const auto& path : match_maps(in, patterns)) {
-			auto full = (it->path() / "root" / fs::path(path).relative_path()).string();
-			add(file_key(full), full);
-		}
+		// During a host scan individual processes can exit between readdir and open.
+		scan_process(it->path());
 	}
 	return result;
 }

@@ -424,8 +424,12 @@ struct CaptureSession {
 		if (server)
 			workers.insert(workers.end(), {&control, &publish});
 		facts.publish_capabilities(stop);
-		lifecycle::run(stop, 20s, workers,
-		               {[&] {
+		// On 5.15 each perf uprobe can wait for an RCU grace period. Closers run in reverse:
+		// stop event production and drain the WAL before detaching the profile probes.
+		const auto shutdown = source.gpu_libraries_probed() ? 60s : 20s;
+		lifecycle::run(stop, shutdown, workers,
+		               {[&] { source.close(); },
+		                [&] {
 			                std::stop_source deadline;
 			                std::jthread watchdog([&](std::stop_token token) {
 				                if (sleep_for(token, 10s))
@@ -433,7 +437,7 @@ struct CaptureSession {
 			                });
 			                facts.drain(deadline.get_token());
 		                },
-		                [&] { facts.finish(); }, [&] { source.close(); },
+		                [&] { facts.finish(); },
 		                [&] {
 			                if (plans)
 				                plans->cancel();
@@ -574,9 +578,10 @@ Result record(std::stop_token stop, const Request& r, agent::Deps deps, agent::P
 	if (session.target_lost || !target.valid())
 		final.add_gaps("target_identity_lost");
 	for (const auto& check : doctor::runtime_checks(deps.registry.gather()))
-		if (check.status != doctor::Status::ok)
+		if (check.status != doctor::Status::ok &&
+		    std::ranges::find(final.gaps(), check.name) == final.gaps().end())
 			final.add_gaps(check.name);
-	ledger.seal(tap.lost(), facts->losses());
+	ledger.seal(tap.lost(), facts->delivery_losses());
 	result.partial = final.gaps_size() != 0 || !final.reason().empty();
 	result.digest = writer.finish();
 	facts.reset();

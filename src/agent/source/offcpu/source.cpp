@@ -310,7 +310,7 @@ void Source::start() {
 
 void Source::start_gpu() {
 	last_gpu_gaps_ = 0;
-	uprobes::Scanner sc{proc_root_, opts_.gpu.library_patterns, opts_.gpu.paths};
+	uprobes::Scanner sc{proc_root_, opts_.gpu.library_patterns, opts_.gpu.paths, opts_.target_pid};
 	gpu_probes_ = std::make_unique<uprobes::Manager>(sc, gpu::probes, "gpu", *obj_, log_);
 	if (opts_.gpu.launches) {
 		launch_probes_ =
@@ -796,7 +796,8 @@ uint64_t Source::bpf_drop_count() const {
 	auto fd = obj_->map_fd("drops");
 	uint64_t total = 0;
 	for (uint32_t i = 0; i < std::size(kDropReasons); i++) {
-		if (i == kEventDropIndex) {
+		// Failed GPU map writes already contribute to the GPU pressure counter.
+		if (i == kEventDropIndex || i == kGpuGapIndex) {
 			continue;
 		}
 		if (auto value = percpu_u64(fd, i)) {

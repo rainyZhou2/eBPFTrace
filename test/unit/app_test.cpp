@@ -211,6 +211,14 @@ TEST(Doctor, RuntimeChecks) {
 	EXPECT_EQ(status(got, "kernel maps"), Status::warn);
 }
 
+TEST(Doctor, UnknownGpuContextIsNotMapExhaustion) {
+	telemetry::Registry reg(false);
+	reg.gauge_family("etrace_offcpu_bpf_drops").Add({{"reason", "gpu_identity"}}).Set(4000);
+	const auto checks = doctor::runtime_checks(reg.gather());
+	EXPECT_EQ(status(checks, "gpu_identity_incomplete"), Status::warn);
+	EXPECT_FALSE(status(checks, "kernel maps"));
+}
+
 TEST(Doctor, StillBlockedThreadsAreReported) {
 	FakeSource src;
 	agent::ProcessorChain chain;

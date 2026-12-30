@@ -200,6 +200,9 @@ struct gpu_wait {
 /* Sync attach cookies carry the API index in bits 0-7 and what argument 0
  * is in bits 8-15. Bit 16 selects the per-thread null stream ABI. */
 #define GPU_PTDS (1ULL << 16)
+#define GPU_CREATE_HAS_FLAGS 1
+#define GPU_CREATE_EVENT 2
+#define CUDA_EVENT_INTERPROCESS 4
 #define GPU_ARG_NONE 0
 #define GPU_ARG_STREAM 1
 #define GPU_ARG_EVENT 2
@@ -276,7 +279,12 @@ struct stream_lifetime {
 	__u8 _pad[7];
 };
 
-struct stream_create {
+struct create_slot {
+	__u32 tid;
+	__u32 event;
+};
+
+struct gpu_create {
 	__u64 out;
 	__u32 flags;
 	__u32 depth;
@@ -305,6 +313,11 @@ enum marker_action {
 	STREAM_GATE,
 	DESTROY_STREAM,
 	DESTROY_EVENT,
+};
+
+struct marker_slot {
+	__u32 tid;
+	__u32 nccl;
 };
 
 struct marker_call {
@@ -469,8 +482,8 @@ DEFINE_MAP(scratch_py_stack, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, struct py_stack, 
 /* Identity and consumption maps must expose capacity failures, never silently evict an outstanding wait. */
 DEFINE_MAP(nccl_marks, BPF_MAP_TYPE_HASH, struct gpu_key, struct nccl_mark, 16384);
 DEFINE_MAP(context_marks, BPF_MAP_TYPE_HASH, __u64, struct nccl_mark, 8192);
-DEFINE_MAP(marker_calls, BPF_MAP_TYPE_HASH, __u32, struct marker_call, 4096);
-DEFINE_MAP(stream_creates, BPF_MAP_TYPE_HASH, __u32, struct stream_create, 4096);
+DEFINE_MAP(marker_calls, BPF_MAP_TYPE_HASH, struct marker_slot, struct marker_call, 4096);
+DEFINE_MAP(gpu_creates, BPF_MAP_TYPE_HASH, struct create_slot, struct gpu_create, 4096);
 DEFINE_MAP(stream_lifetimes, BPF_MAP_TYPE_HASH, struct gpu_key, struct stream_lifetime, 16384);
 DEFINE_MAP(runtime_stubs, BPF_MAP_TYPE_LRU_HASH, struct gpu_key, __u64, 16384);
 DEFINE_MAP(driver_functions, BPF_MAP_TYPE_LRU_HASH, struct gpu_key, __u64, 16384);
@@ -1656,7 +1669,9 @@ int on_stream_create(void *ctx)
 	if (!wanted(cur))
 		return 0;
 	__u32 tid = cur->pid;
-	struct stream_create *prev = bpf_map_lookup_elem(&stream_creates, &tid);
+	__u64 cookie = bpf_get_attach_cookie(ctx);
+	struct create_slot slot = { .tid = tid, .event = cookie & GPU_CREATE_EVENT };
+	struct gpu_create *prev = bpf_map_lookup_elem(&gpu_creates, &slot);
 	if (prev) {
 		prev->depth++;
 		return 0;
@@ -1664,14 +1679,14 @@ int on_stream_create(void *ctx)
 	struct gpu_thread *state = current_gpu(cur);
 	if (!state)
 		return 0;
-	struct stream_create create = {
+	struct gpu_create create = {
 		.out = uprobe_arg(ctx, 0),
-		.flags = bpf_get_attach_cookie(ctx) ? (__u32)uprobe_arg(ctx, 1) : 0,
+		.flags = (cookie & GPU_CREATE_HAS_FLAGS) ? (__u32)uprobe_arg(ctx, 1) : 0,
 		.depth = 1,
 		.context = state->active.cookie,
 		.sequence = state->sequence,
 	};
-	if (bpf_map_update_elem(&stream_creates, &tid, &create, BPF_ANY))
+	if (bpf_map_update_elem(&gpu_creates, &slot, &create, BPF_ANY))
 		invalidate_gpu(state);
 	return 0;
 }
@@ -1680,7 +1695,8 @@ SEC("uretprobe")
 int on_stream_created(void *ctx)
 {
 	__u32 tid = bpf_get_current_pid_tgid();
-	struct stream_create *create = bpf_map_lookup_elem(&stream_creates, &tid);
+	struct create_slot slot = { .tid = tid, .event = bpf_get_attach_cookie(ctx) & GPU_CREATE_EVENT };
+	struct gpu_create *create = bpf_map_lookup_elem(&gpu_creates, &slot);
 	if (!create)
 		return 0;
 	if (create->depth > 1) {
@@ -1694,6 +1710,14 @@ int on_stream_created(void *ctx)
 	} else if (!(__u32)((__u64 *)ctx)[UPROBE_RC]) {
 		if (bpf_probe_read_user(&key.handle, sizeof(key.handle), (void *)create->out) || key.handle <= 2) {
 			record_drop(DROP_GPU_IDENTITY);
+		} else if (slot.event) {
+			/* Only a locally created event is known to be empty before its first record.
+			 * IPC handles may be recorded outside the observed process. */
+			struct event_binding empty = {};
+			if (create->flags & CUDA_EVENT_INTERPROCESS)
+				bpf_map_delete_elem(&event_streams, &key);
+			else if (bpf_map_update_elem(&event_streams, &key, &empty, BPF_ANY))
+				invalidate_gpu(state);
 		} else {
 			struct stream_lifetime life = { .cookie = next_cookie(), .blocking = !(create->flags & 1) };
 			clear_stream(&key);
@@ -1702,7 +1726,7 @@ int on_stream_created(void *ctx)
 				invalidate_gpu(state);
 		}
 	}
-	bpf_map_delete_elem(&stream_creates, &tid);
+	bpf_map_delete_elem(&gpu_creates, &slot);
 	return 0;
 }
 
@@ -1731,9 +1755,13 @@ static __always_inline void snapshot_gpu(struct gpu_wait *w, struct task_struct 
 	} else if (kind == GPU_ARG_EVENT) {
 		struct gpu_key event = { .context = w->context, .handle = arg };
 		struct event_binding *binding = bpf_map_lookup_elem(&event_streams, &event);
-		if (!binding || !binding->ts || binding->ts > w->ts) {
+		if (!binding || binding->ts > w->ts) {
 			w->context = 0;
 			record_drop(DROP_GPU_IDENTITY);
+			return;
+		}
+		if (!binding->ts) {
+			w->context = 0;
 			return;
 		}
 		w->stream = binding->stream;
@@ -1886,7 +1914,7 @@ int on_gpu_enter(void *ctx)
 	g->open = 1;
 #else
 	if (bpf_map_update_elem(&gpu_waits, &tid, w, BPF_ANY))
-		record_drop(DROP_GPU_IDENTITY);
+		gpu_map_failure();
 #endif
 	return 0;
 }
@@ -1954,7 +1982,10 @@ out:
 static __always_inline void submit_marker(void *ctx, struct marker_call *call)
 {
 	__u32 tid = bpf_get_current_pid_tgid();
-	struct marker_call *previous = bpf_map_lookup_elem(&marker_calls, &tid);
+	/* Runtime and driver wrappers share a slot. CUDA events issued by NCCL
+	 * are independent operations with their own return probes. */
+	struct marker_slot slot = { .tid = tid, .nccl = call->action == SUBMIT_NCCL };
+	struct marker_call *previous = bpf_map_lookup_elem(&marker_calls, &slot);
 	call->sp = ((__u64 *)ctx)[UPROBE_SP];
 	if (previous && call->sp < previous->sp) {
 		previous->depth++;
@@ -1963,7 +1994,7 @@ static __always_inline void submit_marker(void *ctx, struct marker_call *call)
 	if (previous)
 		record_drop(DROP_GPU_IDENTITY);
 	call->depth = 1;
-	if (bpf_map_update_elem(&marker_calls, &tid, call, BPF_ANY))
+	if (bpf_map_update_elem(&marker_calls, &slot, call, BPF_ANY))
 		invalidate_gpu(bpf_map_lookup_elem(&gpu_threads, &tid));
 }
 
@@ -2072,10 +2103,12 @@ int on_gpu_stream_wait_event(void *ctx)
 		return 0;
 	struct gpu_key event = { .context = state->active.cookie, .handle = uprobe_arg(ctx, 1) };
 	struct event_binding *binding = bpf_map_lookup_elem(&event_streams, &event);
-	if (!binding || !binding->ts) {
+	if (!binding) {
 		record_drop(DROP_GPU_IDENTITY);
 		return 0;
 	}
+	if (!binding->ts)
+		return 0;
 	struct marker_call call = {
 		.action = STREAM_GATE,
 		.key = stream_key(state, uprobe_arg(ctx, 0), bpf_get_attach_cookie(ctx)),
@@ -2090,7 +2123,8 @@ SEC("uretprobe")
 int on_gpu_marker_exit(void *ctx)
 {
 	__u32 tid = bpf_get_current_pid_tgid();
-	struct marker_call *call = bpf_map_lookup_elem(&marker_calls, &tid);
+	struct marker_slot slot = { .tid = tid, .nccl = bpf_get_attach_cookie(ctx) != 0 };
+	struct marker_call *call = bpf_map_lookup_elem(&marker_calls, &slot);
 	if (!call)
 		return 0;
 	if (call->depth > 1) {
@@ -2139,7 +2173,7 @@ int on_gpu_marker_exit(void *ctx)
 	}
 	}
 out:
-	bpf_map_delete_elem(&marker_calls, &tid);
+	bpf_map_delete_elem(&marker_calls, &slot);
 	return 0;
 }
 
@@ -2364,7 +2398,7 @@ int on_gpu_fn_exit(void *ctx)
 			struct handle_key name = { .tgid = id >> 32, .handle = next_cookie() };
 			if (!name.handle || bpf_map_update_elem(&kernel_names, &name, &n, BPF_ANY) ||
 			    bpf_map_update_elem(&driver_functions, &hk, &name.handle, BPF_ANY))
-				record_drop(DROP_GPU_IDENTITY);
+				gpu_map_failure();
 		}
 	}
 	bpf_map_delete_elem(&fn_lookups, &tid);
@@ -2384,9 +2418,15 @@ int BPF_PROG(on_exit, struct task_struct *p)
 #endif
 	bpf_map_delete_elem(&launch_scope, &tid);
 	bpf_map_delete_elem(&fn_lookups, &tid);
-	bpf_map_delete_elem(&stream_creates, &tid);
+	struct create_slot create = { .tid = tid };
+	bpf_map_delete_elem(&gpu_creates, &create);
+	create.event = GPU_CREATE_EVENT;
+	bpf_map_delete_elem(&gpu_creates, &create);
 	bpf_map_delete_elem(&py_tstates, &tid);
-	bpf_map_delete_elem(&marker_calls, &tid);
+	struct marker_slot slot = { .tid = tid };
+	bpf_map_delete_elem(&marker_calls, &slot);
+	slot.nccl = 1;
+	bpf_map_delete_elem(&marker_calls, &slot);
 	bpf_map_delete_elem(&context_calls, &tid);
 	if (!bpf_map_delete_elem(&gpu_threads, &tid) && tid == p->tgid)
 		record_drop(DROP_GPU_IDENTITY);

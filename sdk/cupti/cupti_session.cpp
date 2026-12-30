@@ -47,6 +47,7 @@ struct Session {
 	std::atomic<std::shared_ptr<Queue>> queue;
 	std::atomic<std::shared_ptr<StreamOrderTracker>> tracker;
 	std::atomic<uint64_t> dropped{0};
+	std::atomic<bool> invalid_device{false};
 	CUpti_SubscriberHandle subscriber = nullptr;
 	size_t enabled = 0;
 	bool registered = false;
@@ -451,8 +452,8 @@ void CUPTIAPI subscriber(void*, CUpti_CallbackDomain domain, CUpti_CallbackId cb
 	const auto parsed = domain == CUPTI_CB_DOMAIN_DRIVER_API ? parse_driver_callback(cbid, info)
 	                                                         : parse_runtime_callback(cbid, info);
 	if (parsed.action == CallbackAction::none) {
-		const auto kind = domain == CUPTI_CB_DOMAIN_DRIVER_API ? CUPTI_ACTIVITY_KIND_DRIVER
-		                                                     : CUPTI_ACTIVITY_KIND_RUNTIME;
+		const auto kind =
+		        domain == CUPTI_CB_DOMAIN_DRIVER_API ? CUPTI_ACTIVITY_KIND_DRIVER : CUPTI_ACTIVITY_KIND_RUNTIME;
 		if (parsed.ok && ends_context_generation(kind, cbid))
 			tracker->retire_observations();
 		return;
@@ -550,7 +551,7 @@ void report(bool active, const char* reason) noexcept {
 	}
 }
 int close_session(Session& state) noexcept {
-	bool failed = false;
+	bool failed = state.invalid_device.load();
 	if (state.uvm.joinable()) {
 		state.uvm.request_stop();
 		state.uvm.join();
@@ -815,7 +816,9 @@ extern "C" int etrace_activity_stop() {
 	if (!state.queue.load())
 		return 0;
 	int rc = close_session(state);
-	report(false, rc ? "cupti_flush_or_shutdown_error" : "session_closed");
+	report(false, state.invalid_device.load() ? "cupti_invalid_device"
+	              : rc                        ? "cupti_flush_or_shutdown_error"
+	                                          : "session_closed");
 	return rc;
 }
 extern "C" uint64_t etrace_activity_dropped() {
@@ -823,21 +826,30 @@ extern "C" uint64_t etrace_activity_dropped() {
 	auto queue = state.queue.load();
 	return queue ? queue->dropped() : state.dropped.load();
 }
+namespace {
+bool correlated(CUptiResult result, bool matches = true) noexcept {
+	if (result == CUPTI_SUCCESS && matches)
+		return true;
+	auto& state = session();
+	if (result == CUPTI_ERROR_INVALID_DEVICE)
+		state.invalid_device.store(true);
+	if (auto queue = state.queue.load())
+		queue->lose(1);
+	return false;
+}
+}  // namespace
+
 extern "C" int etrace_activity_push(uint64_t id) {
-	return id && session().queue.load() &&
-	                       cuptiActivityPushExternalCorrelationId(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM2, id) ==
-	                               CUPTI_SUCCESS
-	               ? 0
-	               : -1;
+	if (!id || !session().queue.load())
+		return -1;
+	return correlated(cuptiActivityPushExternalCorrelationId(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM2, id)) ? 0 : -1;
 }
 extern "C" int etrace_activity_pop(uint64_t id) {
+	if (!id || !session().queue.load())
+		return -1;
 	uint64_t found = 0;
-	return id && session().queue.load() &&
-	                       cuptiActivityPopExternalCorrelationId(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM2, &found) ==
-	                               CUPTI_SUCCESS &&
-	                       found == id
-	               ? 0
-	               : -1;
+	const auto result = cuptiActivityPopExternalCorrelationId(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM2, &found);
+	return correlated(result, found == id) ? 0 : -1;
 }
 
 namespace {
@@ -871,12 +883,18 @@ extern "C" __attribute__((visibility("default"))) int etrace_activity_nccl_enter
 	}
 	if (tl.pushed_scope != 0) {
 		uint64_t popped = 0;
-		(void)cuptiActivityPopExternalCorrelationId(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM1, &popped);
+		const auto result =
+		        cuptiActivityPopExternalCorrelationId(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM1, &popped);
+		if (!correlated(result, popped == tl.pushed_scope)) {
+			tl.tokens.clear();
+			tl.pushed_scope = 0;
+			return -1;
+		}
 		tl.pushed_scope = 0;
 	}
 	const uint64_t scope = nccl_scope_counter().fetch_add(1, std::memory_order_relaxed);
 	tracker->register_nccl_scope(scope, tl.tokens.data(), tl.tokens.size());
-	if (cuptiActivityPushExternalCorrelationId(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM1, scope) != CUPTI_SUCCESS) {
+	if (!correlated(cuptiActivityPushExternalCorrelationId(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM1, scope))) {
 		tl.tokens.pop_back();
 		return -1;
 	}
@@ -894,17 +912,23 @@ extern "C" __attribute__((visibility("default"))) int etrace_activity_nccl_exit(
 	tl.tokens.erase(it);
 	if (tl.pushed_scope != 0) {
 		uint64_t popped = 0;
-		(void)cuptiActivityPopExternalCorrelationId(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM1, &popped);
+		const auto result =
+		        cuptiActivityPopExternalCorrelationId(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM1, &popped);
+		if (!correlated(result, popped == tl.pushed_scope)) {
+			tl.tokens.clear();
+			tl.pushed_scope = 0;
+			return -1;
+		}
 		tl.pushed_scope = 0;
 	}
 	if (!tl.tokens.empty() && session().queue.load()) {
 		if (auto tracker = session().tracker.load()) {
 			const uint64_t scope = nccl_scope_counter().fetch_add(1, std::memory_order_relaxed);
 			tracker->register_nccl_scope(scope, tl.tokens.data(), tl.tokens.size());
-			if (cuptiActivityPushExternalCorrelationId(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM1, scope) ==
-			    CUPTI_SUCCESS) {
-				tl.pushed_scope = scope;
-			}
+			if (!correlated(cuptiActivityPushExternalCorrelationId(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM1,
+			                                                       scope)))
+				return -1;
+			tl.pushed_scope = scope;
 		}
 	}
 	return 0;

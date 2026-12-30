@@ -213,7 +213,14 @@ def main():
                 plugin = pathlib.Path(os.environ["NCCL_PROFILER_PLUGIN"])
                 if not plugin.is_absolute() or not plugin.is_file():
                     return skip("NCCL plugin path unavailable")
-                activity = stack.enter_context(ActivitySession(os.environ["ETRACE_CUPTI_LIBRARY"]))
+                adapters = {toolkit: os.environ[key] for toolkit, key in
+                            (("12.8", "ETRACE_CUPTI_LIBRARY_12_8"), ("13.0", "ETRACE_CUPTI_LIBRARY_13_0"))
+                            if os.getenv(key)}
+                explicit = os.getenv("ETRACE_CUPTI_LIBRARY")
+                if bool(adapters) == bool(explicit) or os.getenv("CUDA_INJECTION64_PATH"):
+                    parser.error("set either versioned CUPTI libraries or one explicit library without injection")
+                session = ActivitySession.for_visible_devices(adapters) if adapters else ActivitySession(explicit)
+                activity = stack.enter_context(session)
         if not torch.cuda.is_available() or torch.cuda.device_count() <= local:
             return skip("one CUDA device per local rank required")
         torch.cuda.set_device(local)

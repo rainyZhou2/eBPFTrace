@@ -129,6 +129,26 @@ int main() {
 	assert(registration["device"] == identity("gpu_partition", part, 3, "node"));
 	assert(registration["sync_contexts"][0]["event"] == captured.back()["id"]);
 	std::ofstream(socket_path + ".captured") << captured.dump();
+	CuptiCodec polls;
+	auto query = [&](CUpti_ActivityKind kind, uint32_t cbid, uint32_t status) {
+		CUpti_ActivityAPI call{};
+		call.kind = kind;
+		call.cbid = cbid;
+		call.correlationId = 48;
+		call.start = 110;
+		call.end = 112;
+		call.returnValue = status;
+		polls(out, *decode(&call));
+		return read().at("activity").at("activity_kind").get<std::string>();
+	};
+	assert(query(CUPTI_ACTIVITY_KIND_RUNTIME, CUPTI_RUNTIME_TRACE_CBID_cudaEventQuery_v3020,
+	             CUDA_ERROR_NOT_READY) == "cuda_api");
+	assert(query(CUPTI_ACTIVITY_KIND_DRIVER, CUPTI_DRIVER_TRACE_CBID_cuStreamQuery_ptsz, CUDA_ERROR_NOT_READY) ==
+	       "cuda_api");
+	assert(query(CUPTI_ACTIVITY_KIND_DRIVER, CUPTI_DRIVER_TRACE_CBID_cuEventQuery, CUDA_ERROR_INVALID_HANDLE) ==
+	       "cuda_api_error");
+	assert(query(CUPTI_ACTIVITY_KIND_RUNTIME, CUPTI_RUNTIME_TRACE_CBID_cudaEventSynchronize_v3020,
+	             CUDA_ERROR_NOT_READY) == "cuda_api_error");
 	const std::string second = socket_path + ".incomplete";
 	assert(!setenv("ETRACE_COVERAGE_RECEIPT", second.c_str(), 1));
 	CuptiCodec incomplete;

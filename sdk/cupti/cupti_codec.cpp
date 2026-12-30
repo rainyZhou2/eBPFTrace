@@ -37,6 +37,18 @@ std::string uuid_string(const CUuuid& uuid) {
 	return value;
 }
 
+bool pending_query(const ActivityRecord& r) noexcept {
+	if (r.status != CUDA_ERROR_NOT_READY)
+		return false;
+	if (r.kind == CUPTI_ACTIVITY_KIND_RUNTIME)
+		return r.cbid == CUPTI_RUNTIME_TRACE_CBID_cudaEventQuery_v3020 ||
+		       r.cbid == CUPTI_RUNTIME_TRACE_CBID_cudaStreamQuery_v3020 ||
+		       r.cbid == CUPTI_RUNTIME_TRACE_CBID_cudaStreamQuery_ptsz_v7000;
+	return r.kind == CUPTI_ACTIVITY_KIND_DRIVER &&
+	       (r.cbid == CUPTI_DRIVER_TRACE_CBID_cuEventQuery || r.cbid == CUPTI_DRIVER_TRACE_CBID_cuStreamQuery ||
+	        r.cbid == CUPTI_DRIVER_TRACE_CBID_cuStreamQuery_ptsz);
+}
+
 bool is_sync_or_event_cbid(CUpti_ActivityKind kind, uint32_t cbid) noexcept {
 	if (kind == CUPTI_ACTIVITY_KIND_RUNTIME) {
 		switch (cbid) {
@@ -422,12 +434,16 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 		api_starts_[r.correlation] = r.start;
 		api_ring_.push_back(r.correlation);
 	}
-	resources.push_back(command);
+	const bool pending = api && pending_query(r);
+	if (pending)
+		resources = Json::array();
+	else
+		resources.push_back(command);
 	auto& activity = fact["activity"];
 	activity["correlation_id"] = r.correlation;
 	activity["end"] = out.stamp(r.end);
 	if (api) {
-		activity["activity_kind"] = r.status ? "cuda_api_error" : "cuda_api";
+		activity["activity_kind"] = r.status && !pending ? "cuda_api_error" : "cuda_api";
 		if (tracker_ && r.status == 0)
 			activity["predecessors_complete"] = true;
 		fact["actor"] = out.thread(r.pid, r.tid);

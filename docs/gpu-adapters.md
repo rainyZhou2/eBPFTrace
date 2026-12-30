@@ -60,6 +60,21 @@ PYTHONPATH=sdk/framework python3 -m unittest discover -s test/sdk
 
 The native test target includes `test-nccl` and `test-coverage`. It requires Python 3.10+ to create rank registrations and independently verify emitted activity records. Tests use the vendor header layouts and simulated boundary records. Runtime hardware acceptance is separate. Regenerate the C++ and Python phase tables with `python3 sdk/framework/generate_phases.py` or check them with `--check`. Generation requires protoc and the Python protobuf package. Neither is required in the workload.
 
+For mixed fleets, build each adapter with its matching `CUDA_HOME` and a separate absolute `OUT` directory. Keep the matching shared libraries on the loader path. Before CUDA initialization, call
+
+```python
+from etrace_process_group import ActivitySession
+
+session = ActivitySession.for_visible_devices({
+    "12.8": "/opt/etrace/12.8/libetrace-cupti.so",
+    "13.0": "/opt/etrace/13.0/libetrace-cupti.so",
+})
+```
+
+Enter this session once per process. The isolated driver probe has a ten-second timeout. All visible devices must support compute capability 7.5 or higher and the driver must report at least 13000 to select 13.0. A V100 in the visible set requires 12.8 with driver API 12080 or newer. See the [CUDA architecture support history](https://docs.nvidia.com/cuda/archive/13.4.3/pdf/CUDA_Features_Archive.pdf#page=30). The runtime ABI is checked before registration. A failed probe, missing compatible adapter or mismatched runtime stops selection. Do not inject a second subscriber or switch toolkits in a running process.
+
+For `benchmark/nccl/acceptance.py --mode device`, set `ETRACE_CUPTI_LIBRARY_12_8` and/or `ETRACE_CUPTI_LIBRARY_13_0` to enable this selection. The explicit single-library mode still uses `ETRACE_CUPTI_LIBRARY`. To roll back, remove the versioned settings and start a new process with the validated explicit library. Check the shutdown reason and drop counter. A successful subscription alone cannot establish activity support.
+
 On an isolated GPU runner, check registration, CUDA Runtime copy correlation and shutdown once per toolkit with the matching library and runtime on the loader path. CUDA 12.8 collects CUDA events through synchronization activities. CUDA 13.0 enables them explicitly.
 
 ```sh
@@ -265,3 +280,9 @@ An observed CUPTI peer memcpy can supply a service interval automatically when b
 An active device progress source can submit `sender.progress_marker(op, phase, at_ns, generation=g, completed_bytes=b)` at each `BEGIN` and `END` boundary with normalized Unix nanoseconds. The sender pairs matching generations and binds the measured service automatically on successful transfer or completion. The counter delta must equal the reported length. For a premeasured interval use `sender.record_progress(observation.op, begin_ns, end_ns)`. Pending measurements are bounded to 4,096 operations per sender and consumed once. Poll time, proxy waits and the interval between CUDA markers do not establish progress service.
 
 Roll back by disabling the application wrappers and removing the profiler and injection environment variables before restarting the application. Disable the agent SDK socket if it is unused. Existing host probes remain independent.
+
+## V100 correlation checks
+
+On two Tesla V100-SXM2-32GB hosts with driver 580.126.09 the runtime copy and external correlation test succeeded with CUDA/CUPTI 12.8. With 13.0, allocation succeeded but the native CUPTI last-error query and external correlation push/pop returned `CUPTI_ERROR_INVALID_DEVICE`. The adapter reports `cupti_invalid_device` and counts discarded correlations. Treat this combination as unverified for device evidence. Check the same library, driver and device combination before enabling it. A recorded CUDA API wait measures time on the host and cannot establish lost GPU execution time on its own.
+
+A separate three-host run on the same V100 model and driver reproduced the 13.0 failure. With both versioned builds available the selector chose 12.8 on all twelve devices. In a controlled CUDA stream barrier, the late participant alternated between two hosts. All 22 waiting targets linked to the injected kernel, including two with independent overlapping compute. The test used a credential-checked laboratory receiver, a mapped-memory release and explicit protocol observations. It establishes the measured barrier path only. NCCL proxy progress, production ownership and job-level speedup require separate verification. A pending status on a CUDA event or stream query counts as a host poll and creates no submission dependency. Other failed queries still emit `cuda_api_error`.

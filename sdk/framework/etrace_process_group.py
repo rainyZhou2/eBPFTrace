@@ -15,10 +15,25 @@ from etrace_flight_recorder import Collective, _number, invocation_fields, invoc
 class ActivitySession:
     """One CUPTI session per process, started before CUDA initialization."""
 
+    @classmethod
+    def for_visible_devices(cls, adapters):
+        """Select one compatible ABI before loading any adapter into this process."""
+        from etrace_cupti_compat import ABIS, select, visible_devices
+
+        driver, devices = visible_devices()
+        toolkit = select(driver, devices, adapters)
+        session = cls(adapters[toolkit])
+        version = ctypes.c_uint32()
+        if session.lib.cuptiGetVersion(ctypes.byref(version)) or version.value != ABIS[toolkit]:
+            raise RuntimeError(f"CUPTI {toolkit} runtime ABI mismatch")
+        session.toolkit = toolkit
+        return session
+
     def __init__(self, library):
         if not os.path.isabs(library):
             raise ValueError("absolute CUPTI adapter path required")
         self.lib = ctypes.CDLL(library)
+        self.toolkit = None
         self.lib.etrace_activity_dropped.restype = ctypes.c_uint64
         for name in ("etrace_activity_push", "etrace_activity_pop"):
             getattr(self.lib, name).argtypes = [ctypes.c_uint64]

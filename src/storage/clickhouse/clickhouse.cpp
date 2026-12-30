@@ -226,9 +226,13 @@ Store::Store(Options o) : opts_(std::move(o)) {
 	samples_ = db + quote_ident(opts_.samples_table);
 	events_ = db + quote_ident(opts_.events_table);
 	spans_ = db + quote_ident(opts_.spans_table);
+	if (!opts_.live_routes.empty())
+		opts_.validate();
 	if (opts_.auto_migrate) {
 		migrate();
 	}
+	if (!opts_.live_routes.empty())
+		verify_routes();
 }
 
 Store::~Store() {

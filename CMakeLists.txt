@@ -226,7 +226,8 @@ etrace_library(etrace_model SOURCES src/model/model.cpp src/model/offcpu_evidenc
 etrace_library(etrace_wire SOURCES src/wire/wire.cpp DEPS etrace_model etrace_proto)
 etrace_library(etrace_storage SOURCES src/storage/storage.cpp src/storage/memory/memory.cpp DEPS etrace_model)
 etrace_library(etrace_storage_clickhouse
-  SOURCES src/storage/clickhouse/clickhouse.cpp src/storage/clickhouse/schema.cpp src/storage/clickhouse/causality.cpp src/storage/clickhouse/publication.cpp src/storage/clickhouse/window.cpp src/storage/clickhouse/topology.cpp
+  SOURCES src/storage/clickhouse/clickhouse.cpp src/storage/clickhouse/schema.cpp src/storage/clickhouse/causality.cpp src/storage/clickhouse/fact_writer.cpp
+          src/storage/clickhouse/routing.cpp src/storage/clickhouse/publication.cpp src/storage/clickhouse/window.cpp src/storage/clickhouse/topology.cpp
   DEPS etrace_storage etrace_clickhouse_cpp etrace_causality_proto)
 etrace_library(etrace_storage_drivers SOURCES src/storage/drivers.cpp DEPS etrace_storage etrace_storage_clickhouse)
 etrace_library(etrace_tracing SOURCES src/tracing/tracing.cpp src/tracing/jaeger.cpp src/tracing/tempo.cpp src/tracing/storage_backend.cpp DEPS etrace_platform etrace_storage etrace_otlp_proto)

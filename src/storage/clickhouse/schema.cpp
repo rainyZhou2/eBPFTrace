@@ -3,7 +3,7 @@
 #include <string>
 #include <vector>
 
-#include "storage/clickhouse/clickhouse.h"
+#include "storage/clickhouse/routing.h"
 
 namespace etrace::storage::clickhouse {
 
@@ -116,7 +116,8 @@ void Store::verify_schema() {
 	verify(opts_.samples_table, "batch_id,stack,chain_wait_stack");
 	verify(opts_.spans_table, "trace_id,span_id");
 	verify("causality_events_v1", "tenant,job,source,sequence,received_ns,trace_key,payload_kind,provider,data");
-	verify("causality_diagnoses_v1", "tenant,id,job,revision,cutoff,publication_version,publication,data");
+	verify("causality_diagnoses_v1",
+	       "tenant,id,job,revision,cutoff,publication_version,publication,data,sequence_closed");
 	verify("causality_artifacts_v1", "tenant,id,revision,cutoff,digest,data,reader_contract,reader_payloads");
 	verify("causality_resource_index_v2", "tenant,resource_ref,job,bucket,salt");
 	verify("causality_index_progress_v1", "tenant,job,through_ns");
@@ -126,6 +127,7 @@ void Store::verify_schema() {
 }
 
 void Options::validate() const {
+	validate_routes(*this);
 	if (worker_contract_revision > 1)
 		throw Error("unsupported worker contract revision");
 	if (worker_payloads.size() > 64)
@@ -188,8 +190,8 @@ void decode_fields(config::Fields& f, Options& o) {
 	        "max_open_conns", o.max_open_conns)("auto_migrate", o.auto_migrate)(
 	        "causality_enabled", o.causality_enabled)("worker_jobs", o.worker_jobs)(
 	        "worker_contract_revision", o.worker_contract_revision)("worker_payloads", o.worker_payloads)(
-	        "fact_ttl_days", o.fact_ttl_days)("diagnosis_ttl_days", o.diagnosis_ttl_days)("update_causal_ttl",
-	                                                                                      o.update_causal_ttl);
+	        "fact_ttl_days", o.fact_ttl_days)("retain_batch_ref", o.retain_batch_ref)("live_routes", o.live_routes)(
+	        "diagnosis_ttl_days", o.diagnosis_ttl_days)("update_causal_ttl", o.update_causal_ttl);
 }
 
 std::vector<std::string> schema_statements(const Options& o) {
@@ -322,7 +324,8 @@ TTL toDateTime(start_time) + INTERVAL {} DAY
 			stmts.push_back(std::format("CREATE TABLE IF NOT EXISTS {}{} ({}) ENGINE = {} {} {} {}", local,
 			                            on_cluster, t.columns, engine, t.order, t.extra, settings));
 			const auto extension =
-			        facts ? " ADD COLUMN IF NOT EXISTS contract_revision UInt32 DEFAULT 0, ADD COLUMN IF "
+			        facts ? " ADD COLUMN IF NOT EXISTS ingest_batch_ref String DEFAULT '', ADD COLUMN IF "
+			                "NOT EXISTS contract_revision UInt32 DEFAULT 0, ADD COLUMN IF "
 			                "NOT EXISTS event_end Int64 DEFAULT event_time, ADD COLUMN IF "
 			                "NOT EXISTS links String, ADD COLUMN IF NOT EXISTS trace_key "
 			                "String, ADD COLUMN IF NOT EXISTS context_kind UInt8, ADD COLUMN IF NOT EXISTS "
@@ -335,7 +338,7 @@ TTL toDateTime(start_time) + INTERVAL {} DAY
 			                ? " ADD COLUMN IF NOT EXISTS parent String, ADD "
 			                  "COLUMN IF NOT EXISTS publication String, ADD COLUMN IF NOT EXISTS "
 			                  "submitted_ns Int64 DEFAULT 0, ADD COLUMN IF NOT EXISTS publication_version "
-			                  "UInt8 DEFAULT 0"
+			                  "UInt8 DEFAULT 0, ADD COLUMN IF NOT EXISTS sequence_closed UInt8 DEFAULT 0"
 			        : t.name == "causality_artifacts_v1"
 			                ? " ADD COLUMN IF NOT EXISTS reader_contract UInt32 DEFAULT 0, "
 			                  "ADD COLUMN IF NOT EXISTS solver_model String, ADD COLUMN IF NOT EXISTS "

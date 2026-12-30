@@ -17,6 +17,7 @@
 #include "query/original_wait.h"
 #include "simulation_fixture.h"
 #include "storage/clickhouse/clickhouse.h"
+#include "storage/clickhouse/routing.h"
 
 namespace etrace {
 namespace {
@@ -62,6 +63,8 @@ protected:
 			o.password = s;
 		db = "etrace_win_" + std::to_string(unix_nano(now()));
 		o.database = db;
+		if (std::getenv("ETRACE_TEST_DISTRIBUTED_ROUTES"))
+			o.cluster = "diagnostics";
 		o.max_open_conns = 1;
 		o.causality_enabled = true;
 		settings = o;
@@ -75,11 +78,147 @@ protected:
 		*job.request.mutable_target() = make("zz", 1).id();
 		batch.set_batch_id("b");
 	}
+	void flush(size_t id) {
+		batch.set_batch_id(std::to_string(id));
+		store->write_facts("t", batch);
+		batch.clear_events();
+	}
+	void publish_pair(uint64_t last) {
+		store->submit("t", job.id, job.request);
+		*batch.add_events() = make("zz", 1);
+		*batch.add_events() = make("zz", last, 40);
+		flush(1);
+		auto pending = store->pending("t", 4);
+		ASSERT_EQ(pending.size(), 1u);
+		job = pending.front();
+		auto input = store->load("t", job, 10, 8192);
+		causality::pin_solver_policy(input, {});
+		input.clear_revision();
+		causality::seal_snapshot(input, job.input_cutoff);
+		auto data = input.SerializeAsString();
+		auto hash = sha256_hex(data);
+		input.set_revision(job.revision);
+		auto result = causality::solve(input);
+		*result.mutable_manifest() = input.manifest();
+		result.set_snapshot_ref(hash);
+		store->save_artifact("t", job.id, job.revision, job.input_cutoff, causality::ArtifactKind::input,
+		                     {hash, data});
+		store->publish("t", job, result, hash);
+		ASSERT_TRUE(store->pending("t", 4).empty());
+	}
 	void TearDown() override {
 		if (store)
-			store->execute("DROP DATABASE IF EXISTS " + storage::clickhouse::quote_ident(db));
+			store->execute("DROP DATABASE IF EXISTS " + storage::clickhouse::quote_ident(db) +
+			               (settings.cluster.empty() ? "" : " ON CLUSTER diagnostics"));
 	}
 };
+
+TEST_F(WindowStorage, FactAuthorityRejectsHolesAndReversesNewBatches) {
+	namespace ch = storage::clickhouse;
+	for (const auto& sql : ch::route_schema(settings))
+		store->execute(sql);
+	settings.retain_batch_ref = true;
+	const auto at = unix_nano(now());
+	settings.live_routes.push_back({"t", "bounded", "region-a", 7, 4, at - 86400000000000LL, at, true, true});
+	EXPECT_THROW(ch::Store{settings}, std::exception);
+	auto progress = db + ".causality_route_progress_v1";
+	store->execute("INSERT INTO " + progress +
+	               " (tenant,job,cluster_uid,route_epoch,buckets,begin_ns,end_ns,reverse_verified) SELECT "
+	               "'t','bounded','region-a',7,4," +
+	               std::to_string(at) + "-86400000000000+number*60000000000," + std::to_string(at) +
+	               "-86400000000000+(number+1)*60000000000,1 FROM numbers(1440) WHERE number!=133 SETTINGS "
+	               "insert_distributed_sync=1");
+	EXPECT_THROW(ch::Store{settings}, std::exception);
+	store->execute("INSERT INTO " + progress +
+	               " (tenant,job,cluster_uid,route_epoch,buckets,begin_ns,end_ns,reverse_verified) SELECT "
+	               "'t','bounded','region-a',7,4," +
+	               std::to_string(at) + "-86400000000000+133*60000000000," + std::to_string(at) +
+	               "-86400000000000+134*60000000000,1 SETTINGS insert_distributed_sync=1");
+	settings.auto_migrate = false;
+	store = std::make_unique<ch::Store>(settings);
+	*batch.add_events() = make("zz", 1);
+	store->execute("RENAME TABLE " + db + ".causality_events_v1 TO " + db + ".suspended");
+	EXPECT_THROW(store->write_facts("t", batch), std::exception);
+	store->execute("SELECT throwIf(count()!=1) FROM " + db + ".causality_events_v2");
+	store->execute("RENAME TABLE " + db + ".suspended TO " + db + ".causality_events_v1");
+	store->write_facts("t", batch);
+	store->write_facts("t", batch);
+	store->write_facts("other", batch);
+	auto facts = db + ".causality_events_v2";
+	store->execute(
+	        "SELECT throwIf(uniqExact((received_ns,data))!=1 OR "
+	        "countIf(virtual_bucket!=cityHash64(tenant,job,source)%4 OR tenant!='t')!=0) FROM " +
+	        facts);
+	if (settings.cluster.empty())
+		store->execute("SELECT throwIf(count()!=1) FROM " + facts);
+	auto routed = store->load("t", job, 32, 1 << 20);
+	store->submit("t", job.id, job.request);
+	EXPECT_EQ(store->pending("t", 8).size(), 1u);
+	EXPECT_EQ(store->inventory("t", job, 2, 1000).partitions.size(), 2u);
+	ASSERT_EQ(routed.events_size(), 1);
+	auto rollback = settings;
+	rollback.live_routes.clear();
+	ch::Store restored(rollback);
+	EXPECT_EQ(restored.load("t", job, 32, 1 << 20).SerializeAsString(), routed.SerializeAsString());
+	EXPECT_EQ(restored.load("other", job, 32, 1 << 20).events_size(), 1);
+	batch.set_batch_id("during-rollout");
+	batch.clear_events();
+	*batch.add_events() = make("legacy", 1, 25);
+	restored.write_facts("t", batch);
+	auto mixed = store->load("t", job, 32, 1 << 20);
+	ASSERT_EQ(mixed.events_size(), 2);
+	const auto end = unix_nano(now());
+	ch::copy_route({}, *store, settings, {"t", "bounded", "region-a", 7, 4, at, end, true});
+	settings.live_routes.front().end_ns = end;
+	settings.live_routes.front().events_v2_write = false;
+	ch::Store read_only(settings);
+	EXPECT_EQ(read_only.load("t", job, 32, 1 << 20).SerializeAsString(), mixed.SerializeAsString());
+	settings.live_routes.front().events_v2_write = true;
+	ch::Store promoted(settings);
+	EXPECT_EQ(promoted.load("t", job, 32, 1 << 20).SerializeAsString(),
+	          restored.load("t", job, 32, 1 << 20).SerializeAsString());
+}
+TEST_F(WindowStorage, ShadowRouteReplaysAndRefusesAnExtraVariant) {
+	namespace ch = storage::clickhouse;
+	settings.retain_batch_ref = true;
+	store = std::make_unique<storage::clickhouse::Store>(settings);
+	*batch.add_events() = make("first", 1);
+	*batch.add_events() = make("second", 2);
+	store->write_facts("t", batch);
+	store->write_facts("other", batch);
+	ch::RouteSlice route{"t", "bounded", "region-a", 7, 4, epoch, unix_nano(now()), true};
+	for (const auto& sql : ch::route_schema(settings))
+		store->execute(sql);
+	EXPECT_NO_THROW(ch::copy_route({}, *store, settings, route));
+	EXPECT_NO_THROW(ch::copy_route({}, *store, settings, route));
+	const auto routed = db + ".causality_events_v2";
+	store->execute(
+	        "SELECT throwIf(count()!=2 OR countIf(tenant!='t' OR virtual_bucket>=4 OR length(ingest_batch_ref)!=64 "
+	        "OR route_epoch!=7)!=0) FROM " +
+	        routed);
+	store->execute("SELECT throwIf(count()!=2) FROM " + db + ".causality_events_restore_v1");
+	store->execute("INSERT INTO " + routed + " SELECT * REPLACE ('corrupt' AS data) FROM " + routed + " LIMIT 1");
+	EXPECT_THROW(ch::copy_route({}, *store, settings, route), std::exception);
+	store->execute("SELECT throwIf(count()!=2) FROM " + db + ".causality_events_restore_v1");
+	route.buckets = 16;
+	EXPECT_THROW(ch::copy_route({}, *store, settings, route), std::exception);
+}
+
+TEST(FactRouting, RequiresFiniteRetentionAndFixedScope) {
+	namespace ch = storage::clickhouse;
+	auto end = unix_nano(now());
+	ch::RouteSlice route{"t", "hot", "cluster", 4, 16, end - 1000000000, end, false};
+	EXPECT_NO_THROW(route.validate());
+	route.buckets = 5;
+	EXPECT_THROW(route.validate(), Error);
+	route.buckets = 4;
+	route.begin_ns = end - 60000000001LL;
+	EXPECT_THROW(route.validate(), Error);
+	route.begin_ns = end - 1000000000;
+	route.cluster_uid = "other /";
+	EXPECT_THROW(route.validate(), Error);
+}
+
 TEST_F(WindowStorage, ReadOnlySchemaCheckRejectsMissingEvidenceColumnsWithoutRepairing) {
 	EXPECT_NO_THROW(store->verify_schema());
 	store->execute("ALTER TABLE " + storage::clickhouse::quote_ident(db) +
@@ -840,6 +979,41 @@ TEST_F(WindowStorage, RoutesOnlyTheCapabilitiesOfTheRequestedInterval) {
 	EXPECT_TRUE(restricted.pending("tenant", 4).empty());
 	settings.worker_payloads = {"nonexistent"};
 	EXPECT_THROW(settings.validate(), Error);
+}
+
+TEST_F(WindowStorage, ContinuousSnapshotIgnoresUnrelatedArrivalsAndWakesForLateEvidence) {
+	publish_pair(2);
+	std::this_thread::sleep_for(110ms);
+	*batch.add_events() = make("zz", 3, 20000000);
+	flush(2);
+	EXPECT_TRUE(store->pending("t", 4).empty());
+	*batch.add_events() = make("later", 1, 20);
+	flush(3);
+	auto pending = store->pending("t", 4);
+	ASSERT_EQ(pending.size(), 1u);
+	EXPECT_EQ(pending[0].revision, 2u);
+}
+
+TEST_F(WindowStorage, MissingSequenceIsRecheckedForOutOfWindowEvidence) {
+	publish_pair(3);
+	std::this_thread::sleep_for(110ms);
+	*batch.add_events() = make("zz", 2, 20000000);
+	flush(2);
+	EXPECT_EQ(store->pending("t", 4).size(), 1u);
+}
+
+TEST_F(WindowStorage, PriorLifecycleWakesContinuousSnapshot) {
+	publish_pair(2);
+	std::this_thread::sleep_for(110ms);
+	*batch.add_events() = make("life", 1, -10);
+	auto* lifetime = batch.mutable_events(0)->mutable_lifecycle();
+	lifetime->set_action(v1::ResourceLifecycle::DESTROY);
+	lifetime->mutable_resource()->set_kind("gpu");
+	lifetime->mutable_resource()->set_opaque_id("gpu0");
+	lifetime->mutable_resource()->set_scope("node");
+	lifetime->mutable_resource()->set_generation(1);
+	flush(4);
+	EXPECT_EQ(store->pending("t", 4).size(), 1u);
 }
 
 TEST_F(WindowStorage, WorkerRoutingIncludesOutOfWindowSequenceAndLifecycle) {

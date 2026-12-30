@@ -70,7 +70,91 @@ std::string index_keys(const v1::Event& e) {
 	return csv(keys);
 }
 
+namespace {
+std::string window_period(const v1::DiagnosisRequest& request) {
+	return std::format(
+	        " AND ((normalized=1 AND (event_time>={} OR event_end>{}) AND event_time<{}) OR (normalized=0 AND "
+	        "received_ns>={} AND "
+	        "received_ns-{}<=60000000000) OR (context_kind=2 AND gap_start>0 AND gap_start<{} AND gap_end>={}))",
+	        request.begin_ns(), request.begin_ns(), request.end_ns(), request.begin_ns(), request.end_ns(),
+	        request.end_ns(), request.begin_ns());
+}
+std::string placement(size_t shards, size_t segment) {
+	if (!shards || shards > 512 || !segment || segment > 50000)
+		throw Error("invalid fact partition");
+	return std::format("cityHash64(source,intDiv(sequence,{}))%{}", segment, shards);
+}
+}  // namespace
+
+causality::Inventory Store::inventory(std::string_view tenant, const causality::Job& job, size_t shards,
+                                      size_t segment) {
+	auto placement_sql = placement(shards, segment);
+	auto table = fact_table(tenant, job.request.job_id());
+	Where w;
+	std::string trace =
+	        job.trace_filter.empty() ? std::string{} : " AND trace_key=" + w.param("String", job.trace_filter);
+	auto sql = std::format(
+	        "SELECT bucket,count(),sum(size),lower(hex(SHA256(arrayStringConcat(arraySort(groupArray(h)))))) "
+	        "FROM (SELECT DISTINCT toUInt64({}) AS bucket,lower(hex(SHA256(data))) AS h,length(data) AS size FROM "
+	        "{} "
+	        "WHERE tenant={} AND job={} AND received_ns<={}{}{}) GROUP BY bucket{}"
+	        ",max_bytes_to_read=6442450944,max_rows_to_read=32000000,read_overflow_mode='throw',skip_unavailable_"
+	        "shards=0",
+	        placement_sql, table, w.param("String", std::string(tenant)), w.param("String", job.request.job_id()),
+	        job.input_cutoff, window_period(job.request), trace, query_settings());
+	causality::Inventory result;
+	result.route = sha256_hex(table);
+	result.partitions.resize(shards, {0, 0, sha256_hex("")});
+	ch::Query query(sql);
+	query.SetParams(w.params);
+	query.OnData([&](const ch::Block& b) {
+		for (size_t i = 0; i < b.GetRowCount(); ++i) {
+			auto& part = result.partitions.at(number_at<uint64_t>(b[0], i));
+			if (part.rows)
+				throw Error("duplicate fact partition");
+			part = {number_at<uint64_t>(b[1], i), number_at<uint64_t>(b[2], i), string_at(b[3], i)};
+		}
+	});
+	auto c = acquire();
+	c->Select(query);
+	ch::Query history(
+	        std::format("SELECT 1 FROM {} WHERE tenant={} AND job={} AND received_ns<={} AND context_kind=1 AND "
+	                    "event_time<{} LIMIT 1{},skip_unavailable_shards=0",
+	                    table, sql_string(tenant), sql_string(job.request.job_id()), job.input_cutoff,
+	                    job.request.begin_ns(), query_settings()));
+	history.OnData([&](const ch::Block& b) { result.has_lifetimes |= b.GetRowCount() > 0; });
+	c->Select(history);
+	c.done();
+	return result;
+}
+
+v1::WindowInput Store::load_partition(std::string_view tenant, const causality::Job& job, size_t shards, size_t segment,
+                                      size_t index, size_t events, size_t bytes) {
+	if (index >= shards)
+		throw Error("invalid leaf index");
+	return read_window(tenant, job, events, bytes, std::format(" AND {}={}", placement(shards, segment), index),
+	                   true);
+}
+v1::WindowInput Store::load_sources(std::string_view tenant, const causality::Job& job,
+                                    const std::vector<std::string>& sources, size_t events, size_t bytes) {
+	if (sources.empty() || sources.size() > 4096)
+		throw Error("invalid target source count");
+	std::string filter;
+	for (const auto& id : sources) {
+		if (id.empty() || id.size() > 256)
+			throw Error("invalid source id");
+		if (!filter.empty())
+			filter += ',';
+		filter += sql_string(id);
+	}
+	return read_window(tenant, job, events, bytes, " AND source IN (" + filter + ")", false);
+}
 v1::WindowInput Store::load(std::string_view tenant, const causality::Job& job, size_t max_events, size_t max_bytes) {
+	return read_window(tenant, job, max_events, max_bytes, {}, false);
+}
+
+v1::WindowInput Store::read_window(std::string_view tenant, const causality::Job& job, size_t max_events,
+                                   size_t max_bytes, const std::string& filter, bool leaf) {
 	v1::WindowInput input;
 	input.set_tenant(std::string(tenant));
 	input.set_job_id(job.request.job_id());
@@ -80,19 +164,14 @@ v1::WindowInput Store::load(std::string_view tenant, const causality::Job& job, 
 	*input.mutable_target() = job.request.target();
 	if (!max_events || !max_bytes || max_events > 50000 || max_bytes > (32ULL << 20))
 		throw Error("invalid window storage bounds");
-	auto table = qualified("causality_events_v1");
+	auto table = fact_table(tenant, job.request.job_id());
 	Where base;
 	const auto scope =
 	        std::format("tenant={} AND job={} AND received_ns<={}", base.param("String", std::string(tenant)),
 	                    base.param("String", job.request.job_id()), job.input_cutoff);
-	const auto period = std::format(
-	        " AND ((normalized=1 AND (event_time>={} OR event_end>{}) AND event_time<{}) OR (normalized=0 AND "
-	        "received_ns>={} AND "
-	        "received_ns-{}<=60000000000) OR (context_kind=2 AND gap_start>0 AND gap_start<{} AND gap_end>={}))",
-	        input.begin_ns(), input.begin_ns(), input.end_ns(), input.begin_ns(), input.end_ns(), input.end_ns(),
-	        input.begin_ns());
+	const auto period = window_period(job.request) + filter;
 	const bool target = !input.target().source_instance().empty();
-	const bool context_needed = target || job.request.has_impact();
+	const bool context_needed = !leaf && (target || job.request.has_impact());
 	const auto trace =
 	        job.trace_filter.empty() ? std::string{} : " AND trace_key=" + base.param("String", job.trace_filter);
 	size_t bytes = 0;
@@ -102,8 +181,10 @@ v1::WindowInput Store::load(std::string_view tenant, const causality::Job& job, 
 	auto fetch = [&](Where& w, const std::string& predicate, const std::string& priority, size_t n,
 	                 Context context = Context::graph) {
 		const auto order = priority.empty() ? "source,sequence,data" : priority + ",source,sequence,data";
-		auto sql = std::format("SELECT data FROM {} WHERE {}{} ORDER BY {} LIMIT {}{},max_block_size=1024",
-		                       table, scope, predicate, order, n + 1, query_settings());
+		auto sql = std::format(
+		        "SELECT {}data FROM {} WHERE {}{} ORDER BY {} LIMIT "
+		        "{}{},max_block_size=1024,skip_unavailable_shards=0",
+		        filter.empty() ? "" : "DISTINCT ", table, scope, predicate, order, n + 1, query_settings());
 		ch::Query q(sql);
 		q.SetParams(w.params);
 		bool overflow = false;
@@ -124,7 +205,7 @@ v1::WindowInput Store::load(std::string_view tenant, const causality::Job& job, 
 				v1::Event e;
 				if (!e.ParseFromString(row))
 					throw Error("invalid persisted causality event");
-				if (e.has_topology_binding()) {
+				if (!leaf && e.has_topology_binding()) {
 					const auto& b = e.topology_binding();
 					if (b.observed_at_ns() > job.input_cutoff ||
 					    b.valid_until_ns() <= input.begin_ns() ||
@@ -170,7 +251,7 @@ v1::WindowInput Store::load(std::string_view tenant, const causality::Job& job, 
 		return overflow || scanned > n;
 	};
 	bool oversized = false;
-	if (target) {
+	if (target && filter.empty()) {
 		ch::Query size(std::format(
 		        "SELECT count(),sum(bytes) FROM (SELECT length(data) AS bytes FROM {} WHERE {}{} LIMIT {}){}",
 		        table, scope, period + trace, max_events + 1, query_settings()));
@@ -188,7 +269,7 @@ v1::WindowInput Store::load(std::string_view tenant, const causality::Job& job, 
 		oversized = fetch(base, period + trace, target ? "" : "event_time DESC", max_events);
 	if (oversized)
 		input.set_truncated(true);
-	if (target && oversized) {
+	if (target && oversized && filter.empty()) {
 		input.clear_events();
 		input.set_targeted_slice(true);
 		bytes = 0;

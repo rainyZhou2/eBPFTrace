@@ -7,8 +7,8 @@
 #include <vector>
 
 #include "platform/config.h"
-#include "storage/causality.h"
 #include "storage/evidence.h"
+#include "storage/window_partitions.h"
 
 namespace clickhouse {
 class Client;
@@ -16,6 +16,14 @@ class Client;
 
 namespace etrace::storage::clickhouse {
 
+struct LiveRoute {
+	std::string tenant, job, cluster_uid;
+	uint64_t epoch = 0;
+	unsigned buckets = 0;
+	int64_t begin_ns = 0, end_ns = 0;
+	bool events_v2_read = false, events_v2_write = false;
+};
+void decode_fields(config::Fields&, LiveRoute&);
 struct Options {
 	std::vector<std::string> addrs;
 	std::string database = "etrace";
@@ -30,6 +38,8 @@ struct Options {
 	int fact_ttl_days = 1;
 	int diagnosis_ttl_days = 7;
 	bool update_causal_ttl = false;
+	bool retain_batch_ref = false;
+	std::vector<LiveRoute> live_routes;
 	Duration dial_timeout = 5s;
 	// query_timeout bounds each send and receive on a connection so a
 	// stalled server cannot block a writer or reader forever.
@@ -60,7 +70,10 @@ std::vector<std::string> schema_statements(const Options& o);
 
 // Store writes to and reads from ClickHouse over the native protocol, with
 // a bounded pool of connections spread round robin over addrs.
-class Store : public storage::Store, public causality::Repository, public EvidenceReader {
+class Store : public storage::Store,
+              public causality::Repository,
+              public causality::WindowPartitions,
+              public EvidenceReader {
 public:
 	explicit Store(Options o);
 	~Store() override;
@@ -116,7 +129,19 @@ public:
 	void publish(std::string_view tenant, const causality::Job& job, const causality::v1::Diagnosis& diagnosis,
 	             std::string_view input_hash) override;
 
+	causality::Inventory inventory(std::string_view, const causality::Job&, size_t, size_t) override;
+	causality::v1::WindowInput load_partition(std::string_view, const causality::Job&, size_t, size_t, size_t,
+	                                          size_t, size_t) override;
+	causality::v1::WindowInput load_sources(std::string_view, const causality::Job&,
+	                                        const std::vector<std::string>&, size_t, size_t) override;
+
 private:
+	void verify_routes();
+	std::string fact_table(std::string_view tenant, std::string_view job = {}) const;
+	void write_block(std::string_view tenant, const causality::v1::FactBatch&, const LiveRoute*);
+	void mirror_batch(const LiveRoute&, const std::string& token);
+	causality::v1::WindowInput read_window(std::string_view, const causality::Job&, size_t, size_t,
+	                                       const std::string& filter, bool leaf);
 	class Lease;
 	void read_events(const EventQuery& q, const EventVisitor& visit, const EvidenceKey* evidence);
 	void verify_publication(std::string_view tenant, std::string_view id, const causality::v1::Diagnosis& report,
@@ -126,7 +151,7 @@ private:
 	void append_diagnosis(std::string_view tenant, std::string_view id, uint8_t kind, uint64_t revision,
 	                      int64_t cutoff, const std::string& data,
 	                      const causality::v1::DiagnosisRequest* request = nullptr,
-	                      std::string_view input_hash = {});
+	                      std::string_view input_hash = {}, bool sequence_closed = false);
 
 	friend class Lease;
 	std::unique_ptr<::clickhouse::Client> connect(Duration dial, Duration io);

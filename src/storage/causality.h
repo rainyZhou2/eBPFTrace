@@ -26,6 +26,7 @@ struct Job {
 	int64_t oldest_pending_ns = 0;
 	int64_t previous_snapshot_cutoff = 0;
 	int64_t queued_ns = -1;
+	int64_t previous_cutoff = 0;
 };
 
 struct Followup {
@@ -37,7 +38,17 @@ struct Artifact {
 	std::string digest;
 	std::string data;
 };
-enum class ArtifactKind : uint8_t { input = 1, calibration = 2, simulation = 3, plan_outcome = 4, impact_request = 5 };
+enum class ArtifactKind : uint8_t {
+	input = 1,
+	calibration = 2,
+	simulation = 3,
+	plan_outcome = 4,
+	impact_request = 5,
+	publication = 6,
+	plan = 7,
+	shard_input = 8,
+	shard_result = 9
+};
 class RequestConflict : public Error {
 public:
 	RequestConflict() : Error("idempotency key is already bound to another request") {}

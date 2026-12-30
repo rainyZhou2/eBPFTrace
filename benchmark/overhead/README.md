@@ -73,3 +73,39 @@ The script builds `workload.c` in the builder image, starts an in-memory collect
 ## Scope
 
 This is a blocking-heavy microbenchmark, not a database or training benchmark. It isolates the cost of wait capture and stack collection. Results on a different kernel, CPU, or workload will differ; publish the host and workload with any comparison.
+
+## Local recorder pairs
+
+Run on an isolated Linux host with the repository's eBPF prerequisites, Python 3,
+GCC and a private writable `/tmp`. Supply a new output directory on an executable
+filesystem. Each trial starts a new lockchain process. The traced arm also starts
+a new local agent and waits for its control socket before releasing the workload.
+
+```sh
+python3 -B -m unittest discover -s benchmark/overhead -p test_local.py
+python3 -B benchmark/overhead/local.py --binary /build/etrace --pairs 2 --seconds 5 \
+  --revision "$(git rev-parse HEAD)" --out /tmp/local-overhead
+```
+
+The two-pair run checks instrumentation. Use `--pairs 30 --seconds 60` for a
+longer measurement. Both arms time the same lockchain rounds at their stdout
+flush boundary. Each has two seconds of warmup and one-second resource samples.
+The ordering balances which arm starts first and shuffles blocks using `--seed`.
+Each trial keeps timestamps, TIDs and logs. Traced trials also keep the exact
+input YAML, capabilities and status responses. Temporary agent state is removed
+after shutdown.
+
+`report.json` includes paired signed changes, nearest-rank latency percentiles,
+per-process Linux CPU, RSS and write counters, map estimates, policy, pressure,
+recorder bytes and reported gaps. Process CPU uses clock ticks divided by elapsed
+wall time. BPF CPU is a separate sampled estimate. Missing BPF timing keeps the
+result insufficient. The map estimate and process write counters do not measure
+all kernel memory, filesystem amplification or node traffic.
+
+At 30 complete pairs the harness compares the one-sided 95% upper limits of
+5,000 bootstrap resamples of paired mean changes against 1% throughput loss and
+3% P99 growth. Resource checks apply to every measured trial. Exit 1 indicates a
+guardrail failure and 2 an incomplete trial. Exit 0 includes short or incomplete
+coverage marked `INSUFFICIENT`. Inspect the outcome before using the results.
+This workload measures lock contention. Training steps, inference, SDK, devices
+and fleet behavior need independent experiments.

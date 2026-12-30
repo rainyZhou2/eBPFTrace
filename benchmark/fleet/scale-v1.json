@@ -1,0 +1,44 @@
+{
+  "schema": "etrace.scale/v1",
+  "mode": "plan_only",
+  "phase": "P2",
+  "fleet": {
+    "expected_clusters": 20,
+    "expected_nodes_per_cluster": 500,
+    "steady_days": 14,
+    "summary_bytes_per_second_per_node": 2048,
+    "extra_bytes_per_second_per_grant": 524288,
+    "grant_limits": {
+      "global": 80,
+      "cluster": 4,
+      "rack": 2,
+      "tenant_in_cluster": 2,
+      "host": 1
+    },
+    "grant_ttl_seconds": 20,
+    "renewal_seconds": 30,
+    "binding_ttl_seconds": 90
+  },
+  "job": {
+    "hosts": 128,
+    "physical_gpus_per_host": 8,
+    "expected_world_size": 1024,
+    "mapping": "one_process_per_gpu",
+    "required_groups": [
+      "world_all",
+      "model_parallel"
+    ],
+    "minimum_independent_launches": 30,
+    "minimum_target_windows": 200,
+    "require_device_ownership": true,
+    "holdout_required_for_gain": true
+  },
+  "safety": {
+    "fail_closed_on_missing_authority": true,
+    "max_leaf_bytes": 33554432,
+    "max_plan_bytes": 6442450944,
+    "publish_partition_results": false,
+    "live_routes": false,
+    "allow_fault_injection": false
+  }
+}

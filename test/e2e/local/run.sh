@@ -91,13 +91,35 @@ for _ in range(75):
     if client.get_status(incident)["state"] == "published":
         break
     time.sleep(0.2)
+page = client.read_index(incident, limit=1)
+assert len(page["frames"]) == 1 and page["next_cursor"]
+second = client.read_index(incident, cursor=page["next_cursor"], limit=1)
+assert second["frames"][0]["ordinal"] > page["frames"][0]["ordinal"]
 with client.read_result(incident) as file:
     report = subprocess.check_output([sys.argv[2], "analyze", "--input-fd", str(file.fileno())],
                                      pass_fds=[file.fileno()], timeout=10)
     assert int(json.loads(report)["profile"]["closed_waits"]) > 0
-started = client.start_capture(request_id="sdk-baseline", ttl_ms=60000, events_per_second=limits["events_per_second"])
+baseline = client.get_capabilities()["baseline_budget"]
+try:
+    client.start_capture(request_id="over", ttl_ms=1000, events_per_second=limits["events_per_second"],
+                         budget={"rss_bytes": 1})
+except ControlError as error:
+    assert error.code == 3
+else:
+    raise AssertionError("underfunded capture accepted")
+started = client.start_capture(request_id="sdk-baseline", ttl_ms=60000,
+                               events_per_second=limits["events_per_second"], budget=baseline)
+assert started["budget"] == baseline
 for _ in range(2):
     assert client.cancel(started["incident_id"], request_id="sdk-stop")["state"] == "cancel_requested"
+    assert client.cancel(started["incident_id"], request_id="sdk-stop", confirm=True)["state"] == "cancelled"
+    assert client.get_status(started["incident_id"])["state"] == "cancelled"
+try:
+    client.cancel("missing", request_id="sdk-unknown", confirm=True)
+except ControlError as error:
+    assert error.code == 2
+else:
+    raise AssertionError("unknown incident acknowledged")
 PY
 kill -TERM "$agent"
 wait "$agent"

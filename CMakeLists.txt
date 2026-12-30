@@ -396,7 +396,7 @@ endif()
 etrace_library(etrace_recorder SOURCES src/recorder/segment.cpp src/recorder/history.cpp
   src/recorder/pin.cpp src/recorder/recovery.cpp DEPS etrace_archive_reader)
 etrace_library(etrace_capture SOURCES src/capture/batch_tap.cpp src/capture/local_config.cpp src/capture/session.cpp
-          src/capture/control.cpp src/capture/local_plan.cpp src/capture/static_grant.cpp src/capture/authority_file.cpp
+          src/capture/control.cpp src/capture/publication.cpp src/capture/local_plan.cpp src/capture/static_grant.cpp src/capture/authority_file.cpp
   DEPS etrace_recorder etrace_agent etrace_doctor etrace_inventory)
 if(ETRACE_FULL)
   target_sources(etrace_capture PRIVATE src/capture/forward.cpp src/capture/forward_queue.cpp)

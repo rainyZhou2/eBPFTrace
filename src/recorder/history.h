@@ -62,6 +62,7 @@ public:
 	                              Enrich enrich = {}, std::stop_token stop = {});
 	std::vector<std::string> ready() const;
 	void cancel(const std::string& incident_id);
+	std::string cancel_capture(const std::string& incident_id);
 	std::string status(const std::string& incident_id) const;
 	HistoryStats stats() const;
 

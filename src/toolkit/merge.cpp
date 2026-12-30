@@ -191,7 +191,8 @@ struct MergeState {
 		}
 		if (receipt)
 			receipt->finish(ledger, provenance, gaps);
-		ledger.add_gaps("unverified_common_watermark");
+		if (!receipt || !receipt->verified_cut())
+			ledger.add_gaps("unverified_common_watermark");
 		return ledger;
 	}
 
@@ -414,13 +415,18 @@ report::Json merge(const std::filesystem::path& manifest, const std::filesystem:
 		throw InvalidInput("no input archives");
 	if (!state.provenance.missing_ranks().empty())
 		state.gaps.insert("missing_ranks");
-	state.gaps.insert("unverified_common_watermark");
-	state.gaps.insert("external_authority_required");
 	state.provenance.set_cutoff_ns(std::chrono::duration_cast<std::chrono::nanoseconds>(
 	                                       std::chrono::system_clock::now().time_since_epoch())
 	                                       .count());
 	const auto windows = state.windows(run, budget);
 	const auto coverage = state.observed_coverage(budget);
+	const bool verified_cut = state.receipt && state.receipt->verified_cut();
+	if (!verified_cut) {
+		state.gaps.insert("unverified_common_watermark");
+		state.gaps.insert("external_authority_required");
+	} else {
+		state.gaps.insert("portable_reverification_required");
+	}
 	bind_revision(previous, budget, inventory, state.receipt ? &*state.receipt : nullptr, state.provenance,
 	              writer.metadata());
 	for (const auto& gap : state.gaps) {
@@ -437,6 +443,7 @@ report::Json merge(const std::filesystem::path& manifest, const std::filesystem:
 	checkpoint(budget);
 	return {{"schema", "etrace.merge/v1"},
 	        {"archive_id", writer.finish()},
+	        {"authority_checked_at_merge", verified_cut},
 	        {"status", "PARTIAL"},
 	        {"run_id", run.run_id},
 	        {"members", inventory.members_size()},

@@ -60,6 +60,29 @@ void History::Impl::restore_incidents() {
 		counters.archive_bytes += fs::file_size(path);
 	}
 }
+void History::Impl::restore_withdrawals() {
+	for (const auto& path : listing(options.state_dir / "withdrawals")) {
+		if (path.extension() == ".tmp") {
+			quarantine(path);
+			continue;
+		}
+		internal::Pin record;
+		internal::load(path, record, 65536);
+		const auto& meta = record.metadata();
+		check_owner(meta, identity);
+		const auto& id = meta.incident_id();
+		validation::check(path.filename() == id + ".cancel" && record.sealed() && record.segments().empty(),
+		                  "invalid cancellation receipt");
+		if (published.contains(id)) {
+			validation::check(published.at(id).request_id == meta.request_id(),
+			                  "cancellation scope mismatch");
+			io::remove(path);
+			continue;
+		}
+		validation::limit(withdrawals.size() < max_withdrawals, "cancellation receipt budget exhausted");
+		withdrawals.emplace(id, Publication{meta.request_id(), same_scope(meta)});
+	}
+}
 void History::Impl::restore_pins() {
 	for (const auto& path : listing(options.state_dir / "pins")) {
 		if (path.extension() == ".tmp") {
@@ -74,6 +97,14 @@ void History::Impl::restore_pins() {
 		validation::check(path.filename() == id + ".pin" && pin.begin_ns() <= meta.trigger_monotonic_ns() &&
 		                          meta.trigger_monotonic_ns() <= pin.end_ns(),
 		                  "invalid persistent pin");
+		if (withdrawals.contains(id)) {
+			const auto& receipt = withdrawals.at(id);
+			validation::check(
+			        receipt.request_id == meta.request_id() && receipt.same_scope == same_scope(meta),
+			        "cancelled pin identity conflict");
+			io::remove(path);
+			continue;
+		}
 		for (const auto& segment : pin.segments())
 			validation::check(valid_segment(segment), "invalid pin segment");
 		if (published.contains(id)) {
@@ -178,6 +209,15 @@ void History::Impl::restore_wal() {
 }
 void History::Impl::expire() {
 	const auto cutoff = fs::file_time_type::clock::now() - options.archive_ttl;
+	for (auto it = withdrawals.begin(); it != withdrawals.end();) {
+		const auto path = options.state_dir / "withdrawals" / (it->first + ".cancel");
+		if (fs::last_write_time(path) >= cutoff || publishing == it->first || pins.contains(it->first)) {
+			++it;
+			continue;
+		}
+		io::remove(path);
+		it = withdrawals.erase(it);
+	}
 	for (auto it = published.begin(); it != published.end();) {
 		auto path = archive(it->first);
 		if (fs::last_write_time(path) >= cutoff || publishing == it->first || pins.contains(it->first)) {
@@ -217,6 +257,7 @@ void History::Impl::recover() {
 	io::replace(file, raw);
 	counters.write_bytes += raw.size();
 	restore_incidents();
+	restore_withdrawals();
 	restore_pins();
 	restore_segments();
 	restore_wal();

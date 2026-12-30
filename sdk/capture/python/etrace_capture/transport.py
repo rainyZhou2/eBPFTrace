@@ -38,7 +38,7 @@ def _decode(raw, flags):
     return reply
 
 
-def _receive(conn, incident, limit):
+def _receive(conn, incident, limit, revision=1):
     fds = array.array("i")
     data, ancillary, flags, _ = conn.recvmsg(_LIMIT + 4, socket.CMSG_SPACE(2 * fds.itemsize), socket.MSG_CMSG_CLOEXEC)
     try:
@@ -50,7 +50,7 @@ def _receive(conn, incident, limit):
             if fds:
                 raise ValueError("unexpected control descriptor")
             return reply, None
-        if len(fds) != 1 or reply.get("incident_id") != incident or reply.get("revision") != 1:
+        if len(fds) != 1 or reply.get("incident_id") != incident or type(reply.get("revision")) is not int or reply["revision"] != revision:
             raise ValueError("result scope mismatch")
         fd = fds[0]
         mode = fcntl.fcntl(fd, fcntl.F_GETFL)
@@ -91,4 +91,4 @@ def exchange(path, uid, timeout, request, max_bytes):
             raise OSError("short control write")
         conn.settimeout(remaining())
         expected = request["incident_id"] if request["op"] == "read-result" else None
-        return _receive(conn, expected, max_bytes)
+        return _receive(conn, expected, max_bytes, request.get("revision", 1))

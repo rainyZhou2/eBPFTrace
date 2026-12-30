@@ -254,6 +254,25 @@ void payload(const pb::FrameEntry& entry, std::string_view bytes, const pb::Capt
 					      "invalid common interval");
 					prior = interval.end_ns();
 				}
+				if (c.has_authority()) {
+					const auto& cut = c.authority();
+					check(named(cut.membership_ref()) && named(cut.ownership_ref()) &&
+					              cut.begin_ns() > 0 && cut.begin_ns() < cut.end_ns() &&
+					              cut.end_ns() <= c.received_cutoff_ns() && cut.members() &&
+					              cut.members() <= 8192,
+					      "invalid external authority cut");
+					if (c.blockers().empty())
+						check(merge.missing_ranks().empty() &&
+						              cut.members() <= c.matched_streams() &&
+						              std::ranges::any_of(
+						                      c.intervals(),
+						                      [&](const auto& interval) {
+							                      return interval.begin_ns() <=
+							                                     cut.begin_ns() &&
+							                             interval.end_ns() >= cut.end_ns();
+						                      }),
+						      "authority cut outside common coverage");
+				}
 			}
 			break;
 		}

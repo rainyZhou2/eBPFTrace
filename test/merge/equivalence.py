@@ -224,6 +224,106 @@ class MergeTests(unittest.TestCase):
         path.write_text(json.dumps(receipt))
         return ("--coverage", path, "--coverage-sha256", hashlib.sha256(path.read_bytes()).hexdigest())
 
+    def scoped_receipt(self, mode="normal"):
+        spec = inventory()
+        for member in spec["inputs"]:
+            member["authorization_ref"] = f'grant-{member["rank"]}'
+        self.prepare(mode=mode, manifest=spec)
+        receipt = self.receipt()
+        receipt["schema"] = "etrace.coverage/v2"
+        for stream in receipt["streams"]:
+            stream.update(stream_id="events", generation="1", received_seq="1", termination="natural_completion")
+        identity = ("tenant", "job_id", "run_id", "group_uuid", "membership_epoch")
+        proof = {field: spec[field] for field in identity}
+        proof.update(membership_ref="job-controller/81", ownership_ref="allocator/34",
+                     begin_ns="100001000000", end_ns="100090000000", members=[])
+        for member in spec["inputs"]:
+            entry = {k: v for k, v in member.items() if k != "file"}
+            entry.update(target_pid=100 + 2 * member["rank"], mode="exclusive",
+                         owner_begin_ns="99000000000", owner_end_ns="101000000000")
+            proof["members"].append(entry)
+        receipt["authority"] = proof
+        return receipt
+
+    def test_authority_applies_only_to_pinned_members_owners_and_contiguous_cut(self):
+        receipt = self.scoped_receipt()
+        args = self.receipt_args(receipt)
+        result = json.loads(command(self.cli, "merge", "--manifest", self.run_file, "--out", self.out, *args))
+        self.assertTrue(result["authority_checked_at_merge"])
+        proof = result["provenance"]["coverage"]
+        self.assertEqual(proof["authority"]["members"], 4)
+        self.assertEqual(proof["matched_streams"], 4)
+        self.assertEqual(proof["receipt_sha256"], args[-1])
+        self.assertEqual(proof["blockers"], [])
+        self.assertEqual(proof["authority"]["begin_ns"], "100001000000")
+        self.assertEqual(proof["authority"]["end_ns"], "100090000000")
+        self.assertNotIn("unverified_common_watermark", result["provenance"]["gaps"])
+        self.assertNotIn("external_authority_required", result["provenance"]["gaps"])
+        reopened = self.analyze()
+        self.assertIn("portable_reverification_required", reopened["missing_evidence"])
+        self.assertEqual(reopened["merge"]["coverage"], proof)
+        prior = ("--previous", self.out, "--previous-id", result["archive_id"])
+        self.out = self.root / "revised.etrace"
+        self.merge(code=2, extra=(*prior, *self.receipt_args(self.receipt())))
+        receipt["authority"]["ownership_ref"] = "allocator/another"
+        self.merge(code=2, extra=(*prior, *self.receipt_args(receipt)))
+
+    def test_authority_rejects_unpinned_or_conflicting_identity_and_generation(self):
+        receipt = self.scoped_receipt()
+        args = self.receipt_args(receipt)
+        self.merge(code=2, extra=args[:2])
+        self.merge(code=2, extra=(*args[:3], "0" * 64))
+        for location, changes in [
+            (receipt, [dict(observer="rank-0")]),
+            (receipt["authority"], [dict(tenant="other"), dict(membership_epoch="8"), dict(run_id="other")]),
+            (receipt["authority"]["members"][0], [
+                dict(device="GPU-1"), dict(generation="4"), dict(boot_id="other"),
+                dict(authorization_ref="other"), dict(process_generation="101"), dict(target_pid=102)]),
+            (receipt["streams"][0], [dict(received_seq="0"), dict(generation="2"), dict(stream_id="other")]),
+        ]:
+            for change in changes:
+                with self.subTest(change=change):
+                    prior = location.copy()
+                    location.update(change)
+                    self.merge(code=2, extra=self.receipt_args(receipt))
+                    location.update(prior)
+
+    def test_holes_open_streams_incomplete_members_and_ownership_block_the_cut(self):
+        for case, reason in [
+            ("gap", "coverage_cut_not_contiguous"),
+            ("uncertain-boundary", "coverage_cut_not_contiguous"),
+            ("owner-expired", "coverage_ownership_incomplete"),
+            ("shared", "coverage_ownership_incomplete"),
+            ("partial", "coverage_unconfirmed_termination"),
+            ("missing-member", "coverage_member_incomplete"),
+            ("missing-file", "coverage_missing_source"),
+            ("unknown-stream", "coverage_undeclared_source"),
+            ("missing-device", "coverage_unobserved_device"),
+            ("uncertain-clock", "coverage_clock_bounds"),
+        ]:
+            with self.subTest(case=case):
+                receipt = self.scoped_receipt({"missing-device": "no-device", "uncertain-clock": "no-clock",
+                                               "unknown-stream": "heartbeat-backlog"}.get(case, "normal"))
+                proof = receipt["authority"]
+                if case == "gap":
+                    receipt["streams"][0]["gaps"] = [["100020000000", "100030000000"]]
+                if case == "uncertain-boundary":
+                    proof["begin_ns"] = "100000005012"
+                if case == "owner-expired":
+                    proof["members"][0]["owner_end_ns"] = "100089999999"
+                if case == "shared":
+                    proof["members"][0]["mode"] = "shared"
+                if case == "partial":
+                    receipt["streams"][0]["termination"] = "interrupted"
+                if case == "missing-member":
+                    proof["members"].pop()
+                if case == "missing-file":
+                    (self.root / "rank-2.etrace").unlink()
+                result = self.merge(extra=self.receipt_args(receipt))
+                self.assertFalse(result["authority_checked_at_merge"])
+                self.assertIn(reason, result["provenance"]["coverage"]["blockers"])
+                self.assertEqual(result["provenance"]["coverage"]["intervals"], [])
+
     def test_coverage_intersection_conservatively_splits_holes(self):
         self.prepare()
         receipt = self.receipt()

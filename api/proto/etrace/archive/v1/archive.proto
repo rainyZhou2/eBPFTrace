@@ -201,6 +201,14 @@ message CoverageIntersection {
   repeated Interval intervals = 6;
   repeated string blockers = 7;
   string scope = 8;
+  message Authority {
+    string membership_ref = 1;
+    string ownership_ref = 2;
+    int64 begin_ns = 3;
+    int64 end_ns = 4;
+    uint32 members = 5;
+  }
+  Authority authority = 9;
 }
 
 message ExplanationIndex {

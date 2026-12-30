@@ -147,6 +147,11 @@ void History::Impl::pin(internal::Pin pin) {
 	auto& meta = *pin.mutable_metadata();
 	const auto id = meta.incident_id();
 	const auto& request = meta.request_id();
+	if (auto prior = withdrawals.find(id); prior != withdrawals.end()) {
+		if (!prior->second.same_scope || prior->second.request_id != request)
+			throw Conflict("withdrawn incident ID conflict");
+		return;
+	}
 	auto existing = pins.find(id);
 	auto final = published.find(id);
 	if (existing != pins.end() || final != published.end()) {
@@ -221,7 +226,8 @@ std::vector<std::string> History::ready() const {
 	if (impl_->failed)
 		return ids;
 	for (const auto& [id, pin] : impl_->pins)
-		if ((pin.sealed() || monotonic_ns() >= pin.end_ns()) && id != impl_->publishing &&
+		if (!impl_->withdrawals.contains(id) && (pin.sealed() || monotonic_ns() >= pin.end_ns()) &&
+		    id != impl_->publishing &&
 		    (!impl_->failures.contains(id) || impl_->failures.at(id) < publication_attempts))
 			ids.push_back(id);
 	return ids;
@@ -233,6 +239,11 @@ std::string History::status(const std::string& id) const {
 	Permit permit(impl_->gate);
 	if (auto final = impl_->published.find(id); final != impl_->published.end())
 		return final->second.same_scope ? "published" : "unknown";
+	if (auto prior = impl_->withdrawals.find(id); prior != impl_->withdrawals.end()) {
+		if (!prior->second.same_scope)
+			return "unknown";
+		return id == impl_->publishing ? "cancel_requested" : "cancelled";
+	}
 	const auto pin = impl_->pins.find(id);
 	if (pin == impl_->pins.end() || !impl_->same_scope(pin->second.metadata()))
 		return "unknown";
@@ -251,6 +262,39 @@ void History::Impl::release(const std::string& id) {
 	pins.erase(id);
 	failures.erase(id);
 }
+std::string History::cancel_capture(const std::string& id) {
+	check_id(id);
+	Permit permit(impl_->gate);
+	if (auto done = impl_->published.find(id); done != impl_->published.end())
+		return done->second.same_scope ? "published" : "unknown";
+	if (auto prior = impl_->withdrawals.find(id); prior != impl_->withdrawals.end()) {
+		if (!prior->second.same_scope)
+			return "unknown";
+		return id == impl_->publishing ? "cancel_requested" : "cancelled";
+	}
+	auto pin = impl_->pins.find(id);
+	if (pin == impl_->pins.end() || !impl_->same_scope(pin->second.metadata()))
+		return "unknown";
+	impl_->expire();
+	validation::limit(impl_->withdrawals.size() < Impl::max_withdrawals, "cancellation receipt budget exhausted");
+	internal::Pin record;
+	*record.mutable_metadata() = pin->second.metadata();
+	record.set_sealed(true);
+	const auto raw = internal::encode(record);
+	validation::limit(raw.size() <= 65536, "cancellation receipt too large");
+	const auto path = impl_->options.state_dir / "withdrawals" / (id + ".cancel");
+	io::replace(path, raw);
+	impl_->counters.write_bytes += raw.size();
+	impl_->tokens -= raw.size();
+	impl_->withdrawals.emplace(id, Impl::Publication{record.metadata().request_id(), true});
+	if (impl_->publishing == id) {
+		impl_->cancelled = true;
+		return "cancel_requested";
+	}
+	impl_->release(id);
+	return "cancelled";
+}
+
 void History::cancel(const std::string& id) {
 	check_id(id);
 	Permit permit(impl_->gate);
@@ -302,8 +346,8 @@ fs::path History::Impl::publish(const std::string& id, std::vector<std::string> 
 		if (!publishing.empty())
 			throw ArchiveLimit("snapshot publisher busy");
 		auto it = pins.find(id);
-		if (it == pins.end())
-			throw Error("unknown incident");
+		if (it == pins.end() || withdrawals.contains(id))
+			throw Error("unknown or cancelled incident");
 		auto& pin = it->second;
 		const auto now = monotonic_ns();
 		if (!pin.sealed() && now < pin.end_ns() && reasons.empty())

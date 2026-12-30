@@ -15,6 +15,7 @@
 #include <set>
 
 #include "agent/freeze_file.h"
+#include "capture/publication.h"
 #include "platform/digest.h"
 #include "platform/hex.h"
 #include "platform/sync.h"
@@ -145,6 +146,15 @@ bool valid_id(std::string_view id) {
 	       id.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") == id.npos;
 }
 
+json capture_cost(const LocalConfig& config) {
+	const auto cost = config.host_demand();
+	return {{"cpu_millis", cost.cpu_millis},
+	        {"bpf_cpu_millis", cost.bpf_cpu_millis},
+	        {"rss_bytes", cost.rss_bytes},
+	        {"map_bytes", cost.map_bytes},
+	        {"write_bytes_per_second", cost.write_bytes_per_second}};
+}
+
 Response failure(int code, const char* message) {
 	return {json{{"code", code}, {"error", message}}};
 }
@@ -208,13 +218,18 @@ Response ControlServer::handle(const json& body, agent::FactRuntime& facts) {
 	if (body.at("version") != 1 || !valid_id(body.at("request_id").get<std::string>()))
 		return failure(2, "invalid protocol version or request id");
 	const auto op = body.at("op").get<std::string>();
+	const auto cost = capture_cost(config_);
 	for (const auto& [key, _] : body.items()) {
 		if (key == "version" || key == "op" || key == "request_id" || key == "job" || key == "capture_id" ||
 		    key == "generation" ||
 		    ((op == "status" || op == "get-status" || op == "cancel" || op == "read-result") &&
 		     (key == "incident_id" || key == "revision")) ||
+		    (op == "read-index" &&
+		     (key == "incident_id" || key == "revision" || key == "cursor" || key == "limit")) ||
+		    (op == "cancel" && key == "confirm") ||
 		    (op == "snapshot" && (key == "before_ms" || key == "after_ms")) ||
-		    (op == "start-capture" && (key == "profile" || key == "ttl_ms" || key == "events_per_second")))
+		    (op == "start-capture" &&
+		     (key == "profile" || key == "ttl_ms" || key == "events_per_second" || cost.contains(key))))
 			continue;
 		return failure(2, "unsupported local control field");
 	}
@@ -228,14 +243,16 @@ Response ControlServer::handle(const json& body, agent::FactRuntime& facts) {
 			names.push_back("sdk");
 		return {json{{"code", 0},
 		             {"version", 1},
-		             {"minor_version", 0},
+		             {"minor_version", 1},
 		             {"job", o.job_id},
 		             {"capture_id", metadata_.session_id()},
 		             {"generation", metadata_.process_generation()},
 		             {"sources", names},
 		             {"config_digest", config_.digest},
+		             {"baseline_budget", cost},
 		             {"supported_features",
-		              {"status", "top", "snapshot", "start-capture", "get-status", "cancel", "read-result"}},
+		              {"status", "top", "snapshot", "start-capture", "get-status", "cancel", "read-result",
+		               "read-index", "confirm-cancel"}},
 		             {"effective_limits",
 		              {{"before_ms", r.history.count()},
 		               {"after_ms", 300000},
@@ -248,15 +265,17 @@ Response ControlServer::handle(const json& body, agent::FactRuntime& facts) {
 	    body.at("generation") != metadata_.process_generation())
 		return failure(3, "local capture scope changed");
 	const auto id = body.value("incident_id", "");
-	if ((!id.empty() && !valid_id(id)) || (body.contains("revision") && body.at("revision") != 1))
+	const auto revision = body.contains("revision") ? body.at("revision") : json(1u);
+	if ((!id.empty() && !valid_id(id)) || !revision.is_number_unsigned() || revision < 1 || revision > 32 ||
+	    (revision != 1 && (id.empty() || (op != "get-status" && op != "read-result" && op != "read-index"))))
 		return failure(2, "invalid incident or revision");
-	if ((op == "status" || op == "get-status") && !id.empty()) {
+	if ((op == "status" || op == "get-status") && !id.empty() && revision == 1) {
 		const auto state = history_.status(id);
 		if (state == "unknown")
 			return failure(2, "unknown incident id");
 		return {json{{"code", 0}, {"state", state}, {"incident_id", id}, {"revision", 1}}};
 	}
-	if (op == "status" || op == "get-status" || op == "top") {
+	if (id.empty() && (op == "status" || op == "get-status" || op == "top")) {
 		const auto stats = history_.stats();
 		const auto summary = tap_.summary();
 		const auto telemetry = facts.telemetry();
@@ -346,12 +365,26 @@ Response ControlServer::handle(const json& body, agent::FactRuntime& facts) {
 		if (!before.is_number_unsigned() || !after.is_number_unsigned() || before > r.history.count() ||
 		    after > 300000 || (starting && after < 1))
 			return failure(2, "capture interval outside local policy");
+		json constraints = json::object();
+		if (starting) {
+			for (const auto& [key, needed] : cost.items()) {
+				if (!body.contains(key))
+					continue;
+				if (!body.at(key).is_number_unsigned() || body.at(key) < needed)
+					return failure(3, "baseline exceeds resource ceiling");
+				constraints[key] = body.at(key);
+			}
+			std::lock_guard lock(usage_mutex_);
+			if (usage_.pressure != "normal" || usage_.host_budget.limited)
+				return failure(4, "capture admission under pressure");
+		}
 		if (agent::freeze_state(o.kill_file) != agent::FreezeState::active || facts.saturated())
 			return failure(4, "local capture unavailable under pressure");
 		const auto request_id = body.at("request_id").get<std::string>();
 		const auto incident = sha256_hex(recorder::scope_key(metadata_) + "/" + request_id);
 		const auto binding = op + "/" + request_id + "/" + before.dump() + "/" + after.dump() +
-		                     (starting ? "/" + body.at("events_per_second").dump() : "");
+		                     (starting ? "/" + body.at("events_per_second").dump() : "") +
+		                     (constraints.empty() ? "" : "/" + constraints.dump());
 		history_.pin(incident, sha256_hex(binding), milliseconds(before.get<int64_t>()),
 		             milliseconds(after.get<int64_t>()));
 		return {json{{"code", 0},
@@ -361,20 +394,28 @@ Response ControlServer::handle(const json& body, agent::FactRuntime& facts) {
 		             {"capture_id", metadata_.session_id()},
 		             {"generation", metadata_.process_generation()},
 		             {"profile", "baseline"},
+		             {"budget", cost},
 		             {"before_ms", before},
 		             {"after_ms", after},
 		             {"events_per_second", o.events_per_second}}};
 	}
 	if (op == "cancel") {
-		if (id.empty())
+		const auto confirm = body.value("confirm", false);
+		if (id.empty()) {
+			if (confirm)
+				return failure(2, "incident required for confirmed cancellation");
 			plans_.cancel();
-		else if (const auto state = history_.status(id); state == "published")
-			return {json{{"code", 0}, {"state", state}}};
-		else if (state != "unknown")
-			history_.cancel(id);
-		return {json{{"code", 0}, {"state", "cancel_requested"}}};
+			return {json{{"code", 0}, {"state", "cancel_requested"}}};
+		}
+		const auto state = history_.cancel_capture(id);
+		if (state == "unknown")
+			return failure(2, "unknown incident id");
+		return {json{{"code", 0},
+		             {"incident_id", id},
+		             {"revision", 1},
+		             {"state", !confirm && state == "cancelled" ? "cancel_requested" : state}}};
 	}
-	if (op == "read-result" && !id.empty()) {
+	if ((op == "read-result" || op == "read-index" || op == "get-status") && !id.empty()) {
 		const auto state = history_.status(id);
 		if (state == "unknown")
 			return failure(2, "unknown incident id");
@@ -382,18 +423,28 @@ Response ControlServer::handle(const json& body, agent::FactRuntime& facts) {
 			return failure(4, "publication exhausted retry budget");
 		if (state != "published")
 			return {json{{"code", 0}, {"state", state}}};
-		const auto path = r.state_dir / "incidents" / (id + ".r1.etrace");
-		auto fd = io::open(path, O_RDONLY);
-		const auto deadline = steady_clock::now() + 4s;
-		recorder::ArchiveReader reader(fd.get(), [&] {
-			if (steady_clock::now() >= deadline)
-				throw recorder::ArchiveLimit("result verification deadline exceeded");
-		});
-		const auto& meta = reader.metadata();
-		if (recorder::scope_key(meta) != recorder::scope_key(metadata_) || meta.incident_id() != id ||
-		    meta.revision() != 1)
-			return failure(3, "result outside local capture scope");
-		return {json{{"code", 0}, {"state", "published"}, {"incident_id", id}, {"revision", 1}}, std::move(fd)};
+		const auto limit = body.contains("limit") ? body.at("limit") : json(64u);
+		if (!limit.is_number_unsigned() || limit < 1 || limit > 128)
+			return failure(2, "page size must be between 1 and 128");
+		auto result =
+		        open_publication(r.state_dir, metadata_, id, revision.get<unsigned>(), body.value("cursor", ""),
+		                         op == "read-index" ? limit.get<unsigned>() : 0);
+		json reply{{"code", 0},
+		           {"state", state},
+		           {"incident_id", id},
+		           {"revision", revision},
+		           {"archive_id", result.digest}};
+		if (op == "read-result")
+			return {std::move(reply), std::move(result.file)};
+		if (op == "read-index") {
+			reply["frames"] = json::array();
+			for (const auto& frame : result.frames)
+				reply["frames"].push_back({{"ordinal", frame.ordinal},
+				                           {"bytes", frame.bytes},
+				                           {"kind", static_cast<int>(frame.kind)}});
+			reply["next_cursor"] = result.next_cursor;
+		}
+		return {std::move(reply)};
 	}
 	return failure(2, "unsupported local operation");
 }
@@ -430,6 +481,8 @@ void ControlServer::serve(std::stop_token stop, agent::FactRuntime& facts) {
 				reply = failure(2, "invalid control request");
 			} catch (const recorder::ArchiveLimit& e) {
 				reply = failure(4, e.what());
+			} catch (const recorder::AccessDenied& e) {
+				reply = failure(3, e.what());
 			} catch (const recorder::Conflict& e) {
 				reply = failure(2, e.what());
 			} catch (const Error& e) {

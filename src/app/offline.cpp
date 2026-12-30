@@ -41,7 +41,7 @@ Options parse(const std::string& name, const std::vector<std::string>& args, std
 	flags::FlagSet fs(name, err);
 	if (name == "merge") {
 		fs.string("manifest", o.manifest, "etrace.run/v1 inventory");
-		fs.string("coverage", o.coverage.file, "independent etrace.coverage/v1 receipt");
+		fs.string("coverage", o.coverage.file, "independent etrace.coverage/v1 or v2 receipt");
 		fs.string("coverage-sha256", o.coverage.sha256, "pinned SHA-256 of the independent receipt");
 		fs.string("previous", o.previous.file, "previous merged archive for a new immutable revision");
 		fs.string("previous-id", o.previous.archive_id, "expected archive_id of the prior merge");

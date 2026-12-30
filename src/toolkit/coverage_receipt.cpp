@@ -1,6 +1,9 @@
 #include "toolkit/coverage_receipt.h"
 
+#include <algorithm>
+#include <tuple>
 #include "platform/hex.h"
+#include "recorder/validate.h"
 #include "toolkit/inventory_document.h"
 #include "toolkit/replay_service.h"
 
@@ -45,7 +48,8 @@ CoverageReceipt::CoverageReceipt(const std::filesystem::path& path, const std::s
 		throw InvalidInput("coverage requires a pinned SHA-256 digest");
 	auto doc = inventory::read(path, digest);
 	const auto& j = doc.body;
-	if (!j.is_object() || j.size() != 5 || j.at("schema") != "etrace.coverage/v1" ||
+	const bool scoped = j.at("schema") == "etrace.coverage/v2";
+	if (!j.is_object() || j.size() != (scoped ? 6u : 5u) || (!scoped && j.at("schema") != "etrace.coverage/v1") ||
 	    j.at("inventory_digest") != run.digest)
 		throw InvalidInput("coverage receipt scope mismatch");
 	const auto& streams = j.at("streams");
@@ -56,7 +60,7 @@ CoverageReceipt::CoverageReceipt(const std::filesystem::path& path, const std::s
 	cutoff_ns_ = timestamp(j.at("received_cutoff_ns"));
 	size_t remaining = max_gaps;
 	for (const auto& s : streams) {
-		if (!s.is_object() || s.size() != 14 || !s.at("closed").is_boolean())
+		if (!s.is_object() || s.size() != (scoped ? 18u : 14u) || !s.at("closed").is_boolean())
 			throw InvalidInput("invalid coverage declaration");
 		Source source{};
 		source.rank = inventory::rank_number(s.at("rank"));
@@ -74,12 +78,77 @@ CoverageReceipt::CoverageReceipt(const std::filesystem::path& path, const std::s
 		if (!run.expected.contains(source.rank) || !is_lower_hex(source.archive_id, 64) ||
 		    source.last < source.first || source.persisted > source.last || sources_.contains(source.instance))
 			throw InvalidInput("invalid or duplicate required source");
+		if (scoped) {
+			source.stream_id = field(s, "stream_id");
+			source.generation = decimal(field(s, "generation"));
+			const auto received = field(s, "received_seq");
+			const auto through = received == "0" ? uint64_t{} : decimal(received);
+			if (through > source.last || through < source.persisted)
+				throw InvalidInput("impossible coverage persistence frontier");
+			if (field(s, "termination") != "natural_completion" || through != source.last)
+				block(source, "coverage_unconfirmed_termination");
+			if (observer_ == source.instance || observer_ == source.session_id ||
+			    observer_ == source.provider)
+				throw InvalidInput("coverage receipt must be independent of producers");
+		}
 		by_rank_.emplace(source.rank, source.instance);
 		auto id = source.instance;
 		sources_.emplace(std::move(id), std::move(source));
 	}
+	if (!scoped)
+		return;
+	const auto& proof = j.at("authority");
+	const auto& members = proof.at("members");
+	if (!proof.is_object() || proof.size() != 10 || field(proof, "tenant") != run.tenant ||
+	    field(proof, "job_id") != run.job_id || field(proof, "run_id") != run.run_id ||
+	    field(proof, "group_uuid") != run.group_uuid || field(proof, "membership_epoch") != run.membership_epoch ||
+	    !members.is_array() || members.empty() || members.size() > max_sources)
+		throw InvalidInput("authority membership scope mismatch");
+	authority_.set_membership_ref(field(proof, "membership_ref"));
+	authority_.set_ownership_ref(field(proof, "ownership_ref"));
+	authority_.set_begin_ns(timestamp(proof.at("begin_ns")));
+	authority_.set_end_ns(timestamp(proof.at("end_ns")));
+	authority_.set_members(static_cast<uint32_t>(members.size()));
+	if (authority_.begin_ns() >= authority_.end_ns() || authority_.end_ns() > cutoff_ns_)
+		throw InvalidInput("invalid authority cut");
+	std::set<std::string> devices;
+	std::set<std::tuple<std::string, std::string, uint32_t>> processes;
+	for (const auto& item : members) {
+		const auto rank = inventory::rank_number(item.at("rank"));
+		if (!item.is_object() || item.size() != 11 || !run.expected.contains(rank))
+			throw InvalidInput("unexpected authority member");
+		const auto host = field(item, "host_id");
+		const auto boot = field(item, "boot_id");
+		const auto authorization = field(item, "authorization_ref");
+		Owner owner{inventory::rank_number(item.at("target_pid")), field(item, "device"),
+		            field(item, "process_generation"), decimal(field(item, "generation"))};
+		if (!owner.pid || observer_ == host || !processes.emplace(host, boot, owner.pid).second ||
+		    !devices.insert(owner.device).second || !owners_.emplace(rank, owner).second)
+			throw InvalidInput("duplicate or invalid exclusive device owner");
+		const auto begin = timestamp(item.at("owner_begin_ns")), end = timestamp(item.at("owner_end_ns"));
+		if (begin >= end)
+			throw InvalidInput("invalid ownership interval");
+		if (begin > authority_.begin_ns() || end < authority_.end_ns() || field(item, "mode") != "exclusive")
+			blockers_.insert("coverage_ownership_incomplete");
+		const auto it = run.inputs.find(rank);
+		if (it == run.inputs.end() || !declares(rank)) {
+			blockers_.insert("coverage_member_incomplete");
+			continue;
+		}
+		const auto& expected = it->second;
+		if (host != expected.host_id || boot != expected.boot_id ||
+		    owner.process_generation != expected.process_generation || owner.device != expected.device ||
+		    owner.generation != expected.generation || authorization != expected.authorization_ref)
+			throw InvalidInput("authority and rank inventory disagree");
+	}
+	if (members.size() != run.expected.size())
+		blockers_.insert("coverage_member_incomplete");
 } catch (const Json::exception&) {
 	throw InvalidInput("invalid coverage receipt JSON");
+}
+
+bool CoverageReceipt::verified_cut() const {
+	return verified_cut_;
 }
 
 bool CoverageReceipt::declares(uint32_t rank) const {
@@ -93,6 +162,27 @@ void CoverageReceipt::block(Source& source, const char* reason) {
 
 void CoverageReceipt::bind(const Member& member, const recorder::ArchiveReader& reader, const ClockSamples& clocks) {
 	const auto& meta = reader.metadata();
+	if (!owners_.empty()) {
+		auto owner = owners_.find(member.rank);
+		if (owner == owners_.end()) {
+			blockers_.insert("coverage_member_incomplete");
+		} else if (owner->second.pid != meta.target_pid() ||
+		           owner->second.process_generation != meta.process_generation()) {
+			throw InvalidInput("authority process identity mismatch");
+		}
+		if (meta.effective_policy().empty())
+			blockers_.insert("coverage_missing_capture_policy");
+		for (const auto& frame : reader.index().frames()) {
+			if (frame.kind() != recorder::pb::COVERAGE_LEDGER)
+				continue;
+			recorder::pb::CoverageLedger ledger;
+			recorder::validation::parse(ledger, reader.read(frame.ordinal()));
+			if (ledger.interrupted() || ledger.gaps_size() || ledger.persisted() != ledger.archived() ||
+			    std::ranges::any_of(ledger.streams(),
+			                        [](const auto& stream) { return stream.lost() != 0; }))
+				blockers_.insert("coverage_input_loss");
+		}
+	}
 	const auto [begin, end] = by_rank_.equal_range(member.rank);
 	for (auto it = begin; it != end; ++it) {
 		auto& s = sources_.at(it->second);
@@ -110,6 +200,43 @@ void CoverageReceipt::bind(const Member& member, const recorder::ArchiveReader& 
 			block(s, "coverage_open_stream");
 		s.bound = true;
 	}
+}
+
+void CoverageReceipt::observe_owner(const recorder::pb::FrameEntry& frame, const causality::v1::Event& event,
+                                    Source& source) {
+	const auto it = owners_.find(source.rank);
+	if (it == owners_.end())
+		return;
+	auto& owner = it->second;
+	if (source.generation != frame.generation() || source.stream_id != frame.stream_id())
+		throw InvalidInput("coverage stream generation mismatch");
+	if (!causality::valid(event))
+		block(source, "coverage_invalid_event");
+	if (event.has_execution_scope()) {
+		const auto& scope = event.execution_scope();
+		if (scope.host_tgid() != owner.pid ||
+		    std::to_string(scope.process().generation()) != owner.process_generation)
+			throw InvalidInput("coverage event process mismatch");
+	}
+	auto device = [&](const causality::v1::Identity& id) {
+		if (id.kind() != "gpu" || !causality::stable(id)) {
+			block(source, "coverage_unsupported_device");
+			return;
+		}
+		if (id.scope() != event.host_id() || id.opaque_id() != owner.device ||
+		    id.generation() != owner.generation)
+			throw InvalidInput("coverage device owner mismatch");
+		owner.device_observed = true;
+	};
+	for (const auto& id : event.resources())
+		if (id.kind() == "gpu" || id.kind() == "gpu_partition")
+			device(id);
+	if (event.collective().has_device())
+		device(event.collective().device());
+	if (event.execution_scope().has_device())
+		device(event.execution_scope().device());
+	if (event.execution_scope().has_physical_device())
+		device(event.execution_scope().physical_device());
 }
 
 void CoverageReceipt::observe(uint32_t rank, const recorder::pb::FrameEntry& frame, const causality::v1::Event& event,
@@ -142,13 +269,18 @@ void CoverageReceipt::observe(uint32_t rank, const recorder::pb::FrameEntry& fra
 			report(pulse.source(), "coverage_persistence_mismatch");
 	}
 	auto it = sources_.find(event.id().source_instance());
-	if (it == sources_.end())
+	if (it == sources_.end()) {
+		if (!owners_.empty())
+			blockers_.insert("coverage_undeclared_source");
 		return;
+	}
 	auto& s = it->second;
 	if (rank != s.rank || event.provider() != s.provider)
 		throw InvalidInput("coverage event source mismatch");
 	if (frame.session_id() != s.session_id)
 		block(s, "coverage_frame_session_mismatch");
+	if (!owners_.empty())
+		observe_owner(frame, event, s);
 	const auto latest = clocks.latest_receive_time(frame.received_end_ns());
 	if (!latest || !clocks.latest_receive_time(frame.received_begin_ns()))
 		block(s, "coverage_receive_time_unknown");
@@ -189,6 +321,8 @@ void CoverageReceipt::finish(recorder::pb::CoverageLedger& ledger, recorder::pb:
 		    stream.termination() == "sequence_gap")
 			block(s, "coverage_sequence_mismatch");
 		stream.set_session_id(s.session_id);
+		if (s.generation)
+			stream.set_generation(s.generation);
 		stream.set_clock_epoch(s.epoch);
 		stream.set_persisted_through(s.persisted);
 		stream.set_cutoff_ns(cutoff_ns_);
@@ -200,6 +334,14 @@ void CoverageReceipt::finish(recorder::pb::CoverageLedger& ledger, recorder::pb:
 	}
 	if (!sources_.empty())
 		blockers_.insert("coverage_missing_source");
+	if (!owners_.empty()) {
+		*result.mutable_authority() = authority_;
+		if (!gaps.empty() || !provenance.missing_ranks().empty())
+			blockers_.insert("coverage_incomplete_input");
+		for (const auto& [rank, owner] : owners_)
+			if (!owner.device_observed)
+				blockers_.insert("coverage_unobserved_device");
+	}
 	result.set_matched_streams(static_cast<uint32_t>(matches.size()));
 	if (blockers_.empty()) {
 		for (auto span : causality::common_coverage(matches)) {
@@ -209,6 +351,16 @@ void CoverageReceipt::finish(recorder::pb::CoverageLedger& ledger, recorder::pb:
 		}
 		if (result.intervals().empty())
 			blockers_.insert("coverage_empty_intersection");
+		else if (!owners_.empty()) {
+			verified_cut_ = std::ranges::any_of(result.intervals(), [&](const auto& interval) {
+				return interval.begin_ns() <= authority_.begin_ns() &&
+				       interval.end_ns() >= authority_.end_ns();
+			});
+			if (!verified_cut_) {
+				result.clear_intervals();
+				blockers_.insert("coverage_cut_not_contiguous");
+			}
+		}
 	}
 	for (const auto& reason : blockers_) {
 		result.add_blockers(reason);

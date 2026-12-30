@@ -8,6 +8,7 @@
 #include <future>
 #include <thread>
 
+#include "capture/publication.h"
 #include "recorder/history.h"
 #include "recorder/segment.h"
 
@@ -39,6 +40,58 @@ public:
 		return ids;
 	}
 };
+
+TEST_F(HistoryTest, RevisionChainAndIndexCursorRemainBoundToOriginalIncident) {
+	History history(options, meta);
+	history.append(pb::BATCH, batch("first"), "first");
+	history.append(pb::BATCH, batch("second"), "second");
+	history.pin("job", "request", 1s, 0ms);
+	auto path = history.publish("job");
+	auto first = capture::open_publication(dir, meta, "job", 1, "", 1);
+	ASSERT_EQ(first.frames.size(), 1u);
+	ASSERT_FALSE(first.next_cursor.empty());
+	auto second = capture::open_publication(dir, meta, "job", 1, first.next_cursor, 1);
+	ASSERT_EQ(second.frames.size(), 1u);
+	EXPECT_GT(second.frames[0].ordinal, first.frames[0].ordinal);
+	auto revised = ArchiveReader(path).metadata();
+	revised.set_revision(2);
+	revised.add_parent_digests(first.digest);
+	fs::create_directory(dir / "revisions");
+	ArchiveWriter out(dir / "revisions/job.r2.etrace", revised);
+	out.finish();
+	auto result = capture::open_publication(dir, meta, "job", 2, "", 0);
+	EXPECT_GE(result.file.get(), 0);
+	EXPECT_NE(result.digest, first.digest);
+	EXPECT_THROW(capture::open_publication(dir, meta, "job", 2, first.next_cursor, 1), Conflict);
+	auto other = meta;
+	other.set_tenant("other");
+	EXPECT_THROW(capture::open_publication(dir, other, "job", 1, "", 0), AccessDenied);
+}
+
+TEST_F(HistoryTest, DurableWithdrawalSurvivesRestartAndCannotReArm) {
+	options.history_bytes = 4 << 20;
+	{
+		History history(options, meta);
+		EXPECT_EQ(history.cancel_capture("missing"), "unknown");
+		history.pin("job", "request", 0ms, 1s);
+		const auto path = dir / "pins/job.pin";
+		fs::copy_file(path, dir / "saved");
+		EXPECT_EQ(history.cancel_capture("job"), "cancelled");
+		EXPECT_EQ(history.cancel_capture("job"), "cancelled");
+		fs::copy_file(dir / "saved", path);
+	}
+	History recovered(options, meta);
+	EXPECT_EQ(recovered.status("job"), "cancelled");
+	EXPECT_EQ(recovered.cancel_capture("job"), "cancelled");
+	recovered.pin("job", "request", 0ms, 1s);
+	EXPECT_THROW(recovered.pin("job", "different", 0ms, 1s), Conflict);
+	EXPECT_TRUE(recovered.ready().empty());
+	EXPECT_EQ(recovered.stats().pins, 0u);
+	EXPECT_THROW(recovered.publish("job"), Error);
+	recovered.pin("other", "request", 0ms, 0ms);
+	recovered.publish("other");
+	EXPECT_EQ(recovered.cancel_capture("other"), "published");
+}
 
 TEST_F(HistoryTest, SingleWriterPrivateJobScopeAndDuplicateKeys) {
 	{

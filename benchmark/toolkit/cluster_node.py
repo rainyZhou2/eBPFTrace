@@ -3,6 +3,7 @@
 """One scheduler-launched Linux task. Authorization and target are fixed before listening."""
 
 import argparse
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import resource
@@ -14,6 +15,8 @@ import sys
 import time
 
 from scheduler import PHASES, endpoint, receive, request_for, validate, inventory, slot
+from scheduler_tls import Endpoints, timeout
+from bundle_transfer import ATTEMPTS, CHUNK, PROTOCOL, chunk_request, file_identity, send_chunk
 from allocation import private, read_json
 from bounded import execute
 from assurance import digest, encoded, file_digest, number, parse, read, require, save, sha
@@ -69,13 +72,17 @@ class Recorder:
         self.manifest = directory / (self.prefix + ".inventory.json")
         self.child = None
         self.sealed = {}
+        self.bundle_identity = None
+        self.inventory_digest = None
+        self.attempts = {}
         self.receipts = {}
         self.phase = 0
 
     def check_budget(self):
         if self.budget is not None:
             require(
-                self.budget.is_absolute() and not self.budget.is_symlink()
+                self.budget.is_absolute()
+                and not self.budget.is_symlink()
                 and file_digest(self.budget, 65536) == self.plan["config_digest"],
                 "host budget identity mismatch",
             )
@@ -137,6 +144,7 @@ class Recorder:
     def seal(self):
         require(self.child.wait(timeout=max(0, self.deadline - time.monotonic())) == 0, "recorder failed")
         self.validate_target()
+        before = file_identity(self.bundle.lstat())
         code, data = execute(
             [self.binary, "inspect", "--input", str(self.bundle), "--verify"],
             b"",
@@ -153,17 +161,46 @@ class Recorder:
             and all(meta[k] == self.plan[k] for k in ("run_id", "job_id", "tenant"))
             and meta["host_id"] == self.target.get("host_id", self.node)
             and meta["boot_id"] == self.target["boot_id"]
+            and number(meta["rank"], "rank") == self.target["rank"]
             and str(meta["process_generation"]) == str(self.target["process_birth"])
-            and meta["inventory_digest"] == file_digest(self.manifest),
+            and meta["inventory_digest"] == self.inventory_digest == file_digest(self.manifest),
             "archive identity mismatch",
         )
         self.sealed = dict(
             verified=True,
             bundle_digest=file_digest(self.bundle, self.plan["max_capture_bytes"]),
-            size_bytes=self.bundle.stat().st_size,
+            size_bytes=before[-1],
         )
+        self.bundle_identity = file_identity(self.bundle.lstat())
+        require(self.bundle_identity == before, "bundle changed during inspection")
         save(self.directory / (self.prefix + ".sealed.json"), self.sealed)
         return self.sealed
+
+    def fetch(self, client, request):
+        require(
+            self.lease.get("download") is True
+            and "Collect" in self.receipts
+            and "Close" not in self.receipts
+            and time.time_ns() < self.lease["expires_ns"],
+            "download not permitted",
+        )
+        expected = chunk_request(
+            self.plan,
+            self.target,
+            self.duration,
+            self.key,
+            self.inventory_digest,
+            self.sealed,
+            request["offset"],
+        )
+        require(encoded(request) == encoded(expected), "unapproved chunk")
+        offset = expected["offset"]
+        attempts = self.attempts.get(offset, 0)
+        require(attempts < ATTEMPTS, "request budget exhausted")
+        self.attempts[offset] = attempts + 1
+        send_chunk(
+            client, expected, self.bundle, self.bundle_identity, min(self.deadline, time.monotonic() + 5)
+        )
 
     def respond(self, request):
         phase = request["phase"]
@@ -195,9 +232,12 @@ class Recorder:
             )
         elif phase == "Arm":
             self.validate_target()
-            require(shutil.disk_usage(self.directory).free >= self.local_count * self.plan["max_capture_bytes"], "disk full")
+            require(
+                shutil.disk_usage(self.directory).free >= self.local_count * self.plan["max_capture_bytes"],
+                "disk full",
+            )
             save(self.directory / (self.prefix + ".reservation.json"), request)
-            save(self.manifest, inventory(self.plan))
+            self.inventory_digest = save(self.manifest, inventory(self.plan))
             receipt.update(reserved=True, expires_ns=self.plan["expires_ns"])
         elif phase == "Capture":
             self.start()
@@ -210,6 +250,8 @@ class Recorder:
                 "corrupt bundle",
             )
             receipt.update(self.sealed)
+            if self.lease.get("download") is True:
+                receipt.update(protocol=PROTOCOL, inventory_digest=self.inventory_digest)
         elif phase == "Close":
             self.stop()
             receipt.update(restored=True, remaining_processes=0)
@@ -219,45 +261,85 @@ class Recorder:
         return receipt
 
 
-def serve(root, recorder):
-    path = endpoint(private(root), recorder.slot)
+@contextmanager
+def listener(root, allocation):
+    if isinstance(root, Endpoints):
+        with root.listen(allocation) as server:
+            yield server
+        return
+    path = endpoint(private(root), allocation)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
         server.bind(str(path))
         try:
             path.chmod(0o600)
             server.listen(4)
-            for _ in range(2 * len(PHASES)):
-                remaining = recorder.deadline - time.monotonic()
-                if remaining <= 0:
-                    raise TimeoutError("expired allocation")
-                server.settimeout(remaining)
+            yield server
+        finally:
+            path.unlink()
+
+
+def serve(root, recorder):
+    controls = 2 * len(PHASES)
+    chunks = ATTEMPTS * ((recorder.plan["max_capture_bytes"] + CHUNK - 1) // CHUNK)
+    try:
+        with listener(root, recorder.slot) as server:
+            while controls:
+                server.settimeout(timeout(recorder.deadline))
                 client, _ = server.accept()
+                deadline = min(recorder.deadline, time.monotonic() + 5)
+                if isinstance(root, Endpoints):
+                    try:
+                        with client:
+                            client = root.authenticate(client, recorder.slot, deadline, server=True)
+                    except OSError as error:
+                        print(f"scheduler authentication failed ({type(error).__name__})", file=sys.stderr)
+                        controls -= 1
+                        continue
                 with client:
-                    request = receive(client, min(recorder.deadline, time.monotonic() + 5))
+                    try:
+                        request = receive(client, deadline)
+                    except (OSError, ValueError, RecursionError) as error:
+                        print(f"invalid scheduler frame ({type(error).__name__})", file=sys.stderr)
+                        controls -= 1
+                        continue
+                    if request.get("phase") == "Fetch":
+                        if chunks == 0:
+                            controls -= 1
+                            continue
+                        chunks -= 1
+                        try:
+                            recorder.fetch(client, request)
+                        except (OSError, KeyError, TypeError, ValueError, RecursionError) as error:
+                            print(f"bundle request rejected ({type(error).__name__})", file=sys.stderr)
+                        continue
+                    controls -= 1
                     receipt = recorder.respond(request)
-                    client.settimeout(2)
+                    client.settimeout(min(2, timeout(recorder.deadline)))
                     client.sendall(encoded(receipt))
                     if receipt["phase"] == "Close":
                         return
             raise ValueError("request budget exhausted")
-        finally:
-            try:
-                recorder.stop()
-            finally:
-                path.unlink()
+    finally:
+        recorder.stop()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    for flag in ("cluster-plan", "lease", "binary", "directory", "socket-root"):
+    for flag in ("cluster-plan", "lease", "binary", "directory"):
         parser.add_argument("--" + flag, type=Path, required=True)
+    transport = parser.add_mutually_exclusive_group(required=True)
+    transport.add_argument("--socket-root", type=Path)
+    transport.add_argument("--scheduler-tls", type=Path)
     args = parser.parse_args()
     os.umask(0o077)
     try:
-        serve(
-            args.socket_root,
-            Recorder(parse(read(args.cluster_plan)), read_json(args.lease), args.binary, args.directory),
+        recorder = Recorder(
+            parse(read(args.cluster_plan)), read_json(args.lease), args.binary, args.directory
         )
+        root = args.socket_root
+        if args.scheduler_tls:
+            root = Endpoints(args.scheduler_tls, recorder.key, [recorder.slot], server=True)
+        serve(root, recorder)
     except (OSError, TypeError, KeyError, ValueError, IndexError, subprocess.SubprocessError) as error:
         print(f"scheduler task failed ({type(error).__name__})", file=sys.stderr)
         return 1

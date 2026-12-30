@@ -35,7 +35,9 @@ struct History::Impl {
 		std::string request_id;
 		bool same_scope;
 	};
-	std::map<std::string, Publication> published;
+	std::map<std::string, Publication> published, withdrawals;
+	static constexpr size_t max_withdrawals = 4096;
+	void restore_withdrawals();
 	std::string publishing;
 	std::set<std::string> gaps;
 	uint64_t writer = 0, seq = 0;

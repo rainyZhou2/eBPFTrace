@@ -87,6 +87,14 @@ void bind_revision(const PreviousMerge& previous, const causality::SolveBudget& 
 	    (!next.has_coverage() || parent.coverage().observer() != next.coverage().observer() ||
 	     parent.coverage().received_cutoff_ns() > next.coverage().received_cutoff_ns()))
 		throw InvalidInput("receipt authority changed or cutoff regressed");
+	if (parent.coverage().has_authority()) {
+		const auto& prior_cut = parent.coverage().authority();
+		const auto& next_cut = next.coverage().authority();
+		if (prior_cut.membership_ref() != next_cut.membership_ref() ||
+		    prior_cut.ownership_ref() != next_cut.ownership_ref() ||
+		    prior_cut.begin_ns() != next_cut.begin_ns() || prior_cut.end_ns() != next_cut.end_ns())
+			throw InvalidInput("cannot drop or replace the authority scope of a prior cut");
+	}
 	auto members = prior_members(prior, inventory, parent);
 	for (const auto& m : inventory.members()) {
 		auto it = members.find(m.rank());

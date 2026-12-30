@@ -86,7 +86,7 @@ History::Impl::Impl(HistoryOptions opts, pb::CaptureMetadata meta)
 	lock = io::open(dir / ".lock", O_CREAT | O_RDWR);
 	if (::flock(lock.get(), LOCK_EX | LOCK_NB))
 		io::fail("exclusive recorder lock");
-	for (const char* area : {"wal", "history", "pins", "incidents", "quarantine", "work"})
+	for (const char* area : {"wal", "history", "pins", "incidents", "withdrawals", "quarantine", "work"})
 		ensure_directory(dir / area);
 	refill = monotonic_ns();
 	tokens = options.write_bytes_per_second;

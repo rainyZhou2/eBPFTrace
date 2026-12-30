@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Scoped protocol for already-authorized recording tasks."""
 
+from contextlib import contextmanager
 import os
 from pathlib import Path
 import re
@@ -11,6 +12,7 @@ import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "diagnosis"))
 from assurance import digest, encoded, identity, number, parse, require, sha
+from scheduler_tls import Endpoints, timeout
 
 PHASES = ("Prepare", "Arm", "Capture", "Seal", "Collect", "Close")
 MAX_FRAME = 65536
@@ -84,6 +86,20 @@ def private_socket(path):
     )
 
 
+@contextmanager
+def connection(root, allocation, deadline):
+    if isinstance(root, Endpoints):
+        with root.connect(allocation, deadline) as client:
+            yield client
+        return
+    path = endpoint(root, allocation)
+    private_socket(path)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+        client.settimeout(timeout(deadline))
+        client.connect(str(path))
+        yield client
+
+
 def receive(connection, deadline):
     raw = bytearray()
     while len(raw) <= MAX_FRAME:
@@ -103,23 +119,17 @@ def receive(connection, deadline):
     raise ValueError("scheduler frame too large")
 
 
-def request_for(plan, target, duration, phase, plan_digest):
+def request_for(plan, target, duration, phase, plan_digest, **fields):
     request = {field: plan[field] for field in HEADERS}
-    request.update(target=target, duration_s=duration, phase=phase, plan_digest=plan_digest)
+    request.update(target=target, duration_s=duration, phase=phase, plan_digest=plan_digest, **fields)
     request["request_id"] = digest(encoded(request))
     return request
 
 
 def exchange(root, request, deadline, allocation=None):
     node, phase = request["target"]["node_uid"], request["phase"]
-    path = endpoint(root, allocation or node)
-    private_socket(path)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError("phase deadline")
-        client.settimeout(remaining)
-        client.connect(str(path))
+    with connection(root, allocation or node, deadline) as client:
+        client.settimeout(timeout(deadline))
         client.sendall(encoded(request))
         row = receive(client, deadline)
     require(
@@ -168,7 +178,6 @@ def inventory(plan):
                 rank=row["rank"],
                 boot_id=row["boot_id"],
                 process_generation=str(row["process_birth"]),
-                generation="1",
                 file=f"rank-{row['rank']}.etrace",
             )
             for row in members

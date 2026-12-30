@@ -22,6 +22,7 @@ struct Options {
 	int top = 20;
 	std::string out = "etrace-report.html";
 	std::string pprof;
+	std::string bundle;
 	std::vector<std::string> debuginfod;
 	std::string proc_root = "/proc";
 	bool verbose = false;

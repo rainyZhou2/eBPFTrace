@@ -1,0 +1,60 @@
+#pragma once
+
+#include <atomic>
+#include <deque>
+#include <mutex>
+#include <semaphore>
+
+#include "platform/log.h"
+
+#include "capture/local_config.h"
+#include "capture/static_grant.h"
+
+namespace etrace::capture {
+
+class LocalPlanStore {
+public:
+	LocalPlanStore(const LocalConfig& config, recorder::History& history, log::Logger logger,
+	               const recorder::pb::CaptureMetadata& target = {});
+	void committed(const causality::v1::FactBatch& batch);
+	void work(std::stop_token stop);
+	causality::v1::PlanAssignment current(const causality::v1::PlanRequest& request);
+	void outcome(const causality::v1::PlanOutcome& outcome);
+	void cancel();
+	void pressure(bool high);
+	uint64_t rejected() const { return rejected_.load(); }
+	uint64_t triggered() const { return triggered_.load(); }
+
+private:
+	using Clock = std::chrono::steady_clock;
+	using Assignment = causality::v1::PlanAssignment;
+	struct Task {
+		std::string id;
+		std::vector<causality::v1::FactBatch> facts;
+		causality::v1::DiagnosisRequest request;
+		uint64_t generation;
+	};
+	void propose(const Task& task, std::stop_token stop);
+	void persist(const Assignment& grant);
+	void revoke(const std::string& expected);
+	Assignment checked();
+	const LocalConfig& config_;
+	StaticGrantGate permits_;
+	recorder::History& history_;
+	log::Logger log_;
+	std::mutex mutex_;
+	std::atomic<uint64_t> rejected_{0}, triggered_{0};
+	bool pressure_ = false;
+	uint64_t generation_ = 0;
+	Assignment grant_;
+	std::string permit_id_;
+	Clock::time_point deadline_{};
+	std::optional<Task> task_;
+	size_t bytes_ = 0, events_ = 0;
+	std::deque<causality::v1::FactBatch> evidence_;
+	std::deque<std::pair<int64_t, std::string>> incidents_;
+	bool applied_ = false;
+	std::binary_semaphore changes_{1};
+};
+
+}  // namespace etrace::capture

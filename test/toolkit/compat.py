@@ -1,0 +1,118 @@
+"""Exercise the public commands in a disposable directory."""
+
+import argparse
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import tempfile
+
+from semantic_diff import compare
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("--baseline", type=Path)
+    args = parser.parse_args()
+    binary = args.binary.resolve()
+    golden = Path(__file__).resolve().parent / "golden" / "wait.etrace"
+
+    def run(*cmd, code=0, exe=binary):
+        proc = subprocess.run([exe, *cmd], capture_output=True, timeout=20)
+        if proc.returncode != code:
+            raise RuntimeError(f"{cmd}: {proc.returncode} {proc.stderr[:512]!r}")
+        return proc.stdout
+
+    assert compare({"edges": [1, 2, 1]}, {"edges": [2, 1, 1]}) is None
+    assert compare({"edges": [1, 2, 1]}, {"edges": [2, 1]})
+    assert compare({"metric": None}, {"metric": 0})
+    assert compare({"nodes": [1, 2]}, {"nodes": [2, 1]})
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        f = root / golden.name
+        shutil.copyfile(golden, f)
+        info = json.loads(run("inspect", "--input", f, "--verify"))
+        assert info["verified"] and not info["provenance_verified"]
+        report = json.loads(run("analyze", "--input", f))
+        with f.open("rb") as stream:
+            fd = stream.fileno()
+            for size, code in ((f.stat().st_size, 0), (f.stat().st_size - 1, 4)):
+                req = [binary, "analyze", "--input-fd", str(fd), "--max-input-bytes", str(size)]
+                response = subprocess.run(req, pass_fds=[fd], capture_output=True, timeout=10)
+                assert response.returncode == code, response.stderr
+                if code == 0:
+                    assert json.loads(response.stdout) == report
+        run("analyze", "--input", f, "--input-fd", "3", code=2)
+        assert report["observations"][0]["duration_ns"] == "84000000"
+        assert report["metrics"]["peer_gpu_impact_ns"] is None
+        assert report["explanations"][0]["decision"] == "interval_only"
+        assert report["explanations"][0]["claim_id"] in {c["claim_id"] for c in report["claims"]}
+        hops = report["observations"][0]["original_wait"]["hops"]
+        assert [hop["grade"] for hop in hops] == ["OBSERVED", "INFERRED"]
+        run("analyze", "--input", f, "--require-complete", code=5)
+        run("analyze", "--input", f, "--window", "1", code=2)
+        target = root / "target.json"
+        target.write_text(json.dumps(report["target"]))
+        run("analyze", "--input", f, "--target", target, code=2)
+        derived = json.loads(run("analyze", "--input", f, "--derive", "--target", target))
+        assert derived["derived"] and derived["input_digest"] == report["input_digest"]
+        target.write_text("{}")
+        run("analyze", "--input", f, "--derive", "--target", target, code=2)
+        regression = root / "regression.etrace"
+        run("export", "--input", f, "--format", "regression-archive", "--out", regression)
+        bundle = json.loads(run("inspect", "--input", regression, "--verify"))
+        assert bundle["frames"]["EXPLANATION_INDEX"] == bundle["frames"]["REPLAY_RECEIPT"] == "1"
+        cached = root / "cached.json"
+        run("export", "--input", f, "--format", "saved-diagnosis-json", "--out", cached, code=3)
+        run("export", "--input", regression, "--format", "saved-diagnosis-json", "--out", cached)
+        snapshot = json.loads(cached.read_bytes())
+        assert not snapshot["provenance_verified"]
+        assert compare(snapshot["diagnosis"], report["windows"][0]["diagnosis"]) is None
+        assert json.loads(run("analyze", "--input", regression))["windows"] == report["windows"]
+        window = root / "window.pb"
+        run("export", "--input", f, "--window", "0", "--format", "window-pb", "--out", window)
+        raw = run("causality-replay", "--input", window)
+        assert compare(json.loads(raw), report["windows"][0]["diagnosis"]) is None
+        if args.baseline:
+            baseline = run("causality-replay", "--input", window, exe=args.baseline)
+            assert compare(json.loads(raw), json.loads(baseline)) is None
+        assert not window.stat().st_mode & 0o077
+        html = root / "report.html"
+        run("report", "--input", f, "--out", html)
+        first = html.read_bytes()
+        assert b"84000000" in first and b"<script" not in first
+        run("report", "--input", f, "--out", html, code=1)
+        assert html.read_bytes() == first
+        reduced = root / "private.etrace"
+        run("export", "--input", f, "--out", reduced, "--format", "redacted-archive")
+        assert b"node-a" not in reduced.read_bytes()
+        assert json.loads(run("analyze", "--input", reduced, "--derive"))["status"] == "PARTIAL"
+        before = json.loads(run("compare", "--before", f, "--after", f))
+        assert before["gain_ns"] is None
+        assert "same_archive" in before["missing_evidence"]
+        assert before["dimensions"]["driver"] == "unknown"
+        assert before["dimensions"]["metric_semantics_version"] == "equal"
+        manifest = root / "inventory.json"
+        inv = dict(schema="etrace.run/v1", tenant="lab", job_id="train-42.1",
+                   run_id="synthetic-run", group_uuid="world", membership_epoch="3",
+                   expected_ranks=[0, 1], inputs=[dict(host_id="node-a", file=f.name, rank=0)])
+        manifest.write_text(json.dumps(inv))
+        merged = root / "merged.etrace"
+        receipt = json.loads(run("merge", "--manifest", manifest, "--out", merged))
+        assert receipt["provenance"]["missing_ranks"] == [1]
+        assert json.loads(run("analyze", "--input", merged))["status"] == "PARTIAL"
+        manifest.write_text('{"tenant":"other",' + json.dumps(inv)[1:])
+        run("merge", "--manifest", manifest, "--out", root/"duplicate.etrace", code=2)
+        inv["inputs"][0]["file"] = "../wait.etrace"
+        manifest.write_text(json.dumps(inv))
+        run("merge", "--manifest", manifest, "--out", root/"unsafe.etrace", code=2)
+        inv["inputs"][0]["file"] = "link.etrace"
+        (root / "link.etrace").symlink_to(f)
+        manifest.write_text(json.dumps(inv))
+        run("merge", "--manifest", manifest, "--out", root/"link-out.etrace", code=2)
+    print("offline replay, compatibility, missing evidence and merge checks passed")
+
+
+if __name__ == "__main__":
+    main()

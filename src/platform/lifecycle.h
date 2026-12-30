@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <functional>
 #include <memory>
 #include <stop_token>
@@ -54,9 +55,11 @@ public:
 	SignalWatcher& operator=(const SignalWatcher&) = delete;
 
 	std::stop_token token() const { return source_.get_token(); }
+	bool interrupted() const { return interrupted_.load(); }
 
 private:
 	std::stop_source source_;
+	std::atomic<bool> interrupted_{false};
 	std::jthread waiter_;
 };
 

@@ -12,7 +12,7 @@ void decode_fields(config::Fields& f, Options& o) {
 	                                                                                            o.debuginfod);
 }
 
-Processor::Processor(std::unique_ptr<symbol::Resolver> r, std::unique_ptr<symbol::Debuginfod> d)
+Processor::Processor(std::unique_ptr<symbol::Resolver> r, std::unique_ptr<symbol::DebugFinder> d)
     : debuginfod_(std::move(d)), r_(std::move(r)) {}
 
 std::unique_ptr<Processor> Processor::from_options(const Options& o, const Deps& deps) {
@@ -21,10 +21,14 @@ std::unique_ptr<Processor> Processor::from_options(const Options& o, const Deps&
 	rc.process_cache = o.process_cache;
 	rc.process_ttl = o.process_ttl;
 	rc.elf_cache = o.elf_cache;
-	std::unique_ptr<symbol::Debuginfod> d;
+	std::unique_ptr<symbol::DebugFinder> d;
 	if (!o.debuginfod.urls.empty()) {
+#ifdef ETRACE_LOCAL_ONLY
+		throw Error("debuginfod is unavailable in the local tool");
+#else
 		d = std::make_unique<symbol::Debuginfod>(o.debuginfod, deps.log, deps.registry);
 		rc.debug = d.get();
+#endif
 	}
 	auto r = std::make_unique<symbol::ProcResolver>(rc);
 	return std::make_unique<Processor>(std::move(r), std::move(d));

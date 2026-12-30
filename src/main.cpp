@@ -1,16 +1,26 @@
+#include <unistd.h>
+#include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <iostream>
 #include <string>
 #include <vector>
 
+#include "app/common.h"
+#include "app/doctor.h"
+#include "app/local_agent.h"
+#include "app/offline.h"
+#include "app/record.h"
+#include "app/replay.h"
+#include "app/snapshot.h"
+#ifndef ETRACE_LOCAL_ONLY
 #include "app/agent.h"
 #include "app/causality.h"
 #include "app/collector.h"
-#include "app/common.h"
-#include "app/doctor.h"
 #include "app/graph_worker.h"
 #include "app/migrate.h"
 #include "app/query.h"
+#endif
 #include "platform/config.h"
 #include "platform/digest.h"
 #include "platform/flags.h"
@@ -22,17 +32,29 @@ using namespace etrace;
 
 void usage() {
 	std::cerr << "usage: etrace <command> [-config path] [-check-config]\n"
+	          << "  agent --local     run a private rolling recorder with --config\n"
+	          << "  record            capture --pid or --all into --out\n"
+	          << "  snapshot          freeze a local recorder's history\n"
+	          << "  start-capture     pin a bounded local capture\n"
+	          << "  top / status      read a local recorder over --socket\n"
+	          << "  inspect           verify --input and list available evidence\n"
+	          << "  analyze / report  replay --input offline as JSON or HTML\n"
+	          << "  merge / compare   derive a run archive or compare observations\n"
+	          << "  export            extract a sealed window or raw profile\n"
+	          << "  causality-replay  analyze a recorded window without a backend\n"
+#ifndef ETRACE_LOCAL_ONLY
 	          << "  agent      run the node agent\n"
 	          << "  migrate    apply ClickHouse schema changes once\n"
 	          << "  collector  run the ingest collector\n"
 	          << "  query      run the query API\n"
 	          << "  graph-worker      process durable causality diagnoses\n"
-	          << "  causality-replay  analyze a recorded window without a backend\n"
 	          << "  causality-push    send a typed fact batch to the collector\n"
+#endif
 	          << "  doctor     record this host for a while and write a report (no backend needed)\n"
 	          << "  version    print version\n";
 }
 
+#ifndef ETRACE_LOCAL_ONLY
 template <class Config, class Run>
 int serve(const std::string& name, const std::vector<std::string>& args, Run run,
           void (*verify)(const Config&) = nullptr) {
@@ -76,6 +98,23 @@ int serve(const std::string& name, const std::vector<std::string>& args, Run run
 	return 0;
 }
 
+#endif
+
+int coordinated(const std::vector<std::string>& args) {
+	const auto* adapter = std::getenv("ETRACE_SCHEDULER_ADAPTER");
+	if (!adapter || adapter[0] != '/' || getuid() != geteuid() || getgid() != getegid()) {
+		std::cerr << "etrace record: an absolute ETRACE_SCHEDULER_ADAPTER is required\n";
+		return 3;
+	}
+	std::vector<char*> argv{const_cast<char*>(adapter)};
+	for (auto& arg : args)
+		argv.push_back(const_cast<char*>(arg.c_str()));
+	argv.push_back(nullptr);
+	::execv(adapter, argv.data());
+	std::perror("etrace record: scheduler adapter");
+	return 3;
+}
+
 int doctor(const std::vector<std::string>& args) {
 	app::doctor::Options o;
 	try {
@@ -112,6 +151,25 @@ int main(int argc, char** argv) {
 	if (name == "doctor") {
 		return doctor(args);
 	}
+	if (name == "causality-replay") {
+		return app::causality_cli::replay(args, std::cout, std::cerr);
+	}
+	if (name == "agent" && std::ranges::find(args, "--local") != args.end())
+		return app::local_agent::run(args, std::cout, std::cerr);
+	if (name == "record") {
+		if (std::ranges::any_of(args, [](const auto& arg) {
+			    return arg == "--cluster-plan" || arg.starts_with("--cluster-plan=");
+		    }))
+			return coordinated(args);
+		return app::record::run(args, std::cout, std::cerr);
+	}
+	if (name == "snapshot" || name == "start-capture" || name == "status" || name == "top" || name == "cancel" ||
+	    name == "capabilities" || name == "get-status" || name == "read-result")
+		return app::snapshot::run(name, args, std::cout, std::cerr);
+	if (name == "analyze" || name == "inspect" || name == "report" || name == "export" || name == "merge" ||
+	    name == "compare")
+		return app::offline::run(name, args, std::cout, std::cerr);
+#ifndef ETRACE_LOCAL_ONLY
 	if (name == "agent") {
 		return serve<app::agent::Config>(name, args, app::agent::run);
 	}
@@ -124,15 +182,13 @@ int main(int argc, char** argv) {
 	if (name == "graph-worker") {
 		return serve<app::graph_worker::Config>(name, args, app::graph_worker::run);
 	}
-	if (name == "causality-replay") {
-		return app::causality_cli::replay(args, std::cout, std::cerr);
-	}
 	if (name == "causality-push") {
 		return serve<app::causality_cli::PushConfig>(name, args, app::causality_cli::push);
 	}
 	if (name == "query") {
 		return serve<app::query::Config>(name, args, app::query::run, app::query::verify_storage);
 	}
+#endif
 	usage();
 	return 2;
 }

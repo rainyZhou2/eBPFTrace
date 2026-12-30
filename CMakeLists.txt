@@ -14,35 +14,18 @@ set(ETRACE_VERSION "dev" CACHE STRING "Version reported by `etrace version`")
 option(ETRACE_BUILD_TESTS "Build unit tests" ON)
 set(ETRACE_SANITIZE "" CACHE STRING "Sanitizers to enable, e.g. address,undefined or thread")
 
+set(ETRACE_BUILD_PROFILE "full" CACHE STRING "Build analysis, tool or full distribution")
+set_property(CACHE ETRACE_BUILD_PROFILE PROPERTY STRINGS analysis tool full)
+if(NOT ETRACE_BUILD_PROFILE MATCHES "^(analysis|tool|full)$")
+  message(FATAL_ERROR "Unknown ETRACE_BUILD_PROFILE")
+endif()
+if(ETRACE_BUILD_PROFILE STREQUAL "full")
+  set(ETRACE_FULL ON)
+endif()
 find_package(protobuf CONFIG REQUIRED)
-# platform/grpc.cpp uses grpc::experimental::InMemoryCertificateProvider and
-# IdentityKeyOrSignerCertPair, added in gRPC 1.80. Distribution gRPC (for
-# example Debian 13's 1.51) is too old; build with the builder image.
-find_package(gRPC 1.80 CONFIG REQUIRED)
 find_package(absl CONFIG REQUIRED)
-find_package(yaml-cpp CONFIG REQUIRED)
 find_package(nlohmann_json CONFIG REQUIRED)
-find_package(httplib CONFIG REQUIRED)
-find_package(prometheus-cpp CONFIG REQUIRED)
-find_package(ZLIB REQUIRED)
 find_package(OpenSSL REQUIRED)
-find_package(PkgConfig REQUIRED)
-pkg_check_modules(LIBBPF REQUIRED libbpf)
-
-# clickhouse-cpp ships no CMake package in vcpkg; link its archive and the
-# libraries it was built against.
-find_path(CLICKHOUSE_INCLUDE_DIR clickhouse/client.h REQUIRED)
-find_library(CLICKHOUSE_LIB clickhouse-cpp-lib REQUIRED)
-find_library(CITYHASH_LIB cityhash REQUIRED)
-find_library(LZ4_LIB lz4 REQUIRED)
-find_library(ZSTD_LIB zstd REQUIRED)
-add_library(etrace_clickhouse_cpp INTERFACE)
-target_include_directories(etrace_clickhouse_cpp INTERFACE ${CLICKHOUSE_INCLUDE_DIR})
-target_link_libraries(etrace_clickhouse_cpp INTERFACE ${CLICKHOUSE_LIB} ${CITYHASH_LIB} ${LZ4_LIB} ${ZSTD_LIB} absl::int128 OpenSSL::SSL OpenSSL::Crypto)
-
-add_library(etrace_libbpf INTERFACE)
-target_include_directories(etrace_libbpf INTERFACE ${LIBBPF_STATIC_INCLUDE_DIRS})
-target_link_libraries(etrace_libbpf INTERFACE ${LIBBPF_STATIC_LDFLAGS})
 
 set(ETRACE_WARNINGS -Wall -Wextra -Wno-missing-field-initializers)
 if(ETRACE_SANITIZE)
@@ -123,6 +106,55 @@ etrace_messages(etrace_ingest_proto etrace/v1/ingest)
 target_link_libraries(etrace_ingest_proto PUBLIC etrace_causality_proto)
 etrace_messages(etrace_archive_proto etrace/archive/v1/archive etrace/archive/v1/history)
 
+etrace_library(etrace_digest SOURCES src/platform/digest.cpp DEPS OpenSSL::Crypto)
+etrace_library(etrace_clock SOURCES src/platform/time.cpp)
+etrace_library(etrace_causality
+  SOURCES src/core/causality/facts.cpp src/core/causality/evidence.cpp src/core/causality/clock.cpp src/core/causality/trigger_validation.cpp
+          src/causality/workload_graph.cpp src/causality/solver_policy.cpp src/causality/incremental.cpp src/causality/report.cpp src/causality/replay.cpp src/causality/replay_evidence.cpp src/causality/window.cpp src/causality/rules.cpp src/causality/discovery.cpp src/causality/collective_graph.cpp src/causality/resource_graph.cpp
+          src/causality/partition/frontier.cpp src/causality/partition/run.cpp
+          src/causality/partition/window_graph.cpp src/causality/partition/shard.cpp src/causality/partition/execution.cpp src/causality/partition/components.cpp src/causality/partition/collective_reduction.cpp
+          src/causality/manifest.cpp src/causality/stage_replay.cpp src/causality/interval_bounds.cpp src/causality/engine.cpp src/causality/impact.cpp src/causality/impact_delay.cpp
+          src/analysis/collective.cpp src/analysis/membership.cpp src/analysis/critical_path.cpp src/analysis/stall.cpp src/analysis/device_coverage.cpp src/analysis/workload.cpp src/analysis/transfer.cpp src/analysis/storage_io.cpp src/analysis/topology.cpp
+          src/analysis/probe_plan.cpp src/analysis/probe_plan_feedback.cpp src/analysis/probe_shadow.cpp
+          src/causality/attribution_path.cpp src/causality/attribution_gates.cpp src/core/causality/common_coverage.cpp
+          src/analysis/probe_cost.cpp src/analysis/counterfactual.cpp src/analysis/validation/holdout.cpp src/analysis/chakra.cpp
+  DEPS etrace_digest etrace_causality_proto absl::flat_hash_map absl::flat_hash_set)
+etrace_library(etrace_model SOURCES src/model/model.cpp src/model/offcpu_evidence.cpp src/model/resource_attributes.cpp
+  DEPS etrace_clock etrace_digest)
+etrace_library(etrace_wire SOURCES src/wire/wire.cpp DEPS etrace_model etrace_ingest_proto)
+etrace_library(etrace_replay SOURCES src/toolkit/replay_service.cpp DEPS etrace_causality)
+include(cmake/analysis.cmake)
+if(ETRACE_BUILD_PROFILE STREQUAL "analysis")
+  return()
+endif()
+
+find_package(yaml-cpp CONFIG REQUIRED)
+find_package(prometheus-cpp CONFIG REQUIRED)
+find_package(ZLIB REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(LIBBPF REQUIRED libbpf)
+
+add_library(etrace_libbpf INTERFACE)
+target_include_directories(etrace_libbpf INTERFACE ${LIBBPF_STATIC_INCLUDE_DIRS})
+target_link_libraries(etrace_libbpf INTERFACE ${LIBBPF_STATIC_LDFLAGS})
+
+if(ETRACE_FULL)
+# platform/grpc.cpp uses grpc::experimental::InMemoryCertificateProvider and
+# IdentityKeyOrSignerCertPair, added in gRPC 1.80. Distribution gRPC (for
+# example Debian 13's 1.51) is too old; build with the builder image.
+find_package(gRPC 1.80 CONFIG REQUIRED)
+find_package(httplib CONFIG REQUIRED)
+# clickhouse-cpp ships no CMake package in vcpkg; link its archive and the
+# libraries it was built against.
+find_path(CLICKHOUSE_INCLUDE_DIR clickhouse/client.h REQUIRED)
+find_library(CLICKHOUSE_LIB clickhouse-cpp-lib REQUIRED)
+find_library(CITYHASH_LIB cityhash REQUIRED)
+find_library(LZ4_LIB lz4 REQUIRED)
+find_library(ZSTD_LIB zstd REQUIRED)
+add_library(etrace_clickhouse_cpp INTERFACE)
+target_include_directories(etrace_clickhouse_cpp INTERFACE ${CLICKHOUSE_INCLUDE_DIR})
+target_link_libraries(etrace_clickhouse_cpp INTERFACE ${CLICKHOUSE_LIB} ${CITYHASH_LIB} ${LZ4_LIB} ${ZSTD_LIB} absl::int128 OpenSSL::SSL OpenSSL::Crypto)
+
 set(PROTO_SRCS ${PROTO_OUT}/etrace/v1/ingest.grpc.pb.cc)
 add_custom_command(
   OUTPUT ${PROTO_SRCS} ${PROTO_OUT}/etrace/v1/ingest.grpc.pb.h
@@ -175,6 +207,12 @@ add_custom_command(
 add_library(etrace_otlp_proto STATIC ${OTLP_PROTO_SRCS} ${OTLP_SVC_SRCS})
 target_include_directories(etrace_otlp_proto PUBLIC ${PROTO_OUT})
 target_link_libraries(etrace_otlp_proto PUBLIC protobuf::libprotobuf gRPC::grpc++)
+etrace_embed(UI_INDEX etrace::query::ui::assets index_html ${CMAKE_SOURCE_DIR}/src/query/ui/index.html)
+etrace_embed(CAUSE_JS etrace::query::ui::assets causality_js ${CMAKE_SOURCE_DIR}/src/query/ui/causality.js)
+etrace_embed(LINKS_JS etrace::query::ui::assets links_js ${CMAKE_SOURCE_DIR}/src/query/ui/links.js)
+etrace_embed(UI_JS etrace::query::ui::assets app_js ${CMAKE_SOURCE_DIR}/src/query/ui/app.js)
+etrace_embed(UI_CSS etrace::query::ui::assets app_css ${CMAKE_SOURCE_DIR}/src/query/ui/app.css)
+endif()
 
 # BPF programs, compiled for the build host's architecture and embedded.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "aarch64|arm64")
@@ -217,61 +255,52 @@ add_custom_command(OUTPUT ${LINUX_BPF}
   DEPENDS ${LINUX_SOURCE}/linux.bpf.c ${LINUX_SOURCE}/abi.h VERBATIM)
 etrace_embed(LINUX_BPF_SRC etrace::agent::linux_source::objects linux_core ${LINUX_BPF})
 
-etrace_embed(UI_INDEX etrace::query::ui::assets index_html ${CMAKE_SOURCE_DIR}/src/query/ui/index.html)
-etrace_embed(CAUSE_JS etrace::query::ui::assets causality_js ${CMAKE_SOURCE_DIR}/src/query/ui/causality.js)
-etrace_embed(LINKS_JS etrace::query::ui::assets links_js ${CMAKE_SOURCE_DIR}/src/query/ui/links.js)
-etrace_embed(UI_JS etrace::query::ui::assets app_js ${CMAKE_SOURCE_DIR}/src/query/ui/app.js)
-etrace_embed(UI_CSS etrace::query::ui::assets app_css ${CMAKE_SOURCE_DIR}/src/query/ui/app.css)
-
-etrace_library(etrace_digest SOURCES src/platform/digest.cpp DEPS OpenSSL::Crypto)
+etrace_library(etrace_local_platform
+  SOURCES src/platform/log.cpp src/platform/config.cpp src/platform/backoff.cpp src/platform/spool.cpp
+          src/platform/lifecycle.cpp src/platform/flags.cpp src/platform/telemetry.cpp
+          src/platform/ratelimit.cpp src/platform/compress.cpp src/platform/json_record.cpp
+  DEPS etrace_clock etrace_digest yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json prometheus-cpp::core ZLIB::ZLIB)
+etrace_library(etrace_storage SOURCES src/storage/storage.cpp src/storage/memory/memory.cpp DEPS etrace_model etrace_local_platform)
+etrace_library(etrace_profile SOURCES src/query/flame.cpp src/query/pprof.cpp src/query/json.cpp src/query/service.cpp
+  DEPS etrace_storage)
+if(ETRACE_FULL)
 etrace_library(etrace_platform
-  SOURCES src/platform/time.cpp src/platform/log.cpp src/platform/config.cpp src/platform/backoff.cpp
-          src/platform/spool.cpp src/platform/lifecycle.cpp src/platform/flags.cpp src/platform/url.cpp
-          src/platform/tls.cpp src/platform/http.cpp src/platform/telemetry.cpp src/platform/grpc.cpp
-          src/platform/auth.cpp src/platform/ratelimit.cpp src/platform/compress.cpp src/platform/json_record.cpp
-  DEPS etrace_digest yaml-cpp::yaml-cpp httplib::httplib nlohmann_json::nlohmann_json prometheus-cpp::core gRPC::grpc++
-       OpenSSL::SSL OpenSSL::Crypto ZLIB::ZLIB)
-
-etrace_library(etrace_causality
-  SOURCES src/core/causality/facts.cpp src/core/causality/evidence.cpp src/core/causality/clock.cpp src/core/causality/trigger_validation.cpp
-          src/causality/workload_graph.cpp src/causality/solver_policy.cpp src/causality/incremental.cpp src/causality/report.cpp src/causality/replay.cpp src/causality/replay_evidence.cpp src/causality/window.cpp src/causality/rules.cpp src/causality/discovery.cpp src/causality/collective_graph.cpp src/causality/resource_graph.cpp
-          src/causality/partition/frontier.cpp src/causality/partition/run.cpp
-          src/causality/partition/window_graph.cpp src/causality/partition/shard.cpp src/causality/partition/execution.cpp src/causality/partition/components.cpp src/causality/partition/collective_reduction.cpp
-          src/causality/manifest.cpp src/causality/stage_replay.cpp src/causality/interval_bounds.cpp src/causality/engine.cpp src/causality/impact.cpp src/causality/impact_delay.cpp
-          src/analysis/collective.cpp src/analysis/membership.cpp src/analysis/critical_path.cpp src/analysis/stall.cpp src/analysis/device_coverage.cpp src/analysis/workload.cpp src/analysis/transfer.cpp src/analysis/storage_io.cpp src/analysis/topology.cpp
-          src/analysis/probe_plan.cpp src/analysis/probe_plan_feedback.cpp src/analysis/probe_shadow.cpp
-          src/causality/attribution_path.cpp src/causality/attribution_gates.cpp src/core/causality/common_coverage.cpp
-          src/analysis/probe_cost.cpp src/analysis/counterfactual.cpp src/analysis/validation/holdout.cpp src/analysis/chakra.cpp
-  DEPS etrace_digest etrace_causality_proto absl::flat_hash_map absl::flat_hash_set)
-etrace_library(etrace_model SOURCES src/model/model.cpp src/model/offcpu_evidence.cpp src/model/resource_attributes.cpp DEPS etrace_platform)
-etrace_library(etrace_wire SOURCES src/wire/wire.cpp DEPS etrace_model etrace_proto)
-etrace_library(etrace_storage SOURCES src/storage/storage.cpp src/storage/memory/memory.cpp DEPS etrace_model)
+  SOURCES src/platform/url.cpp src/platform/tls.cpp src/platform/http.cpp src/platform/admin.cpp
+          src/platform/grpc.cpp src/platform/auth.cpp
+  DEPS etrace_local_platform httplib::httplib gRPC::grpc++ OpenSSL::SSL)
 etrace_library(etrace_storage_clickhouse
   SOURCES src/storage/clickhouse/clickhouse.cpp src/storage/clickhouse/schema.cpp src/storage/clickhouse/causality.cpp src/storage/clickhouse/fact_writer.cpp
           src/storage/clickhouse/routing.cpp src/storage/clickhouse/publication.cpp src/storage/clickhouse/window.cpp src/storage/clickhouse/topology.cpp
-  DEPS etrace_storage etrace_clickhouse_cpp etrace_causality_proto)
+  DEPS etrace_platform etrace_storage etrace_clickhouse_cpp etrace_causality_proto)
 etrace_library(etrace_storage_drivers SOURCES src/storage/drivers.cpp DEPS etrace_storage etrace_storage_clickhouse)
 etrace_library(etrace_tracing SOURCES src/tracing/tracing.cpp src/tracing/jaeger.cpp src/tracing/tempo.cpp src/tracing/storage_backend.cpp DEPS etrace_platform etrace_storage etrace_otlp_proto)
 etrace_library(etrace_query
-  SOURCES src/query/flame.cpp src/query/pprof.cpp src/query/json.cpp src/query/service.cpp src/query/http.cpp
+  SOURCES src/query/http.cpp
           src/query/auth.cpp src/query/calibration.cpp src/query/simulation.cpp src/query/impact.cpp
           src/query/site_directory.cpp src/query/diagnosis.cpp src/query/evidence_health.cpp src/query/original_wait.cpp src/query/ui.cpp ${UI_INDEX} ${UI_JS} ${LINKS_JS} ${CAUSE_JS} ${UI_CSS}
-  DEPS etrace_storage etrace_tracing etrace_causality)
+  DEPS etrace_profile etrace_tracing etrace_causality)
 etrace_library(etrace_collector
   SOURCES src/collector/service.cpp src/collector/grpc.cpp src/collector/otlp.cpp src/collector/auth.cpp src/collector/causality/admission.cpp src/collector/causality/quota_slot.cpp src/collector/causality/legacy.cpp src/collector/causality/capture.cpp src/collector/causality/plan_quota.cpp
-  DEPS etrace_storage etrace_wire etrace_causality etrace_otlp_proto)
+  DEPS etrace_platform etrace_proto etrace_storage etrace_wire etrace_causality etrace_otlp_proto)
+endif()
+
 etrace_library(etrace_symbol
-  SOURCES src/symbol/elf.cpp src/symbol/table.cpp src/symbol/resolver.cpp src/symbol/debuginfod.cpp
-  DEPS etrace_platform)
+  SOURCES src/symbol/elf.cpp src/symbol/table.cpp src/symbol/resolver.cpp src/symbol/debug_config.cpp
+  DEPS etrace_local_platform)
+if(ETRACE_FULL)
+  target_sources(etrace_symbol PRIVATE src/symbol/debuginfod.cpp)
+  target_link_libraries(etrace_symbol PUBLIC etrace_platform)
+else()
+  target_sources(etrace_symbol PRIVATE src/symbol/local_debug.cpp)
+endif()
 etrace_library(etrace_unwind SOURCES src/unwind/unwind.cpp src/unwind/sframe.cpp src/unwind/cpython.cpp DEPS etrace_symbol)
 etrace_library(etrace_agent
   SOURCES src/agent/pipeline.cpp src/agent/plugins.cpp src/agent/policy.cpp
           src/agent/policy/capture.cpp src/agent/source/time_sync.cpp src/agent/policy/cai.cpp src/agent/policy/control_loop.cpp src/agent/policy/cluster_profile.cpp src/agent/policy/session_budget.cpp src/agent/policy/node_budget.cpp src/agent/policy/host_budget.cpp src/agent/delivery/flow_control.cpp
-          src/agent/exporter/plugins.cpp src/agent/exporter/grpc.cpp src/agent/exporter/pyroscope.cpp src/agent/exporter/otlp.cpp src/agent/exporter/otlp_delivery.cpp
           src/agent/processor/container.cpp src/agent/processor/symbolize.cpp
           src/agent/source/capability.cpp src/agent/source/fact_pipeline.cpp
-          src/agent/fact_options.cpp src/agent/fact_runtime.cpp src/agent/session_runtime.cpp
-          src/agent/control_server.cpp src/agent/bindings.cpp src/agent/freeze_file.cpp
+          src/agent/fact_options.cpp src/agent/fact_runtime.cpp
+          src/agent/freeze_file.cpp
           src/agent/source/sdk_socket.cpp src/agent/source/latency_frame.cpp src/agent/source/sdk_streams.cpp src/agent/source/process_scope.cpp
           src/agent/source/linux/attribution.cpp src/agent/source/linux/decoder.cpp src/agent/source/linux/cgroup.cpp src/agent/source/linux/source.cpp
           ${LINUX_BPF_SRC}
@@ -283,27 +312,43 @@ etrace_library(etrace_agent
           src/agent/source/offcpu/uprobes.cpp src/agent/source/offcpu/gpu.cpp src/agent/source/offcpu/unwinder.cpp
           src/agent/source/offcpu/python_unwinder.cpp src/agent/source/offcpu/source.cpp
           ${BPF_FP_SRC} ${BPF_DWARF_SRC} ${BPF_FP_TS_SRC} ${BPF_DWARF_TS_SRC}
-  DEPS etrace_wire etrace_query etrace_symbol etrace_unwind etrace_libbpf etrace_otlp_proto)
+  DEPS etrace_wire etrace_profile etrace_symbol etrace_unwind etrace_libbpf etrace_causality)
+if(ETRACE_FULL)
+  target_sources(etrace_agent PRIVATE src/agent/exporter/plugins.cpp src/agent/exporter/grpc.cpp
+    src/agent/exporter/pyroscope.cpp src/agent/exporter/otlp.cpp src/agent/exporter/otlp_delivery.cpp
+    src/agent/session_runtime.cpp src/agent/control_server.cpp src/agent/bindings.cpp)
+  target_link_libraries(etrace_agent PUBLIC etrace_proto etrace_query etrace_otlp_proto)
+else()
+  target_compile_definitions(etrace_agent PRIVATE ETRACE_LOCAL_ONLY)
+endif()
 etrace_library(etrace_doctor
   SOURCES src/doctor/checks.cpp src/doctor/session.cpp src/doctor/report.cpp src/doctor/render.cpp
-  DEPS etrace_agent etrace_query)
+  DEPS etrace_agent etrace_profile)
+etrace_library(etrace_app
+  SOURCES src/app/common.cpp src/app/doctor.cpp src/app/causality.cpp
+  DEPS etrace_agent etrace_doctor etrace_replay)
+if(ETRACE_FULL)
 etrace_library(etrace_graph_worker
   SOURCES src/graph_worker/batch.cpp src/graph_worker/window_work.cpp src/graph_worker/shard_work.cpp src/graph_worker/publication.cpp src/graph_worker/device_inventory.cpp src/graph_worker/worker.cpp src/graph_worker/shadow.cpp src/graph_worker/evidence_metrics.cpp src/graph_worker/lease.cpp src/graph_worker/heartbeat.cpp src/graph_worker/k8s_lease.cpp
   DEPS etrace_causality etrace_platform)
-set(ETRACE_FULL ON)
-etrace_library(etrace_replay SOURCES src/toolkit/replay_service.cpp DEPS etrace_causality)
-include(cmake/analysis.cmake)
+target_sources(etrace_app PRIVATE src/app/agent.cpp src/app/collector.cpp src/app/migrate.cpp src/app/query.cpp
+  src/app/graph_worker.cpp src/app/causality_push.cpp)
+target_link_libraries(etrace_app PUBLIC etrace_collector etrace_query etrace_storage_drivers etrace_graph_worker)
+endif()
 
-etrace_library(etrace_app
-  SOURCES src/app/common.cpp src/app/agent.cpp src/app/collector.cpp src/app/migrate.cpp src/app/query.cpp src/app/doctor.cpp src/app/graph_worker.cpp src/app/causality.cpp src/app/causality_push.cpp
-  DEPS etrace_agent etrace_collector etrace_query etrace_doctor etrace_storage_drivers etrace_graph_worker etrace_analysis)
 target_compile_definitions(etrace_app PRIVATE ETRACE_VERSION="${ETRACE_VERSION}")
 
 add_executable(etrace src/main.cpp)
+install(TARGETS etrace RUNTIME DESTINATION bin COMPONENT runtime)
 target_compile_options(etrace PRIVATE ${ETRACE_WARNINGS})
 target_link_libraries(etrace PRIVATE etrace_app -static-libstdc++ -static-libgcc)
 
-if(ETRACE_BUILD_TESTS)
+if(NOT ETRACE_FULL)
+  target_compile_definitions(etrace PRIVATE ETRACE_LOCAL_ONLY)
+  set_target_properties(etrace PROPERTIES OUTPUT_NAME etrace-tool)
+endif()
+
+if(ETRACE_BUILD_TESTS AND ETRACE_FULL)
   enable_testing()
   find_package(GTest CONFIG REQUIRED)
   file(GLOB TEST_SRCS CONFIGURE_DEPENDS ${CMAKE_SOURCE_DIR}/test/unit/*.cpp)
@@ -350,9 +395,16 @@ endif()
 
 etrace_library(etrace_recorder SOURCES src/recorder/segment.cpp src/recorder/history.cpp
   src/recorder/pin.cpp src/recorder/recovery.cpp DEPS etrace_archive_reader)
-etrace_library(etrace_capture SOURCES src/capture/batch_tap.cpp src/capture/forward.cpp src/capture/forward_queue.cpp
+etrace_library(etrace_capture SOURCES src/capture/batch_tap.cpp src/capture/local_config.cpp src/capture/session.cpp
+          src/capture/control.cpp src/capture/local_plan.cpp src/capture/static_grant.cpp src/capture/authority_file.cpp
   DEPS etrace_recorder etrace_agent etrace_doctor etrace_inventory)
-target_link_libraries(etrace_app PUBLIC etrace_capture)
+if(ETRACE_FULL)
+  target_sources(etrace_capture PRIVATE src/capture/forward.cpp src/capture/forward_queue.cpp)
+endif()
+target_link_libraries(etrace_app PUBLIC etrace_analysis etrace_capture)
+
+target_sources(etrace_app PRIVATE src/app/local_agent.cpp src/app/record.cpp src/app/snapshot.cpp src/app/offline.cpp
+  src/toolkit/merge.cpp src/toolkit/merge_revision.cpp src/toolkit/clock_samples.cpp src/toolkit/coverage_receipt.cpp src/report/offline_html.cpp)
 if(ETRACE_BUILD_TESTS)
   enable_testing()
   add_subdirectory(test/recorder)

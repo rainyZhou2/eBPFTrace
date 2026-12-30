@@ -25,7 +25,7 @@ void decode_fields(config::Fields& f, Options& o);
 // drops the frames of the tracing machinery that captured the stack.
 class Processor : public agent::Processor {
 public:
-	explicit Processor(std::unique_ptr<symbol::Resolver> r, std::unique_ptr<symbol::Debuginfod> d = nullptr);
+	explicit Processor(std::unique_ptr<symbol::Resolver> r, std::unique_ptr<symbol::DebugFinder> d = nullptr);
 	// from_options builds the resolver and, when debuginfod servers are
 	// configured, its download workers; destroying the processor stops them.
 	static std::unique_ptr<Processor> from_options(const Options& o, const Deps& deps);
@@ -37,7 +37,7 @@ private:
 	void resolve(uint32_t pid, model::Stack& st);
 	static void label_gpu_interrupt(model::Hop& h);
 
-	std::unique_ptr<symbol::Debuginfod> debuginfod_;
+	std::unique_ptr<symbol::DebugFinder> debuginfod_;
 	std::unique_ptr<symbol::Resolver> r_;
 };
 

@@ -112,7 +112,9 @@ SignalWatcher::SignalWatcher() {
 		while (!st.stop_requested()) {
 			int sig = sigtimedwait(&set, nullptr, &poll);
 			if (sig == SIGINT || sig == SIGTERM) {
+				interrupted_.store(sig == SIGINT);
 				source_.request_stop();
+				return;
 			}
 		}
 	});

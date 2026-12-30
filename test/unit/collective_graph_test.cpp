@@ -10,6 +10,7 @@
 #include "causality/engine.h"
 #include "causality/incremental.h"
 #include "causality/manifest.h"
+#include "causality/partition/execution.h"
 #include "causality/solver_policy.h"
 #include "causality/stage_replay.h"
 #include "core/causality/facts.h"
@@ -960,6 +961,9 @@ TEST_F(CollectiveGraphTest, QuorumRequiresUnambiguousSuccessfulWinners) {
 		EXPECT_EQ(report.aggregate_nodes(0).members_size(), wins);
 		EXPECT_EQ(report.aggregate_nodes(0).members(0).rank(), 1U);
 		EXPECT_EQ(report.aggregate_edges_size(), wins + 1);
+		partition::Trial trial{2};
+		partition::compare(input, {}, trial);
+		EXPECT_EQ(trial.status, partition::Status::unsupported_gate);
 		EXPECT_TRUE(report.edges().empty());
 		input.mutable_events(wins + 1)->mutable_stamp()->set_uncertainty_ns(3);
 		EXPECT_TRUE(solve(input).aggregate_edges().empty());

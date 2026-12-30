@@ -1,6 +1,7 @@
 #include "app/causality.h"
 #include "causality/impact.h"
 #include "causality/manifest.h"
+#include "causality/partition/execution.h"
 #include "causality/solver_policy.h"
 #include "causality/stage_replay.h"
 #include "causality/v1/shadow.pb.h"
@@ -81,13 +82,18 @@ void push(std::stop_token stop, const PushConfig& c) {
 int replay(const std::vector<std::string>& args, std::ostream& out, std::ostream& err) {
 	std::string path = "-", preceding;
 	bool json_input = false, impact = false;
+	uint32_t shards = 0;
 	flags::FlagSet parser("causality-replay", err);
 	parser.string("input", path, "WindowInput binary protobuf file, or - for stdin");
 	parser.string("preceding", preceding, "preceding sealed window ending at the current window start");
 	parser.boolean("impact", impact, "replay a sealed impact window with its original resource filter");
+	parser.unsigned32("partition-shadow", shards, "check one window against 1 to 512 in-memory shards");
 	parser.boolean("json", json_input, "read WindowInput as protobuf JSON");
 	try {
 		parser.parse(args);
+		namespace partition = etrace::causality::partition;
+		if (shards && (impact || !preceding.empty() || shards > partition::max_shards))
+			throw Error("partition shadow requires a single execution window and at most 512 shards");
 		SolveBudget budget;
 		facts::WindowInput input;
 		facts::ImpactFilter filter;
@@ -107,7 +113,17 @@ int replay(const std::vector<std::string>& args, std::ostream& out, std::ostream
 		if (preceding.empty()) {
 			if (!restore_solver_policy(input, budget))
 				throw Error("unsupported solver policy or budget");
-			result = impact ? solve_impact(input, filter, budget) : solve(input, budget);
+			if (shards) {
+				partition::Trial trial{shards};
+				result = partition::compare(input, budget, trial);
+				err << "partition_shadow=" << partition::describe(trial.status) << " shards=" << shards
+				    << " nodes=" << trial.processed << " boundary_edges=" << trial.boundary_edges
+				    << '\n';
+				if (trial.status != partition::Status::ok)
+					return 2;
+			} else {
+				result = impact ? solve_impact(input, filter, budget) : solve(input, budget);
+			}
 		} else {
 			if (preceding == "-" && path == "-")
 				throw Error("only one window may use stdin");

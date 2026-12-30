@@ -1,5 +1,7 @@
 #include "causality/resource_graph.h"
 
+#include "causality/partition/components.h"
+
 #include <algorithm>
 #include <map>
 
@@ -263,7 +265,28 @@ ResourceGraph::Members ResourceGraph::blocked_actors() const {
 
 // Two iterative passes keep work linear in the indexed transitions even for
 // overlapping cycles with exponentially many different simple paths.
-std::vector<ResourceGraph::Component> ResourceGraph::components(const Members& nodes, bool verified) const {
+std::vector<ResourceGraph::Component> ResourceGraph::components(const Members& nodes, bool verified,
+                                                                size_t shards) const {
+	if (shards) {
+		Component actors(nodes.begin(), nodes.end());
+		std::map<Participant, size_t> indices;
+		for (size_t i = 0; i < actors.size(); ++i)
+			indices.emplace(actors[i], i);
+		partition::Adjacency graph(actors.size());
+		for (size_t i = 0; i < actors.size(); ++i)
+			for (const auto& edge : adj_.at(actors[i])) {
+				auto found = indices.find(edge.to);
+				if (found != indices.end() && (!verified || edge.complete_identity))
+					graph[i].push_back(found->second);
+			}
+		std::vector<Component> result;
+		for (const auto& group : partition::cycles(graph, shards)) {
+			auto& component = result.emplace_back();
+			for (auto i : group)
+				component.push_back(actors[i]);
+		}
+		return result;
+	}
 	struct Frame {
 		Participant node;
 		size_t next = 0;
@@ -346,13 +369,13 @@ DeadlockCandidate ResourceGraph::describe(const Component& component, bool verif
 	return candidate;
 }
 
-std::vector<DeadlockCandidate> ResourceGraph::detect_cycles() const {
+std::vector<DeadlockCandidate> ResourceGraph::detect_cycles(size_t shards) const {
 	std::vector<DeadlockCandidate> out;
 	Members all, proved;
 	for (const auto& [actor, _] : adj_)
 		all.insert(actor);
 	if (!has_gaps_) {
-		for (const auto& component : components(blocked_actors(), true)) {
+		for (const auto& component : components(blocked_actors(), true, shards)) {
 			auto candidate = describe(component, true);
 			if (candidate.confirmed) {
 				proved.insert(component.begin(), component.end());
@@ -360,7 +383,7 @@ std::vector<DeadlockCandidate> ResourceGraph::detect_cycles() const {
 			}
 		}
 	}
-	for (const auto& component : components(all, false)) {
+	for (const auto& component : components(all, false, shards)) {
 		if (!std::ranges::any_of(component, [&](const auto& actor) { return proved.contains(actor); }))
 			out.push_back(describe(component, false));
 	}

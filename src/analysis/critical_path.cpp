@@ -2,11 +2,14 @@
 
 #include <algorithm>
 
+#include "analysis/path_witness.h"
 #include "core/causality/facts.h"
 
 namespace etrace::causality {
 
-Path critical_path(const std::vector<DagNode>& graph, size_t target, const std::map<size_t, uint64_t>& reductions) {
+namespace {
+Path compute(const std::vector<DagNode>& graph, size_t target, const std::map<size_t, uint64_t>& reductions,
+             detail::PathCache* cache) {
 	Path path;
 	if (graph.empty() || target >= graph.size()) {
 		return path;
@@ -55,6 +58,68 @@ Path critical_path(const std::vector<DagNode>& graph, size_t target, const std::
 		}
 		return path;
 	}
+	auto witness = detail::trace_path(graph, target, ready, longest, weights);
+	if (cache) {
+		cache->baseline = graph;
+		cache->children = std::move(dependents);
+		cache->order = std::move(ready);
+		cache->rank.resize(graph.size());
+		for (size_t i = 0; i < graph.size(); ++i)
+			cache->rank[cache->order[i]] = i;
+		cache->finishes = std::move(longest);
+		cache->weights = std::move(weights);
+	}
+	return witness;
+}
+}  // namespace
+
+Path critical_path(const std::vector<DagNode>& graph, size_t target, const std::map<size_t, uint64_t>& reductions) {
+	return compute(graph, target, reductions, nullptr);
+}
+
+Path detail::PathCache::refresh(const std::vector<DagNode>& graph, size_t target) {
+	auto rebuild = [&] {
+		*this = {};
+		updated = graph.size();
+		return compute(graph, target, {}, this);
+	};
+	if (target >= graph.size() || baseline.size() != graph.size())
+		return rebuild();
+	std::set<size_t> frontier;
+	for (size_t i = 0; i < graph.size(); ++i) {
+		if (graph[i].prerequisites != baseline[i].prerequisites)
+			return rebuild();
+		if (graph[i].duration != baseline[i].duration || graph[i].release_ns != baseline[i].release_ns)
+			frontier.insert(rank[i]);
+	}
+	updated = 0;
+	while (!frontier.empty()) {
+		if ((updated + frontier.size()) * 10 > graph.size() * 3)
+			return rebuild();
+		const auto i = order[*frontier.begin()];
+		frontier.erase(frontier.begin());
+		++updated;
+		const auto& node = graph[i];
+		auto start = node.release_ns;
+		for (auto parent : node.prerequisites)
+			start = std::max(start, finishes[parent]);
+		weights[i] = node.duration.value_or(0);
+		uint64_t finish = 0;
+		if (!add_duration(start, weights[i], finish))
+			return rebuild();
+		baseline[i] = node;
+		if (finish == finishes[i])
+			continue;
+		finishes[i] = finish;
+		for (auto child : children[i])
+			frontier.insert(rank[child]);
+	}
+	return trace_path(graph, target, order, finishes, weights);
+}
+
+Path detail::trace_path(const std::vector<DagNode>& graph, size_t target, const std::vector<size_t>& ready,
+                        const std::vector<uint64_t>& longest, const std::vector<uint64_t>& weights) {
+	Path path;
 	path.duration = longest[target];
 	path.slack_ns.assign(graph.size(), longest[target]);
 

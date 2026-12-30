@@ -135,8 +135,10 @@ struct Changes {
 		for (const auto& resource : event.resources())
 			resources.insert(key(resource));
 		// These facts can affect a third event through group membership, a gate or a lifetime.
-		global |= event.has_topology_binding() || event.has_storage_io() || event.has_transfer_segment() ||
-		          event.has_collective() || event.has_group_membership() || event.has_lifecycle() ||
+		global |= event.has_gap() || event.has_batch_membership() || event.has_device_stall() ||
+		          event.has_coverage_manifest() || event.has_topology_binding() || event.has_storage_io() ||
+		          event.has_transfer_segment() || event.has_collective() || event.has_group_membership() ||
+		          event.has_lifecycle() ||
 		          event.synchronization().action() == v1::Synchronization::CUDA_EVENT_COMPLETE ||
 		          event.synchronization().action() == v1::Synchronization::CUDA_EVENT_GATE;
 	}
@@ -165,7 +167,9 @@ bool GraphCache::prepare(const v1::WindowInput& input, const Window& window, con
 	}
 	if (input.tenant() != snapshot.tenant() || input.job_id() != snapshot.job_id() ||
 	    key(input.target()) != key(snapshot.target()) || input.begin_ns() != snapshot.begin_ns() ||
-	    input.end_ns() != snapshot.end_ns() || bytes > budget.max_result_bytes) {
+	    input.end_ns() != snapshot.end_ns() ||
+	    input.solver_policy().SerializeAsString() != snapshot.solver_policy().SerializeAsString() ||
+	    bytes > budget.max_result_bytes) {
 		*this = {};
 	}
 	if (!resolved.empty()) {
@@ -187,6 +191,8 @@ bool GraphCache::prepare(const v1::WindowInput& input, const Window& window, con
 				changes.touch(*event);
 		if (changes.ids.empty())
 			return true;
+		if (changes.global)
+			paths = {};
 		std::erase_if(resolved, [&](const auto& pair) {
 			auto* current = window.find_event({pair.first.first, pair.first.second});
 			if (changes.global || !current || changes.invalidates(*current)) {

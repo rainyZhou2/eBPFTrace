@@ -24,7 +24,7 @@ class ResourceGraph {
 public:
 	void build(const Window& window, size_t edge_limit = SolveBudget{}.max_edges,
 	           const std::set<const v1::Event*>* roots = nullptr);
-	std::vector<DeadlockCandidate> detect_cycles() const;
+	std::vector<DeadlockCandidate> detect_cycles(size_t shards = 0) const;
 	bool truncated() const noexcept { return truncated_; }
 	size_t edge_count() const noexcept { return edge_count_; }
 
@@ -40,7 +40,7 @@ private:
 
 	using Members = std::set<Participant>;
 	using Component = std::vector<Participant>;
-	std::vector<Component> components(const Members& nodes, bool verified) const;
+	std::vector<Component> components(const Members& nodes, bool verified, size_t shards) const;
 	Members blocked_actors() const;
 	DeadlockCandidate describe(const Component& component, bool confirmed) const;
 

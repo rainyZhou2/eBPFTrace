@@ -8,6 +8,7 @@
 #include "app/graph_worker.h"
 #include "causality/engine.h"
 #include "causality/manifest.h"
+#include "causality/partition/execution.h"
 #include "causality/solver_policy.h"
 #include "causality/window.h"
 #include "core/causality/facts.h"
@@ -151,6 +152,39 @@ protected:
 		return nullptr;
 	}
 };
+
+TEST_F(DeviceEvidence, HostSynchronizationCannotProveDeviceLoss) {
+	auto& e = add("offcpu", 1, 5, "etrace.offcpu");
+	e.mutable_observation()->set_kind(v1::ObservedInterval::GPU_HOST_WAIT);
+	stamp(e.mutable_observation()->mutable_end(), 100);
+	*input.mutable_target() = e.id();
+	activity(1, 5, 95);
+	const auto d = solve(input);
+	const auto* host = lookup(d, "host_wait_ns");
+	ASSERT_NE(host, nullptr);
+	EXPECT_EQ(host->level(), "L0");
+	EXPECT_EQ(host->bounds().lower_ns(), 95U);
+	EXPECT_EQ(d.status(), "PARTIAL");
+	EXPECT_FALSE(d.has_peer_gpu_impact_ns());
+	EXPECT_FALSE(d.has_critical_path_delay_ns());
+	EXPECT_TRUE(d.root_candidates().empty());
+	EXPECT_TRUE(d.ranked_causes().empty());
+}
+
+TEST_F(DeviceEvidence, FullComputeOverlapRequiresCompleteActivityEvidenceForZero) {
+	activity(1, 10, 90);
+	attest();
+	partition::Trial trial{8};
+	auto report = partition::compare(input, budget, trial);
+	EXPECT_EQ(trial.status, partition::Status::ok);
+	EXPECT_GT(trial.boundary_edges, 0U);
+	ASSERT_TRUE(report.has_peer_gpu_impact_ns());
+	EXPECT_EQ(report.peer_gpu_impact_ns(), 0U);
+	input.mutable_events()->RemoveLast();
+	report = partition::compare(input, budget, trial);
+	EXPECT_EQ(trial.status, partition::Status::ok);
+	EXPECT_FALSE(report.has_peer_gpu_impact_ns());
+}
 
 TEST_F(DeviceEvidence, WorkloadBoundaryRequiresTheSameProcessContextAndStreamGeneration) {
 	input.clear_events();

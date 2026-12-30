@@ -12,6 +12,7 @@
 #include "causality/discovery.h"
 #include "causality/impact.h"
 #include "causality/interval_bounds.h"
+#include "causality/partition/execution.h"
 #include "causality/resource_graph.h"
 #include "causality/rules.h"
 #include "causality/solved.h"
@@ -220,7 +221,7 @@ static NodeBindings resolve(const Window& window, const DependencyIndex& index, 
 }
 
 static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budget, GraphCache* cache,
-                          const v1::ImpactFilter* impact) {
+                          const v1::ImpactFilter* impact, partition::Trial* trial) {
 	Solved result;
 	auto& out = result.diagnosis;
 	out.set_status("PARTIAL");
@@ -450,7 +451,7 @@ static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budge
 	rg.build(window, aggregates.remaining_edges(), &reached);
 	if (rg.truncated())
 		mark_boundary(out, input.target(), "resource_graph_budget_exhausted");
-	for (const auto& cycle : rg.detect_cycles()) {
+	for (const auto& cycle : rg.detect_cycles(trial ? trial->shards : 0)) {
 		if (out.wait_cycles_size() >= 64) {
 			mark_boundary(out, input.target(), "wait_cycle_budget_exhausted");
 			break;
@@ -470,7 +471,23 @@ static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budge
 	if (out.truncated()) {
 		reasons.insert("budget_exhausted");
 	}
-	auto path = critical_path(result.graph, 0);
+	Path path;
+	if (trial) {
+		std::vector<size_t> owners(result.graph.size());
+		std::map<std::string_view, size_t> sources;
+		for (size_t i = 0; i < queue.size(); ++i) {
+			const auto it = sources.try_emplace(queue[i]->id().source_instance(), sources.size()).first;
+			owners[i] = it->second % trial->shards;
+		}
+		for (size_t i = queue.size(); i < owners.size(); ++i)
+			owners[i] = i % trial->shards;
+		path = trial->dispatch ? trial->dispatch(result.graph, 0, owners, budget, *trial)
+		                       : partition::execute(result.graph, 0, owners, budget, *trial);
+		if (trial->status != partition::Status::ok)
+			return result;
+	} else {
+		path = cache ? cache->paths.refresh(result.graph, 0) : critical_path(result.graph, 0);
+	}
 	if (!path.cyclic_or_downstream.empty()) {
 		reasons.insert("causal_cycle");
 		for (auto& edge : *out.mutable_aggregate_edges())
@@ -562,9 +579,9 @@ static Solved build_graph(const v1::WindowInput& input, const SolveBudget& budge
 	return result;
 }
 
-Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache* cache,
-             const v1::ImpactFilter* impact) {
-	auto solved = build_graph(input, budget, cache, impact);
+Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache* cache, const v1::ImpactFilter* impact,
+             partition::Trial* trial) {
+	auto solved = build_graph(input, budget, cache, impact, trial);
 	auto& out = solved.diagnosis;
 	if (budget.interrupted() || out.unknown_reasons().empty())
 		return solved;

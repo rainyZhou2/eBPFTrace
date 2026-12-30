@@ -1,7 +1,11 @@
 #pragma once
 
-#include "analysis/critical_path.h"
+#include "analysis/path_witness.h"
 #include "causality/window.h"
+
+namespace etrace::causality::partition {
+struct Trial;
+}
 
 namespace etrace::causality::detail {
 
@@ -26,6 +30,7 @@ struct GraphCache {
 	std::map<OwnedKey, NodeBindings> resolved;
 	size_t bytes = 0;
 	size_t reused = 0;
+	PathCache paths;
 
 	bool prepare(const v1::WindowInput& input, const Window& window, const SolveBudget& budget);
 	const NodeBindings* lookup(const v1::Event& event);
@@ -33,7 +38,7 @@ struct GraphCache {
 };
 
 Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache* cache = nullptr,
-             const v1::ImpactFilter* impact = nullptr);
+             const v1::ImpactFilter* impact = nullptr, partition::Trial* trial = nullptr);
 void finish_report(Solved& result, const Window& window, const Path& path, std::set<EventKey>& evidence,
                    const std::set<std::string>& reasons, const SolveBudget& budget);
 void interrupt_report(v1::Diagnosis& out, const SolveBudget& budget);

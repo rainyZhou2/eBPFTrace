@@ -405,7 +405,7 @@ endif()
 target_link_libraries(etrace_app PUBLIC etrace_analysis etrace_capture)
 
 target_sources(etrace_app PRIVATE src/app/local_agent.cpp src/app/record.cpp src/app/snapshot.cpp src/app/offline.cpp
-  src/toolkit/merge.cpp src/toolkit/merge_revision.cpp src/toolkit/clock_samples.cpp src/toolkit/coverage_receipt.cpp src/report/offline_html.cpp)
+  src/toolkit/merge.cpp src/toolkit/host_arrivals.cpp src/toolkit/merge_revision.cpp src/toolkit/clock_samples.cpp src/toolkit/coverage_receipt.cpp src/report/offline_html.cpp)
 if(ETRACE_BUILD_TESTS)
   enable_testing()
   add_subdirectory(test/recorder)

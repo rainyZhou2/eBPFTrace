@@ -5,8 +5,11 @@
 #include <map>
 #include <set>
 #include <string>
+#include <string_view>
 
 namespace etrace::toolkit {
+inline constexpr char kUnverifiedDeviceProcess[] = "device_process_binding_unverified";
+
 struct Member {
 	uint32_t rank;
 	std::string host_id, file, device;
@@ -20,4 +23,5 @@ struct RunInventory {
 	const Member& at(uint32_t rank) const;
 };
 RunInventory read_inventory(const std::filesystem::path& path);
+bool same_gpu(std::string_view lhs, std::string_view rhs);
 }  // namespace etrace::toolkit

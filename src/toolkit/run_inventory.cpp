@@ -4,6 +4,29 @@
 #include "toolkit/replay_service.h"
 
 namespace etrace::toolkit {
+namespace {
+bool matches_cuda_uuid(std::string_view nvidia, std::string_view compact) {
+	if (nvidia.size() != 40 || !nvidia.starts_with("GPU-") || !is_lower_hex(compact, 32) ||
+	    compact.find_first_not_of('0') == compact.npos)
+		return false;
+	nvidia.remove_prefix(4);
+	size_t index = 0;
+	for (size_t i = 0; i < nvidia.size(); ++i) {
+		if (i == 8 || i == 13 || i == 18 || i == 23) {
+			if (nvidia[i] != '-')
+				return false;
+		} else if (nvidia[i] != compact[index++]) {
+			return false;
+		}
+	}
+	return true;
+}
+}  // namespace
+
+bool same_gpu(std::string_view lhs, std::string_view rhs) {
+	return lhs == rhs || matches_cuda_uuid(lhs, rhs) || matches_cuda_uuid(rhs, lhs);
+}
+
 const Member& RunInventory::at(uint32_t rank) const {
 	auto it = inputs.find(rank);
 	if (it == inputs.end())

@@ -28,6 +28,7 @@ private:
 		std::string device, process_generation;
 		uint64_t generation;
 		bool device_observed = false;
+		std::string process_scope;
 	};
 	void observe_owner(const recorder::pb::FrameEntry&, const causality::v1::Event&, Source&);
 	void block(Source& source, const char* reason);

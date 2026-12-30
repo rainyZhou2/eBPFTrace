@@ -247,6 +247,31 @@ the accepted parent ID before advancing a shared head. The CLI neither elects
 a writer nor updates a global head. To roll back, select the previous accepted
 archive ID. Retain the pinned inventories and receipts alongside both revisions.
 
+### Observed host arrivals
+
+When inputs contain `HOST_ARRIVAL` events, the merge command can return an
+additional `host_arrivals` array in its JSON response. The archive format is
+unchanged. Recompute the array by merging the original rank archives with the
+same inventory. Use a fresh output path. The input inventory must name each
+host boot and each recording must bind the rank, PID namespace, target PID,
+process generation and inventory digest. The comparison uses global ranks
+and an explicit inline member list for all-member collectives.
+
+Each row groups one sequence namespace, sequence and attempt. The uncertainty
+of each arrival is at least the maximum accepted clock error for its archive.
+An interval whose upper bound reaches the largest lower bound remains a
+candidate. Touching intervals are ambiguous. A unique row names the latest
+rank and its event reference. `minimum_lead_ns` is the lower bound on how
+much later it arrived than every other member. Incomplete rows withhold the
+winner. Missing members, failed bindings, descriptor conflicts and insufficient
+clock evidence can cause this result. The index retains up to 128 rounds,
+16,384 events and 8 MiB of encoded arrivals. Exceeding a limit invalidates the
+entire comparison with `host_arrival_limit`.
+
+Host arrival order alone cannot establish device readiness, exposed peer
+waits or a common durable watermark. It grants no authority to upgrade
+`PARTIAL` or populate `peer_gpu_impact_ns`.
+
 ### Dense replay windows
 
 The offline builder accounts for nested messages and wire tags in addition

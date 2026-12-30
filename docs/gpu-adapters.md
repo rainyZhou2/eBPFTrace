@@ -6,6 +6,37 @@ When application-side adapters are not loaded, the agent's zero-intrusion host e
 - **Off-CPU GPU/RDMA attribution**: `libcuda.so`, `libcudart.so`, `libnccl.so` and `libibverbs.so` uprobes track kernel launches, cross-stream `cuEventRecord -> cuStreamWaitEvent` propagation, `ibv_get_cq_event` / `ibv_reg_mr` `[rdma]` wait frames, NVIDIA hard-IRQ wakeups (`nv_post_event [nvidia]`) and CPython 3.10–3.13 mixed stacks (including `torch.compile` and Triton JIT frame normalization).
 - **Linux kernel driver & fabric probes**: `nvidia_driver` (`nvidia_unlocked_ioctl`), `gpu_uvm` (UVM ioctl and replayable fault bottom-half) and `rdma_verbs` supply `OBSERVED` host-driver and fabric evidence without CUPTI or preload injection.
 
+### Attaching to running applications
+
+Attach before the first collective where possible. A successful non-null
+`cuCtxGetCurrent`, `cuCtxSetCurrent` or `cuCtxPushCurrent` can establish a
+process-local driver context for subsequent observations. Its lifetime starts
+at the observation. Device reset fences these inferred lifetimes. Re-selecting
+the current driver context preserves an in-flight NCCL submission. CUDA event
+records inside the submission have independent return probes.
+
+After a successful local event creation, the agent tracks an empty event
+until its first successful record. Waiting on it carries no stream dependency.
+This follows the [CUDA event contract](https://docs.nvidia.com/cuda/cuda-runtime-api/cuda_runtime_api/group__CUDART__EVENT.html).
+Failed creates, unobserved lifetimes and interprocess creation flags cannot
+establish that initial state. Destroying an event retires its binding.
+
+The uprobe cannot recover launches from before attachment. Unknown contexts,
+missing event records and invalidated mappings produce `gpu_identity_incomplete`.
+Inspect the raw gap ranges and the `gpu_identity` reason on
+`etrace_offcpu_bpf_drops`. A failed GPU map write also contributes to the
+`gpu` pressure counter. These two counts can overlap. An archived identity
+gap prevents claiming continuity even when the facts stream has zero delivery
+loss. A host wait can still be measured without a launch association.
+
+For a recorded run, start each SDK sender after its private socket advertises
+membership tag 33 in `<socket>.capabilities`. The initial file may advertise an
+empty contract during startup. Send global ranks and the exact group, epoch,
+sequence namespace, sequence and attempt. For a physical NVIDIA device the
+compact CUDA UUID and the corresponding lowercase, hyphenated `GPU-` UUID
+are comparable. Host scope and device generation must still match. Keep
+partition registrations distinct.
+
 ## Build
 
 Use the existing C++20 toolchain with nlohmann/json 3.x and the matching NVIDIA headers and libraries. Use an independent output directory for each toolkit. The agent binary has no new CUDA dependency.

@@ -14,6 +14,7 @@
 #include "recorder/io.h"
 #include "recorder/validate.h"
 #include "toolkit/coverage_receipt.h"
+#include "toolkit/host_arrivals.h"
 #include "toolkit/merge_revision.h"
 #include "toolkit/paged_facts.h"
 #include "toolkit/replay_service.h"
@@ -31,7 +32,7 @@ void device_binding(const f::Identity& id, const Member& expected, Gaps& gaps) {
 		gaps.insert("unverified_device_binding");
 		return;
 	}
-	if (id.scope() != expected.host_id || id.opaque_id() != expected.device ||
+	if (id.scope() != expected.host_id || !same_gpu(id.opaque_id(), expected.device) ||
 	    id.generation() != expected.generation)
 		throw InvalidInput("device outside expected generation");
 }
@@ -102,6 +103,7 @@ struct MergeState {
 	MergeState(const RunInventory& run, const causality::SolveBudget& budget)
 	    : pages(run.tenant, run.job_id, budget, run.digest) {}
 	PagedFacts pages;
+	HostArrivals arrivals;
 	std::optional<CoverageReceipt> receipt;
 	pb::RunInventory inventory;
 	pb::MergeProvenance provenance;
@@ -218,7 +220,9 @@ struct MergeState {
 				device_binding(event.collective().device(), member, gaps);
 				evidence.device |= causality::stable(event.collective().device());
 			}
-			evidence.comparable &= evidence.clocks.covers(event.stamp(), gaps);
+			const bool covered = evidence.clocks.covers(event.stamp(), gaps);
+			evidence.comparable &= covered;
+			arrivals.observe(run, member, meta, event, covered, evidence.clocks.maximum_error_ns());
 			if (const auto* end = causality::end(event)) {
 				evidence.comparable &= evidence.clocks.covers(*end, gaps);
 				if (event.stamp().calibration_epoch() != end->calibration_epoch()) {
@@ -413,12 +417,16 @@ report::Json merge(const std::filesystem::path& manifest, const std::filesystem:
 		writer.append(pb::WINDOW_INPUT, encoded, sha256_hex(encoded), "window");
 	}
 	checkpoint(budget);
-	return {{"schema", "etrace.merge/v1"},
-	        {"archive_id", writer.finish()},
-	        {"authority_checked_at_merge", verified_cut},
-	        {"status", "PARTIAL"},
-	        {"run_id", run.run_id},
-	        {"members", inventory.members_size()},
-	        {"provenance", report::Json::parse(proto_json(state.provenance))}};
+	auto arrivals = state.arrivals.report(run, state.gaps);
+	report::Json result{{"schema", "etrace.merge/v1"},
+	                    {"archive_id", writer.finish()},
+	                    {"authority_checked_at_merge", verified_cut},
+	                    {"status", "PARTIAL"},
+	                    {"run_id", run.run_id},
+	                    {"members", inventory.members_size()},
+	                    {"provenance", report::Json::parse(proto_json(state.provenance))}};
+	if (!arrivals.empty())
+		result["host_arrivals"] = std::move(arrivals);
+	return result;
 }
 }  // namespace etrace::toolkit

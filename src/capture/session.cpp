@@ -21,6 +21,7 @@
 #include "agent/processor/symbolize.h"
 #include "agent/source/offcpu/source.h"
 #include "agent/source/process_scope.h"
+#include "agent/source/time_sync.h"
 #include "capture/control.h"
 #include "doctor/checks.h"
 #include "platform/hex.h"
@@ -187,12 +188,13 @@ void bind_inventory(const Request& r, pb::CaptureMetadata& meta) {
 			std::string line;
 			while (std::getline(info, line))
 				if (line.starts_with("GPU UUID:") && line.find_first_not_of(" \t", 9) != line.npos &&
-				    line.substr(line.find_first_not_of(" \t", 9)) == entry.device)
+				    toolkit::same_gpu(std::string_view(line).substr(line.find_first_not_of(" \t", 9)),
+				                      entry.device))
 					found = true;
 		}
 		if (!found)
 			throw Unavailable("rank device is not present in local NVIDIA inventory");
-		meta.add_gaps("device_process_binding_unverified");
+		meta.add_gaps(toolkit::kUnverifiedDeviceProcess);
 	}
 	meta.set_inventory_digest(run.digest);
 	meta.set_rank(r.rank);
@@ -459,20 +461,27 @@ void start_source(agent::offcpu::Source& source, bool require_gpu) {
 	}
 }
 
-void clock_sample(const pb::CaptureMetadata& meta, agent::FactRuntime& facts, const Append& append) {
-	const auto t = facts.telemetry();
+pb::ClockEvidence clock_anchor(const pb::CaptureMetadata& meta, const agent::TimeSync& sync, uint64_t epoch) {
 	pb::ClockEvidence clock;
 	clock.set_host_id(meta.host_id());
 	clock.set_boot_id(meta.boot_id());
-	clock.set_source(t.clock_source());
-	clock.set_epoch(t.calibration_epoch());
+	clock.set_source(sync.source);
+	clock.set_epoch(epoch);
 	const auto mono = Clock::now();
 	clock.set_unix_ns(unix_nano(now()));
 	const auto width = Clock::now() - mono;
 	clock.set_monotonic_ns(std::chrono::duration_cast<Duration>(mono.time_since_epoch() + width / 2).count());
-	clock.set_offset_ns(t.clock_offset_ns());
-	clock.set_error_ns(t.clock_error_ns() + std::chrono::duration_cast<Duration>(width).count() / 2);
-	clock.set_synchronized(t.clock_synced());
+	clock.set_offset_ns(sync.offset_ns);
+	clock.set_error_ns(sync.error_ns + std::chrono::duration_cast<Duration>(width).count() / 2);
+	clock.set_synchronized(sync.synced);
+	return clock;
+}
+
+void clock_sample(const pb::CaptureMetadata& meta, agent::FactRuntime& facts, const Append& append) {
+	const auto t = facts.telemetry();
+	const auto clock =
+	        clock_anchor(meta, {t.clock_source(), t.clock_synced(), t.clock_offset_ns(), t.clock_error_ns()},
+	                     t.calibration_epoch());
 	append(pb::CLOCK_EVIDENCE, clock.SerializeAsString(), random_hex(16), "clock");
 }
 }  // namespace
@@ -523,6 +532,10 @@ Result record(std::stop_token stop, const Request& r, agent::Deps deps, agent::P
 		profile.trace_rate = std::max<uint32_t>(1, profile.stack_rate / 4);
 	}
 	agent::offcpu::Source source(profile, deps);
+	// Probe attachment can take seconds while the first scheduler events are already buffered.
+	auto sync = agent::read_sync(options.clock_mode, options.clock_file, unix_nano(now()));
+	sync.error_ns += options.clock_error_ns;
+	const auto initial = clock_anchor(meta, sync, causality::ClockCalibration{}.epoch);
 	start_source(source, r.require_gpu);
 	if (::mkdir(wal.c_str(), 0700))
 		recorder::io::fail("create capture WAL");
@@ -538,6 +551,7 @@ Result record(std::stop_token stop, const Request& r, agent::Deps deps, agent::P
 		ledger.append(kind, raw, id, stream);
 	};
 	constexpr int limit = 8 << 20;
+	append(pb::CLOCK_EVIDENCE, initial.SerializeAsString(), random_hex(16), "clock");
 	std::unique_ptr<telemetry::Registry> measurements;
 	auto make_facts = [&] {
 		measurements = std::make_unique<telemetry::Registry>(false);

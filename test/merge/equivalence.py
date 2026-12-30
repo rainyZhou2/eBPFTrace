@@ -1,11 +1,15 @@
 """Compare multi-rank CLI output with windows built directly from source events."""
 
 import argparse
+import base64
 import hashlib
 import json
+import os
 from pathlib import Path
+import socket
 import subprocess
 import tempfile
+import time
 import unittest
 
 
@@ -39,7 +43,7 @@ class MergeTests(unittest.TestCase):
         if mode:
             command(self.fixture, self.run_file, mode)
 
-    def merge(self, code=0, extra=()):
+    def merge(self, code=0, extra=(), input_ledgers=0):
         options = ("--require-complete",) if code == 5 else ()
         raw = command(self.cli, "merge", "--manifest", self.run_file, "--out", self.out, *options, *extra, code=code)
         self.assertFalse(self.out.with_suffix(".etrace.partial").exists())
@@ -60,7 +64,7 @@ class MergeTests(unittest.TestCase):
         self.assertEqual(info["metadata"]["parent_digests"], result["provenance"]["parent_digests"])
         self.assertEqual(info["frames"]["RUN_INVENTORY"], "1")
         self.assertEqual(info["frames"]["MERGE_PROVENANCE"], "1")
-        self.assertEqual(info["frames"]["COVERAGE_LEDGER"], "1")
+        self.assertEqual(info["frames"]["COVERAGE_LEDGER"], str(1 + input_ledgers))
         return result
 
     def analyze(self):
@@ -101,6 +105,38 @@ class MergeTests(unittest.TestCase):
         self.prepare(manifest=reverse)
         self.merge()
         self.assertEqual(original, self.check_windows())
+
+    def test_host_arrivals_recover_only_after_a_pinned_late_rank(self):
+        spec = inventory()
+        spec["inputs"].reverse()
+        self.prepare("arrivals", spec)
+        late = self.root / "rank-3.etrace"
+        held = late.rename(self.root / "held.etrace")
+        initial = self.merge(code=5)
+        self.assertEqual(initial["provenance"]["missing_ranks"], [3])
+        self.assertEqual(len(initial["host_arrivals"]), 3)
+        for row in initial["host_arrivals"]:
+            self.assertEqual(row["status"], "incomplete")
+            self.assertNotIn("latest_rank", row)
+        prior = self.out
+        digest = hashlib.sha256(prior.read_bytes()).digest()
+        held.rename(late)
+        self.out = self.root / "recovered.etrace"
+        args = ("--previous", prior, "--previous-id")
+        self.merge(code=2, extra=(*args, "0" * 64))
+        amended = self.merge(extra=(*args, initial["archive_id"]))
+        self.assertEqual(amended["provenance"]["revised_ranks"], [3])
+        self.assertEqual(hashlib.sha256(prior.read_bytes()).digest(), digest)
+        first, last, tie = amended["host_arrivals"]
+        self.assertEqual([row["sequence"] for row in (first, last, tie)], [1, 2, 3])
+        for row, rank in ((first, 0), (last, 3)):
+            self.assertEqual(row["status"], "unique")
+            self.assertEqual(row["latest_rank"], rank)
+            self.assertEqual(row["minimum_lead_ns"], 980)
+        self.assertEqual(tie["status"], "ambiguous")
+        self.assertEqual(tie["candidates"], [1, 3])
+        self.assertNotIn("latest_rank", tie)
+        self.analyze()
 
     def test_exact_retry_is_deduplicated(self):
         for mode in ("duplicate", "profile-duplicate"):
@@ -224,6 +260,81 @@ class MergeTests(unittest.TestCase):
         path.write_text(json.dumps(receipt))
         return ("--coverage", path, "--coverage-sha256", hashlib.sha256(path.read_bytes()).hexdigest())
 
+    def recorded_receipt(self, mode="record-ok"):
+        spec = inventory()
+        ticks = int(Path("/proc/self/stat").read_bytes().rsplit(b")", 1)[1].split()[19])
+        member = spec["inputs"][0]
+        member.update(host_id=socket.gethostname(), boot_id=Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
+                      process_generation=str(ticks * 10**9 // os.sysconf("SC_CLK_TCK")), authorization_ref="grant-0")
+        spec.update(inputs=[member], expected_ranks=[0])
+        self.prepare(None, spec)
+        start = time.time_ns() - 5000000
+        def stamp(at):
+            return dict(domain="unix", raw_ns=str(at), normalized_ns=str(at), uncertainty_ns="10",
+                        calibration_epoch="1")
+        event = dict(schema_version=1, host_id=member["host_id"], job_id=spec["job_id"], provider="etrace-cupti",
+                     id=dict(source_instance="cuda-0", sequence="1"), stamp=stamp(start),
+                     resources=[dict(kind="gpu", scope=member["host_id"],
+                                     opaque_id=base64.b64encode(member["device"].encode()).decode(),
+                                     generation=member["generation"])],
+                     activity=dict(activity_kind="cuda_kernel", end=stamp(start + 500000)))
+        path = self.root / "events.sock"
+        with subprocess.Popen([self.fixture, self.run_file, mode], stderr=subprocess.PIPE) as child:
+            for _ in range(300):
+                if path.exists() or child.poll() is not None:
+                    break
+                time.sleep(0.01)
+            if path.exists():
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as client:
+                    client.settimeout(1)
+                    client.sendto(json.dumps(event).encode(), str(path))
+            _, errors = child.communicate(timeout=5)
+            self.assertEqual(child.returncode, 0, errors[:512])
+        receipt = self.receipt((0,))
+        receipt.update(schema="etrace.coverage/v2", received_cutoff_ns=str(time.time_ns()))
+        receipt["streams"][0].update(stream_id="facts", generation="1", received_seq="1",
+                                     termination="natural_completion", provider="etrace-cupti",
+                                     session_id="recorded-session", source_instance="cuda-0",
+                                     begin_ns=str(start - 3000000), end_ns=str(start + 3000000))
+        owner = {k: v for k, v in member.items() if k != "file"}
+        owner.update(target_pid=os.getpid(), mode="exclusive", owner_begin_ns=str(start - 2000000),
+                     owner_end_ns=str(start + 2000000))
+        proof = {k: spec[k] for k in ("tenant", "job_id", "run_id", "group_uuid", "membership_epoch")}
+        proof.update(membership_ref="scheduler/8", ownership_ref="allocator/7", members=[owner],
+                     begin_ns=str(start - 1000000), end_ns=str(start + 1000000))
+        receipt["authority"] = proof
+        return receipt
+
+    def test_recorded_binding_requires_independent_scoped_proof(self):
+        receipt = self.recorded_receipt()
+        gap = "device_process_binding_unverified"
+        self.assertIn(gap, self.merge(input_ledgers=1)["provenance"]["gaps"])
+        self.out = self.root / "scoped.etrace"
+        result = json.loads(command(self.cli, "merge", "--manifest", self.run_file, "--out", self.out,
+                                    *self.receipt_args(receipt)))
+        self.assertTrue(result["authority_checked_at_merge"], result["provenance"])
+        self.assertNotIn(gap, result["provenance"]["gaps"])
+        self.assertIn("portable_reverification_required", self.analyze()["missing_evidence"])
+        raw = json.loads(command(self.cli, "inspect", "--input", self.root / "rank-0.etrace", "--verify"))
+        self.assertIn(gap, raw["metadata"]["gaps"])
+
+    def test_receipt_cannot_mask_a_missing_device_witness_or_other_gaps(self):
+        for mode in ("record-loss", "record-drop", "record-no-scope", "record-wrong-namespace",
+                     "record-no-ledger", "record-expired", "record-outside-cut", "record-open"):
+            with self.subTest(mode=mode):
+                receipt = self.recorded_receipt(mode)
+                authority = receipt["authority"]
+                if mode == "record-expired":
+                    authority["members"][0]["owner_end_ns"] = authority["begin_ns"]
+                if mode == "record-outside-cut":
+                    authority["begin_ns"] = str(int(authority["end_ns"]) - 1000)
+                if mode == "record-open":
+                    receipt["streams"][0]["closed"] = False
+                result = self.merge(extra=self.receipt_args(receipt), input_ledgers=int(mode != "record-no-ledger"))
+                self.assertFalse(result["authority_checked_at_merge"])
+                self.assertIn("device_process_binding_unverified", result["provenance"]["gaps"])
+                self.assertTrue(result["provenance"]["coverage"]["blockers"])
+
     def scoped_receipt(self, mode="normal"):
         spec = inventory()
         for member in spec["inputs"]:
@@ -293,6 +404,7 @@ class MergeTests(unittest.TestCase):
             ("gap", "coverage_cut_not_contiguous"),
             ("uncertain-boundary", "coverage_cut_not_contiguous"),
             ("owner-expired", "coverage_ownership_incomplete"),
+            ("outside-cut", "coverage_unobserved_device"),
             ("shared", "coverage_ownership_incomplete"),
             ("partial", "coverage_unconfirmed_termination"),
             ("missing-member", "coverage_member_incomplete"),
@@ -311,6 +423,8 @@ class MergeTests(unittest.TestCase):
                     proof["begin_ns"] = "100000005012"
                 if case == "owner-expired":
                     proof["members"][0]["owner_end_ns"] = "100089999999"
+                if case == "outside-cut":
+                    proof["begin_ns"] = "100089000000"
                 if case == "shared":
                     proof["members"][0]["mode"] = "shared"
                 if case == "partial":

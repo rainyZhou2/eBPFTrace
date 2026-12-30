@@ -14,6 +14,59 @@ using inventory::field;
 using Json = nlohmann::json;
 constexpr size_t max_sources = 8192, max_gaps = 8192;
 
+bool binding_only(const google::protobuf::RepeatedPtrField<std::string>& gaps) {
+	return gaps.size() == 1 && gaps.Get(0) == kUnverifiedDeviceProcess;
+}
+
+bool recorded_delivery(const recorder::ArchiveReader& reader, const recorder::pb::CoverageLedger& ledger) {
+	const auto& session = reader.metadata().session_id();
+	if (!binding_only(ledger.gaps()) || !ledger.archived())
+		return false;
+	uint64_t facts = 0;
+	for (const auto& frame : reader.index().frames()) {
+		if (frame.kind() != recorder::pb::FACT_BATCH)
+			continue;
+		++facts;
+		if (frame.session_id() != session || frame.stream_id() != "facts" || frame.generation() != 1 ||
+		    frame.first_seq() != facts || frame.last_seq() != facts)
+			return false;
+	}
+	bool found = false;
+	uint64_t count = 0;
+	for (const auto& row : ledger.streams()) {
+		if (row.session_id() != session || row.generation() != 1 || row.first_seq() != 1 || !row.last_seq() ||
+		    row.last_seq() > ledger.archived() - count || row.termination() != "record_cutoff")
+			return false;
+		count += row.last_seq();
+		if (row.stream_id() == "facts") {
+			if (found || row.last_seq() != facts)
+				return false;
+			found = true;
+		}
+	}
+	return found && count == ledger.archived();
+}
+
+bool device_witness(const causality::v1::Event& event, const recorder::pb::CoverageIntersection::Authority& cut,
+                    bool require_process) {
+	const auto begin = causality::time_range(event.stamp());
+	if (!begin)
+		return false;
+	const auto* finish = causality::end(event);
+	if (!finish)
+		return !require_process && begin->earliest >= cut.begin_ns() && begin->latest < cut.end_ns();
+	const auto end = causality::time_range(*finish);
+	if (!end || begin->latest >= end->earliest)
+		return false;
+	if (!require_process)
+		return begin->latest < cut.end_ns() && end->earliest > cut.begin_ns();
+	const auto& activity = event.activity();
+	const auto& kind = activity.activity_kind();
+	return event.provider() == "etrace-cupti" && event.execution_scope().has_device() &&
+	       (kind == "cuda_kernel" || kind == "cuda_nccl_kernel" || kind == "cuda_memcpy") &&
+	       begin->earliest >= cut.begin_ns() && end->latest <= cut.end_ns();
+}
+
 int64_t timestamp(const Json& value) {
 	const auto n = decimal(value.get_ref<const std::string&>());
 	if (n > INT64_MAX)
@@ -162,6 +215,7 @@ void CoverageReceipt::block(Source& source, const char* reason) {
 
 void CoverageReceipt::bind(const Member& member, const recorder::ArchiveReader& reader, const ClockSamples& clocks) {
 	const auto& meta = reader.metadata();
+	const bool pending = owners_.contains(member.rank) && binding_only(meta.gaps());
 	if (!owners_.empty()) {
 		auto owner = owners_.find(member.rank);
 		if (owner == owners_.end()) {
@@ -172,16 +226,28 @@ void CoverageReceipt::bind(const Member& member, const recorder::ArchiveReader& 
 		}
 		if (meta.effective_policy().empty())
 			blockers_.insert("coverage_missing_capture_policy");
+		if (pending) {
+			owner->second.process_scope = meta.scope();
+			if (!meta.scope().starts_with("pidns:") ||
+			    std::ranges::find(meta.expected_sources(), "sdk") == meta.expected_sources().end())
+				blockers_.insert("coverage_missing_process_scope");
+		}
+		bool found = false;
 		for (const auto& frame : reader.index().frames()) {
 			if (frame.kind() != recorder::pb::COVERAGE_LEDGER)
 				continue;
 			recorder::pb::CoverageLedger ledger;
 			recorder::validation::parse(ledger, reader.read(frame.ordinal()));
-			if (ledger.interrupted() || ledger.gaps_size() || ledger.persisted() != ledger.archived() ||
+			if (ledger.interrupted() ||
+			    (pending ? (found || !recorded_delivery(reader, ledger)) : ledger.gaps_size() != 0) ||
+			    ledger.persisted() != ledger.archived() ||
 			    std::ranges::any_of(ledger.streams(),
 			                        [](const auto& stream) { return stream.lost() != 0; }))
 				blockers_.insert("coverage_input_loss");
+			found = true;
 		}
+		if (pending && !found)
+			blockers_.insert("coverage_missing_record_ledger");
 	}
 	const auto [begin, end] = by_rank_.equal_range(member.rank);
 	for (auto it = begin; it != end; ++it) {
@@ -189,7 +255,7 @@ void CoverageReceipt::bind(const Member& member, const recorder::ArchiveReader& 
 		if (s.archive_id != reader.id() || s.session_id != meta.session_id())
 			throw InvalidInput("coverage archive binding mismatch");
 		if (!meta.has_rank() || meta.inventory_digest().empty() || meta.process_generation().empty() ||
-		    meta.interrupted() || meta.gaps_size() || meta.missing_sources_size() ||
+		    meta.interrupted() || (meta.gaps_size() && !pending) || meta.missing_sources_size() ||
 		    !reader.unknown_kinds().empty())
 			block(s, "coverage_incomplete_input");
 		if (!clocks.covers(s.epoch, s.window))
@@ -217,16 +283,20 @@ void CoverageReceipt::observe_owner(const recorder::pb::FrameEntry& frame, const
 		if (scope.host_tgid() != owner.pid ||
 		    std::to_string(scope.process().generation()) != owner.process_generation)
 			throw InvalidInput("coverage event process mismatch");
+		if (!owner.process_scope.empty() &&
+		    owner.process_scope != "pidns:" + std::to_string(scope.pid_namespace()))
+			block(source, "coverage_process_namespace_mismatch");
 	}
+	bool observed = false;
 	auto device = [&](const causality::v1::Identity& id) {
 		if (id.kind() != "gpu" || !causality::stable(id)) {
 			block(source, "coverage_unsupported_device");
 			return;
 		}
-		if (id.scope() != event.host_id() || id.opaque_id() != owner.device ||
+		if (id.scope() != event.host_id() || !same_gpu(id.opaque_id(), owner.device) ||
 		    id.generation() != owner.generation)
 			throw InvalidInput("coverage device owner mismatch");
-		owner.device_observed = true;
+		observed = true;
 	};
 	for (const auto& id : event.resources())
 		if (id.kind() == "gpu" || id.kind() == "gpu_partition")
@@ -237,6 +307,8 @@ void CoverageReceipt::observe_owner(const recorder::pb::FrameEntry& frame, const
 		device(event.execution_scope().device());
 	if (event.execution_scope().has_physical_device())
 		device(event.execution_scope().physical_device());
+	if (observed && device_witness(event, authority_, !owner.process_scope.empty()))
+		owner.device_observed = true;
 }
 
 void CoverageReceipt::observe(uint32_t rank, const recorder::pb::FrameEntry& frame, const causality::v1::Event& event,
@@ -336,7 +408,8 @@ void CoverageReceipt::finish(recorder::pb::CoverageLedger& ledger, recorder::pb:
 		blockers_.insert("coverage_missing_source");
 	if (!owners_.empty()) {
 		*result.mutable_authority() = authority_;
-		if (!gaps.empty() || !provenance.missing_ranks().empty())
+		if ((!gaps.empty() && (gaps.size() != 1 || !gaps.contains(kUnverifiedDeviceProcess))) ||
+		    !provenance.missing_ranks().empty())
 			blockers_.insert("coverage_incomplete_input");
 		for (const auto& [rank, owner] : owners_)
 			if (!owner.device_observed)
@@ -356,7 +429,10 @@ void CoverageReceipt::finish(recorder::pb::CoverageLedger& ledger, recorder::pb:
 				return interval.begin_ns() <= authority_.begin_ns() &&
 				       interval.end_ns() >= authority_.end_ns();
 			});
-			if (!verified_cut_) {
+			if (verified_cut_) {
+				// Only the pinned cut is resolved. Parent archives retain their original gaps.
+				gaps.erase(kUnverifiedDeviceProcess);
+			} else {
 				result.clear_intervals();
 				blockers_.insert("coverage_cut_not_contiguous");
 			}

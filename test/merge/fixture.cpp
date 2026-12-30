@@ -9,6 +9,10 @@
 #include "toolkit/window_builder.h"
 #include "wire/wire.h"
 
+#ifdef ETRACE_TEST_RECORD_LEDGER
+void record_sdk_archive(const std::filesystem::path&, const etrace::toolkit::RunInventory&, std::string_view);
+#endif
+
 namespace {
 using namespace etrace;
 namespace pb = recorder::pb;
@@ -132,6 +136,46 @@ f::FactBatch facts(const pb::CaptureMetadata& meta, const toolkit::Member& membe
 	return batch;
 }
 
+void add_arrivals(f::FactBatch& batch, const pb::CaptureMetadata& meta, const toolkit::RunInventory& run) {
+	const auto rank = meta.rank();
+	for (uint64_t sequence = 1; sequence <= 3; ++sequence) {
+		auto& event = *batch.add_events();
+		event.set_schema_version(1);
+		event.set_provider("etrace-pytorch");
+		event.set_job_id(run.job_id);
+		event.set_host_id(meta.host_id());
+		event.mutable_id()->set_source_instance("sdk-" + std::to_string(rank));
+		event.mutable_id()->set_sequence(sequence);
+		const bool late = (sequence == 1 && rank == 0) || (sequence == 2 && rank == 3) ||
+		                  (sequence == 3 && (rank == 1 || rank == 3));
+		stamp(*event.mutable_stamp(), begin_ns + sequence * 10000 + (late ? 1000 : 0));
+		auto& scope = *event.mutable_execution_scope();
+		scope.set_host_boot_id(meta.boot_id());
+		scope.set_host_tgid(meta.target_pid());
+		scope.set_namespace_tgid(meta.target_pid());
+		scope.set_pid_namespace(9);
+		auto& process = *scope.mutable_process();
+		process.set_kind("process");
+		process.set_scope(meta.host_id());
+		process.set_opaque_id(meta.boot_id() + ":" + std::to_string(meta.target_pid()));
+		process.set_generation(std::stoull(meta.process_generation()));
+		auto& op = *event.mutable_collective();
+		op.set_group_uuid(run.group_uuid);
+		op.set_membership_epoch(std::stoull(run.membership_epoch));
+		op.set_rank(rank);
+		op.set_rank_space(f::RANK_GLOBAL);
+		op.set_phase(f::HOST_ARRIVAL);
+		op.set_sequence_namespace("training");
+		op.set_sequence(sequence);
+		op.mutable_operation()->set_name("all_reduce");
+		op.mutable_operation()->set_count(1);
+		op.mutable_operation()->set_dtype("float32");
+		op.set_bytes(4);
+		for (auto expected : run.expected)
+			op.add_members(expected);
+	}
+}
+
 void clock_sample(recorder::ArchiveWriter& writer, std::string_view mode) {
 	if (mode == "no-clock")
 		return;
@@ -172,13 +216,15 @@ f::FactBatch member_archive(const fs::path& dir, const toolkit::RunInventory& ru
 	meta.set_process_generation(member.process_generation);
 	meta.set_target_pid(100 + rank * 2);
 	meta.set_host_id(member.host_id);
-	meta.set_scope("synthetic");
+	meta.set_scope(scenario == "arrivals" ? "pidns:9" : "synthetic");
 	meta.set_rank(mode == "wrong-rank" ? 1 : rank);
 	meta.set_inventory_digest(run.digest);
 	meta.set_effective_policy(mode == "mixed" ? "different" : "normal");
 	recorder::ArchiveWriter writer(dir / member.file, meta);
 	auto b = profile(meta);
 	auto batch = facts(meta, member, b, rank == 2 && scenario == "cross-owner" ? scenario : mode);
+	if (scenario == "arrivals")
+		add_arrivals(batch, meta, run);
 	v1::Batch profile_batch;
 	wire::to_proto(b, profile_batch);
 	if (mode == "profile-host")
@@ -265,6 +311,12 @@ int main(int argc, char** argv) try {
 		return 2;
 	const fs::path file(argv[1]);
 	const auto run = etrace::toolkit::read_inventory(file);
+#ifdef ETRACE_TEST_RECORD_LEDGER
+	if (std::string_view(argv[2]).starts_with("record-")) {
+		record_sdk_archive(file.parent_path(), run, argv[2]);
+		return 0;
+	}
+#endif
 	if (std::string_view(argv[2]) == "validate")
 		return 0;
 	std::vector<f::FactBatch> input;

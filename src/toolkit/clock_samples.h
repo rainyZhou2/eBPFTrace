@@ -12,6 +12,7 @@ class ClockSamples {
 public:
 	void add(std::string_view bytes, const recorder::pb::CaptureMetadata& meta);
 	void seal();
+	uint64_t maximum_error_ns() const { return maximum_error_; }
 	bool covers(const causality::v1::ClockStamp& stamp, std::set<std::string>& gaps) const;
 	bool covers(uint64_t epoch, const causality::CoverageWindow& window) const;
 	std::optional<int64_t> latest_receive_time(int64_t unix_ns) const;

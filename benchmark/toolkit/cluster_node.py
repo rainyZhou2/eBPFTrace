@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from scheduler import PHASES, endpoint, receive, request_for, validate, inventory
+from scheduler import PHASES, endpoint, receive, request_for, validate, inventory, slot
 from allocation import private, read_json
 from bounded import execute
 from assurance import digest, encoded, file_digest, number, parse, read, require, save, sha
@@ -47,18 +47,38 @@ class Recorder:
             "unapproved binary",
         )
         self.binary = str(binary)
-        (self.target,) = [item for item in plan["nodes"] if item["node_uid"] == lease["node_uid"]]
         self.node = lease["node_uid"]
+        local = [item for item in plan["nodes"] if item["node_uid"] == self.node]
+        self.local_count = len(local)
+        if self.local_count > 1 or "rank" in lease:
+            rank = number(lease["rank"], "rank", 0, len(plan["nodes"]) - 1)
+            local = [item for item in local if item["rank"] == rank]
+        require(len(local) == 1, "missing or ambiguous allocation")
+        self.target = local[0]
+        self.slot = slot(plan, self.target)
+        self.prefix = self.key if self.local_count == 1 else self.key + f".rank-{self.target['rank']}"
+        self.budget = None
+        if self.local_count > 1 or "host_budget" in lease:
+            self.budget = Path(lease["host_budget"])
+            self.check_budget()
         self.deadline = time.monotonic() + min(
             self.duration + 150, (lease["expires_ns"] - time.time_ns()) / 1e9
         )
         self.directory = private(directory)
-        self.bundle = directory / (self.key + ".etrace")
-        self.manifest = directory / (self.key + ".inventory.json")
+        self.bundle = directory / (self.prefix + ".etrace")
+        self.manifest = directory / (self.prefix + ".inventory.json")
         self.child = None
         self.sealed = {}
         self.receipts = {}
         self.phase = 0
+
+    def check_budget(self):
+        if self.budget is not None:
+            require(
+                self.budget.is_absolute() and not self.budget.is_symlink()
+                and file_digest(self.budget, 65536) == self.plan["config_digest"],
+                "host budget identity mismatch",
+            )
 
     def validate_target(self):
         require(
@@ -69,6 +89,7 @@ class Recorder:
 
     def start(self):
         self.validate_target()
+        self.check_budget()
         require(time.monotonic() + self.duration + 1 < self.deadline, "insufficient lease")
         limit = self.plan["max_capture_bytes"]
         previous = resource.getrlimit(resource.RLIMIT_FSIZE)
@@ -89,6 +110,7 @@ class Recorder:
                     str(self.manifest),
                     "--rank",
                     str(self.target["rank"]),
+                    *(["--host-budget", str(self.budget)] if self.budget else []),
                     "--out",
                     str(self.bundle),
                 ],
@@ -140,7 +162,7 @@ class Recorder:
             bundle_digest=file_digest(self.bundle, self.plan["max_capture_bytes"]),
             size_bytes=self.bundle.stat().st_size,
         )
-        save(self.directory / (self.key + ".sealed.json"), self.sealed)
+        save(self.directory / (self.prefix + ".sealed.json"), self.sealed)
         return self.sealed
 
     def respond(self, request):
@@ -173,8 +195,8 @@ class Recorder:
             )
         elif phase == "Arm":
             self.validate_target()
-            require(shutil.disk_usage(self.directory).free >= self.plan["max_capture_bytes"], "disk full")
-            save(self.directory / (self.key + ".reservation.json"), request)
+            require(shutil.disk_usage(self.directory).free >= self.local_count * self.plan["max_capture_bytes"], "disk full")
+            save(self.directory / (self.prefix + ".reservation.json"), request)
             save(self.manifest, inventory(self.plan))
             receipt.update(reserved=True, expires_ns=self.plan["expires_ns"])
         elif phase == "Capture":
@@ -191,14 +213,14 @@ class Recorder:
         elif phase == "Close":
             self.stop()
             receipt.update(restored=True, remaining_processes=0)
-            save(self.directory / (self.key + ".closed.json"), receipt)
+            save(self.directory / (self.prefix + ".closed.json"), receipt)
         self.receipts[phase] = receipt
         self.phase += 1
         return receipt
 
 
 def serve(root, recorder):
-    path = endpoint(private(root), recorder.node)
+    path = endpoint(private(root), recorder.slot)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
         server.bind(str(path))
         try:

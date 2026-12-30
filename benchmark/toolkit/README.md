@@ -4,7 +4,7 @@ Use the optional scheduler adapter on trusted Linux machines with Python 3.9+. I
 
 ## Before recording
 
-Use an absolute, owned, mode 0700 directory for each task and socket root. Use fresh paths under a filesystem that supports hard links and directory fsync. Each allocation runs at most one target per independent host. This contract covers process recording. Device ownership needs separate measurements. The scheduler issues a JSON plan with exactly these fields.
+Use an absolute, owned, mode 0700 directory for each task and socket root. Use fresh paths under a filesystem that supports hard links and directory fsync. One rank runs per distinct process. Ranks sharing a node require one node identity, boot and hostname, and distinct host PIDs. Each task then needs a rank and an absolute host_budget path in its lease. Pin the exact budget file SHA-256 in config_digest. The scheduler reserves max_capture_bytes per rank and provides private endpoints keyed by node_uid/rank-N. Single-rank hosts retain their original endpoint. This contract covers process recording. Device ownership needs separate measurements. The scheduler issues a JSON plan with exactly these fields.
 
 | Fields | Contract |
 |---|---|

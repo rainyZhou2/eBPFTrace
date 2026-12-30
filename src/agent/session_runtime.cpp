@@ -34,7 +34,8 @@ public:
 	    : lease_(opts.lease),
 	      runtime_(opts, std::make_unique<grpcexp::Exporter>(transport), host, session_spool(opts, spool_dir),
 	               max_bytes, retry, {deps.log, metrics_, deps.proc_root}, nullptr,
-	               lease_ ? ProcessCheck{[lease = lease_] { return lease->active(); }} : ProcessCheck{}),
+	               lease_ ? ProcessCheck{[lease = lease_] { return lease->active(); }} : ProcessCheck{},
+	               opts.probe_pool),
 	      log_(deps.log) {
 		try {
 			launch(&FactRuntime::collect);
@@ -53,7 +54,7 @@ public:
 
 	~FactRuntimeSession() override { stop(); }
 	uint64_t backlog_bytes() const override { return runtime_.spool_bytes(); }
-	bool healthy() const override { return !stop_.stop_requested(); }
+	bool healthy() const override { return !stop_.stop_requested() && runtime_.source_healthy(); }
 	bool ready() const override { return healthy() && !runtime_.saturated(); }
 
 	void stop() noexcept override {

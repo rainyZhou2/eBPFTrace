@@ -8,6 +8,7 @@
 #include <nlohmann/json.hpp>
 #include <thread>
 #include "agent/source/linux/catalog.h"
+#include "agent/source/linux/source.h"
 #include "agent/source/process_scope.h"
 #include "agent/source/sdk_socket.h"
 #include "platform/hex.h"
@@ -141,6 +142,7 @@ ControlServer::ControlServer(ControlConfig cfg, std::string node, std::string sp
       verifier_(std::move(verifier)) {
 	if (cfg_.multi_bindings) {
 		cfg_.validate();
+		probe_pool_ = std::make_shared<linux_source::ProbePool>();
 		agent_instance_ = random_hex(16);
 		if (!factory_ || !verifier_ || !(std::ifstream("/proc/sys/kernel/random/boot_id") >> boot_id_))
 			throw Error("control: missing binding runtime or host identity");

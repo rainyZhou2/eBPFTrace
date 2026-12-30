@@ -23,7 +23,8 @@ class FactRuntime final : private causality::IEventSink {
 public:
 	FactRuntime(FactOptions options, std::unique_ptr<delivery::Facts> transport, std::string host,
 	            const std::string& dir, int64_t max_bytes, const backoff::Policy& retry, Deps deps,
-	            delivery::Mirror* mirror = nullptr, std::function<bool()> admission = {});
+	            delivery::Mirror* mirror = nullptr, std::function<bool()> admission = {},
+	            std::shared_ptr<linux_source::ProbePool> probe_pool = {});
 	void collect(std::stop_token stop);
 	void ship(std::stop_token stop);
 	void publish_capabilities(std::stop_token stop);
@@ -37,6 +38,7 @@ public:
 	void finish();
 	void observe(model::Batch& batch);
 	bool saturated() const;
+	bool source_healthy() const;
 	void delivery_limit(uint32_t events_per_second);
 	linux_source::Usage linux_usage() const;
 	uint64_t spool_bytes() const noexcept;

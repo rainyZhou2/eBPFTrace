@@ -15,6 +15,7 @@
 #include <nlohmann/json.hpp>
 
 #include "agent/control_server.h"
+#include "agent/source/linux/source.h"
 #include "agent/source/process_scope.h"
 #include "platform/digest.h"
 #include "platform/hex.h"
@@ -230,7 +231,8 @@ void ControlServer::register_binding_routes(httplib::Server& server) {
 		              {"agent_instance", agent_instance_},
 		              {"boot_id", boot_id_},
 		              {"binding_modes", {"multi"}},
-		              {"supported_features", {"binding_sets_v2"}},
+		              {"supported_features", {"binding_sets_v2", "shared_linux_targets"}},
+		              {"shared_linux_targets", probe_pool_->subscribers()},
 		              {"effective_limits",
 		               {{"max_entries", binding_set_limit},
 		                {"max_request_bytes", binding_bytes_limit},
@@ -315,6 +317,9 @@ void ControlServer::update_binding(BindingCommand command, const Json& item, Jso
 		options = parse_session(item, spec, true);
 		if (!options.linux_events && options.sdk_socket.empty())
 			return reject("source_required");
+		if (options.linux_events && linux_source::ProbePool::compatible(
+		                                    options.adaptive ? options.allowed_probes : options.startup_probes))
+			options.probe_pool = probe_pool_;
 		options.partition = sha256_hex(boot_id_ + "/" + id);
 	}
 	std::shared_ptr<BindingLease> lease;

@@ -41,7 +41,7 @@ def validate(plan, duration):
     number(plan["expires_ns"], "expiry", time.time_ns() + (duration + 5) * 10**9)
     hosts = plan["nodes"]
     require(isinstance(hosts, list) and 0 < len(hosts) <= 1024, "invalid node count")
-    ranks, nodes, boots = set(), set(), set()
+    ranks, nodes, boots, processes, names = set(), {}, {}, set(), {}
     for item in hosts:
         require(
             set(item) - {"host_id"} == {"node_uid", "boot_id", "host_tgid", "process_birth", "rank"},
@@ -51,12 +51,25 @@ def validate(plan, duration):
             identity(item, "host_id")
         node, boot = identity(item, "node_uid", "boot_id")
         rank = number(item["rank"], "rank", 0, len(hosts) - 1)
-        require(node not in nodes and boot not in boots and rank not in ranks, "duplicate host, boot or rank")
-        number(item["host_tgid"], "pid", 1, (1 << 31) - 1)
+        name = item.get("host_id", node)
+        require(
+            nodes.setdefault(node, (boot, name)) == (boot, name)
+            and boots.setdefault(boot, node) == node
+            and names.setdefault(name, node) == node,
+            "host identity conflict",
+        )
+        pid = number(item["host_tgid"], "pid", 1, (1 << 31) - 1)
         number(item["process_birth"], "process birth", 1)
-        nodes.add(node)
-        boots.add(boot)
+        require(rank not in ranks and (node, pid) not in processes, "duplicate process or rank")
+        processes.add((node, pid))
         ranks.add(rank)
+
+
+def slot(plan, target):
+    node = target["node_uid"]
+    if sum(row["node_uid"] == node for row in plan["nodes"]) == 1:
+        return node
+    return f"{node}/rank-{target['rank']}"
 
 
 def endpoint(root, node):
@@ -97,9 +110,9 @@ def request_for(plan, target, duration, phase, plan_digest):
     return request
 
 
-def exchange(root, request, deadline):
+def exchange(root, request, deadline, allocation=None):
     node, phase = request["target"]["node_uid"], request["phase"]
-    path = endpoint(root, node)
+    path = endpoint(root, allocation or node)
     private_socket(path)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
         remaining = deadline - time.monotonic()

@@ -10,7 +10,7 @@ import time
 import unittest
 
 import cluster_capture
-from scheduler import PHASES, endpoint, receive
+from scheduler import PHASES, endpoint, receive, slot
 from assurance import encoded
 
 
@@ -41,14 +41,15 @@ class SchedulerTests(unittest.TestCase):
     def worker(self, i, reject=None, corrupt=False):
         host = self.plan["nodes"][i]
         name = host["node_uid"]
-        path = endpoint(self.root, name)
+        allocation = slot(self.plan, host)
+        path = endpoint(self.root, allocation)
         sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.addCleanup(sock.close)
         sock.bind(str(path))
         path.chmod(0o600)
         sock.listen()
         sock.settimeout(3)
-        results = self.phases[name] = []
+        results = self.phases[allocation] = []
 
         def run():
             with sock:
@@ -118,6 +119,23 @@ class SchedulerTests(unittest.TestCase):
         self.assertEqual(result["status"], "FAILED")
         self.assertTrue(result["restored"])
         self.assertEqual(self.phases, {"n0": ["Prepare", "Arm", "Close"], "n1": ["Prepare", "Arm", "Close"]})
+
+    def test_two_processes_on_one_node(self):
+        self.plan["nodes"][1].update(node_uid="n0", boot_id="b0", host_tgid=124)
+        self.worker(0)
+        self.worker(1)
+        result = cluster_capture.coordinate(self.plan, 1, self.directory, self.root)
+        self.assertEqual(result["status"], "COLLECTED", result)
+        self.assertEqual(set(result["bundles"]), {"n0/rank-0", "n0/rank-1"})
+        self.assertEqual(list(self.phases.values()), [list(PHASES), list(PHASES)])
+
+    def test_reject_repeated_process_and_split_boot(self):
+        self.plan["nodes"][1].update(node_uid="n0")
+        with self.assertRaises(ValueError):
+            cluster_capture.coordinate(self.plan, 1, self.directory, self.root)
+        self.plan["nodes"][1].update(boot_id="b0")
+        with self.assertRaises(ValueError):
+            cluster_capture.coordinate(self.plan, 1, self.directory, self.root)
 
     def test_changed_bundle_rejected(self):
         self.worker(0, corrupt=True)

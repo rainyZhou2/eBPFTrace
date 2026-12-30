@@ -127,6 +127,18 @@ enum linux_flags {
 
 enum { LS_MAX_ANCESTORS = 6 };
 
+enum { LS_MAX_TARGETS = 256, LS_SHARED_TARGET = 0xffffffffU };
+
+/* Shared probes put the attachment-local process generation in the high
+ * half of revision. Each policy revision replaces one complete hash value. */
+struct linux_target {
+	__u64 revision;
+	__u64 deep_until_ns;
+	__u64 kinds[2];
+	__u32 flags;
+	__u32 reserved;
+};
+
 struct linux_config {
 	__u32 target;
 	__u32 exclude;

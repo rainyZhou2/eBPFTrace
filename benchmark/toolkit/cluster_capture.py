@@ -10,7 +10,7 @@ import re
 import sys
 import time
 
-from scheduler import PHASES, exchange, request_for, validate, inventory
+from scheduler import PHASES, exchange, request_for, validate, inventory, slot
 from allocation import private
 from assurance import digest, encoded, parse, publish, read, require, save
 
@@ -34,7 +34,8 @@ def coordinate(plan, duration, directory, root):
         futures = {}
         for host in plan["nodes"]:
             request = request_for(plan, host, duration, name, key)
-            futures[host["node_uid"]] = pool.submit(exchange, root, request, deadline)
+            allocation = slot(plan, host)
+            futures[allocation] = pool.submit(exchange, root, request, deadline, allocation)
         for node, future in futures.items():
             try:
                 row = future.result()
@@ -44,7 +45,7 @@ def coordinate(plan, duration, directory, root):
                 elif name == "Collect":
                     require(all(row[k] == v for k, v in bundles[node].items()), "changed bundle")
             except (KeyError, TypeError, ValueError, OSError, RecursionError) as error:
-                errors.append(dict(phase=name, node_uid=node, reason=type(error).__name__))
+                errors.append(dict(phase=name, node_uid=node.split("/")[0], slot=node, reason=type(error).__name__))
 
     aborted = False
     with ThreadPoolExecutor(max_workers=min(32, len(plan["nodes"]))) as pool:

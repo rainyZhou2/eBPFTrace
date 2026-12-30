@@ -24,6 +24,7 @@
 #include "agent/source/linux/catalog.h"
 #include "agent/source/linux/cgroup.h"
 #include "agent/source/linux/decoder.h"
+#include "agent/source/linux/targets.h"
 #include "symbol/elf.h"
 
 namespace etrace::agent::linux_source {
@@ -42,6 +43,13 @@ using Ring = std::unique_ptr<ring_buffer, decltype(&ring_buffer__free)>;
 using Link = std::unique_ptr<bpf_link, decltype(&bpf_link__destroy)>;
 using Links = std::vector<Link>;
 using Enabled = std::bitset<names.size()>;
+
+Enabled shareable() {
+	Enabled selected;
+	for (auto id : {sched, detail, futex, reclaim, fault, compaction, numa, memcg, nvidia_rm, klock, pcache})
+		selected.set(id);
+	return selected;
+}
 
 using PthreadSymbol = std::pair<const char*, unsigned>;
 constexpr PthreadSymbol mutex_symbols[]{
@@ -230,8 +238,10 @@ public:
 		if (!types)
 			throw std::runtime_error("missing_kernel_btf");
 		extended_ = trace_arity(types.get(), "btf_trace_sched_switch", 4);
-		library_ = library_path(proc, pid_, "libc.so.6", true);
-		ibverbs_ = library_path(proc, pid_, "libibverbs.so", false);
+		if (pid_ != LS_SHARED_TARGET) {
+			library_ = library_path(proc, pid_, "libc.so.6", true);
+			ibverbs_ = library_path(proc, pid_, "libibverbs.so", false);
+		}
 		for (size_t i = 0; i < groups.size(); ++i)
 			trampoline_.set(i, groups[i].trampoline[0] != nullptr);
 		Enabled allowed;
@@ -320,6 +330,12 @@ public:
 		if (!first_pointer(types.get(), "sk_stream_wait_memory", "sock") ||
 		    !first_pointer(types.get(), "sock_def_readable", "sock"))
 			disable(net_io, "unverified_net_epoll_abi");
+		if (pid_ == LS_SHARED_TARGET) {
+			const auto supported = shareable();
+			for (size_t i = 1; i < groups.size(); ++i)
+				if (!supported.test(i))
+					disable(static_cast<SourceId>(i), "requires_dedicated_linux_source");
+		}
 		if (!try_load(allowed).empty()) {
 			Enabled verified;
 			verified.set(sched);
@@ -369,11 +385,16 @@ public:
 			if (allowed.test(i) && trampoline_.test(i))
 				caps.sources[i].set_version(caps.sources[i].version() + ";fentry");
 		control_ = map_fd("control");
+		if (pid_ == LS_SHARED_TARGET) {
+			targets = map_fd("targets");
+			losses = map_fd("target_losses");
+		} else {
+			losses = map_fd("losses");
+		}
 		records[0] = map_fd("records");
 		records[1] = map_fd("records_1");
 		records[2] = map_fd("records_2");
 		records[3] = map_fd("records_3");
-		losses = map_fd("losses");
 		bpf_map* map;
 		const auto cpus = std::max(libbpf_num_possible_cpus(), 1);
 		bpf_object__for_each_map(map, object_.get()) {
@@ -402,7 +423,7 @@ public:
 					cap.set_unavailable_reason(e.what());
 				}
 			}
-			if (i == quota_id && access("/sys/fs/cgroup/cpu.stat", R_OK) == 0) {
+			if (pid_ != LS_SHARED_TARGET && i == quota_id && access("/sys/fs/cgroup/cpu.stat", R_OK) == 0) {
 				if (!cap.configurable()) {
 					stat_only_ = true;
 					cap.set_configurable(true);
@@ -422,14 +443,19 @@ public:
 				pending[i] = attach(i);
 			}
 		}
-		publish(revision, selected, expires);
+		if (pid_ != LS_SHARED_TARGET)
+			publish(revision, selected, expires);
 		for (size_t i = 1; i < groups.size(); ++i) {
-			if (!selected.test(i)) {
-				links_[i].clear();
-			} else if (!pending[i].empty()) {
+			if (!pending[i].empty())
 				links_[i] = std::move(pending[i]);
-			}
 		}
+		trim(selected);
+	}
+
+	void trim(Enabled selected) noexcept {
+		for (size_t i = 1; i < groups.size(); ++i)
+			if (!selected.test(i))
+				links_[i].clear();
 	}
 
 	void detach() noexcept {
@@ -502,8 +528,35 @@ public:
 		return out;
 	}
 
+	Ring open_ring(ring_buffer_sample_fn sample, void* context) const {
+		Ring ring(ring_buffer__new(records[0], sample, context, nullptr), ring_buffer__free);
+		if (!ring)
+			throw std::runtime_error("linux_ring_buffer_create_failed");
+		for (size_t i = 1; i < records.size(); ++i)
+			if (ring_buffer__add(ring.get(), records[i], sample, context) != 0)
+				throw std::runtime_error("linux_ring_buffer_add_failed");
+		return ring;
+	}
+
+	int poll(ring_buffer* ring, unsigned& chunk) const {
+		chunk = 0;
+		int rc = ring_buffer__poll(ring, 50);
+		if (rc < 0 && rc != -EINTR && rc != -EAGAIN)
+			throw std::runtime_error("linux_ring_poll_failed");
+		for (size_t i = 0; i < records.size(); ++i) {
+			if (auto* shard = ring_buffer__ring(ring, i); shard && ring__avail_data_size(shard) > 0) {
+				chunk = 0;
+				int src = ring__consume(shard);
+				if (src < 0 && src != -EINTR && src != -EAGAIN)
+					throw std::runtime_error("linux_ring_poll_failed");
+			}
+		}
+		return rc;
+	}
+
 	std::array<int, 4> records{-1, -1, -1, -1};
 	int losses = -1;
+	int targets = -1;
 
 private:
 	struct Uprobe {
@@ -727,6 +780,11 @@ private:
 		}
 		if (bpf_map_update_elem(control_, &key, &config, BPF_ANY))
 			throw std::runtime_error("bpf_control_failed");
+		linux_config readback{};
+		if (bpf_map_lookup_elem(control_, &key, &readback) || readback.target != config.target ||
+		    readback.flags != config.flags || readback.revision != revision ||
+		    readback.exclude != config.exclude || readback.deep_until_ns != config.deep_until_ns)
+			throw std::runtime_error("bpf_control_readback_failed");
 	}
 
 	uint32_t pid_;
@@ -759,26 +817,226 @@ struct Policy {
 
 }  // namespace
 
+bool ProbePool::compatible(std::span<const std::string> probes) {
+	const auto supported = shareable();
+	return std::ranges::all_of(probes, [&](const auto& name) {
+		const auto it = std::ranges::find(names, name);
+		return it != names.end() && supported.test(it - names.begin());
+	});
+}
+
+struct ProbePool::Attachment {
+	Attachment(const causality::SourceConfig& cfg, uint64_t budget)
+	    : host(cfg.host_id), root(cfg.proc_root), map_budget(budget), probes(LS_SHARED_TARGET, budget) {
+		probes.load(root, caps);
+		ring = probes.open_ring(sample, this);
+		measured = probes.usage(ring.get());
+		worker = std::jthread([this](std::stop_token stop) { run(stop); });
+	}
+
+	std::shared_ptr<TargetInbox> subscribe(uint32_t pid) {
+		std::lock_guard lock(writer);
+		if (failed)
+			throw std::runtime_error("shared_linux_poll_failed");
+		auto inbox = table.prepare(pid);
+		uint64_t zero = 0;
+		if (bpf_map_update_elem(probes.losses, &inbox->generation, &zero, BPF_NOEXIST))
+			throw std::runtime_error("linux_target_losses_failed");
+		table.publish(inbox);
+		try {
+			Policy initial;
+			initial.revision |= uint64_t{inbox->generation} << 32;
+			replace(*inbox, initial, true);
+		} catch (...) {
+			table.withdraw(*inbox);
+			if (bpf_map_delete_elem(probes.losses, &inbox->generation))
+				failed = true;
+			throw;
+		}
+		++subscribers;
+		return inbox;
+	}
+
+	void configure(const TargetInbox& inbox, const Policy& next) {
+		std::lock_guard lock(writer);
+		if (failed || (next.revision >> 32) != inbox.generation)
+			throw std::runtime_error("invalid_shared_linux_generation");
+		replace(inbox, next, false);
+	}
+
+	void unsubscribe(const TargetInbox& inbox) noexcept {
+		std::lock_guard lock(writer);
+		table.withdraw(inbox);
+		if (bpf_map_delete_elem(probes.targets, &inbox.pid))
+			failed = true;
+		if (bpf_map_delete_elem(probes.losses, &inbox.generation))
+			failed = true;
+		policies[inbox.generation % LS_MAX_TARGETS].reset();
+		probes.trim(required());
+		--subscribers;
+	}
+
+	Usage usage() const {
+		std::lock_guard lock(metrics);
+		return measured;
+	}
+
+	const std::string host, root;
+	const uint64_t map_budget;
+	CapabilitySet caps = capabilities_for("");
+	Probes probes;
+	std::atomic<size_t> subscribers = 0;
+	std::atomic<bool> failed = false;
+
+private:
+	Enabled required() const {
+		Enabled result;
+		for (const auto& policy : policies)
+			result |= policy;
+		return result;
+	}
+
+	void replace(const TargetInbox& inbox, const Policy& next, bool first) {
+		static_assert(LS_KIND_LIMIT <= 128);
+		linux_target config{};
+		config.revision = next.revision;
+		if (next.enabled.test(detail))
+			config.flags = LS_DETAIL;
+		if (next.expires != Clock::time_point::max()) {
+			if (next.expires <= Clock::now())
+				throw std::runtime_error("linux_grant_expired");
+			config.deep_until_ns =
+			        std::chrono::duration_cast<std::chrono::nanoseconds>(next.expires.time_since_epoch())
+			                .count();
+		}
+		for (unsigned kind = LS_IN; kind < LS_KIND_LIMIT; ++kind)
+			if (next.enabled.test(source_id(kind)))
+				config.kinds[kind / 64] |= uint64_t{1} << (kind % 64);
+		const auto previous = required();
+		probes.configure(previous | next.enabled, 0, {});
+		if (bpf_map_update_elem(probes.targets, &inbox.pid, &config, first ? BPF_NOEXIST : BPF_EXIST)) {
+			probes.trim(previous);
+			throw std::runtime_error("linux_target_update_failed");
+		}
+		linux_target check{};
+		if (bpf_map_lookup_elem(probes.targets, &inbox.pid, &check) ||
+		    std::memcmp(&check, &config, sizeof(config))) {
+			if (first) {
+				if (bpf_map_delete_elem(probes.targets, &inbox.pid))
+					failed = true;
+			} else {
+				failed = true;
+			}
+			probes.trim(previous);
+			throw std::runtime_error("linux_target_readback_failed");
+		}
+		policies[inbox.generation % LS_MAX_TARGETS] = next.enabled;
+		probes.trim(required());
+	}
+
+	static int sample(void* context, void* ptr, size_t len) noexcept {
+		if (len != sizeof(linux_record))
+			return -EPROTO;
+		try {
+			auto& self = *static_cast<Attachment*>(context);
+			linux_record record;
+			std::memcpy(&record, ptr, len);
+			self.table.route(record);
+			return ++self.chunk >= 2048 ? -EAGAIN : 0;
+		} catch (...) {
+			return -EIO;
+		}
+	}
+
+	void run(std::stop_token stop) noexcept {
+		try {
+			auto next = Clock::now();
+			while (!stop.stop_requested() && !failed) {
+				probes.poll(ring.get(), chunk);
+				if (Clock::now() >= next) {
+					auto snapshot = probes.usage(ring.get());
+					next = Clock::now() + 250ms;
+					std::lock_guard lock(metrics);
+					measured = snapshot;
+				}
+			}
+		} catch (...) {
+			failed = true;
+		}
+	}
+
+	std::mutex writer;
+	std::array<Enabled, LS_MAX_TARGETS> policies{};
+	TargetTable table;
+	mutable std::mutex metrics;
+	Usage measured;
+	Ring ring{nullptr, ring_buffer__free};
+	unsigned chunk = 0;
+	std::jthread worker;
+};
+
+std::shared_ptr<ProbePool::Attachment> ProbePool::acquire(const causality::SourceConfig& cfg, uint64_t map_budget) {
+	{
+		std::lock_guard lock(mutex_);
+		if (auto active = active_.lock()) {
+			if (active->host != cfg.host_id || active->root != cfg.proc_root ||
+			    active->map_budget != map_budget)
+				throw std::runtime_error("incompatible_linux_source");
+			return active;
+		}
+		if (loading_)
+			throw std::runtime_error("shared_linux_source_starting");
+		loading_ = true;
+	}
+	try {
+		auto next = std::make_shared<Attachment>(cfg, map_budget);
+		std::lock_guard lock(mutex_);
+		active_ = next;
+		loading_ = false;
+		return next;
+	} catch (...) {
+		std::lock_guard lock(mutex_);
+		loading_ = false;
+		throw;
+	}
+}
+
+size_t ProbePool::subscribers() const {
+	std::lock_guard lock(mutex_);
+	const auto active = active_.lock();
+	return active ? active->subscribers.load() : 0;
+}
+
 struct Source::Runtime {
-	Runtime(uint32_t pid, const causality::SourceConfig& cfg, causality::IEventSink& sink, uint64_t map_budget)
+	Runtime(uint32_t pid, const causality::SourceConfig& cfg, causality::IEventSink& sink, uint64_t map_budget,
+	        const std::shared_ptr<ProbePool>& pool)
 	    : target(pid),
 	      baseline(cfg.max_events_per_second),
 	      probes(pid, map_budget),
 	      decoder(cfg, sink),
 	      sampler(cfg.proc_root) {
-		probes.load(cfg.proc_root, caps);
-		ring.reset(ring_buffer__new(probes.records[0], sample, this, nullptr));
-		if (!ring)
-			throw std::runtime_error("linux_ring_buffer_create_failed");
-		for (size_t i = 1; i < probes.records.size(); ++i) {
-			if (ring_buffer__add(ring.get(), probes.records[i], sample, this) != 0)
-				throw std::runtime_error("linux_ring_buffer_add_failed");
-		}
-		batch.reserve(512);
-		usage = probes.usage(ring.get());
 		policy.limit = baseline;
 		if (target)
 			decoder.membership(sampler.membership(target));
+		if (pool) {
+			batch.reserve(8192 + TargetInbox::capacity);
+			shared = pool->acquire(cfg, map_budget);
+			usage = shared->usage();
+			caps = shared->caps;
+			inbox = shared->subscribe(pid);
+			policy.revision |= uint64_t{inbox->generation} << 32;
+			current.revision = policy.revision;
+			return;
+		}
+		probes.load(cfg.proc_root, caps);
+		ring = probes.open_ring(sample, this);
+		batch.reserve(512);
+		usage = probes.usage(ring.get());
+	}
+
+	~Runtime() {
+		if (inbox)
+			shared->unsubscribe(*inbox);
 	}
 
 	Status configure(const causality::ProbePolicy& change) {
@@ -823,7 +1081,10 @@ struct Source::Runtime {
 	}
 
 	void apply(const Policy& next) {
-		probes.configure(next.enabled, next.revision, next.expires);
+		if (shared)
+			shared->configure(*inbox, next);
+		else
+			probes.configure(next.enabled, next.revision, next.expires);
 		policy = next;
 		for (size_t i = 0; i < names.size(); ++i)
 			caps.sources[i].set_active(next.enabled.test(i));
@@ -907,9 +1168,9 @@ struct Source::Runtime {
 	}
 
 	void check_losses() {
-		uint32_t key = 0;
+		uint32_t key = inbox ? inbox->generation : 0;
 		uint64_t losses = 0;
-		if (bpf_map_lookup_elem(probes.losses, &key, &losses))
+		if (bpf_map_lookup_elem(shared ? shared->probes.losses : probes.losses, &key, &losses))
 			throw std::runtime_error("linux_loss_read_failed");
 		if (losses > observed) {
 			decoder.lost(monotonic(), losses - observed, "linux_ring_overflow");
@@ -923,7 +1184,7 @@ struct Source::Runtime {
 			auto usage_at = sample_at;
 			while (!stop.stop_requested()) {
 				if (Clock::now() >= usage_at) {
-					auto snapshot = probes.usage(ring.get());
+					auto snapshot = shared ? shared->usage() : probes.usage(ring.get());
 					usage_at = Clock::now() + 250ms;
 					std::lock_guard lock(mu);
 					usage = snapshot;
@@ -932,19 +1193,7 @@ struct Source::Runtime {
 					delivery_cap = next;
 					decoder.configure(current.epoch, std::min(current.limit, delivery_cap));
 				}
-				chunk = 0;
-				int rc = ring_buffer__poll(ring.get(), 50);
-				if (rc < 0 && rc != -EINTR && rc != -EAGAIN)
-					throw std::runtime_error("linux_ring_poll_failed");
-				for (size_t i = 0; i < probes.records.size(); ++i) {
-					if (auto* shard = ring_buffer__ring(ring.get(), i);
-					    shard && ring__avail_data_size(shard) > 0) {
-						chunk = 0;
-						int src = ring__consume(shard);
-						if (src < 0 && src != -EINTR && src != -EAGAIN)
-							throw std::runtime_error("linux_ring_poll_failed");
-					}
-				}
+				int rc = poll(stop);
 				drain_batch(false);
 				const auto now = Clock::now();
 				{
@@ -983,7 +1232,9 @@ struct Source::Runtime {
 					check_losses();
 				decoder.lost(monotonic(), 0, {});
 			}
-			for (unsigned i = 0; i < 128; ++i) {
+			if (inbox)
+				poll(stop);
+			for (unsigned i = 0; !inbox && i < 128; ++i) {
 				chunk = 0;
 				int rc = ring_buffer__consume(ring.get());
 				drain_batch(true);
@@ -1017,11 +1268,25 @@ struct Source::Runtime {
 		}
 	}
 
+	int poll(std::stop_token stop) {
+		if (inbox) {
+			if (shared->failed)
+				throw std::runtime_error("shared_linux_poll_failed");
+			int count = static_cast<int>(inbox->drain(stop, batch));
+			if (auto lost = inbox->lost())
+				decoder.lost(monotonic(), lost, "linux_target_queue_overflow");
+			return count;
+		}
+		return probes.poll(ring.get(), chunk);
+	}
+
 	uint32_t target;
 	uint32_t baseline;
 	std::mutex mu;
 	CapabilitySet caps = capabilities_for("");
 	Probes probes;
+	std::shared_ptr<ProbePool::Attachment> shared;
+	std::shared_ptr<TargetInbox> inbox;
 	Decoder decoder;
 	QuotaSampler sampler;
 	Ring ring{nullptr, ring_buffer__free};
@@ -1034,14 +1299,22 @@ struct Source::Runtime {
 	std::vector<linux_record> batch;
 	std::set<uint32_t> pids;
 	std::set<uint64_t> cgroups;
-	bool closing = false;
+	std::atomic<bool> closing = false;
 	std::jthread worker;
 };
 
-Source::Source(uint32_t target_pid, uint64_t map_budget)
-    : target_pid_(target_pid), map_budget_(map_budget), inactive_(capabilities_for("not_started")) {}
+Source::Source(uint32_t target_pid, uint64_t map_budget, std::shared_ptr<ProbePool> pool)
+    : target_pid_(target_pid),
+      map_budget_(map_budget),
+      pool_(std::move(pool)),
+      inactive_(capabilities_for("not_started")) {}
 Source::~Source() {
 	stop();
+}
+
+bool Source::healthy() const {
+	std::lock_guard lock(mutex_);
+	return runtime_ && !runtime_->closing && !(runtime_->shared && runtime_->shared->failed);
 }
 
 causality::CapabilitySet Source::capabilities() const {
@@ -1077,7 +1350,7 @@ std::map<std::string, ProgramTimings> Source::program_timings() const {
 		std::lock_guard lock(mutex_);
 		runtime = runtime_;
 	}
-	if (!runtime)
+	if (!runtime || runtime->shared)
 		return {};
 	return runtime->probes.program_timings();
 }
@@ -1105,7 +1378,7 @@ Usage Source::usage() const {
 
 Status Source::start(const causality::SourceConfig& cfg, causality::IEventSink& sink) {
 	if (cfg.host_id.empty() || cfg.host_id.size() > 256 || cfg.job_id.empty() || cfg.job_id.size() > 256 ||
-	    !cfg.max_events_per_second || target_pid_ > INT32_MAX) {
+	    !cfg.max_events_per_second || target_pid_ > INT32_MAX || (pool_ && !target_pid_)) {
 		return Status::Invalid("invalid linux source configuration");
 	}
 	std::lock_guard lifecycle(lifecycle_);
@@ -1115,7 +1388,7 @@ Status Source::start(const causality::SourceConfig& cfg, causality::IEventSink& 
 			return Status::Conflict("linux source already started");
 	}
 	try {
-		auto next = std::make_shared<Runtime>(target_pid_, cfg, sink, map_budget_);
+		auto next = std::make_shared<Runtime>(target_pid_, cfg, sink, map_budget_, pool_);
 		next->worker = std::jthread([runtime = next.get()](std::stop_token stop) { runtime->run(stop); });
 		std::lock_guard lock(mutex_);
 		runtime_ = std::move(next);

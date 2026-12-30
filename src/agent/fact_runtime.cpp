@@ -85,7 +85,8 @@ v1::Event catalog(causality::CapabilitySet caps, const FactOptions& options) {
 
 FactRuntime::FactRuntime(FactOptions options, std::unique_ptr<delivery::Facts> transport, std::string host,
                          const std::string& dir, int64_t max_bytes, const backoff::Policy& retry, Deps deps,
-                         delivery::Mirror* mirror, std::function<bool()> admission)
+                         delivery::Mirror* mirror, std::function<bool()> admission,
+                         std::shared_ptr<linux_source::ProbePool> probe_pool)
     : options_(std::move(options)),
       host_(std::move(host)),
       proc_root_(deps.proc_root),
@@ -142,7 +143,8 @@ FactRuntime::FactRuntime(FactOptions options, std::unique_ptr<delivery::Facts> t
 	if (options_.linux_events) {
 		source_ = std::make_unique<linux_source::Source>(
 		        options_.target_pid,
-		        transport_->destination() == delivery::Destination::history ? options_.max_map_bytes : 0);
+		        transport_->destination() == delivery::Destination::history ? options_.max_map_bytes : 0,
+		        std::move(probe_pool));
 		auto status = source_->start({host_, options_.job_id, deps.proc_root, options_.events_per_second},
 		                             linux_gate_ ? *linux_gate_ : *this);
 		if (!status.ok())
@@ -383,6 +385,10 @@ void FactRuntime::delivery_limit(uint32_t events_per_second) {
 
 linux_source::Usage FactRuntime::linux_usage() const {
 	return source_ ? source_->usage() : linux_source::Usage{};
+}
+
+bool FactRuntime::source_healthy() const {
+	return !source_ || source_->healthy();
 }
 
 bool FactRuntime::saturated() const {

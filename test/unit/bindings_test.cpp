@@ -6,6 +6,7 @@
 #include <sstream>
 
 #include "agent/control_server.h"
+#include "agent/source/linux/source.h"
 #include "agent/source/process_scope.h"
 #include "testutil.h"
 
@@ -90,6 +91,14 @@ TEST(Bindings, ScopeAndLeaseFailClosed) {
 	EXPECT_FALSE(moved.renew(BindingLease::Clock::now()));
 }
 
+TEST(Bindings, SharedFilterRequiresAttributableKernelSources) {
+	using linux_source::ProbePool;
+	EXPECT_TRUE(ProbePool::compatible({}));
+	EXPECT_TRUE(ProbePool::compatible(std::vector<std::string>{"sched_detail", "futex_sync", "vm_fault"}));
+	for (const auto* name : {"pthread_sync", "block_io", "irq_activity", "gpu_uvm", "unknown"})
+		EXPECT_FALSE(ProbePool::compatible(std::vector<std::string>{"sched_detail", name})) << name;
+}
+
 class Session final : public DynamicSession {
 public:
 	explicit Session(std::atomic<int>& stops) : stops_(stops) {}
@@ -104,6 +113,7 @@ class BindingSets : public ::testing::Test {
 protected:
 	void SetUp() override {
 		auto cfg = binding_config();
+		cfg.allowed_probes.push_back("pthread_lock");
 		cfg.socket_dir = tmp / "jobs";
 		control = std::make_unique<ControlServer>(
 		        cfg, "gpu-node", tmp.path(), nullptr,
@@ -205,6 +215,8 @@ TEST_F(BindingSets, MultiPodIsolationAndGenerationFences) {
 		EXPECT_NE(sessions[0].sdk_socket, sessions[1].sdk_socket);
 		EXPECT_EQ(sessions[0].sdk_peer_pid, 100u);
 		EXPECT_EQ(sessions[1].sdk_peer_pid, 104u);
+		ASSERT_TRUE(sessions[0].probe_pool);
+		EXPECT_EQ(sessions[0].probe_pool, sessions[1].probe_pool);
 	}
 	httplib::Client legacy(base);
 	legacy.set_connection_timeout(900ms);
@@ -234,6 +246,45 @@ TEST_F(BindingSets, MultiPodIsolationAndGenerationFences) {
 	EXPECT_EQ(renewed[1]["status"], "ACTIVE");
 	EXPECT_EQ(stops, 2);
 	EXPECT_EQ(control->active_session_count(), 1u);
+}
+
+TEST_F(BindingSets, EightRanksKeepIndependentLeasesWhenOnePodRestarts) {
+	Json entries = Json::array();
+	for (unsigned pid = 100; pid < 108; ++pid) {
+		auto entry = bind(pid);
+		entry["events_per_second"] = 1000;
+		entries.push_back(std::move(entry));
+	}
+	auto other = bind(108);
+	other["events_per_second"] = 1000;
+	other["allowed_probes"] = {"pthread_lock"};
+	entries.push_back(other);
+	auto foreign = bind(109);
+	foreign["tenant"] = "other";
+	entries.push_back(foreign);
+	auto replies = send("bind", entries);
+	ASSERT_EQ(replies.size(), 10u);
+	for (unsigned i = 0; i < 9; ++i)
+		ASSERT_EQ(replies[i]["status"], "ACTIVE") << replies[i];
+	EXPECT_EQ(replies[9]["status"], "ERROR");
+	ASSERT_EQ(control->active_session_count(), 9U);
+	ASSERT_EQ(send("unbind", {command(100, 2), command(101, 2), command(102, 2), command(103, 2)}).size(), 4u);
+	EXPECT_EQ(control->active_session_count(), 5U);
+	auto restart = bind(100, 3, 2);
+	restart["events_per_second"] = 1000;
+	ASSERT_EQ(send("bind", {restart})[0]["status"], "ACTIVE");
+	EXPECT_EQ(send("unbind", {command(100, 4, 1)})[0]["error"], "generation_conflict");
+	std::lock_guard lock(mutex);
+	ASSERT_EQ(sessions.size(), 10U);
+	ASSERT_TRUE(sessions[0].probe_pool);
+	for (unsigned i = 0; i < sessions.size(); ++i) {
+		EXPECT_EQ(sessions[i].lease->active(), i >= 4);
+		if (i == 8) {
+			EXPECT_FALSE(sessions[i].probe_pool);
+		} else {
+			EXPECT_EQ(sessions[i].probe_pool, sessions[0].probe_pool);
+		}
+	}
 }
 
 TEST_F(BindingSets, VerifyEveryEntryAndBoundBodies) {

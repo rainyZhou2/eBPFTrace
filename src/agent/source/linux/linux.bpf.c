@@ -135,6 +135,20 @@ struct {
 } control SEC(".maps");
 
 struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, LS_MAX_TARGETS);
+	__type(key, __u32);
+	__type(value, struct linux_target);
+} targets SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, LS_MAX_TARGETS);
+	__type(key, __u32);
+	__type(value, __u64);
+} target_losses SEC(".maps");
+
+struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 1);
 	__type(key, __u32);
@@ -274,22 +288,24 @@ struct {
 	__type(value, struct ready_sock_slot);
 } ready_socks SEC(".maps");
 
-static __always_inline __u64 *loss_count(void)
+static __always_inline __u64 *loss_count(__u64 revision)
 {
-	__u32 key = 0;
+	__u32 key = revision >> 32;
+	if (key)
+		return bpf_map_lookup_elem(&target_losses, &key);
 	return bpf_map_lookup_elem(&losses, &key);
 }
 
-static __always_inline void drop(void)
+static __always_inline void drop(__u64 revision)
 {
-	__u64 *loss = loss_count();
+	__u64 *loss = loss_count(revision);
 	if (loss)
 		__sync_fetch_and_add(loss, 1);
 }
 
 static __always_inline void submit(struct linux_record *r)
 {
-	__u64 *loss = loss_count();
+	__u64 *loss = loss_count(r->revision);
 	if (loss)
 		r->drops = *loss;
 	long rc;
@@ -308,7 +324,7 @@ static __always_inline void submit(struct linux_record *r)
 		break;
 	}
 	if (rc)
-		drop();
+		drop(r->revision);
 }
 
 static __always_inline int initialize(struct linux_record *r, struct task_struct *t, __u32 kind)
@@ -317,23 +333,35 @@ static __always_inline int initialize(struct linux_record *r, struct task_struct
 	struct linux_config *cfg = bpf_map_lookup_elem(&control, &key);
 	if (!cfg || !cfg->revision)
 		return 0;
+	__u64 until = cfg->deep_until_ns;
+	r->flags = cfg->flags;
 	r->revision = cfg->revision;
+	if (cfg->target == LS_SHARED_TARGET) {
+		if (!t || kind >= LS_KIND_LIMIT)
+			return 0;
+		r->tgid = BPF_CORE_READ(t, tgid);
+		struct linux_target *target = bpf_map_lookup_elem(&targets, &r->tgid);
+		if (!target || !(target->kinds[(kind >> 6) & 1] & (1ULL << (kind & 63))))
+			return 0;
+		r->revision = target->revision;
+		until = target->deep_until_ns;
+		r->flags = target->flags;
+	} else if (t) {
+		r->tgid = BPF_CORE_READ(t, tgid);
+		if (!r->tgid || (cfg->target && cfg->target != r->tgid) || r->tgid == cfg->exclude)
+			return 0;
+	}
 	r->ts = bpf_ktime_get_ns();
 	r->cpu = bpf_get_smp_processor_id();
 	r->kind = kind;
 	/* Keep only the scheduler baseline if userspace stops renewing probes. */
-	if (r->ts >= cfg->deep_until_ns) {
+	if (r->ts >= until) {
 		if (kind > LS_EXIT)
 			return 0;
 		r->flags = 0;
-	} else {
-		r->flags = cfg->flags;
 	}
 	if (!t)
 		return 1;
-	r->tgid = BPF_CORE_READ(t, tgid);
-	if (!r->tgid || (cfg->target && cfg->target != r->tgid) || r->tgid == cfg->exclude)
-		return 0;
 	r->tid = BPF_CORE_READ(t, pid);
 	r->start = BPF_CORE_READ(t, start_boottime);
 	if (bpf_core_field_exists(t->cgroups->dfl_cgrp->kn->id)) {
@@ -527,13 +555,13 @@ int ls_futex(struct bpf_raw_tracepoint_args *ctx)
 	} else {
 		if (bpf_probe_read_kernel(&r.object, sizeof(r.object), &regs[ARG0]) ||
 		    bpf_probe_read_kernel(&r.value, sizeof(r.value), &regs[ARG1])) {
-			drop();
+			drop(r.revision);
 			return 0;
 		}
 	}
 	__u64 id = bpf_get_current_pid_tgid();
 	if (bpf_map_update_elem(&futex_calls, &id, &r.revision, BPF_ANY))
-		drop();
+		drop(r.revision);
 	else
 		submit(&r);
 	return 0;
@@ -600,7 +628,7 @@ static __always_inline int block_event(struct request *req, __u32 kind, __u32 by
 			.revision = r.revision, .token = r.ts, .remaining = BPF_CORE_READ(req, __data_len), .reserved = 0,
 		};
 		if (bpf_map_update_elem(&io_calls, &key, &state, BPF_ANY)) {
-			drop();
+			drop(r.revision);
 			return 0;
 		}
 		r.object = state.token;
@@ -664,7 +692,7 @@ int ls_throttle(__u64 *regs)
 	__u64 pid = bpf_get_current_pid_tgid();
 	struct call_slot state = {.revision = cfg->revision, .address = regs[ARG0]};
 	if (bpf_map_update_elem(&cfs_calls, &pid, &state, BPF_ANY))
-		drop();
+		drop(state.revision);
 	return 0;
 }
 SEC("kretprobe/throttle_cfs_rq")
@@ -700,7 +728,7 @@ static __always_inline int bio_wait(__u64 key)
 	r.object = r.ts;
 	struct call_slot slot = {.revision = r.revision, .address = r.object};
 	if (bpf_map_update_elem(&bio_calls, &key, &slot, BPF_ANY))
-		drop();
+		drop(r.revision);
 	else
 		submit(&r);
 	return 0;
@@ -719,7 +747,7 @@ static __always_inline int tcp_wait(struct sock *sk)
 	r.object = cookie(sk);
 	r.value = BPF_CORE_READ((struct tcp_sock *)sk, srtt_us) >> 3;
 	if (r.object && bpf_map_update_elem(&tcp_cookies, &r.object, &r.revision, BPF_ANY))
-		drop();
+		drop(r.revision);
 	else
 		submit(&r);
 	return 0;
@@ -881,7 +909,7 @@ static __always_inline int driver_ioctl_enter(__u64 *regs, __u32 kind, __u64 mas
 	__u64 id = bpf_get_current_pid_tgid();
 	struct call_slot slot = { .revision = r.revision, .address = r.object };
 	if (bpf_map_update_elem(&driver_calls, &id, &slot, BPF_ANY))
-		drop();
+		drop(r.revision);
 	else
 		submit(&r);
 	return 0;
@@ -927,7 +955,7 @@ int ls_uvm_fault(__u64 *regs)
 	r.object = regs[ARG0];
 	struct call_slot slot = { .revision = r.revision, .address = r.object };
 	if (bpf_map_update_elem(&uvm_bh_calls, &id, &slot, BPF_ANY))
-		drop();
+		drop(r.revision);
 	else
 		submit(&r);
 	return 0;
@@ -969,7 +997,7 @@ int ls_klock_begin(struct bpf_raw_tracepoint_args *ctx)
 	__u64 id = bpf_get_current_pid_tgid();
 	struct call_slot slot = { .revision = r.revision, .address = lock_addr };
 	if (bpf_map_update_elem(&klock_calls, &id, &slot, BPF_ANY))
-		drop();
+		drop(r.revision);
 	else
 		submit(&r);
 	return 0;
@@ -1003,7 +1031,7 @@ static __always_inline int pcache_enter(__u64 folio_addr, int bit_nr)
 	__u64 id = bpf_get_current_pid_tgid();
 	struct call_slot slot = { .revision = r.revision, .address = folio_addr };
 	if (bpf_map_update_elem(&pcache_calls, &id, &slot, BPF_ANY))
-		drop();
+		drop(r.revision);
 	else
 		submit(&r);
 	return 0;
@@ -1088,7 +1116,7 @@ static __always_inline int uring_submit(__u64 ring_ctx, __u64 user_data, __u8 op
 	req.tgid = r.tgid;
 	req.tid = r.tid;
 	if (bpf_map_update_elem(&uring_reqs, &key, &req, BPF_ANY))
-		drop();
+		drop(r.revision);
 	else
 		submit(&r);
 	return 0;
@@ -1174,7 +1202,7 @@ static __always_inline int tcp_send_enter(struct sock *sk)
 	struct call_slot slot = { .revision = r.revision, .address = ck };
 	if ((ck && bpf_map_update_elem(&tcp_cookies, &ck, &r.revision, BPF_ANY)) ||
 	    bpf_map_update_elem(&tcp_send_calls, &id, &slot, BPF_ANY))
-		drop();
+		drop(r.revision);
 	else
 		submit(&r);
 	return 0;
@@ -1242,14 +1270,14 @@ int ls_epoll_enter(struct bpf_raw_tracepoint_args *ctx)
 		return 0;
 	__u64 *regs = (void *)ctx->args[0];
 	if (bpf_probe_read_kernel(&r.object, sizeof(r.object), &regs[ARG0])) {
-		drop();
+		drop(r.revision);
 		return 0;
 	}
 	__u64 id = bpf_get_current_pid_tgid();
 	struct epoll_slot slot = {};
 	slot.revision = r.revision;
 	if (bpf_map_update_elem(&epoll_calls, &id, &slot, BPF_ANY))
-		drop();
+		drop(r.revision);
 	else
 		submit(&r);
 	return 0;

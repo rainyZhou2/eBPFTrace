@@ -255,6 +255,55 @@ void verify_mutex_handoff(const Capture& sink, const std::string& owner, uint64_
 	}));
 }
 
+TEST(LinuxKernel, SharesSchedulerAndKeepsRemainingFutexSubscriberRunning) {
+	if (geteuid() != 0 || !std::filesystem::exists("/sys/kernel/btf/vmlinux"))
+		GTEST_SKIP() << "requires kernel BTF, root and host PID namespace";
+	Workload first, second;
+	const auto pid_a = first.pid(), pid_b = second.pid();
+	ASSERT_GT(pid_a, 0);
+	ASSERT_GT(pid_b, 0);
+	auto pool = std::make_shared<ProbePool>();
+	Capture a, b, duplicate;
+	Source one(pid_a, 0, pool), two(pid_b, 0, pool), repeated(pid_a, 0, pool);
+	causality::SourceConfig cfg{.host_id = "node", .job_id = "job", .max_events_per_second = 20000};
+	auto status = one.start(cfg, a);
+	ASSERT_TRUE(status.ok()) << status.message;
+	status = two.start(cfg, b);
+	ASSERT_TRUE(status.ok()) << status.message;
+	EXPECT_FALSE(repeated.start(cfg, duplicate).ok());
+	ASSERT_EQ(pool->subscribers(), 2U);
+	EXPECT_FALSE(one.reconfigure({.policy_epoch = 1, .enabled_sources = {"pthread_lock"}}).ok());
+	for (auto* source : {&one, &two}) {
+		status = source->reconfigure({.policy_epoch = 1, .enabled_sources = {"futex_sync"}});
+		ASSERT_TRUE(status.ok()) << status.message;
+	}
+	ASSERT_EQ(first.run(), 0);
+	std::this_thread::sleep_for(150ms);
+	one.stop();
+	EXPECT_EQ(pool->subscribers(), 1U);
+	ASSERT_EQ(second.run(), 0);
+	std::this_thread::sleep_for(150ms);
+	two.stop();
+	EXPECT_EQ(pool->subscribers(), 0U);
+	auto check = [](const Capture& capture, pid_t pid) {
+		const auto prefix = std::to_string(pid) + ":";
+		bool scheduled = false, futex = false;
+		for (const auto& event : capture.events) {
+			if (event.has_actor()) {
+				EXPECT_TRUE(event.actor().opaque_id().starts_with(prefix));
+			}
+			scheduled |= event.id().source_instance() == "sched_base" && event.has_actor();
+			futex |=
+			        event.id().source_instance() == "futex_sync" && event.wait().outcome() == v1::TIMED_OUT;
+		}
+		EXPECT_TRUE(scheduled);
+		EXPECT_TRUE(futex);
+	};
+	check(a, pid_a);
+	check(b, pid_b);
+	EXPECT_TRUE(duplicate.events.empty());
+}
+
 TEST(LinuxKernel, CollectsRealDispatchFutexAndMutexWithScopedProbes) {
 	if (geteuid() != 0 || !std::filesystem::exists("/sys/kernel/btf/vmlinux")) {
 		GTEST_SKIP() << "requires kernel BTF, root and host PID namespace";

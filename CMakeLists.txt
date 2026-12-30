@@ -302,7 +302,7 @@ etrace_library(etrace_agent
           src/agent/fact_options.cpp src/agent/fact_runtime.cpp
           src/agent/freeze_file.cpp
           src/agent/source/sdk_socket.cpp src/agent/source/latency_frame.cpp src/agent/source/sdk_streams.cpp src/agent/source/process_scope.cpp
-          src/agent/source/linux/attribution.cpp src/agent/source/linux/decoder.cpp src/agent/source/linux/cgroup.cpp src/agent/source/linux/source.cpp
+          src/agent/source/linux/attribution.cpp src/agent/source/linux/decoder.cpp src/agent/source/linux/cgroup.cpp src/agent/source/linux/source.cpp src/agent/source/linux/targets.cpp
           ${LINUX_BPF_SRC}
           src/agent/source/scheduler/state_machine.cpp src/agent/source/scheduler/quota_source.cpp
           src/agent/source/synchronization/futex_lock.cpp src/agent/source/memory/vm_reclaim.cpp

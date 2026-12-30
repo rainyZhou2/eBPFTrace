@@ -31,6 +31,9 @@ struct Policy;
 namespace etrace::agent {
 
 struct Deps;
+namespace linux_source {
+class ProbePool;
+}
 namespace grpcexp {
 struct Options;
 }
@@ -92,6 +95,7 @@ public:
 struct SessionOptions : FactOptions {
 	std::string partition;
 	std::shared_ptr<BindingLease> lease;
+	std::shared_ptr<linux_source::ProbePool> probe_pool;
 };
 
 using SessionFactory = std::function<std::unique_ptr<DynamicSession>(const SessionOptions&)>;
@@ -171,6 +175,7 @@ private:
 	std::map<std::string, policy::SessionResources> changing_;
 	uint64_t budget_rejections_ = 0;
 	ProcessVerifier verifier_;
+	std::shared_ptr<linux_source::ProbePool> probe_pool_;
 	std::string agent_instance_, boot_id_;
 	std::map<std::string, BindingFence> fences_;
 	std::map<std::string, uint32_t> reserved_pids_;

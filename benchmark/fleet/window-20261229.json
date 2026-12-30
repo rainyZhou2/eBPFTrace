@@ -1,0 +1,2037 @@
+{
+  "schema": "etrace.benchmark.window/v1",
+  "release_eligible": false,
+  "environment": {
+    "hosts": 1,
+    "platform": "Linux arm64 Docker VM",
+    "cpus": 10,
+    "memory_bytes": 8321712128,
+    "clickhouse": "24.8",
+    "clock": "shared Linux VM",
+    "kind": "1.35",
+    "storage_gate": "generated 1440 one-minute ledger entries, no continuous TTL soak"
+  },
+  "queue_build_sha256": "cb7628ed35acfcccfd2e764b4ac40293af0b7096f0a95ac9f11c9c559a076b0a",
+  "queue": [
+    {
+      "config": {
+        "mode": "saturation",
+        "shared_pid": false,
+        "rows_per_job": 5000,
+        "rate": 0,
+        "trials": 15,
+        "receive_batch": 1,
+        "queue_capacity": 8192,
+        "max_age_ms": null
+      },
+      "counts": {
+        "attempted": 150000,
+        "sent": 150000,
+        "dropped": 0,
+        "queue_full": 0,
+        "expired": 0,
+        "failed": 0,
+        "cancelled": 0,
+        "receipt_errors": 0,
+        "retries": 1578,
+        "missed": 0,
+        "frames": 0
+      },
+      "peak_queued": 5000,
+      "windows": 30,
+      "errors": 0,
+      "failed_trials": 0,
+      "report_states": {
+        "PARTIAL": 30
+      },
+      "arrival_to_query_ms": {
+        "p50": 1139.988,
+        "p95": 1446.93,
+        "p99": 1450.082,
+        "maximum": 1450.082
+      },
+      "trial_drain_ms": {
+        "p50": 159.076,
+        "p95": 244.227,
+        "p99": 244.227,
+        "maximum": 244.227
+      },
+      "trial_enqueue_p99_us": {
+        "p50": 2.834,
+        "p95": 9.042,
+        "p99": 9.042,
+        "maximum": 9.042
+      }
+    },
+    {
+      "config": {
+        "mode": "saturation",
+        "shared_pid": true,
+        "rows_per_job": 5000,
+        "rate": 0,
+        "trials": 15,
+        "receive_batch": 1,
+        "queue_capacity": 8192,
+        "max_age_ms": null
+      },
+      "counts": {
+        "attempted": 150000,
+        "sent": 150000,
+        "dropped": 0,
+        "queue_full": 0,
+        "expired": 0,
+        "failed": 0,
+        "cancelled": 0,
+        "receipt_errors": 0,
+        "retries": 84,
+        "missed": 0,
+        "frames": 2370
+      },
+      "peak_queued": 5000,
+      "windows": 30,
+      "errors": 0,
+      "failed_trials": 0,
+      "report_states": {
+        "PARTIAL": 30
+      },
+      "arrival_to_query_ms": {
+        "p50": 1597.588,
+        "p95": 2035.933,
+        "p99": 2171.34,
+        "maximum": 2171.34
+      },
+      "trial_drain_ms": {
+        "p50": 25.908,
+        "p95": 39.274,
+        "p99": 39.274,
+        "maximum": 39.274
+      },
+      "trial_enqueue_p99_us": {
+        "p50": 2.834,
+        "p95": 11.75,
+        "p99": 11.75,
+        "maximum": 11.75
+      }
+    },
+    {
+      "config": {
+        "mode": "saturation",
+        "shared_pid": true,
+        "rows_per_job": 5000,
+        "rate": 0,
+        "trials": 15,
+        "receive_batch": 1,
+        "queue_capacity": 8192,
+        "max_age_ms": 250
+      },
+      "counts": {
+        "attempted": 150000,
+        "sent": 150000,
+        "dropped": 0,
+        "queue_full": 0,
+        "expired": 0,
+        "failed": 0,
+        "cancelled": 0,
+        "receipt_errors": 0,
+        "retries": 85,
+        "missed": 0,
+        "frames": 2370
+      },
+      "peak_queued": 4936,
+      "windows": 30,
+      "errors": 0,
+      "failed_trials": 0,
+      "report_states": {
+        "PARTIAL": 30
+      },
+      "arrival_to_query_ms": {
+        "p50": 2027.258,
+        "p95": 3198.496,
+        "p99": 3281.474,
+        "maximum": 3281.474
+      },
+      "trial_drain_ms": {
+        "p50": 35.027,
+        "p95": 61.234,
+        "p99": 61.234,
+        "maximum": 61.234
+      },
+      "trial_enqueue_p99_us": {
+        "p50": 4.291,
+        "p95": 16.25,
+        "p99": 16.25,
+        "maximum": 16.25
+      }
+    },
+    {
+      "config": {
+        "mode": "open_loop",
+        "shared_pid": true,
+        "rows_per_job": 300,
+        "rate": 500,
+        "trials": 3,
+        "receive_batch": 8,
+        "queue_capacity": 4096,
+        "max_age_ms": null
+      },
+      "counts": {
+        "attempted": 1800,
+        "sent": 1800,
+        "dropped": 0,
+        "queue_full": 0,
+        "expired": 0,
+        "failed": 0,
+        "cancelled": 0,
+        "receipt_errors": 0,
+        "retries": 0,
+        "missed": 0,
+        "frames": 1795
+      },
+      "peak_queued": 3,
+      "windows": 6,
+      "errors": 0,
+      "failed_trials": 0,
+      "report_states": {
+        "PARTIAL": 6
+      },
+      "arrival_to_query_ms": {
+        "p50": 816.079,
+        "p95": 891.613,
+        "p99": 891.613,
+        "maximum": 891.613
+      },
+      "trial_drain_ms": {
+        "p50": 1199.401,
+        "p95": 1199.835,
+        "p99": 1199.835,
+        "maximum": 1199.835
+      },
+      "trial_enqueue_p99_us": {
+        "p50": 77.542,
+        "p95": 91.417,
+        "p99": 91.417,
+        "maximum": 91.417
+      }
+    }
+  ],
+  "pre_frontier": {
+    "same_independent_late_event": {
+      "before": {
+        "rows": 1048576,
+        "leaves": 256,
+        "first_ms": 68597,
+        "late_ms": 52220,
+        "committed_leases": 515,
+        "visible_revisions": 2,
+        "critical_path_ns": 5242880
+      },
+      "after": {
+        "rows": 1048576,
+        "leaves": 256,
+        "active": 100,
+        "changed": 1,
+        "first_ms": 36155,
+        "late_ms": 7306,
+        "committed_leases": 104,
+        "visible_revisions": 2,
+        "critical_path_ns": 5242880
+      }
+    },
+    "late_branch": {
+      "rows": 1048576,
+      "leaves": 256,
+      "active": 100,
+      "changed": 1,
+      "first_ms": 37295,
+      "late_ms": 12762,
+      "committed_leases": 104,
+      "visible_revisions": 2,
+      "critical_path_ns": 5242880
+    },
+    "overlapping_workloads": true,
+    "stopped_reference": {
+      "planned": 200,
+      "completed": 75,
+      "layout": "shared",
+      "targets": 1,
+      "rows_per_input": 10000,
+      "total_rows": 750000,
+      "retries": 1022,
+      "trials_with_retries": 40,
+      "trials_over_5s": 19,
+      "arrival_to_query_ms": {
+        "p50": 2290.951,
+        "p95": 7450.909,
+        "p99": 8137.621,
+        "maximum": 8137.621
+      },
+      "end_to_end_ms": {
+        "p50": 5673.888,
+        "p95": 11629.857,
+        "p99": 12353.246,
+        "maximum": 12353.246
+      },
+      "submit_to_poll_ms": {
+        "p50": 1248.774,
+        "p95": 3445.536,
+        "p99": 4426.097,
+        "maximum": 4426.097
+      },
+      "ingestion_ms": {
+        "p50": 3489.015,
+        "p95": 4775.906,
+        "p99": 5061.218,
+        "maximum": 5061.218
+      },
+      "solver_ms": {
+        "p50": 50.491,
+        "p95": 111.118,
+        "p99": 344.495,
+        "maximum": 344.495
+      },
+      "input_observations": 654,
+      "over_1_4s": 52,
+      "passed_5s_gate": false
+    },
+    "targets": [
+      {
+        "planned": 5,
+        "completed": 5,
+        "layout": "shared",
+        "targets": 1,
+        "rows_per_input": 1000,
+        "total_rows": 5000,
+        "retries": 7,
+        "trials_with_retries": 2,
+        "trials_over_5s": 0,
+        "arrival_to_query_ms": {
+          "p50": 1028.352,
+          "p95": 1401.958,
+          "p99": 1401.958,
+          "maximum": 1401.958
+        },
+        "end_to_end_ms": {
+          "p50": 1772.777,
+          "p95": 2005.171,
+          "p99": 2005.171,
+          "maximum": 2005.171
+        },
+        "submit_to_poll_ms": {
+          "p50": 412.864,
+          "p95": 731.771,
+          "p99": 731.771,
+          "maximum": 731.771
+        },
+        "ingestion_ms": {
+          "p50": 706.606,
+          "p95": 763.517,
+          "p99": 763.517,
+          "maximum": 763.517
+        },
+        "solver_ms": {
+          "p50": 1.817,
+          "p95": 34.763,
+          "p99": 34.763,
+          "maximum": 34.763
+        },
+        "input_observations": 12,
+        "over_1_4s": 1,
+        "passed_5s_gate": true
+      },
+      {
+        "planned": 5,
+        "completed": 5,
+        "layout": "shared",
+        "targets": 4,
+        "rows_per_input": 1000,
+        "total_rows": 5000,
+        "retries": 18,
+        "trials_with_retries": 2,
+        "trials_over_5s": 0,
+        "arrival_to_query_ms": {
+          "p50": 2669.259,
+          "p95": 3248.097,
+          "p99": 3248.097,
+          "maximum": 3248.097
+        },
+        "end_to_end_ms": {
+          "p50": 3842.311,
+          "p95": 4249.132,
+          "p99": 4249.132,
+          "maximum": 4249.132
+        },
+        "submit_to_poll_ms": {
+          "p50": 1707.008,
+          "p95": 1961.532,
+          "p99": 1961.532,
+          "maximum": 1961.532
+        },
+        "ingestion_ms": {
+          "p50": 819.26,
+          "p95": 1579.872,
+          "p99": 1579.872,
+          "maximum": 1579.872
+        },
+        "solver_ms": {
+          "p50": 8.288,
+          "p95": 29.339,
+          "p99": 29.339,
+          "maximum": 29.339
+        },
+        "input_observations": 31,
+        "over_1_4s": 5,
+        "passed_5s_gate": true
+      },
+      {
+        "planned": 5,
+        "completed": 5,
+        "layout": "shared",
+        "targets": 16,
+        "rows_per_input": 1000,
+        "total_rows": 5000,
+        "retries": 0,
+        "trials_with_retries": 0,
+        "trials_over_5s": 5,
+        "arrival_to_query_ms": {
+          "p50": 6144.133,
+          "p95": 7700.146,
+          "p99": 7700.146,
+          "maximum": 7700.146
+        },
+        "end_to_end_ms": {
+          "p50": 6843.146,
+          "p95": 8222.583,
+          "p99": 8222.583,
+          "maximum": 8222.583
+        },
+        "submit_to_poll_ms": {
+          "p50": 4512.425,
+          "p95": 6644.969,
+          "p99": 6644.969,
+          "maximum": 6644.969
+        },
+        "ingestion_ms": {
+          "p50": 589.791,
+          "p95": 725.292,
+          "p99": 725.292,
+          "maximum": 725.292
+        },
+        "solver_ms": {
+          "p50": 43.969,
+          "p95": 47.445,
+          "p99": 47.445,
+          "maximum": 47.445
+        },
+        "input_observations": 88,
+        "over_1_4s": 5,
+        "passed_5s_gate": false
+      },
+      {
+        "planned": 5,
+        "completed": 5,
+        "layout": "disjoint",
+        "targets": 1,
+        "rows_per_input": 1000,
+        "total_rows": 5000,
+        "retries": 8,
+        "trials_with_retries": 2,
+        "trials_over_5s": 0,
+        "arrival_to_query_ms": {
+          "p50": 740.94,
+          "p95": 1190.066,
+          "p99": 1190.066,
+          "maximum": 1190.066
+        },
+        "end_to_end_ms": {
+          "p50": 1445.591,
+          "p95": 1826.911,
+          "p99": 1826.911,
+          "maximum": 1826.911
+        },
+        "submit_to_poll_ms": {
+          "p50": 340.091,
+          "p95": 665.369,
+          "p99": 665.369,
+          "maximum": 665.369
+        },
+        "ingestion_ms": {
+          "p50": 655.689,
+          "p95": 706.934,
+          "p99": 706.934,
+          "maximum": 706.934
+        },
+        "solver_ms": {
+          "p50": 1.773,
+          "p95": 11.923,
+          "p99": 11.923,
+          "maximum": 11.923
+        },
+        "input_observations": 12,
+        "over_1_4s": 0,
+        "passed_5s_gate": true
+      },
+      {
+        "planned": 5,
+        "completed": 5,
+        "layout": "disjoint",
+        "targets": 4,
+        "rows_per_input": 1000,
+        "total_rows": 20000,
+        "retries": 22,
+        "trials_with_retries": 3,
+        "trials_over_5s": 0,
+        "arrival_to_query_ms": {
+          "p50": 2113.302,
+          "p95": 2906.45,
+          "p99": 2906.45,
+          "maximum": 2906.45
+        },
+        "end_to_end_ms": {
+          "p50": 3827.034,
+          "p95": 4739.151,
+          "p99": 4739.151,
+          "maximum": 4739.151
+        },
+        "submit_to_poll_ms": {
+          "p50": 1232.224,
+          "p95": 1522.945,
+          "p99": 1522.945,
+          "maximum": 1522.945
+        },
+        "ingestion_ms": {
+          "p50": 1713.732,
+          "p95": 1938.104,
+          "p99": 1938.104,
+          "maximum": 1938.104
+        },
+        "solver_ms": {
+          "p50": 6.325,
+          "p95": 10.905,
+          "p99": 10.905,
+          "maximum": 10.905
+        },
+        "input_observations": 49,
+        "over_1_4s": 4,
+        "passed_5s_gate": true
+      },
+      {
+        "planned": 5,
+        "completed": 5,
+        "layout": "disjoint",
+        "targets": 16,
+        "rows_per_input": 1000,
+        "total_rows": 80000,
+        "retries": 93,
+        "trials_with_retries": 5,
+        "trials_over_5s": 4,
+        "arrival_to_query_ms": {
+          "p50": 5468.985,
+          "p95": 6737.992,
+          "p99": 6737.992,
+          "maximum": 6737.992
+        },
+        "end_to_end_ms": {
+          "p50": 11303.931,
+          "p95": 12766.858,
+          "p99": 12766.858,
+          "maximum": 12766.858
+        },
+        "submit_to_poll_ms": {
+          "p50": 3755.295,
+          "p95": 5202.153,
+          "p99": 5202.153,
+          "maximum": 5202.153
+        },
+        "ingestion_ms": {
+          "p50": 5834.946,
+          "p95": 6821.022,
+          "p99": 6821.022,
+          "maximum": 6821.022
+        },
+        "solver_ms": {
+          "p50": 24.131,
+          "p95": 42.907,
+          "p99": 42.907,
+          "maximum": 42.907
+        },
+        "input_observations": 144,
+        "over_1_4s": 5,
+        "passed_5s_gate": false
+      }
+    ],
+    "routes": {
+      "shards": 15,
+      "physical_rows": [
+        4,
+        11
+      ],
+      "replicas": 15
+    },
+    "early_reference_stop_reason": "P95 above 5000 ms even if all remaining samples pass",
+    "pending_read_comparison_ms": [
+      {
+        "candidate": 589
+      },
+      {
+        "previous": 2933
+      },
+      {
+        "candidate": 173
+      }
+    ]
+  },
+  "fault_checks": {
+    "collector_outage_s": 120,
+    "agent_killed": true,
+    "database_restarted": true,
+    "capture_to_query_ms": 128786,
+    "lease_recovery_ns": 2094206085
+  },
+  "pre_filter": {
+    "binary_sha256": "6b754d96a87f75c356cadbd071b8ee23a21b642cc93d94a254ec8ec14edabaeb",
+    "two_takeovers": {
+      "rows": 1048576,
+      "leaves": 256,
+      "reused_ports": 124,
+      "active": 100,
+      "changed": 1,
+      "first_ms": 43970,
+      "late_ms": 14359,
+      "committed_leases": 104,
+      "visible_revisions": 2,
+      "critical_path_ns": 5242880,
+      "final_fence": 3,
+      "prior_fence": 2
+    },
+    "same_vm_background_load": true,
+    "reference_attempts": [
+      {
+        "planned": 200,
+        "completed": 44,
+        "layout": "shared",
+        "targets": 1,
+        "rows_per_input": 10000,
+        "total_rows": 440000,
+        "retries": 71,
+        "trials_with_retries": 9,
+        "trials_over_5s": 0,
+        "arrival_to_query_ms": {
+          "p50": 1375.168,
+          "p95": 2719.307,
+          "p99": 3603.507,
+          "maximum": 3603.507
+        },
+        "end_to_end_ms": {
+          "p50": 4773.049,
+          "p95": 6222.354,
+          "p99": 7319.825,
+          "maximum": 7319.825
+        },
+        "submit_to_poll_ms": {
+          "p50": 1050.373,
+          "p95": 2102.875,
+          "p99": 2528.547,
+          "maximum": 2528.547
+        },
+        "ingestion_ms": {
+          "p50": 3314.156,
+          "p95": 3920.892,
+          "p99": 4106.915,
+          "maximum": 4106.915
+        },
+        "solver_ms": {
+          "p50": 34.112,
+          "p95": 90.62,
+          "p99": 323.174,
+          "maximum": 323.174
+        },
+        "input_observations": 474,
+        "over_1_4s": 22,
+        "passed_5s_gate": false,
+        "failure": "socket_backpressure",
+        "trial_zero_based": 44,
+        "stream": 0,
+        "input_zero_based": 2282
+      },
+      {
+        "planned": 200,
+        "completed": 5,
+        "layout": "shared",
+        "targets": 1,
+        "rows_per_input": 10000,
+        "total_rows": 50000,
+        "retries": 73,
+        "trials_with_retries": 4,
+        "trials_over_5s": 1,
+        "arrival_to_query_ms": {
+          "p50": 1133.917,
+          "p95": 6859.378,
+          "p99": 6859.378,
+          "maximum": 6859.378
+        },
+        "end_to_end_ms": {
+          "p50": 4934.697,
+          "p95": 10367.142,
+          "p99": 10367.142,
+          "maximum": 10367.142
+        },
+        "submit_to_poll_ms": {
+          "p50": 548.025,
+          "p95": 2705.752,
+          "p99": 2705.752,
+          "maximum": 2705.752
+        },
+        "ingestion_ms": {
+          "p50": 3507.763,
+          "p95": 4831.132,
+          "p99": 4831.132,
+          "maximum": 4831.132
+        },
+        "solver_ms": {
+          "p50": 32.468,
+          "p95": 112.168,
+          "p99": 112.168,
+          "maximum": 112.168
+        },
+        "input_observations": 32,
+        "over_1_4s": 2,
+        "passed_5s_gate": false,
+        "failure": "socket_backpressure",
+        "trial_zero_based": 5,
+        "stream": 0,
+        "input_zero_based": 6924
+      }
+    ],
+    "routes": {
+      "shards": 19,
+      "physical_rows": [
+        15,
+        4
+      ],
+      "replicas": 23
+    },
+    "burst": {
+      "planned": 200,
+      "completed": 200,
+      "layout": "shared",
+      "targets": 1,
+      "rows_per_input": 10000,
+      "total_rows": 2000000,
+      "retries": 2039,
+      "trials_with_retries": 199,
+      "trials_over_5s": 29,
+      "arrival_to_query_ms": {
+        "p50": 2671.39,
+        "p95": 6744.495,
+        "p99": 7775.657,
+        "maximum": 9932.095
+      },
+      "end_to_end_ms": {
+        "p50": 3072.054,
+        "p95": 8008.894,
+        "p99": 9140.024,
+        "maximum": 10817.608
+      },
+      "submit_to_poll_ms": {
+        "p50": 1780.767,
+        "p95": 3733.424,
+        "p99": 4734.487,
+        "maximum": 5912.747
+      },
+      "ingestion_ms": {
+        "p50": 338.067,
+        "p95": 999.874,
+        "p99": 3579.218,
+        "maximum": 5971.321
+      },
+      "solver_ms": {
+        "p50": 104.808,
+        "p95": 315.865,
+        "p99": 472.431,
+        "maximum": 524.746
+      },
+      "input_observations": 811,
+      "over_1_4s": 196,
+      "passed_5s_gate": false,
+      "peak_queued": 5000,
+      "counts": {
+        "submitted": 2000000,
+        "sent": 2000000,
+        "dropped": 0,
+        "queue_full": 0,
+        "expired": 0,
+        "failed": 0,
+        "cancelled": 0,
+        "receipt_errors": 0,
+        "pending": 0,
+        "frames": 31629,
+        "retries": 2039,
+        "admitted": 2000000
+      },
+      "sha256": "e647107bd43c099ab388bf9fbe340a31afc12d0f6f7198ffe21e4bbfc4016431"
+    }
+  },
+  "checked": {
+    "binary_sha256": "20cb567ea2783f735eaffdbb12d446fcd8ae094887705a1e1ab32472d363ad85",
+    "cpp_tests": 526,
+    "storage_tests": 39,
+    "isolation_skips_rerun": 39,
+    "causality_tests": 7,
+    "sdk_tests": {
+      "passed": 225,
+      "skipped": 10,
+      "host_go_test_passed": 1
+    },
+    "synthetic": {
+      "cases": 44,
+      "tp": 12,
+      "fp": 0,
+      "fn": 0,
+      "partial": 28,
+      "negatives": 38
+    },
+    "instruments": {
+      "graph_worker_tsan": 69,
+      "graph_worker_asan": 69,
+      "ubsan_excluded": [
+        "collective_graph.cpp",
+        "engine.cpp",
+        "replay_evidence.cpp",
+        "window.cpp"
+      ],
+      "ubsan_vptr_omitted": [
+        "app/causality.cpp"
+      ]
+    },
+    "control": {
+      "periodic_recheck_seconds": 60,
+      "batch_resolution_ms": 100,
+      "earlier_schedule_candidates": 40,
+      "overlapping_windows": 0
+    },
+    "fan_in": {
+      "rows": 1048609,
+      "lanes": 1024,
+      "path_ns": 5130,
+      "leaves": 64,
+      "reused_ports": 1032,
+      "active": 64,
+      "changed": 1,
+      "first_ms": 23723,
+      "late_ms": 5709,
+      "committed_leases": 68,
+      "visible_revisions": 2,
+      "critical_path_ns": 5130,
+      "final_fence": 3,
+      "prior_fence": 2
+    },
+    "burst": {
+      "planned": 200,
+      "completed": 200,
+      "layout": "shared",
+      "targets": 1,
+      "rows_per_input": 10000,
+      "total_rows": 2000000,
+      "retries": 1174,
+      "trials_with_retries": 199,
+      "trials_over_5s": 0,
+      "arrival_to_query_ms": {
+        "p50": 1591.594,
+        "p95": 2026.306,
+        "p99": 2666.754,
+        "maximum": 3312.367
+      },
+      "end_to_end_ms": {
+        "p50": 1792.496,
+        "p95": 2166.795,
+        "p99": 3493.581,
+        "maximum": 4140.865
+      },
+      "submit_to_poll_ms": {
+        "p50": 1156.267,
+        "p95": 1489.641,
+        "p99": 1923.038,
+        "maximum": 2557.995
+      },
+      "ingestion_ms": {
+        "p50": 140.855,
+        "p95": 380.699,
+        "p99": 426.691,
+        "maximum": 2778.757
+      },
+      "solver_ms": {
+        "p50": 52.182,
+        "p95": 89.379,
+        "p99": 130.15,
+        "maximum": 212.094
+      },
+      "input_observations": 580,
+      "over_1_4s": 122,
+      "passed_5s_gate": true,
+      "peak_queued": 5000,
+      "counts": {
+        "submitted": 2000000,
+        "sent": 2000000,
+        "dropped": 0,
+        "queue_full": 0,
+        "expired": 0,
+        "failed": 0,
+        "cancelled": 0,
+        "receipt_errors": 0,
+        "pending": 0,
+        "frames": 31619,
+        "retries": 1174,
+        "admitted": 2000000
+      },
+      "sha256": "13c2c881f4c3235dc4b780fa1da81ce54d0fe7b558e583b3129b83b9c9b88680"
+    },
+    "direct_batch_one": {
+      "planned": 200,
+      "completed": 93,
+      "layout": "shared",
+      "targets": 1,
+      "rows_per_input": 10000,
+      "total_rows": 930000,
+      "retries": 1260,
+      "trials_with_retries": 33,
+      "trials_over_5s": 0,
+      "arrival_to_query_ms": {
+        "p50": 1060.93,
+        "p95": 2475.845,
+        "p99": 3331.302,
+        "maximum": 3331.302
+      },
+      "end_to_end_ms": {
+        "p50": 4474.206,
+        "p95": 7522.771,
+        "p99": 14256.881,
+        "maximum": 14256.881
+      },
+      "submit_to_poll_ms": {
+        "p50": 588.116,
+        "p95": 1459.646,
+        "p99": 2559.342,
+        "maximum": 2559.342
+      },
+      "ingestion_ms": {
+        "p50": 3471.238,
+        "p95": 5046.927,
+        "p99": 12085.042,
+        "maximum": 12085.042
+      },
+      "solver_ms": {
+        "p50": 38.728,
+        "p95": 162.284,
+        "p99": 253.051,
+        "maximum": 253.051
+      },
+      "input_observations": 396,
+      "over_1_4s": 36,
+      "passed_5s_gate": false,
+      "failure": "socket_backpressure",
+      "trial_zero_based": 93,
+      "stream": 0,
+      "input_zero_based": 6693,
+      "sha256": "6e93112ffa4b318912a9a87fd3cc0c200ed0b8f69c5555bd2cb78ecb07935c58",
+      "receive_batch": 1
+    },
+    "targets": [
+      {
+        "planned": 5,
+        "completed": 5,
+        "layout": "shared",
+        "targets": 1,
+        "rows_per_input": 1000,
+        "total_rows": 5000,
+        "retries": 0,
+        "trials_with_retries": 0,
+        "trials_over_5s": 0,
+        "arrival_to_query_ms": {
+          "p50": 641.837,
+          "p95": 1491.402,
+          "p99": 1491.402,
+          "maximum": 1491.402
+        },
+        "end_to_end_ms": {
+          "p50": 1087.569,
+          "p95": 2089.09,
+          "p99": 2089.09,
+          "maximum": 2089.09
+        },
+        "submit_to_poll_ms": {
+          "p50": 534.748,
+          "p95": 1197.718,
+          "p99": 1197.718,
+          "maximum": 1197.718
+        },
+        "ingestion_ms": {
+          "p50": 442.614,
+          "p95": 597.688,
+          "p99": 597.688,
+          "maximum": 597.688
+        },
+        "solver_ms": {
+          "p50": 0.719,
+          "p95": 4.059,
+          "p99": 4.059,
+          "maximum": 4.059
+        },
+        "input_observations": 5,
+        "over_1_4s": 1,
+        "passed_5s_gate": true,
+        "worker_batch_limit": 8,
+        "receive_batch": 1
+      },
+      {
+        "planned": 5,
+        "completed": 5,
+        "layout": "shared",
+        "targets": 4,
+        "rows_per_input": 1000,
+        "total_rows": 5000,
+        "retries": 0,
+        "trials_with_retries": 0,
+        "trials_over_5s": 0,
+        "arrival_to_query_ms": {
+          "p50": 821.782,
+          "p95": 958.501,
+          "p99": 958.501,
+          "maximum": 958.501
+        },
+        "end_to_end_ms": {
+          "p50": 1245.318,
+          "p95": 3517.571,
+          "p99": 3517.571,
+          "maximum": 3517.571
+        },
+        "submit_to_poll_ms": {
+          "p50": 424.826,
+          "p95": 481.199,
+          "p99": 481.199,
+          "maximum": 481.199
+        },
+        "ingestion_ms": {
+          "p50": 433.779,
+          "p95": 2927.021,
+          "p99": 2927.021,
+          "maximum": 2927.021
+        },
+        "solver_ms": {
+          "p50": 3.305,
+          "p95": 4.639,
+          "p99": 4.639,
+          "maximum": 4.639
+        },
+        "input_observations": 20,
+        "over_1_4s": 0,
+        "passed_5s_gate": true,
+        "worker_batch_limit": 8,
+        "receive_batch": 1
+      },
+      {
+        "planned": 5,
+        "completed": 5,
+        "layout": "shared",
+        "targets": 16,
+        "rows_per_input": 1000,
+        "total_rows": 5000,
+        "retries": 0,
+        "trials_with_retries": 0,
+        "trials_over_5s": 0,
+        "arrival_to_query_ms": {
+          "p50": 2582.761,
+          "p95": 3036.198,
+          "p99": 3036.198,
+          "maximum": 3036.198
+        },
+        "end_to_end_ms": {
+          "p50": 3224.81,
+          "p95": 4927.198,
+          "p99": 4927.198,
+          "maximum": 4927.198
+        },
+        "submit_to_poll_ms": {
+          "p50": 1707.053,
+          "p95": 2099.357,
+          "p99": 2099.357,
+          "maximum": 2099.357
+        },
+        "ingestion_ms": {
+          "p50": 499.724,
+          "p95": 2811.896,
+          "p99": 2811.896,
+          "maximum": 2811.896
+        },
+        "solver_ms": {
+          "p50": 17.354,
+          "p95": 31.189,
+          "p99": 31.189,
+          "maximum": 31.189
+        },
+        "input_observations": 80,
+        "over_1_4s": 5,
+        "passed_5s_gate": true,
+        "worker_batch_limit": 8,
+        "receive_batch": 1
+      },
+      {
+        "planned": 5,
+        "completed": 5,
+        "layout": "disjoint",
+        "targets": 1,
+        "rows_per_input": 1000,
+        "total_rows": 5000,
+        "retries": 4,
+        "trials_with_retries": 1,
+        "trials_over_5s": 0,
+        "arrival_to_query_ms": {
+          "p50": 611.186,
+          "p95": 1018.44,
+          "p99": 1018.44,
+          "maximum": 1018.44
+        },
+        "end_to_end_ms": {
+          "p50": 1108.783,
+          "p95": 4350.391,
+          "p99": 4350.391,
+          "maximum": 4350.391
+        },
+        "submit_to_poll_ms": {
+          "p50": 439.147,
+          "p95": 821.834,
+          "p99": 821.834,
+          "maximum": 821.834
+        },
+        "ingestion_ms": {
+          "p50": 617.903,
+          "p95": 3331.951,
+          "p99": 3331.951,
+          "maximum": 3331.951
+        },
+        "solver_ms": {
+          "p50": 0.73,
+          "p95": 5.308,
+          "p99": 5.308,
+          "maximum": 5.308
+        },
+        "input_observations": 5,
+        "over_1_4s": 0,
+        "passed_5s_gate": true,
+        "worker_batch_limit": 8,
+        "receive_batch": 1
+      },
+      {
+        "planned": 5,
+        "completed": 5,
+        "layout": "disjoint",
+        "targets": 4,
+        "rows_per_input": 1000,
+        "total_rows": 20000,
+        "retries": 0,
+        "trials_with_retries": 0,
+        "trials_over_5s": 0,
+        "arrival_to_query_ms": {
+          "p50": 957.11,
+          "p95": 1054.758,
+          "p99": 1054.758,
+          "maximum": 1054.758
+        },
+        "end_to_end_ms": {
+          "p50": 2349.043,
+          "p95": 2503.831,
+          "p99": 2503.831,
+          "maximum": 2503.831
+        },
+        "submit_to_poll_ms": {
+          "p50": 323.273,
+          "p95": 484.697,
+          "p99": 484.697,
+          "maximum": 484.697
+        },
+        "ingestion_ms": {
+          "p50": 1449.073,
+          "p95": 1521.188,
+          "p99": 1521.188,
+          "maximum": 1521.188
+        },
+        "solver_ms": {
+          "p50": 3.702,
+          "p95": 6.521,
+          "p99": 6.521,
+          "maximum": 6.521
+        },
+        "input_observations": 20,
+        "over_1_4s": 0,
+        "passed_5s_gate": true,
+        "worker_batch_limit": 8,
+        "receive_batch": 1
+      },
+      {
+        "planned": 5,
+        "completed": 5,
+        "layout": "disjoint",
+        "targets": 16,
+        "rows_per_input": 1000,
+        "total_rows": 80000,
+        "retries": 28,
+        "trials_with_retries": 4,
+        "trials_over_5s": 1,
+        "arrival_to_query_ms": {
+          "p50": 4363.625,
+          "p95": 7278.87,
+          "p99": 7278.87,
+          "maximum": 7278.87
+        },
+        "end_to_end_ms": {
+          "p50": 9553.423,
+          "p95": 14784.65,
+          "p99": 14784.65,
+          "maximum": 14784.65
+        },
+        "submit_to_poll_ms": {
+          "p50": 3004.292,
+          "p95": 5054.984,
+          "p99": 5054.984,
+          "maximum": 5054.984
+        },
+        "ingestion_ms": {
+          "p50": 5189.799,
+          "p95": 7622.722,
+          "p99": 7622.722,
+          "maximum": 7622.722
+        },
+        "solver_ms": {
+          "p50": 34.946,
+          "p95": 48.549,
+          "p99": 48.549,
+          "maximum": 48.549
+        },
+        "input_observations": 80,
+        "over_1_4s": 5,
+        "passed_5s_gate": false,
+        "worker_batch_limit": 8,
+        "receive_batch": 1
+      }
+    ],
+    "direct_batch_eight": {
+      "planned": 200,
+      "completed": 200,
+      "layout": "shared",
+      "targets": 1,
+      "rows_per_input": 10000,
+      "total_rows": 2000000,
+      "retries": 243,
+      "trials_with_retries": 40,
+      "trials_over_5s": 4,
+      "arrival_to_query_ms": {
+        "p50": 1277.405,
+        "p95": 2565.386,
+        "p99": 6079.657,
+        "maximum": 10350.758
+      },
+      "end_to_end_ms": {
+        "p50": 4714.286,
+        "p95": 9633.189,
+        "p99": 14759.99,
+        "maximum": 19795.867
+      },
+      "submit_to_poll_ms": {
+        "p50": 900.85,
+        "p95": 1891.22,
+        "p99": 2634.626,
+        "maximum": 3172.621
+      },
+      "ingestion_ms": {
+        "p50": 3393.082,
+        "p95": 6349.578,
+        "p99": 12968.225,
+        "maximum": 15370.588
+      },
+      "solver_ms": {
+        "p50": 26.974,
+        "p95": 78.145,
+        "p99": 105.133,
+        "maximum": 120.589
+      },
+      "input_observations": 1502,
+      "over_1_4s": 68,
+      "passed_5s_gate": true,
+      "sha256": "cb7bd767343031183eb217ae414abbba0c414717d1daef307d47c0291b175d63",
+      "receive_batch": 8,
+      "states": {
+        "PARTIAL": 200
+      },
+      "meets_1400_ms": false
+    },
+    "worker_batch_32": {
+      "planned": 5,
+      "completed": 5,
+      "layout": "disjoint",
+      "targets": 16,
+      "rows_per_input": 1000,
+      "total_rows": 80000,
+      "retries": 29,
+      "trials_with_retries": 5,
+      "trials_over_5s": 3,
+      "arrival_to_query_ms": {
+        "p50": 5535.958,
+        "p95": 6747.263,
+        "p99": 6747.263,
+        "maximum": 6747.263
+      },
+      "end_to_end_ms": {
+        "p50": 11640.658,
+        "p95": 12855.178,
+        "p99": 12855.178,
+        "maximum": 12855.178
+      },
+      "submit_to_poll_ms": {
+        "p50": 2198.969,
+        "p95": 3438.491,
+        "p99": 3438.491,
+        "maximum": 3438.491
+      },
+      "ingestion_ms": {
+        "p50": 5471.155,
+        "p95": 8179.053,
+        "p99": 8179.053,
+        "maximum": 8179.053
+      },
+      "solver_ms": {
+        "p50": 29.71,
+        "p95": 47.952,
+        "p99": 47.952,
+        "maximum": 47.952
+      },
+      "input_observations": 80,
+      "over_1_4s": 5,
+      "passed_5s_gate": false,
+      "limit": 32,
+      "setup_failures": 1,
+      "setup_failure_reason": "Worker test configuration not mounted. Corrected before starting generation."
+    },
+    "routes": {
+      "shards": 25,
+      "physical_rows": [
+        13,
+        12
+      ],
+      "replicas": 25
+    },
+    "queue": [
+      {
+        "config": {
+          "mode": "saturation",
+          "shared_pid": false,
+          "rows_per_job": 5000,
+          "rate": 0,
+          "trials": 15,
+          "receive_batch": 1,
+          "queue_capacity": 8192,
+          "max_age_ms": null
+        },
+        "counts": {
+          "attempted": 150000,
+          "sent": 150000,
+          "dropped": 0,
+          "queue_full": 0,
+          "expired": 0,
+          "failed": 0,
+          "cancelled": 0,
+          "receipt_errors": 0,
+          "retries": 1393,
+          "missed": 0,
+          "frames": 0
+        },
+        "peak_queued": 5000,
+        "windows": 30,
+        "errors": 0,
+        "failed_trials": 0,
+        "report_states": {
+          "PARTIAL": 30
+        },
+        "arrival_to_query_ms": {
+          "p50": 755.499,
+          "p95": 1267.147,
+          "p99": 1374.927,
+          "maximum": 1374.927
+        },
+        "trial_drain_ms": {
+          "p50": 152.242,
+          "p95": 504.372,
+          "p99": 504.372,
+          "maximum": 504.372
+        },
+        "trial_enqueue_p99_us": {
+          "p50": 2.125,
+          "p95": 10.375,
+          "p99": 10.375,
+          "maximum": 10.375
+        }
+      },
+      {
+        "config": {
+          "mode": "saturation",
+          "shared_pid": true,
+          "rows_per_job": 5000,
+          "rate": 0,
+          "trials": 15,
+          "receive_batch": 1,
+          "queue_capacity": 8192,
+          "max_age_ms": null
+        },
+        "counts": {
+          "attempted": 150000,
+          "sent": 150000,
+          "dropped": 0,
+          "queue_full": 0,
+          "expired": 0,
+          "failed": 0,
+          "cancelled": 0,
+          "receipt_errors": 0,
+          "retries": 167,
+          "missed": 0,
+          "frames": 2370
+        },
+        "peak_queued": 5000,
+        "windows": 30,
+        "errors": 0,
+        "failed_trials": 0,
+        "report_states": {
+          "PARTIAL": 30
+        },
+        "arrival_to_query_ms": {
+          "p50": 1235.244,
+          "p95": 2006.088,
+          "p99": 2150.941,
+          "maximum": 2150.941
+        },
+        "trial_drain_ms": {
+          "p50": 36.068,
+          "p95": 62.769,
+          "p99": 62.769,
+          "maximum": 62.769
+        },
+        "trial_enqueue_p99_us": {
+          "p50": 5.375,
+          "p95": 21.459,
+          "p99": 21.459,
+          "maximum": 21.459
+        }
+      },
+      {
+        "config": {
+          "mode": "saturation",
+          "shared_pid": true,
+          "rows_per_job": 5000,
+          "rate": 0,
+          "trials": 15,
+          "receive_batch": 1,
+          "queue_capacity": 8192,
+          "max_age_ms": 250
+        },
+        "counts": {
+          "attempted": 150000,
+          "sent": 150000,
+          "dropped": 0,
+          "queue_full": 0,
+          "expired": 0,
+          "failed": 0,
+          "cancelled": 0,
+          "receipt_errors": 0,
+          "retries": 156,
+          "missed": 0,
+          "frames": 2372
+        },
+        "peak_queued": 4936,
+        "windows": 30,
+        "errors": 0,
+        "failed_trials": 0,
+        "report_states": {
+          "PARTIAL": 30
+        },
+        "arrival_to_query_ms": {
+          "p50": 1459.479,
+          "p95": 2547.802,
+          "p99": 3099.217,
+          "maximum": 3099.217
+        },
+        "trial_drain_ms": {
+          "p50": 58.761,
+          "p95": 98.827,
+          "p99": 98.827,
+          "maximum": 98.827
+        },
+        "trial_enqueue_p99_us": {
+          "p50": 11.792,
+          "p95": 28.458,
+          "p99": 28.458,
+          "maximum": 28.458
+        }
+      },
+      {
+        "config": {
+          "mode": "open_loop",
+          "shared_pid": true,
+          "rows_per_job": 300,
+          "rate": 500,
+          "trials": 3,
+          "receive_batch": 8,
+          "queue_capacity": 4096,
+          "max_age_ms": null
+        },
+        "counts": {
+          "attempted": 1800,
+          "sent": 1800,
+          "dropped": 0,
+          "queue_full": 0,
+          "expired": 0,
+          "failed": 0,
+          "cancelled": 0,
+          "receipt_errors": 0,
+          "retries": 0,
+          "missed": 0,
+          "frames": 1800
+        },
+        "peak_queued": 1,
+        "windows": 6,
+        "errors": 0,
+        "failed_trials": 0,
+        "report_states": {
+          "PARTIAL": 6
+        },
+        "arrival_to_query_ms": {
+          "p50": 792.425,
+          "p95": 930.979,
+          "p99": 930.979,
+          "maximum": 930.979
+        },
+        "trial_drain_ms": {
+          "p50": 1205.901,
+          "p95": 1209.371,
+          "p99": 1209.371,
+          "maximum": 1209.371
+        },
+        "trial_enqueue_p99_us": {
+          "p50": 211.75,
+          "p95": 240.875,
+          "p99": 240.875,
+          "maximum": 240.875
+        }
+      }
+    ],
+    "survivor_timeout": {
+      "capture_to_query_ms": 132740,
+      "transfer_timeout_s": 45
+    },
+    "lease_recovery_ns": 1703135667,
+    "queue_archive": {
+      "path": "window-queue-20261229.jsonl",
+      "sha256": "558d583959c7c7d1a00ffc97d091dddee9f02c4fd3d39ab39c83096ec50289e9",
+      "records": 152
+    }
+  },
+  "notes": [
+    "All workloads shared one Docker VM. Other builds and containers varied during measurements.",
+    "The direct retry budget remained 200 ms. Batch sizes refer to Agent receive calls.",
+    "Arrival to query is timed from the last fact received. Each multi-target trial uses the slowest target.",
+    "Partial latency observations are transport evidence only. No production recovery or RPO inference.",
+    "A complete trial requires coverage at the committed cutoff. Failed attempts are not pooled.",
+    "The paced and unpaced profiles have different generation protocols."
+  ],
+  "reconnect": {
+    "binary_sha256": "fb2a0ef6d51f610f03724f0ade176a093a67f99d00815c2943f875ae109d67fd",
+    "cpp_tests": 526,
+    "storage_tests": 39,
+    "causality_tests": 7,
+    "sdk_tests": {
+      "passed": 225,
+      "skipped": 10
+    },
+    "fleet_https": true,
+    "fleet_setup_failures": [
+      "Go setup failed with EOF on offloaded binding_test.go. Reran after local hydration."
+    ],
+    "collector_outage_seconds": 120,
+    "trials": [
+      {
+        "capture_to_query_ms": 129901,
+        "emit_to_query_ms": 24095,
+        "late_revision_visible": true,
+        "independent_digests": 2
+      },
+      {
+        "capture_to_query_ms": 129953,
+        "emit_to_query_ms": 12925,
+        "late_revision_visible": false,
+        "independent_digests": 0,
+        "failure": "late revision skew timeout"
+      }
+    ],
+    "default_disjoint_16": {
+      "planned": 5,
+      "completed": 5,
+      "layout": "disjoint",
+      "targets": 16,
+      "rows_per_input": 1000,
+      "total_rows": 80000,
+      "retries": 75,
+      "trials_with_retries": 5,
+      "trials_over_5s": 4,
+      "arrival_to_query_ms": {
+        "p50": 6017.381,
+        "p95": 8794.076,
+        "p99": 8794.076,
+        "maximum": 8794.076
+      },
+      "end_to_end_ms": {
+        "p50": 11253.073,
+        "p95": 14846.307,
+        "p99": 14846.307,
+        "maximum": 14846.307
+      },
+      "submit_to_poll_ms": {
+        "p50": 3658.322,
+        "p95": 6674.632,
+        "p99": 6674.632,
+        "maximum": 6674.632
+      },
+      "ingestion_ms": {
+        "p50": 5514.663,
+        "p95": 6203.687,
+        "p99": 6203.687,
+        "maximum": 6203.687
+      },
+      "solver_ms": {
+        "p50": 57.074,
+        "p95": 320.398,
+        "p99": 320.398,
+        "maximum": 320.398
+      },
+      "input_observations": 80,
+      "over_1_4s": 5,
+      "passed_5s_gate": false
+    },
+    "fan_in_with_background_build": {
+      "rows": 1048609,
+      "lanes": 1024,
+      "path_ns": 5130,
+      "leaves": 64,
+      "reused_ports": 1032,
+      "active": 64,
+      "changed": 1,
+      "first_ms": 104571,
+      "late_ms": 20217,
+      "committed_leases": 68,
+      "visible_revisions": 2,
+      "critical_path_ns": 5130,
+      "final_fence": 3,
+      "prior_fence": 2
+    },
+    "lease_recovery_ns": 2154820126
+  },
+  "bounded_concurrency": {
+    "binary_sha256": "9e61b51805151998f10999f62cca61039250fa8af64fa7ad75776aaa83e8f5cd",
+    "cpp_tests": 528,
+    "causality_tests": 7,
+    "storage_tests": 39,
+    "synthetic": {
+      "cases": 44,
+      "tp": 12,
+      "fp": 0,
+      "fn": 0,
+      "partial": 28,
+      "negatives": 38
+    },
+    "fleet_https": true,
+    "fleet_race": true,
+    "fleet_vet": true,
+    "instruments": {
+      "graph_worker_tsan": 71,
+      "graph_worker_asan": 71,
+      "ubsan_excluded": [
+        "collective_graph.cpp",
+        "engine.cpp",
+        "replay_evidence.cpp",
+        "window.cpp"
+      ],
+      "ubsan_vptr_omitted": [
+        "app/causality.cpp"
+      ]
+    },
+    "default_task_concurrency": 1,
+    "max_task_concurrency": 4,
+    "matrix": [
+      {
+        "planned": 5,
+        "completed": 5,
+        "layout": "disjoint",
+        "targets": 16,
+        "rows_per_input": 1000,
+        "total_rows": 80000,
+        "retries": 9,
+        "trials_with_retries": 5,
+        "trials_over_5s": 1,
+        "arrival_to_query_ms": {
+          "p50": 2710.932,
+          "p95": 6866.22,
+          "p99": 6866.22,
+          "maximum": 6866.22
+        },
+        "end_to_end_ms": {
+          "p50": 7806.235,
+          "p95": 11864.437,
+          "p99": 11864.437,
+          "maximum": 11864.437
+        },
+        "submit_to_poll_ms": {
+          "p50": 1502.393,
+          "p95": 4200.194,
+          "p99": 4200.194,
+          "maximum": 4200.194
+        },
+        "ingestion_ms": {
+          "p50": 5095.303,
+          "p95": 5429.622,
+          "p99": 5429.622,
+          "maximum": 5429.622
+        },
+        "solver_ms": {
+          "p50": 14.446,
+          "p95": 30.339,
+          "p99": 30.339,
+          "maximum": 30.339
+        },
+        "input_observations": 80,
+        "over_1_4s": 5,
+        "passed_5s_gate": false,
+        "task_concurrency": 1,
+        "batch_limit": 8,
+        "receive_batch": 1,
+        "states": {
+          "PARTIAL": 80
+        },
+        "persist_ms": {
+          "p50": 752.733,
+          "p95": 2771.442,
+          "p99": 2771.442,
+          "maximum": 2771.442
+        }
+      },
+      {
+        "planned": 5,
+        "completed": 5,
+        "layout": "disjoint",
+        "targets": 16,
+        "rows_per_input": 1000,
+        "total_rows": 80000,
+        "retries": 7,
+        "trials_with_retries": 5,
+        "trials_over_5s": 0,
+        "arrival_to_query_ms": {
+          "p50": 1794.146,
+          "p95": 2852.83,
+          "p99": 2852.83,
+          "maximum": 2852.83
+        },
+        "end_to_end_ms": {
+          "p50": 6975.136,
+          "p95": 7883.923,
+          "p99": 7883.923,
+          "maximum": 7883.923
+        },
+        "submit_to_poll_ms": {
+          "p50": 544.178,
+          "p95": 1401.924,
+          "p99": 1401.924,
+          "maximum": 1401.924
+        },
+        "ingestion_ms": {
+          "p50": 5062.2,
+          "p95": 5363.619,
+          "p99": 5363.619,
+          "maximum": 5363.619
+        },
+        "solver_ms": {
+          "p50": 17.01,
+          "p95": 23.069,
+          "p99": 23.069,
+          "maximum": 23.069
+        },
+        "input_observations": 80,
+        "over_1_4s": 5,
+        "passed_5s_gate": true,
+        "task_concurrency": 4,
+        "batch_limit": 8,
+        "receive_batch": 1,
+        "states": {
+          "PARTIAL": 80
+        },
+        "persist_ms": {
+          "p50": 992.081,
+          "p95": 1062.348,
+          "p99": 1062.348,
+          "maximum": 1062.348
+        }
+      }
+    ],
+    "matrix_archive": {
+      "path": "window-parallel-20261229.jsonl",
+      "sha256": "7f94b89ad93821d4a41c0037f25f64cdd36cff9d1b24be5de31d337cfa6f1015",
+      "records": 10
+    },
+    "collector_outage_s": 120,
+    "outage_trials": [
+      {
+        "capture_to_query_ms": 131042,
+        "emit_to_query_ms": 12957,
+        "emit_to_revision_ms": 1414,
+        "late_revision_visible": true,
+        "independent_digests": 2
+      },
+      {
+        "capture_to_query_ms": 131076,
+        "emit_to_query_ms": 22327,
+        "emit_to_revision_ms": 1035,
+        "late_revision_visible": true,
+        "independent_digests": 2
+      }
+    ],
+    "sdk_tests": {
+      "passed": 225,
+      "skipped": 10
+    },
+    "fan_in": {
+      "rows": 1048609,
+      "lanes": 1024,
+      "path_ns": 5130,
+      "leaves": 64,
+      "reused_ports": 1032,
+      "active": 64,
+      "changed": 1,
+      "first_ms": 39367,
+      "late_ms": 9214,
+      "committed_leases": 68,
+      "visible_revisions": 2,
+      "critical_path_ns": 5130,
+      "final_fence": 3,
+      "prior_fence": 2
+    },
+    "lease_recovery_ns": 871725375,
+    "queue": [
+      {
+        "config": {
+          "mode": "saturation",
+          "shared_pid": false,
+          "rows_per_job": 5000,
+          "rate": 0,
+          "trials": 15,
+          "receive_batch": 1,
+          "queue_capacity": 8192,
+          "max_age_ms": null
+        },
+        "counts": {
+          "attempted": 150000,
+          "sent": 150000,
+          "dropped": 0,
+          "queue_full": 0,
+          "expired": 0,
+          "failed": 0,
+          "cancelled": 0,
+          "receipt_errors": 0,
+          "retries": 3863,
+          "missed": 0,
+          "frames": 0
+        },
+        "peak_queued": 4999,
+        "windows": 30,
+        "errors": 0,
+        "failed_trials": 0,
+        "report_states": {
+          "PARTIAL": 30
+        },
+        "arrival_to_query_ms": {
+          "p50": 905.194,
+          "p95": 2441.803,
+          "p99": 2573.984,
+          "maximum": 2573.984
+        },
+        "trial_drain_ms": {
+          "p50": 357.742,
+          "p95": 1057.806,
+          "p99": 1057.806,
+          "maximum": 1057.806
+        },
+        "trial_enqueue_p99_us": {
+          "p50": 10.0,
+          "p95": 17.208,
+          "p99": 17.208,
+          "maximum": 17.208
+        }
+      },
+      {
+        "config": {
+          "mode": "saturation",
+          "shared_pid": true,
+          "rows_per_job": 5000,
+          "rate": 0,
+          "trials": 15,
+          "receive_batch": 1,
+          "queue_capacity": 8192,
+          "max_age_ms": null
+        },
+        "counts": {
+          "attempted": 150000,
+          "sent": 150000,
+          "dropped": 0,
+          "queue_full": 0,
+          "expired": 0,
+          "failed": 0,
+          "cancelled": 0,
+          "receipt_errors": 0,
+          "retries": 143,
+          "missed": 0,
+          "frames": 2370
+        },
+        "peak_queued": 5000,
+        "windows": 30,
+        "errors": 0,
+        "failed_trials": 0,
+        "report_states": {
+          "PARTIAL": 30
+        },
+        "arrival_to_query_ms": {
+          "p50": 1281.274,
+          "p95": 2366.531,
+          "p99": 2583.726,
+          "maximum": 2583.726
+        },
+        "trial_drain_ms": {
+          "p50": 33.415,
+          "p95": 95.064,
+          "p99": 95.064,
+          "maximum": 95.064
+        },
+        "trial_enqueue_p99_us": {
+          "p50": 5.291,
+          "p95": 29.417,
+          "p99": 29.417,
+          "maximum": 29.417
+        }
+      },
+      {
+        "config": {
+          "mode": "saturation",
+          "shared_pid": true,
+          "rows_per_job": 5000,
+          "rate": 0,
+          "trials": 15,
+          "receive_batch": 1,
+          "queue_capacity": 8192,
+          "max_age_ms": 250
+        },
+        "counts": {
+          "attempted": 150000,
+          "sent": 150000,
+          "dropped": 0,
+          "queue_full": 0,
+          "expired": 0,
+          "failed": 0,
+          "cancelled": 0,
+          "receipt_errors": 0,
+          "retries": 81,
+          "missed": 0,
+          "frames": 2372
+        },
+        "peak_queued": 4977,
+        "windows": 30,
+        "errors": 0,
+        "failed_trials": 0,
+        "report_states": {
+          "PARTIAL": 30
+        },
+        "arrival_to_query_ms": {
+          "p50": 1211.123,
+          "p95": 1895.094,
+          "p99": 2185.907,
+          "maximum": 2185.907
+        },
+        "trial_drain_ms": {
+          "p50": 29.025,
+          "p95": 113.106,
+          "p99": 113.106,
+          "maximum": 113.106
+        },
+        "trial_enqueue_p99_us": {
+          "p50": 7.25,
+          "p95": 11.291,
+          "p99": 11.291,
+          "maximum": 11.291
+        }
+      },
+      {
+        "config": {
+          "mode": "open_loop",
+          "shared_pid": true,
+          "rows_per_job": 300,
+          "rate": 500,
+          "trials": 3,
+          "receive_batch": 8,
+          "queue_capacity": 4096,
+          "max_age_ms": null
+        },
+        "counts": {
+          "attempted": 1800,
+          "sent": 1800,
+          "dropped": 0,
+          "queue_full": 0,
+          "expired": 0,
+          "failed": 0,
+          "cancelled": 0,
+          "receipt_errors": 0,
+          "retries": 0,
+          "missed": 0,
+          "frames": 1785
+        },
+        "peak_queued": 4,
+        "windows": 6,
+        "errors": 0,
+        "failed_trials": 0,
+        "report_states": {
+          "PARTIAL": 6
+        },
+        "arrival_to_query_ms": {
+          "p50": 793.237,
+          "p95": 1319.548,
+          "p99": 1319.548,
+          "maximum": 1319.548
+        },
+        "trial_drain_ms": {
+          "p50": 1199.544,
+          "p95": 1199.583,
+          "p99": 1199.583,
+          "maximum": 1199.583
+        },
+        "trial_enqueue_p99_us": {
+          "p50": 229.541,
+          "p95": 318.667,
+          "p99": 318.667,
+          "maximum": 318.667
+        }
+      }
+    ],
+    "queue_archive": {
+      "path": "window-queue-integrated-20261229.jsonl",
+      "sha256": "7317eea640daeb040c631bd9ac33c3a5bfdd560083586eaf8bdfb981888a4ece",
+      "records": 152
+    },
+    "routes": {
+      "shards": 17,
+      "physical_rows": [
+        15,
+        2
+      ],
+      "replicas": 15
+    }
+  }
+}

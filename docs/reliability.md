@@ -12,7 +12,121 @@
 | M11 恢复 | 任务队列、版本快照、Kubernetes Lease、ClickHouse 副本 | 错误可见、重试上限、租约丢失、进程接管 |
 | M12 调查与监控 | [Query、Grafana 和 Prometheus](ui.md) | 作业授权、只读模式、证据导航、版本比较和导出 |
 
+## 节点预算与接收限流
+
+Agent 的 `control.default_cluster_tier` 默认为 `medium`。Helm 使用 `global.clusterTier` 渲染该字段。Fleet 策略未指定档位时继承 Agent 默认值，显式指定时以策略为准。混合版本期间，旧 Operator 可能仍会显式发送 `medium`。
+
+`control.session_budget` 限制同一 Agent 的常驻因果采集和动态会话的配置总额。可分别设置 `events_per_second`、`export_bytes_per_second`、`rss_bytes`、`map_bytes`、`cpu_millis` 和 `bpf_cpu_millis`，1000 毫核表示一个核。每项为 0 时不检查该维度。启用的维度要求会话有已知上界。配置前要为共享线程、其他探针和系统保留资源。实际 CPU、RSS 和内核开销仍需独立监测。
+
+启动、替换和停止中的会话都占用预留额度。替换时按新旧会话各维度的较大值预留。传输上限无法容纳事件和触发信息时返回 HTTP 400，预算不足时返回 HTTP 429，这两种情况均保留旧会话。通过校验后若新会话启动失败，旧会话可能已停止，需要核查就绪状态并重新下发。通过 `GET /api/v1/control/status` 查看 `budget_rejections`、`committed_events_per_second` 和会话实际档位。会话变更期间状态接口可返回 503。
+
+`control.sdk_receive_batch` 和静态采集的 `causality.sdk_receive_batch` 范围为 1 到 16，默认 1。大于 1 时使用非阻塞 `recvmmsg`，逐条校验发送者身份和截断标志。每个接收套接字按每槽 64 KiB 外加控制信息预分配，单轮最多读取 256 条，每次接收前检查 2 ms 时间预算和取消状态。观察发送端丢弃、序列缺口和队列饱和后再调整批量。
+
+静态采集在 `causality.batch` 配置批次，动态会话使用 `control.batch`，对应 Helm 的 `agent.control.batch`。两种模式共用以下配置。
+
+| 字段 | 默认值 | 范围与行为 |
+| --- | --- | --- |
+| `max_events` | 2048 | 1 到 4096，限制单批事件数 |
+| `max_bytes` | 8388608 | 65600 到 8388608，实际批次还受 gRPC 上限和触发信息预留空间约束 |
+| `max_delay` | `250ms` | `1ms` 到 `250ms`，限制收集线程两次检查间的等待时间 |
+
+待处理事件数量或序列化字节数达到阈值时立即唤醒收集线程。乱序窗口尚未到期的事件继续保留，强制刷新和停止收尾会排空尾部。计时不包括乱序等待、磁盘同步和网络交付。小批次会增加同步写和 gRPC 请求次数，灰度时同时观察 `etrace_agent_facts_persisted_total`、`etrace_agent_fact_batches_sent_total`、`etrace_agent_fact_retries_total` 和积压字节。
+
+Collector 的以下配置按单个实例生效。示例中的吞吐量和突发量需按容量实测调整。
+
+```yaml
+fact_policy:
+  max_job_inflight: 4
+  job_quota: {bytes_per_second: 16777216, burst_bytes: 16777216, events_per_second: 10000, burst_events: 10000}
+  tenant_quota: {bytes_per_second: 33554432, burst_bytes: 33554432, events_per_second: 20000, burst_events: 20000}
+```
+
+单作业并发上限为 0 时关闭，启用时不得超过 `max_inflight`（默认 32）。每个速率与突发量须成对配置，均为 0 时关闭。字节突发量至少 8 MiB，事件突发量至少 4096。通过授权和校验的批次按 protobuf 消息大小及事件数量同时扣减作业和租户额度。并发名额在请求结束时归还，失败重试重新消耗速率额度。超限返回 gRPC `RESOURCE_EXHAUSTED`，观察 `etrace_collector_fact_throttled_total`、发送重试和积压。已有请求速率限制仍生效。未配置 `quota_slots` 时，每个副本按本地额度限流。
+
+Helm 对应 `agent.control.sessionBudget`、`agent.control.sdkReceiveBatch`、`collector.maxJobInflight`、`collector.jobQuota`、`collector.tenantQuota`，嵌套字段沿用上述名称。先在旧配置下升级二进制，再灰度启用新配置和 Operator。回滚先还原旧模板和配置，确认旧二进制可识别所有字段后再切换版本。下列扩展均默认关闭。
+
+### Collector 租户额度
+
+先按 [租户 Lease 部署步骤](causality.md) 创建专用服务账号和预算对象。配置 `fact_policy.plan_k8s_enabled: true` 和 `quota_slots` 后，每个进程需要在同一租户 Lease 的 `etrace.io/fact-slots` 注解中占用一个位置。按位置数向下整除租户与单作业的字节、事件速率和突发量。每份突发量必须能容纳一个最大批次，且不超过对应速率的 20 秒额度。未启用的维度保持为 0。并发与请求次数仍按进程限制。
+
+Helm 使用 `collector.quotaSlots`、`collector.tenantQuota`、`collector.jobQuota` 和 `causality.planServiceAccount`。位置数最多 32，必须覆盖 HPA 上限。为滚动升级的临时副本留出余量。空闲份额不会自动借给其他副本。预先创建的预算对象只需授予指定资源的 get 和 update 权限。
+
+刷新使用 resourceVersion 条件更新，确认后从请求发起时起最多有效 20 秒。竞争者须在自己的单调时钟上观察相同脉冲至少 21 秒才能接管。失联时本地额度到期，`/readyz` 的 `fact-quota` 返回失败，新事实请求返回 `UNAVAILABLE`。检查 RBAC、租户、配置摘要和 API 延迟。保持集群内位置数及两类额度一致。调整额度或回滚前先停止相应流量、排空所有持有者并等待 21 秒，再单独重置额度注解。保留追采预算和其他注解。禁止在线删除重建 Lease 或混用全额本地限流与分摊模式。
+
+### Worker 接管与分片
+
+先部署支持新协议的所有 Worker，再启用 `stage_results`。每次提交前保存按内容寻址的输出并回读，租约中的 `root` 记录修订清单摘要。接管时验证作业请求、租户、输入、截止、报告及分片回执，重放已提交结果。旧修订没有该字段时继续使用固定输入重算。出现 `committed_output_unavailable` 时检查复制进度和保留期。出现摘要冲突时隔离该修订，保留原始证据。
+
+| Worker 字段 | Helm graphWorker 字段 | 约束 |
+| --- | --- | --- |
+| `stage_results` | `stageResults` | 额外存储完整报告和清单 |
+| `partition_shards` | `partition.shards` | 0 关闭，2 到 16 开启。须启用暂存和 Kubernetes Lease |
+| `partition_min_events` | `partition.minEvents` | 默认 35000，小窗口保持原路径 |
+| `partition_cluster_uid` | `partition.clusterUID` | 集群稳定标识 |
+| `partition_routing_epoch` | `partition.routingEpoch` | 非零路由版本 |
+| `partition_publish` | `partition.publish` | 先关闭，评估同版本影子结果后再开启 |
+| `partition_large_windows` | `partition.largeWindows` | 默认关闭，要求开启候选发布和输出暂存 |
+| `task_concurrency` | `taskConcurrency` | 默认 1，范围 1 到 4。每个执行线程独占增量缓存和单任务预算，并发上限还受本轮实际任务数限制 |
+| `task_timeout` | `taskTimeoutSeconds` | 默认 60 秒，范围 1 到 600 秒。百万事件换主演练使用 150 秒 |
+
+同一轮内并行处理不同诊断，仍然逐诊断申请租约。上一批的执行线程全部退出后才继续轮询。提高并发前按并发数预留求解缓存、单任务内存和数据库连接，并检查 ClickHouse 的排队、读取量与写入合并压力。回退时设为 1 并排空旧 Worker。
+
+计划冻结请求、输入、策略、作用域、节点归属和预算。每个修订最多新增一份计划和每片一份 Lease，运维时需要计入 API 请求、对象保留和存储增长。切换配置前先排空未完成修订。分片只计算前驱已在本片闭合的节点。归并校验节点所有权和完成时间，继续计算跨片依赖，保留并列路径和环。候选必须和同输入全图的报告逐项等价。缺失结果会有限重试，摘要不符会阻止该修订发布。观察 `etrace_diagnosis_seconds` 的 `partition` 阶段和 `etrace_worker_lost_leases_total`、`etrace_worker_failures_total`。
+
+### 迟到任务调度
+
+先运行迁移，确认本地表与 Distributed 表的 `causality_diagnoses_v1.sequence_closed` 已可读，再滚动更新查询、采集和计算服务。列默认值为 0，旧写者无需填充。Worker 在发布时从已固定、已校验的输入判定各来源序号是否连续。截断、定向切片、分段读取、外部序号上下文、重复和缺口均保留原有复查行为。
+
+轮询将最近 60 秒的接收记录按作业和 100 毫秒分组。已确认序号连续时，时间段和目标窗口不相交的普通记录可跳过本次重算。同组任一记录未校时、涉及生命周期、缺口或通信成员表时，重查该作业的候选窗口。分组可能多触发复查。重试、已钉住的下一版输入和每 60 秒的复核仍可唤醒任务。查询筛选只影响调度，不能证明来源全部到齐或封窗。回滚先停候选 Worker，保留新增列并用旧版本恢复按作业检查。
+
+### 超限输入和迟到修订
+
+开启超大窗口后，Worker 先按租户、作业、事件范围、接收截止和追踪过滤器查询去重清单。来源和连续序号段决定计算归属。分片数按行数和字节数从配置值调整到最多 512 片，单计划最多 64 个并行叶任务。每片最多 50,000 个事件、100,000 条边、32 MiB 输入、8 MiB 结果，去重原始输入总量最多 6 GiB。清单查询、重试、上下文回查和回执读写会额外消耗数据库资源，部署前需测量扫描放大。
+
+各片校验内容摘要，独立建立来源、序号段、资源和显式前驱的索引。协调者拉取目标依赖和必要上下文，逐段校验回读事实，再运行既有语义规则。检查 `projection_inventory_mismatch`、`target_expansion_limit` 和 `partition_summary_limit` 定位无法完整展开的修订。冻结清单漂移、回执缺失或摘要冲突会阻止提交。
+
+对证据完整、无时钟不确定性、只含固定耗时服务和显式执行栅栏的链段，叶节点验证内部边，保存原始输入和首尾见证，协调者再验证跨段边和全局序号连续性。若目标或前驱指向链段内部，按证据摘要读取相关原始分片，在所有被引用的位置重新划分链段。每个受影响的分片最多展开一次，原始输入和这次展开合计受 6 GiB 限制。先验证所有来源的序号覆盖，再解析段出口和跨段依赖，最多 4096 个链段。报告保留并列关键路径、聚合边及首尾证据。端点快照标记为定向切片，不能用于完整反事实回放。跨窗生命周期不明、存在外部资源竞争或不具备完整获胜者证据时保留保守边界。影响分析继续使用独立的受限求解器。
+
+迟到修订重新固定截止，逐片比较输入、路由、规则和预算。变更片超过新输入行数的 30% 时全量重建。其余修订可复用未变化的叶结果，计入 `etrace_worker_reused_leaves_total`。固定服务链的完成时间随发布清单一起提交。下一任 Worker 从诊断租约取得上一版根摘要，核对输入、截止、请求和分片摘要。链段证据、前驱和耗时均未变且前驱完成时间仍相同时，复用结果并累计 `etrace_worker_reused_ports_total`。依赖变化时沿拓扑顺序传播，变化超过 30% 时整图重新计算。旧清单缺少完成时间时冷启动，根摘要不符会阻止发布。普通目标图在同一 Worker 内复用拓扑，拓扑变化时重新构建。每次都重新提取证据、并列项和松弛量。
+
+灰度时隔离作业池，确认同版本小窗口对照、长链解析值和换主结果。回滚先暂停新任务，排空已有计划并确认提交可见，关闭超大窗口，再关闭候选发布、分片及输出暂存。保留租约及引用的证据。监控协调面对象数，包含重扫产生的计划、分片及并发名额。
+
+### 热作业迁移与查询
+
+先执行常规迁移，为 v1 增加可选的 `ingest_batch_ref`。确认所有物理表及 Distributed 表完成变更后启用 Collector 的 `storage.options.retain_batch_ref` 或 Helm 的 `collector.retainBatchRef`。旧行保留空引用。新行记录原去重令牌，写入确认仍由 v1 返回。
+
+`etrace migrate` 的顶层 `fact_routes` 接受最多 64 段已结束的接收时间区间。每段指定 `tenant`、`job`、`cluster_uid`、`epoch`、`buckets`（4、16 或 64）、`begin_ns`、`end_ns`、`verify_reverse`。区间左闭右开，最长 60 秒，靠近 TTL 边界时拒绝。每个作业只运行一个迁移写入者，禁用并发 TTL 调整。按来源映射虚拟桶，复制缺少的行，双向比较去重后的全部原始列和路由列。开启反向核对时写入隔离的 `causality_events_restore_v1`。成功区间登记到 `causality_route_progress_v1`。重复区间取并集，存在空洞时不能以最大结束时间推断连续进度。复制滞后时需重跑覆盖区间。
+
+Worker、Query 和 Collector 的 `storage.options.live_routes` 使用同一份配置。Helm 字段为 `clickhouse.liveRoutes`。按作业尝试配置 `tenant`、`job`、`cluster_uid`、`epoch`、`buckets`、`begin_ns`、`end_ns`、`events_v2_read` 和 `events_v2_write`。纳秒值使用带引号的十进制字符串。每个租户和作业组合只能配置一条，最多 16 条。默认列表为空。Helm 会把路由纳入三个消费者的 Pod 模板校验和，改动会触发滚动更新。需等上一阶段的全部副本就绪后再继续。
+
+1. 先部署具备读取新列能力的所有服务，持续复制并核对至少一个事实 TTL。水位区间须连续。启动校验受 3200 万行和 6 GiB 扫描限制，超限会阻止启用。预先测量预算和复制延迟，按保留期滚动更新已验证区间。
+2. 单独启用 `events_v2_read`，已核验的接收区间读 v2，其余仍读 v1。验证同截止的窗口、生命周期、能力清单、资源反查和待处理作业。若水位有洞或存在双向差异，移除该路由并重新核对。
+3. 确认已覆盖反向复制、读回对照和回退演练，再启用 `events_v2_write`。新写入由 v2 接收，确认原始载荷集合后将缺失记录反向写入 v1，核对两侧再确认批次。v1 继续支持资源物化索引和旧版本读取。滚动期间新尾部从两表按完整记录去重，兼容旧写者。两表任一不可用均会影响确认，需配置足够的 Agent 积压容量。
+4. 回滚先停新写入并排空未确认批次，以相同批次引用重试未完成的反向同步。核对接收截止和事件变体后关闭写开关，再移除读路由。保留新表、原表、索引、进度和批次引用直至回退窗口结束。
+
+Query 的 `site_routes`（Helm 的 `query.siteRoutes`）按作业配置 `job`、`cluster_uid`、`routing_epoch` 和 `query_origin`。只允许 HTTPS 源站。调用 `GET /api/v1/site-route?job_id=...` 需要对应作业权限。可附带 `routing_epoch`，过期返回 409。各站独立授权，目录不会转发凭据。图分页沿用 `revision`，附带首屏的 `snapshot_ref` 可拒绝跨快照拼接。撤权或变更站点后，滚动更新所有 Query 副本并确认旧实例全部退出。
+
+### 上线验收边界
+
+[窗口与恢复试验](../benchmark/fleet/README.md)按二进制版本区分了逐轮延迟、变更分片数、换主和迁移结果。放量前保留原开关值和上一次路由区间。按以下顺序验证一个隔离作业池，每一步都核对同一截止点的快照和修订。
+
+| 验收项 | 需要的证据 | 未满足时的处理 |
+| --- | --- | --- |
+| 多 Worker 发布 | 接管前后可见修订唯一，摘要匹配租约提交，迟到修订与全量求解等价 | 暂停分片发布，保留根摘要、租约和输入供复核 |
+| 窗口完整性 | 独立预期来源、序号、设备覆盖、时钟和跨窗上下文均可验证 | 保留缺口，禁止用接收截止或序号连续性替代安全水位 |
+| 事实表迁移 | 同一保留周期的持续核对、实际分片和副本上的双向差集为空、恢复演练通过 | 保持旧路由，已经启用写入时先排空反向同步 |
+| 拥塞和恢复 | 对照组与候选组输入相同，回执、截止点事实数和唯一事件数一致，排队和可见延迟达标 | 停止扩量，分别检查发送端、落盘、Collector 重试及 Worker 排队 |
+| 故障域 | 在目标节点、可用区、存储与网络上重放隔离和失联，记录恢复时间与实际缺口 | 单机容器结果仅供回归，保留现有故障域配置 |
+
+## 离线分区核对
+
+使用 `etrace causality-replay --input window.pb --partition-shadow 8` 比较单个窗口的全图和内存分区结果。启用时允许 1 到 512 个分区，不能与 `--preceding` 或 `--impact` 同用。该模式共享输入、协议解析、上界和证据提取，单独核对关键路径的跨分区完成时间传递和资源等待环归并。全图仍需装入内存，沿用全局求解预算。
+
+标准错误输出包含核对状态、节点数和跨分区边数。遇到截断、无法确认的获胜分支、中断或结果差异时返回非零。成功时标准输出仍为全图结果。该命令不写入生产修订，也不验证分片租约或跨机故障恢复。
+
 ## 交付与时钟
+
+Agent 的原生和 OTLP gRPC 客户端将连接退避上限和 DNS 重新解析最短间隔设为 5 秒。落盘队列仍按独立的退避策略重发，默认上限 30 秒并加减 20% 抖动。连接恢复后仍需等待下一次重试。中断演练同时检查重启节点的落盘补投和未重启节点的新事件可见性。排障时分开检查 DNS、通道健康、积压字节和交付重试计数。
 
 队列按作业落盘。写新记录时同步文件和目录，文件名携带 SHA-256。没有摘要的旧记录仍可读取。校验失败或无法解析的记录进入有界隔离区。记录成功交付后才正常确认，永久拒绝和淘汰会记损失，临时错误按退避策略重试。进程可能在写入成功和确认之间中断，因此接收端仍需去重。内存中的尾部、持续写满的磁盘和无法解码的损坏记录都可能造成不可恢复的缺口。精确范围不可用时只记录批次数和原因。
 
@@ -53,6 +167,25 @@ causality:
 升级已有配置时，配额追采需要同时允许 `sched_detail` 和 `cgroup_quota`。只授权后者时 Agent 会拒绝缺少依赖的计划。同步 BIO 追采需要 `block_io` 和 `bio_wait`。示例保留 `vm_reclaim` 的手动授权。按需缩小白名单即可限制追采范围。
 
 在框架真正观测到的边界调用 `EventSender.emit_latency("TTFT", begin_ns, end_ns)`。两个时间戳采用 Unix 纳秒，类型还可以是 `STEP` 和 `TPOT`。上报的是实测区间，只凭该区间不能推断设备空闲或确认因果边。
+
+对不适合在回调中封装和发送数据报的路径，可在工作进程启动后创建一个 `etrace_latency.BufferedLatencySender`。每个实例对应一个独立来源和一个发送线程。多个回调可共享同一实例。按作业复用，禁止在 fork 后沿用父进程的实例。
+
+```python
+from etrace_latency import BufferedLatencySender
+
+with BufferedLatencySender(socket_path, job_id=job_id, clock_error_ns=clock_error_ns,
+                           capacity=8192) as sender:
+    for begin_ns, end_ns in measured_intervals:
+        if not sender.submit("TTFT", begin_ns, end_ns):
+            record_rejected_observation()
+delivery = sender.stats()
+```
+
+`submit` 返回本地入队结果。预分配区每槽 33 字节，默认 4096 槽，可选 1 到 65536 槽，另有最多 64 条在途记录及线程、序列化和套接字开销。默认不按排队时长淘汰。仅在业务要求硬时限时传入 `max_age_ms`（1 到 1000）。每份数据报遇到瞬时背压时最多重试 25 次，退避带抖动，等待预算最多 750 ms，显式时限会缩短数据发送预算。回调不等待重试。
+
+先升级 Agent。双方协商到 `latency_frame=1` 且 PID 命名空间匹配时，连续序号按最多 64 条合并，遇到缺口切帧。未协商时逐条发送 JSON。不同容器无法识别对端 PID 时，不能依赖流回执证明接收。回滚 Agent 前先排空并重建发送端，避免沿用旧能力。用 `frames` 观察批量路径命中情况。
+
+监控 `stats()` 返回的 `queue_full`、`expired`、`failed`、`cancelled`、`pending`、`retries` 和 `receipt_errors`。`sent` 仅代表套接字发送成功。协商到流回执时，丢弃会计入来源序号和关闭水位。关闭前先停止生产，`close()` 默认等待 2 秒。超时会请求取消剩余队列并抛出 `TimeoutError`，当前发送可能仍在完成，需要再次等待关闭。未落盘记录在进程崩溃时可能丢失。回滚时先排空，再切回原有 `EventSender` 路径。
 
 Collector 还需显式允许创建自动诊断。限流单位为每秒事实批次，按进程执行。超限返回可重试的 `RESOURCE_EXHAUSTED`。
 
@@ -155,7 +288,9 @@ test/e2e/causality/ha.sh
 
 `WorkerRenewal.*` 通过可控存储和租约边界重放保存快照后丢失租约、CAS 后退出、响应丢失、取消、摘要冲突和重试耗尽。Kind 脚本在首版可见后暂停原 Worker，隔离接管者的控制网络，恢复连接后核对迟到修订，再强杀接管者并恢复原进程，检查取消后的迟到事实和子任务。脚本输出轮询批次积压采样峰值、请求恢复连接到 Query 可见的时间，以及按版本统计的输入和结果摘要、重试次数。双副本脚本同步并比较两个本地表的版本和摘要。进程内故障注入无法证明对应网络故障已在真实集群复现。脚本需在独立测试环境运行，历史结果不覆盖新增场景。
 
-参见[压力对照](../benchmark/linux/README.md)、[求解器规模与标注结果](../benchmark/causality/solver-report.md)、[浏览器及告警测试](ui.md)。
+使用 ClickHouse TLS 的环境还需运行 `make test-fleet-query`。该测试用临时证书验证主机名、迁移和查询授权。复用旧构建镜像时检查 `clickhouse-cpp` 是否按 `vcpkg.json` 启用了 `openssl`。缺少该特性时应使用当前清单重建镜像和构建卷，保留证书校验。
+
+参见[双作业压测与租约接管记录](../benchmark/fleet/README.md)、[压力对照](../benchmark/linux/README.md)、[求解器规模与标注结果](../benchmark/causality/solver-report.md)、[浏览器及告警测试](ui.md)。
 
 ### M17 至 M21 的 CPU 验收记录
 

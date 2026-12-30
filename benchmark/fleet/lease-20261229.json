@@ -1,0 +1,102 @@
+{
+  "runs": [
+    {
+      "environment": "single_linux_vm",
+      "kind_version": "v0.31.0",
+      "node_image": "kindest/node:v1.35.0",
+      "binary_sha256": "367a78d083e4780d3793546dc2eb3f7740ab056e817e6a4ad0d67cec72fa22b6",
+      "measurement": {
+        "fault": "lease_disconnect",
+        "diagnosis_id": "798d95a1aaaf97f7d0f27c86ef42c9f3d6fff4a2d3e8090d8c36f617de54d5e0",
+        "revision": "2",
+        "peak_pending_batch": 1,
+        "recovery_ns": 834074709
+      },
+      "publications": [
+        {
+          "id": "3ead26c0af142d877ac7430a95852ca4bdc5f2c228f0dda6683894f3cdca9888",
+          "input_cutoff": "1798555348899834254",
+          "input_sha256": "73477fd49133d06237dcaa84d0c84e5518882d8295034c919829bd01400f74f2",
+          "output_sha256": "2d9bc037124bae4c64945f350f2e4093bc1fad48a8a752977aa5be6d160238a6",
+          "publication_sha256": "a48b5241bc95f46e09f2bb2f976bb220b8855231dc29dbb0b6cded78d50b792c",
+          "retries": 0,
+          "revision": "1",
+          "tenant": "isolated",
+          "variants": "1"
+        },
+        {
+          "id": "798d95a1aaaf97f7d0f27c86ef42c9f3d6fff4a2d3e8090d8c36f617de54d5e0",
+          "input_cutoff": "1798555341348617417",
+          "input_sha256": "d0f2d19a1b654020efec616a1b093dda330e0dd334bc941e3a1ae935c735d30d",
+          "output_sha256": "6dc4fbe954a79b20302e664f19cdcc04a1218ab100f9beec0d283f5d60231778",
+          "publication_sha256": "3ea2e5f534e3018e58998ad1c782c4a109a4af856d3554dcf66392371824a4d8",
+          "retries": 0,
+          "revision": "1",
+          "tenant": "isolated",
+          "variants": "1"
+        },
+        {
+          "id": "798d95a1aaaf97f7d0f27c86ef42c9f3d6fff4a2d3e8090d8c36f617de54d5e0",
+          "input_cutoff": "1798555345664140711",
+          "input_sha256": "30af14091ef8dcc84ddb4c90ab86cb894f3e37a68c96b572719050fd2c9d88b3",
+          "output_sha256": "21b27798d4e87a02b55e6c904bf6901cd22a6575cb08057bc12a33c31774bcb4",
+          "publication_sha256": "6d409b507afb98487acf672363b13a3d7ceb439e5f89933f898260e81c1df2da",
+          "retries": 0,
+          "revision": "2",
+          "tenant": "isolated",
+          "variants": "1"
+        }
+      ],
+      "lease_check": "PASS: visible revision, cutoff and publication digest match Kubernetes Lease CAS"
+    },
+    {
+      "environment": "single_linux_vm",
+      "kind_version": "v0.31.0",
+      "node_image": "kindest/node:v1.35.0",
+      "binary_sha256": "367a93266cfa0c6e40e28692fecde3762e16b453edd735357fe48e8ec6e3b1ce",
+      "measurement": {
+        "fault": "lease_disconnect",
+        "diagnosis_id": "798d95a1aaaf97f7d0f27c86ef42c9f3d6fff4a2d3e8090d8c36f617de54d5e0",
+        "revision": "2",
+        "peak_pending_batch": 1,
+        "recovery_ns": 433869708
+      },
+      "publications": [
+        {
+          "id": "9217d988c307eb094a4cfdf4c7566a46b8e0bd4eae9b5da96330db39a5370f3c",
+          "input_cutoff": "1798555786033545595",
+          "input_sha256": "fccc6a0dbad8a4b06bb9fac0dcc8f45d9d0c0f1772828145ef58e05f0c244366",
+          "output_sha256": "b18e8e1dd1bcfc105b4297e26bff7c05e226da9f267061edd40f46e996a34dc7",
+          "publication_sha256": "8d241cece6b714ab3507986e72ee756dd774ec04ac219a2b8b05b594fb24d039",
+          "retries": 0,
+          "revision": "1",
+          "tenant": "isolated",
+          "variants": "1"
+        },
+        {
+          "id": "798d95a1aaaf97f7d0f27c86ef42c9f3d6fff4a2d3e8090d8c36f617de54d5e0",
+          "input_cutoff": "1798555778495540383",
+          "input_sha256": "26fb5624c6d4c8ba56b4d7ff00a7f3a14cd4e4352af72bbd38914844a2b420be",
+          "output_sha256": "f7b84676da984178ebe82d50dc6f5c7faf5fa15bfeb7bb37cbfc2ad1c897d9e9",
+          "publication_sha256": "266e3449e68de14900d0f1622022d1aea751b169e7df2fdbaa71711a31c6b026",
+          "retries": 0,
+          "revision": "1",
+          "tenant": "isolated",
+          "variants": "1"
+        },
+        {
+          "id": "798d95a1aaaf97f7d0f27c86ef42c9f3d6fff4a2d3e8090d8c36f617de54d5e0",
+          "input_cutoff": "1798555782696430594",
+          "input_sha256": "f1b2f873ca92b6258f1191aa98c02772453c9109c3f4aafe697efb3bdd8e4eb7",
+          "output_sha256": "6d6106221213dee040e6b857c18d69616bcfb56c39a35ac70ee69f2ea4ba2a6a",
+          "publication_sha256": "262a2b3167adfb602525c279f7181f7147ad867f919e52364b36767f92989e85",
+          "retries": 0,
+          "revision": "2",
+          "tenant": "isolated",
+          "variants": "1"
+        }
+      ],
+      "lease_check": "PASS: visible revision, cutoff and publication digest match Kubernetes Lease CAS"
+    }
+  ]
+}

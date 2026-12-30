@@ -1,0 +1,78 @@
+{
+  "binary_sha256": "5db8d0185363886b12503e6ba2773533cb1b4f3c93ba410897ab8ddfdce5d922",
+  "environment": "single_vm_kind",
+  "checks": [
+    "Verified quota expiry during isolation and recovery",
+    "PASS: job ownership and read-only enforcement on TLS APIs",
+    "PASS: resource exposure, immutable cursor and scoped authorization",
+    "PASS: scoped TLS ingest, two ranks, partial -> late revision, skew, calibration guard, cancellation",
+    "Verified plans, leased shards and staged publications 2 4 3",
+    "PASS: visible revision, cutoff and publication digest match Kubernetes Lease CAS",
+    "Verified two Collector grants and the independent probe budget"
+  ],
+  "fault": {
+    "fault": "lease_disconnect",
+    "diagnosis_id": "798d95a1aaaf97f7d0f27c86ef42c9f3d6fff4a2d3e8090d8c36f617de54d5e0",
+    "revision": "2",
+    "peak_pending_batch": 1,
+    "recovery_ns": 2519421876
+  },
+  "revisions": [
+    {
+      "id": "443d2145b2100b5709375cc98ed644468f020ecf66b5f4d1305f33fb3f85a655",
+      "input_cutoff": "1798557468222763763",
+      "input_sha256": "bd01c4eef216d7ece46f4a7d995059aba495c511a58378f9dc5220c0053a1225",
+      "output_sha256": "f7c1976a35a973678d610ef771f4979a125f732db1224212eec946b095960775",
+      "publication_sha256": "e30ea9df2987594cb20e6a25abaaa325e7033f7544647e285291f226a36c73ca",
+      "retries": 0,
+      "revision": "1",
+      "tenant": "isolated",
+      "variants": "1"
+    },
+    {
+      "id": "798d95a1aaaf97f7d0f27c86ef42c9f3d6fff4a2d3e8090d8c36f617de54d5e0",
+      "input_cutoff": "1798557458973864383",
+      "input_sha256": "16988d629ecfdb84296187dc9aa2719fddbdaabd974d600f53346780d47254e5",
+      "output_sha256": "c0aa6c1d2b85ecade8952ed014a020f35d8309b54ed1a040adf570c3ca63dd0f",
+      "publication_sha256": "924a08ffb4efeef997a2002994d687aeab9ceab14ecd697798aaf3a19928b6f4",
+      "retries": 0,
+      "revision": "1",
+      "tenant": "isolated",
+      "variants": "1"
+    },
+    {
+      "id": "798d95a1aaaf97f7d0f27c86ef42c9f3d6fff4a2d3e8090d8c36f617de54d5e0",
+      "input_cutoff": "1798557464636231969",
+      "input_sha256": "0bd4ccb5da48bdb79d94d5f4c9c573e457e41e379886fa7afa9a03fe358549d5",
+      "output_sha256": "da054360f225e28a2010f500e8c4c7fd3e4f895a40ef4f2cc87139a706dc012f",
+      "publication_sha256": "2d265a85808c62cd68e2f30144f402cf9ac1730d29cab28f7d9feb87121258c9",
+      "retries": 0,
+      "revision": "2",
+      "tenant": "isolated",
+      "variants": "1"
+    }
+  ],
+  "release_eligible": false,
+  "replica_test": {
+    "checks": [
+      "PASS: replicas agree on tenant, revision and all input and result digests",
+      "Verified 13 routed and reverse-copied rows on the second replica after two migrations"
+    ],
+    "migration_runs": 2,
+    "schema_version": "0580811bb58ba11ec2c1f3427709eb7f50c43763b29ee9a718afad58e4a1af2d",
+    "physical_shards": 1,
+    "replicas": 2
+  },
+  "routing_test": {
+    "checks": [
+      "Physical shard 0 verified 9 routed rows",
+      "Physical shard 1 verified 4 routed rows",
+      "Verified 13 routed and reverse-copied rows across two physical shards"
+    ],
+    "physical_shards": 2,
+    "replicas_per_shard": 1,
+    "virtual_buckets": 64,
+    "migration_runs": 2,
+    "schema_version": "0580811bb58ba11ec2c1f3427709eb7f50c43763b29ee9a718afad58e4a1af2d"
+  }
+}

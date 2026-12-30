@@ -321,7 +321,14 @@ static __always_inline int initialize(struct linux_record *r, struct task_struct
 	r->ts = bpf_ktime_get_ns();
 	r->cpu = bpf_get_smp_processor_id();
 	r->kind = kind;
-	r->flags = cfg->flags;
+	/* Keep only the scheduler baseline if userspace stops renewing probes. */
+	if (r->ts >= cfg->deep_until_ns) {
+		if (kind > LS_EXIT)
+			return 0;
+		r->flags = 0;
+	} else {
+		r->flags = cfg->flags;
+	}
 	if (!t)
 		return 1;
 	r->tgid = BPF_CORE_READ(t, tgid);
@@ -652,7 +659,7 @@ int ls_throttle(__u64 *regs)
 {
 	__u32 key = 0;
 	struct linux_config *cfg = bpf_map_lookup_elem(&control, &key);
-	if (!cfg || !cfg->revision)
+	if (!cfg || !cfg->revision || bpf_ktime_get_ns() >= cfg->deep_until_ns)
 		return 0;
 	__u64 pid = bpf_get_current_pid_tgid();
 	struct call_slot state = {.revision = cfg->revision, .address = regs[ARG0]};

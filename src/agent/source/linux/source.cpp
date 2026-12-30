@@ -1,4 +1,5 @@
 #include "agent/source/linux/source.h"
+#include "agent/source/offcpu/bpf_object.h"
 
 #include <bpf/bpf.h>
 #include <bpf/btf.h>
@@ -7,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bitset>
 #include <cerrno>
 #include <chrono>
@@ -221,7 +223,7 @@ bool first_pointer(const btf* types, const char* name, std::string_view expected
 
 class Probes {
 public:
-	explicit Probes(uint32_t pid) : pid_(pid) {}
+	Probes(uint32_t pid, uint64_t map_budget) : pid_(pid), map_budget_(map_budget) {}
 
 	void load(const std::string& proc, CapabilitySet& caps) {
 		Btf types(btf__load_vmlinux_btf(), btf__free);
@@ -413,14 +415,14 @@ public:
 		publish(1, {});
 	}
 
-	void configure(Enabled selected, uint64_t revision) {
+	void configure(Enabled selected, uint64_t revision, Clock::time_point expires) {
 		std::array<Links, names.size()> pending;
 		for (size_t i = 1; i < groups.size(); ++i) {
 			if (selected.test(i) && links_[i].empty() && !(i == quota_id && stat_only_)) {
 				pending[i] = attach(i);
 			}
 		}
-		publish(revision, selected);
+		publish(revision, selected, expires);
 		for (size_t i = 1; i < groups.size(); ++i) {
 			if (!selected.test(i)) {
 				links_[i].clear();
@@ -629,6 +631,8 @@ private:
 					throw std::runtime_error("invalid_bpf_verifier_log");
 			}
 		}
+		if (map_budget_)
+			offcpu::fit_map_budget(candidate.get(), map_budget_);
 		if (int rc = bpf_object__load(candidate.get())) {
 			for (size_t i = 0; i < logs.size(); ++i) {
 				if (!logs[i][0])
@@ -704,9 +708,18 @@ private:
 		return links;
 	}
 
-	void publish(uint64_t revision, Enabled selected) {
+	void publish(uint64_t revision, Enabled selected, Clock::time_point expires = Clock::time_point::max()) {
 		uint32_t key = 0;
 		linux_config config{pid_, pid_ ? 0U : static_cast<uint32_t>(getpid()), revision};
+		if (expires != Clock::time_point::max()) {
+			const auto remaining =
+			        std::chrono::duration_cast<std::chrono::nanoseconds>(expires - Clock::now());
+			if (remaining <= 0ns)
+				throw std::runtime_error("linux_grant_expired");
+			config.deep_until_ns =
+			        std::chrono::duration_cast<std::chrono::nanoseconds>(expires.time_since_epoch())
+			                .count();
+		}
 		if (selected.test(detail)) {
 			config.flags |= LS_DETAIL;
 			if (selected.test(quota_id) && !stat_only_)
@@ -717,6 +730,7 @@ private:
 	}
 
 	uint32_t pid_;
+	uint64_t map_budget_;
 	uint64_t payload_bytes_ = 0;
 	int control_ = -1;
 	bool stat_only_ = false;
@@ -746,10 +760,10 @@ struct Policy {
 }  // namespace
 
 struct Source::Runtime {
-	Runtime(uint32_t pid, const causality::SourceConfig& cfg, causality::IEventSink& sink)
+	Runtime(uint32_t pid, const causality::SourceConfig& cfg, causality::IEventSink& sink, uint64_t map_budget)
 	    : target(pid),
 	      baseline(cfg.max_events_per_second),
-	      probes(pid),
+	      probes(pid, map_budget),
 	      decoder(cfg, sink),
 	      sampler(cfg.proc_root) {
 		probes.load(cfg.proc_root, caps);
@@ -809,7 +823,7 @@ struct Source::Runtime {
 	}
 
 	void apply(const Policy& next) {
-		probes.configure(next.enabled, next.revision);
+		probes.configure(next.enabled, next.revision, next.expires);
 		policy = next;
 		for (size_t i = 0; i < names.size(); ++i)
 			caps.sources[i].set_active(next.enabled.test(i));
@@ -858,7 +872,7 @@ struct Source::Runtime {
 
 	void adopt_policy() {
 		current = policy;
-		decoder.configure(current.epoch, current.limit);
+		decoder.configure(current.epoch, std::min(current.limit, delivery_cap));
 		pids.clear();
 		cgroups.clear();
 	}
@@ -913,6 +927,10 @@ struct Source::Runtime {
 					usage_at = Clock::now() + 250ms;
 					std::lock_guard lock(mu);
 					usage = snapshot;
+				}
+				if (const auto next = requested_cap.load(); next != delivery_cap) {
+					delivery_cap = next;
+					decoder.configure(current.epoch, std::min(current.limit, delivery_cap));
 				}
 				chunk = 0;
 				int rc = ring_buffer__poll(ring.get(), 50);
@@ -1009,6 +1027,8 @@ struct Source::Runtime {
 	Ring ring{nullptr, ring_buffer__free};
 	Usage usage;
 	Policy policy, current;
+	std::atomic<uint32_t> requested_cap{UINT32_MAX};
+	uint32_t delivery_cap = UINT32_MAX;
 	uint64_t observed = 0;
 	unsigned chunk = 0;
 	std::vector<linux_record> batch;
@@ -1018,7 +1038,8 @@ struct Source::Runtime {
 	std::jthread worker;
 };
 
-Source::Source(uint32_t target_pid) : target_pid_(target_pid), inactive_(capabilities_for("not_started")) {}
+Source::Source(uint32_t target_pid, uint64_t map_budget)
+    : target_pid_(target_pid), map_budget_(map_budget), inactive_(capabilities_for("not_started")) {}
 Source::~Source() {
 	stop();
 }
@@ -1068,6 +1089,12 @@ std::optional<double> Usage::runtime_ratio(const Usage& previous) const {
 	return static_cast<double>(bpf_runtime_ns - previous.bpf_runtime_ns) / (sample_ns - previous.sample_ns);
 }
 
+void Source::delivery_limit(uint32_t events_per_second) {
+	std::lock_guard lock(mutex_);
+	if (runtime_)
+		runtime_->requested_cap.store(events_per_second ? events_per_second : UINT32_MAX);
+}
+
 Usage Source::usage() const {
 	std::lock_guard lock(mutex_);
 	if (!runtime_)
@@ -1088,7 +1115,7 @@ Status Source::start(const causality::SourceConfig& cfg, causality::IEventSink& 
 			return Status::Conflict("linux source already started");
 	}
 	try {
-		auto next = std::make_shared<Runtime>(target_pid_, cfg, sink);
+		auto next = std::make_shared<Runtime>(target_pid_, cfg, sink, map_budget_);
 		next->worker = std::jthread([runtime = next.get()](std::stop_token stop) { runtime->run(stop); });
 		std::lock_guard lock(mutex_);
 		runtime_ = std::move(next);

@@ -5,6 +5,7 @@
 #include <bpf/bpf_helpers.h>
 #include <bpf/bpf_tracing.h>
 #include <bpf/bpf_core_read.h>
+#include "rate_limit.h"
 
 #define TASK_COMM_LEN 16
 #define MAX_STACK_DEPTH 64
@@ -368,6 +369,10 @@ struct event {
 };
 
 const volatile __u32 target_tgid = 0;
+const volatile __u64 target_birth_ns = 0;
+const volatile __u64 target_tick_ns = 0;
+const volatile __u32 stack_rate = 0;
+const volatile __u32 trace_rate = 0;
 const volatile __u64 min_block_ns = 1000000;
 const volatile __u64 max_block_ns = 0xffffffffffffffffULL;
 const volatile __u8 include_preempted = 0;
@@ -478,7 +483,8 @@ DEFINE_MAP(launch_hits, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, __u64, 1);
 DEFINE_LRU_MAP(launch_scope, __u32, struct launch_scope, 65536);
 DEFINE_MAP(drops, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, __u64, 8);
 DEFINE_MAP(sample_drops, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, __u64, 1);
-DEFINE_MAP(traffic, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, __u64, 3);
+DEFINE_MAP(traffic, BPF_MAP_TYPE_PERCPU_ARRAY, __u32, __u64, TRAFFIC_COUNT);
+DEFINE_MAP(stack_slots, BPF_MAP_TYPE_ARRAY, __u32, __u64, 2);
 DEFINE_MAP(sample_percent, BPF_MAP_TYPE_ARRAY, __u32, __u32, 1);
 DEFINE_MAP(generation, BPF_MAP_TYPE_ARRAY, __u32, __u32, 1);
 
@@ -545,7 +551,14 @@ static __always_inline bool wanted(struct task_struct *t)
 {
 	if (t->pid == 0)
 		return false;
-	return target_tgid == 0 || (__u32)t->tgid == target_tgid;
+	if (!target_tgid)
+		return true;
+	if ((__u32)t->tgid != target_tgid)
+		return false;
+	if (!target_birth_ns)
+		return true;
+	__u64 birth = BPF_CORE_READ(t, group_leader, start_boottime);
+	return birth >= target_birth_ns && birth - target_birth_ns < target_tick_ns;
 }
 
 static __always_inline long task_state(struct task_struct *t)
@@ -578,6 +591,23 @@ static __always_inline bool sample_now(__u32 pid, __u64 now)
 	if (!percent || *percent >= 100)
 		return true;
 	return mix(now, (__u64)pid) % 100 < *percent;
+}
+
+static __always_inline bool sample_wait(__u32 tid, __u64 now, bool traced)
+{
+	if (traced)
+		count_traffic(TRACE_PRESENT);
+	else if (!sample_now(tid, now))
+		return false;
+	__u32 rate = traced ? trace_rate : stack_rate;
+	if (!rate)
+		return true;
+	__u32 index = traced ? 1 : 0;
+	__u64 *slot = bpf_map_lookup_elem(&stack_slots, &index);
+	if (slot && offcpu_admit(slot, now, rate))
+		return true;
+	count_traffic(traced ? TRACE_THROTTLED : STACK_THROTTLED);
+	return false;
 }
 
 static __always_inline void record_sample_drop(void)
@@ -1365,10 +1395,10 @@ static __always_inline void accumulate(struct offcpu_key *key, __u64 delta, stru
 static __always_inline void emit_event(__u64 start_ns, struct trace_ctx *trace, struct offcpu_key *key, __u64 now,
 				       struct chain *c, __u64 stream, __u32 launches, struct task_struct *task)
 {
-	count_traffic(1);
+	count_traffic(EVENT_ATTEMPTED);
 	struct event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
 	if (!e) {
-		count_traffic(2);
+		count_traffic(EVENT_LOST);
 		record_drop(DROP_EVENT);
 		return;
 	}
@@ -1400,6 +1430,7 @@ static __always_inline void emit_event(__u64 start_ns, struct trace_ctx *trace, 
 	else
 		e->chain.n = 0;
 	bpf_ringbuf_submit(e, 0);
+	count_traffic(EVENT_SUBMITTED);
 }
 
 /* Sets key->chain_id to the interned chain, or leaves it 0 when the chains
@@ -1429,7 +1460,7 @@ static __always_inline void on_block(void *ctx, struct task_struct *prev, __u64 
 		return;
 
 	__u32 pid = prev->pid;
-	count_traffic(0);
+	count_traffic(WAIT_ENTERED);
 	struct start_rec rec = {
 		.ts = now,
 		.tgid = prev->tgid,
@@ -1448,11 +1479,13 @@ static __always_inline void on_block(void *ctx, struct task_struct *prev, __u64 
 	rec.in_gpu = gpu_open(bpf_map_lookup_elem(&gpu_waits, &pid), rec.tgid, now);
 	rec.has_trace = read_trace_ref(bpf_map_lookup_elem(&tls_reg, &pid), rec.tgid, &rec.trace);
 #endif
-	rec.sampled = rec.has_trace || sample_now(pid, now);
+	rec.sampled = sample_wait(pid, now, rec.has_trace);
 	if (!rec.sampled)
 		record_sample_drop();
 	if (rec.sampled) {
 		rec.kstack = capture_stack(ctx, 0);
+		if (rec.kstack)
+			count_traffic(STACK_CAPTURED);
 		if (capture_user_stacks) {
 			rec.ustack = capture_user_stack(ctx);
 			rec.py_stack = capture_py_stack(pid);
@@ -1492,8 +1525,10 @@ static __always_inline void finish_wait(struct task_struct *next, __u64 now, str
 		return;
 	}
 
-	if (delta < min_block_ns || delta > max_block_ns)
+	if (delta < min_block_ns || delta > max_block_ns) {
+		count_traffic(DURATION_FILTERED);
 		return;
+	}
 
 	struct offcpu_key key;
 	__builtin_memset(&key, 0, sizeof(key));
@@ -1832,7 +1867,7 @@ int on_gpu_enter(void *ctx)
 #endif
 	__u64 cookie = bpf_get_attach_cookie(ctx);
 	__builtin_memset(w, 0, sizeof(*w));
-	count_traffic(0);
+	count_traffic(WAIT_ENTERED);
 	w->ts = now;
 	w->sp = sp;
 	w->tgid = cur->tgid;
@@ -1840,11 +1875,13 @@ int on_gpu_enter(void *ctx)
 	snapshot_gpu(w, cur, uprobe_arg(ctx, 0), cookie);
 	w->depth = 1;
 	w->has_trace = read_trace_ref(tls, w->tgid, &w->trace);
-	w->sampled = w->has_trace || sample_now(tid, now);
+	w->sampled = sample_wait(tid, now, w->has_trace);
 	if (!w->sampled)
 		record_sample_drop();
 	w->ustack = capture_user_stacks && w->sampled ? capture_user_stack(ctx) : 0;
 	w->py_stack = capture_user_stacks && w->sampled ? capture_py_stack(tid) : 0;
+	if (w->ustack)
+		count_traffic(STACK_CAPTURED);
 #ifdef ETRACE_TASK_STORAGE
 	g->open = 1;
 #else

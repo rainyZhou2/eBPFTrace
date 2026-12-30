@@ -29,6 +29,8 @@ private:
 	bpf_link* l_;
 };
 
+uint64_t fit_map_budget(bpf_object* object, uint64_t limit);
+
 // BpfObject owns a libbpf object opened from an in-memory ELF file. Global
 // variables are located through the object's BTF so the loader does not
 // depend on generated skeletons.
@@ -51,6 +53,7 @@ public:
 	// load verifies and loads every program; the exception carries the
 	// tail of the verifier log.
 	void load();
+	uint64_t fit_maps(uint64_t limit) { return fit_map_budget(obj_, limit); }
 
 	// runtime_stats sums run_time_ns and run_cnt across loaded programs.
 	// Both are zero when kernel.bpf_stats_enabled is off.

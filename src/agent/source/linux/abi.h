@@ -132,6 +132,7 @@ struct linux_config {
 	__u32 exclude;
 	__u64 revision;
 	__u32 flags;
+	__u64 deep_until_ns;
 };
 
 struct linux_record {

@@ -3,6 +3,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cstdio>
 #include <filesystem>
 #include <format>
@@ -10,6 +11,7 @@
 #include <sstream>
 #include <thread>
 
+#include "agent/source/offcpu/budget.h"
 #include "agent/source/offcpu/source.h"
 #include "symbol/resolver.h"
 
@@ -210,6 +212,33 @@ TEST(Kernel, TraceContextAttribution) {
 	}
 	EXPECT_EQ(traced, 1);
 	EXPECT_EQ(untraced, 1);
+}
+
+TEST(Kernel, BudgetedProfileLoadsBoundedMapsAndCapturesOwnProcess) {
+	REQUIRE_BPF();
+	Options profile;
+	profile.target_pid = static_cast<uint32_t>(getpid());
+	profile.slow_event = 20ms;
+	profile.user_stacks = false;
+	profile.trace_context.enabled = false;
+	profile.policy.enabled = true;
+	const agent::policy::SessionResources base{20000, 4 << 20, 256 << 20, 128 << 20, 250, 200};
+	apply_host_budget(std::span(&profile, 1), 1s, base);
+	profile.validate();
+	validate_map_budget(profile);
+	telemetry::Registry metrics{false};
+	Source source(profile, agent::Deps{log::Logger::discard(), metrics, "/proc"});
+	source.start();
+	EXPECT_GT(source.map_bytes(), 0u);
+	EXPECT_LE(source.map_bytes(), base.map_bytes);
+	std::this_thread::sleep_for(60ms);
+	std::this_thread::sleep_for(90ms);
+	model::Batch batch;
+	source.collect(batch);
+	source.close();
+	EXPECT_TRUE(std::ranges::any_of(batch.events, [&](const auto& event) {
+		return event.task.pid == profile.target_pid && event.duration() >= 20ms;
+	}));
 }
 
 TEST(Kernel, SlowEventsEmitted) {

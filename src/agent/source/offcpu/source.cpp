@@ -1,7 +1,9 @@
 #include "agent/source/offcpu/source.h"
+#include "agent/source/offcpu/bpf/rate_limit.h"
 
 #include <bpf/libbpf.h>
 #include <time.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -79,13 +81,31 @@ std::optional<uint64_t> percpu_u64(int fd, uint32_t index) {
 	return sum;
 }
 
+uint64_t size_maps(BpfObject& object, const Options& options, bool dwarf) {
+	if (dwarf) {
+		object.set_max_entries("unwind_rows", static_cast<uint32_t>(options.unwind.max_rows));
+		object.set_max_entries("unwind_procs", static_cast<uint32_t>(options.unwind.max_processes));
+	}
+	return options.map_budget ? object.fit_maps(options.map_budget) : 0;
+}
+
 }  // namespace
+
+void validate_map_budget(const Options& options) {
+	if (!options.map_budget || options.state_store != kStateHash)
+		throw Error("offcpu requires a nonzero map budget and bounded hash storage");
+	// Auto can fall back to frame pointers. Each candidate is sized again before kernel load.
+	const bool dwarf = options.user_stacks && options.unwind.mode == kUnwindDwarf;
+	BpfObject object(dwarf ? objects::offcpu_dwarf : objects::offcpu_fp, "offcpu");
+	size_maps(object, options, dwarf);
+}
 
 Source::Source(Options o, Deps deps)
     : opts_(std::move(o)),
       proc_root_(deps.proc_root),
       log_(deps.log.with({{"source", "offcpu"}})),
       drops_(deps.registry.gauge_family("etrace_offcpu_bpf_drops")),
+      traffic_(deps.registry.gauge_family("etrace_offcpu_bpf_traffic")),
       entries_(deps.registry.counter("etrace_offcpu_aggregated_entries_total")),
       events_(deps.registry.counter("etrace_offcpu_events_total")),
       events_dropped_(deps.registry.counter("etrace_offcpu_events_dropped_total")),
@@ -119,6 +139,15 @@ Source::~Source() {
 
 void Source::configure(BpfObject& obj) {
 	obj.set_const<uint32_t>("target_tgid", opts_.target_pid);
+	if (opts_.target_birth_ns) {
+		const long hz = ::sysconf(_SC_CLK_TCK);
+		if (hz <= 0 || 1000000000 % hz)
+			throw Error("unsupported process birth clock");
+		obj.set_const<uint64_t>("target_birth_ns", opts_.target_birth_ns);
+		obj.set_const<uint64_t>("target_tick_ns", 1000000000 / hz);
+	}
+	obj.set_const<uint32_t>("stack_rate", opts_.stack_rate);
+	obj.set_const<uint32_t>("trace_rate", opts_.trace_rate);
 	obj.set_const<uint64_t>("min_block_ns", ns(opts_.min_block));
 	obj.set_const<uint64_t>("max_block_ns", opts_.max_block > Duration(0) ? ns(opts_.max_block)
 	                                                                      : std::numeric_limits<uint64_t>::max());
@@ -144,10 +173,7 @@ std::unique_ptr<BpfObject> Source::load_object(bool dwarf, bool task_storage) {
 	auto obj = std::make_unique<BpfObject>(
 	        elf, std::format("offcpu{}{}", dwarf ? "_dwarf" : "", task_storage ? "_ts" : ""));
 	configure(*obj);
-	if (dwarf) {
-		obj->set_max_entries("unwind_rows", static_cast<uint32_t>(opts_.unwind.max_rows));
-		obj->set_max_entries("unwind_procs", static_cast<uint32_t>(opts_.unwind.max_processes));
-	}
+	map_bytes_ = size_maps(*obj, opts_, dwarf);
 	obj->load();
 	return obj;
 }
@@ -202,6 +228,11 @@ Source::Loaded Source::load() {
 		log_.warn("dwarf user stack unwinder unavailable, falling back to frame pointers", {{"err", e}});
 	}
 	return with_store(false);
+}
+
+BpfObject::RuntimeStats Source::runtime_stats() {
+	std::lock_guard lock(mu_);
+	return obj_ ? obj_->runtime_stats() : BpfObject::RuntimeStats{};
 }
 
 void Source::start() {
@@ -736,6 +767,14 @@ bool Source::unwind_loaded(uint32_t tgid) {
 }
 
 void Source::report_drops(model::Batch& batch) {
+	constexpr const char* stages[] = {"entered",        "attempted",         "lost",
+	                                  "trace_present",  "trace_throttled",   "stack_throttled",
+	                                  "stack_captured", "duration_filtered", "submitted"};
+	static_assert(std::size(stages) == TRAFFIC_COUNT);
+	const int traffic = obj_->map_fd("traffic");
+	for (uint32_t i = 0; i < std::size(stages); ++i)
+		if (auto count = percpu_u64(traffic, i))
+			traffic_.Add({{"stage", stages[i]}}).Set(static_cast<double>(*count));
 	int fd = obj_->map_fd("drops");
 	for (uint32_t i = 0; i < std::size(kDropReasons); i++) {
 		if (auto v = percpu_u64(fd, i)) {
@@ -800,8 +839,8 @@ policy::Signals Source::policy_signals() {
 		auto counter = [](int fd, uint32_t index) { return percpu_u64(fd, index).value_or(0); };
 		int traffic = obj_->map_fd("traffic");
 		int sampled = obj_->map_fd("sample_drops");
-		signals.raw_waits = counter(traffic, 0);
-		signals.ringbuf_drops = counter(traffic, 2);
+		signals.raw_waits = counter(traffic, WAIT_ENTERED);
+		signals.ringbuf_drops = counter(traffic, EVENT_LOST);
 		signals.sampled_waits = counter(sampled, 0);
 		auto runtime = obj_->runtime_stats();
 		signals.bpf_run_time_ns = runtime.run_time_ns;
@@ -814,7 +853,9 @@ policy::Signals Source::policy_signals() {
 		std::lock_guard lock(ev_mu_);
 		pending = pending_.size();
 	}
-	signals.queue_saturation = limit == 0 ? 0 : static_cast<double>(pending) / limit;
+	signals.queue_saturation = delivery_pressure_.load() ? 1
+	                           : limit == 0              ? 0
+	                                                     : static_cast<double>(pending) / limit;
 	return signals;
 }
 

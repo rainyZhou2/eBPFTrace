@@ -164,7 +164,8 @@ else()
   set(BPF_ARCH x86)
 endif()
 set(BPF_SRC ${CMAKE_SOURCE_DIR}/src/agent/source/offcpu/bpf/offcpu.bpf.c)
-set(BPF_GPU_CONTEXT ${CMAKE_SOURCE_DIR}/src/agent/source/offcpu/bpf/gpu_context.bpf.h)
+set(BPF_GPU_CONTEXT ${CMAKE_SOURCE_DIR}/src/agent/source/offcpu/bpf/gpu_context.bpf.h
+                    ${CMAKE_SOURCE_DIR}/src/agent/source/offcpu/bpf/rate_limit.h)
 set(BPF_CLANG clang CACHE STRING "clang used for BPF programs")
 execute_process(COMMAND uname -m OUTPUT_VARIABLE HOST_MACHINE OUTPUT_STRIP_TRAILING_WHITESPACE)
 set(BPF_CFLAGS -g -O2 -Wall -Werror -target bpfel -D__TARGET_ARCH_${BPF_ARCH} -I/usr/include/${HOST_MACHINE}-linux-gnu)
@@ -246,7 +247,7 @@ etrace_library(etrace_symbol
 etrace_library(etrace_unwind SOURCES src/unwind/unwind.cpp src/unwind/sframe.cpp src/unwind/cpython.cpp DEPS etrace_symbol)
 etrace_library(etrace_agent
   SOURCES src/agent/pipeline.cpp src/agent/plugins.cpp src/agent/policy.cpp
-          src/agent/policy/capture.cpp src/agent/source/time_sync.cpp src/agent/policy/cai.cpp src/agent/policy/control_loop.cpp src/agent/policy/cluster_profile.cpp src/agent/policy/session_budget.cpp
+          src/agent/policy/capture.cpp src/agent/source/time_sync.cpp src/agent/policy/cai.cpp src/agent/policy/control_loop.cpp src/agent/policy/cluster_profile.cpp src/agent/policy/session_budget.cpp src/agent/policy/node_budget.cpp src/agent/policy/host_budget.cpp
           src/agent/exporter/grpc.cpp src/agent/exporter/pyroscope.cpp src/agent/exporter/otlp.cpp src/agent/exporter/otlp_delivery.cpp
           src/agent/processor/container.cpp src/agent/processor/symbolize.cpp
           src/agent/source/capability.cpp src/agent/source/fact_pipeline.cpp
@@ -259,7 +260,7 @@ etrace_library(etrace_agent
           src/agent/source/synchronization/futex_lock.cpp src/agent/source/memory/vm_reclaim.cpp
           src/agent/source/block/blk_io.cpp src/agent/source/rdma/verbs_rdma.cpp
           src/agent/source/gpu/cuda_semantics.cpp
-          src/agent/source/offcpu/options.cpp src/agent/source/offcpu/decode.cpp src/agent/source/offcpu/bpf_object.cpp
+          src/agent/source/offcpu/options.cpp src/agent/source/offcpu/budget.cpp src/agent/source/offcpu/decode.cpp src/agent/source/offcpu/bpf_object.cpp
           src/agent/source/offcpu/uprobes.cpp src/agent/source/offcpu/gpu.cpp src/agent/source/offcpu/unwinder.cpp
           src/agent/source/offcpu/python_unwinder.cpp src/agent/source/offcpu/source.cpp
           ${BPF_FP_SRC} ${BPF_DWARF_SRC} ${BPF_FP_TS_SRC} ${BPF_DWARF_TS_SRC}

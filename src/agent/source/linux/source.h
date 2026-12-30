@@ -31,10 +31,11 @@ struct Usage {
 // The sink must outlive stop() and must not call start or stop from its callback.
 class Source final : public causality::IEventSource {
 public:
-	explicit Source(uint32_t target_pid);
+	explicit Source(uint32_t target_pid, uint64_t map_budget = 0);
 	~Source() override;
 	causality::CapabilitySet capabilities() const override;
 	Usage usage() const;
+	void delivery_limit(uint32_t events_per_second);
 	std::map<std::string, ProgramTimings> program_timings() const;
 	causality::Status start(const causality::SourceConfig& cfg, causality::IEventSink& sink) override;
 	causality::Status reconfigure(const causality::ProbePolicy& policy) override;
@@ -43,6 +44,7 @@ public:
 private:
 	struct Runtime;
 	const uint32_t target_pid_;
+	const uint64_t map_budget_;
 	std::mutex lifecycle_;
 	mutable std::mutex mutex_;
 	std::shared_ptr<Runtime> runtime_;

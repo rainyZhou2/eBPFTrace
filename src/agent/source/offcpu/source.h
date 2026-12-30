@@ -27,6 +27,8 @@ struct ring_buffer;
 
 namespace etrace::agent::offcpu {
 
+void validate_map_budget(const Options& options);
+
 // Source records off-CPU time with the eBPF program in bpf/offcpu.bpf.c:
 // in-kernel aggregation into double-buffered hash maps, wakeup chains built
 // at sched_waking, and individual events through a ring buffer.
@@ -51,6 +53,10 @@ public:
 	void close() override;
 
 	size_t probes_attached();
+	uint64_t map_bytes() const { return map_bytes_; }
+	BpfObject::RuntimeStats runtime_stats();
+	void delivery_pressure(bool limited) { delivery_pressure_.store(limited); }
+	uint32_t sample_percent() const { return sample_percent_.load(); }
 	void sync_probes();
 	// gpu_libraries_probed returns the number of CUDA and NCCL libraries
 	// with GPU wait probes attached, and gpu_launch_libraries_probed those
@@ -100,6 +106,7 @@ private:
 	static int on_event(void* ctx, void* data, size_t size);
 
 	Options opts_;
+	uint64_t map_bytes_ = 0;
 	std::string proc_root_;
 	log::Logger log_;
 	// gpu_ is false when GPU waits are disabled or the kernel lacks uprobe
@@ -136,6 +143,7 @@ private:
 	std::jthread py_unwind_thread_;
 
 	prometheus::Family<prometheus::Gauge>& drops_;
+	prometheus::Family<prometheus::Gauge>& traffic_;
 	prometheus::Counter& entries_;
 	prometheus::Counter& events_;
 	prometheus::Counter& events_dropped_;
@@ -152,6 +160,7 @@ private:
 	bool dwarf_loaded_ = false;
 	bool task_storage_ = false;
 	prometheus::Family<prometheus::Gauge>& state_store_;
+	std::atomic<bool> delivery_pressure_{false};
 	std::atomic<uint64_t> policy_accepted_events_{0};
 	std::atomic<uint64_t> policy_capacity_drops_{0};
 	std::atomic<uint64_t> policy_decode_drops_{0};

@@ -147,6 +147,51 @@ void BpfObject::set_max_entries(const std::string& name, uint32_t n) {
 	}
 }
 
+uint64_t fit_map_budget(bpf_object* object, uint64_t limit) {
+	const int cpus = libbpf_num_possible_cpus();
+	if (cpus <= 0)
+		throw Error("cannot account per-CPU BPF maps");
+	auto hash = [](auto type) {
+		return type == BPF_MAP_TYPE_HASH || type == BPF_MAP_TYPE_PERCPU_HASH || type == BPF_MAP_TYPE_LRU_HASH ||
+		       type == BPF_MAP_TYPE_LRU_PERCPU_HASH;
+	};
+	// Hash tables also reserve buckets and per-entry allocator metadata.
+	auto bytes = [&](bpf_map* map) -> uint64_t {
+		const auto type = bpf_map__type(map);
+		const uint64_t count = bpf_map__max_entries(map);
+		const bool per_cpu = type == BPF_MAP_TYPE_PERCPU_ARRAY || type == BPF_MAP_TYPE_PERCPU_HASH ||
+		                     type == BPF_MAP_TYPE_LRU_PERCPU_HASH;
+		if (type == BPF_MAP_TYPE_RINGBUF)
+			return count + 8192;
+		const uint64_t value = (uint64_t{bpf_map__value_size(map)} + 7) & ~uint64_t{7};
+		return 4096 + count * (bpf_map__key_size(map) + value * (per_cpu ? cpus : 1) + (hash(type) ? 64 : 0));
+	};
+	uint64_t fixed = 0, variable = 0;
+	bpf_map* map;
+	bpf_object__for_each_map(map, object) {
+		if (bpf_map__type(map) == BPF_MAP_TYPE_TASK_STORAGE)
+			throw Error("task storage lacks fixed map accounting");
+		(hash(bpf_map__type(map)) ? variable : fixed) += bytes(map);
+	}
+	if (fixed >= limit)
+		throw Error("fixed BPF maps exceed local budget");
+	if (variable <= limit - fixed)
+		return fixed + variable;
+	uint64_t result = fixed;
+	bpf_object__for_each_map(map, object) {
+		if (!hash(bpf_map__type(map)))
+			continue;
+		const uint64_t n = bpf_map__max_entries(map);
+		const uint64_t count = n * (limit - fixed) / variable * 9 / 10;
+		if (count < 64 || bpf_map__set_max_entries(map, count))
+			throw Error("BPF map budget cannot fit minimum capacity");
+		result += bytes(map);
+	}
+	if (result > limit)
+		throw Error("BPF map reservation exceeded");
+	return result;
+}
+
 void BpfObject::load() {
 	std::string log;
 	g_capture = &log;

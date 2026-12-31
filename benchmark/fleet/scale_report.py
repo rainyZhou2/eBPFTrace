@@ -11,6 +11,7 @@ from storm_driver import audit
 from assurance import cli, config, digest, identity, number, parse, read, require, rows, save, sha
 from measurements import costs, coverage, latency, paired_costs, quantiles
 from multihost.cut_replay import common_cut
+from multihost.evidence_binding import verify_evidence_set
 from multihost.membership_check import membership
 from multihost.receipt_diff import audit_receipts
 from multihost.training import GPU_HOSTS
@@ -231,10 +232,25 @@ def evaluate(plan, directory, observer, *, observer_digest=None):
             and sha(allocation["job_digest"]) == report["files"]["inventory.json"],
             "job outside authorized inventory",
         )
-        report["membership"] = membership(spec, plan["job"], records("group_membership"))
-        report["cut"] = common_cut(meta("cut"), records("clock"))
+        observed_members = list(records("group_membership"))
+        cut_meta = meta("cut")
+        clock_records = list(records("clock"))
+        report["membership"] = membership(spec, plan["job"], observed_members)
+        report["cut"] = common_cut(cut_meta, clock_records)
+        report["binding"] = verify_evidence_set(
+            allocation["authority"],
+            spec,
+            spec.get("bindings"),
+            observed_members,
+            None,
+            cut_meta,
+            clock_records,
+        )
+        require(report["binding"]["grade"] != "INVALID", "invalid bound evidence set")
         report["root"] = audit_receipts(meta("root"), records("leaf_receipts"), plan["safety"])
         missing.extend(name for name in ("membership", "cut", "root") if report[name]["status"] != "PASS")
+        if report["binding"]["grade"] != "COLLECTED":
+            missing.append("binding")
     report.update(
         missing=sorted(set(missing)),
         failures=sorted(set(failures)),

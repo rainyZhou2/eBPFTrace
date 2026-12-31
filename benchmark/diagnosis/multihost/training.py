@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import timedelta
 
 from assurance import require
+from multihost.layout_spec import resolve_layout
 
 GPU_HOSTS = {"G0": 1, "G1": 2, "G2": 8, "G3": 32, "G4": 64, "G5": 128}
 
@@ -28,45 +29,24 @@ class Layout:
     width: int
     groups: tuple
     memberships: tuple
+    layout_digest: str = ""
 
 
 def layout(groups, workload, rank):
     world = workload["job"]["expected_world_size"]
     strategy = workload["strategy"]
-    require(0 <= rank < world and strategy in ("DDP", "FSDP", "TP"), "unsupported rank or strategy")
-    accepted = {"world_all", "tp", "dp"} if strategy == "TP" else {"world_all"}
-    worlds = [row for row in groups if row["kind"] == "world_all"]
-    require(
-        len(worlds) == 1
-        and sorted(worlds[0]["ranks"]) == list(range(world))
-        and all(row["kind"] in accepted for row in groups),
-        "unimplemented or ambiguous group",
+    tp_width = workload.get("tp_width")
+    caps = workload.get("capabilities", ())
+    resolved = resolve_layout(strategy, world, tp_width, groups, capabilities=caps, rank=rank)
+    return Layout(
+        resolved.strategy,
+        resolved.column,
+        resolved.replica,
+        resolved.width,
+        resolved.groups,
+        resolved.memberships,
+        resolved.layout_digest,
     )
-    memberships = tuple(
-        (row["group_uuid"], row["membership_epoch"]) for row in groups if rank in row["ranks"]
-    )
-    if strategy != "TP":
-        return Layout(strategy, 0, rank, 1, (), memberships)
-
-    def rows(kind):
-        return sorted(tuple(sorted(group["ranks"])) for group in groups if group["kind"] == kind)
-
-    tensor = rows("tp")
-    data = rows("dp")
-    require(
-        tensor and sorted(r for group in tensor for r in group) == list(range(world)),
-        "tensor groups must partition the world",
-    )
-    width = len(tensor[0])
-    require(
-        width >= 2 and 256 % width == 0 and all(len(row) == width for row in tensor),
-        "inconsistent tensor widths",
-    )
-    columns = sorted(tuple(sorted(col)) for col in zip(*tensor))
-    require(data == (columns if len(tensor) > 1 else []), "data groups must join corresponding shards")
-    replica = next(i for i, group in enumerate(tensor) if rank in group)
-    groups = tuple(("tp", group) for group in tensor) + tuple(("dp", group) for group in data)
-    return Layout(strategy, tensor[replica].index(rank), replica, width, groups, memberships)
 
 
 def training_model(torch, dist, device, topology, seed, timeout, *, gradient_as_bucket_view=False):

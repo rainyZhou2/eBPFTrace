@@ -8,6 +8,7 @@ import sys
 import time
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from multihost.layout_spec import resolve_layout
 from multihost.membership_check import registered
 from multihost.training import GPU_HOSTS
 from allocation import read_json
@@ -48,6 +49,15 @@ def validate_lease(lease, workload, duration, now):
     else:
         require(workload["injection"] == "none", "inconsistent control")
     expected, _ = registered(lease, workload["job"])
+    if "strategy" in workload:
+        resolve_layout(
+            workload["strategy"],
+            workload["job"]["expected_world_size"],
+            workload.get("tp_width"),
+            lease["groups"],
+            capabilities=workload.get("capabilities", ()),
+            rank=0,
+        )
     targets = workload["target_ranks"]
     require(
         isinstance(targets, list)

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check every registered node against its capture receipt and archived evidence."""
+"""Check every registered node against its capture receipt, archive provenance and bound clocks."""
 
 import argparse
 from pathlib import Path
@@ -8,8 +8,9 @@ import sys
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from allocation import private
 from assurance import cli, file_digest, identity, parse, read, require, rows, save, sha
-from multihost.membership_check import membership
 from multihost.cut_replay import common_cut
+from multihost.evidence_binding import inspect_archive_bytes, verify_evidence_set
+from multihost.membership_check import membership
 
 
 def collect(root):
@@ -27,6 +28,7 @@ def collect(root):
         require(node in expected and (node, item["phase"]) not in accepted, "duplicate receipt")
         accepted[node, item["phase"]] = item
     raw = {}
+    archive_views = {}
     for index, node in enumerate(expected):
         path = root / f"node-{index}.etrace"
         if not path.exists() or any(
@@ -42,12 +44,36 @@ def collect(root):
             "bundle changed",
         )
         require(accepted[node, "Close"]["restored"] is True, "failed cleanup")
-        raw[node] = dict(name=path.name, digest=value)
-    members = membership(peers, spec["workload"]["job"], rows(root / "group_membership.jsonl", count=1024))
+        archive_views[node] = inspect_archive_bytes(path.read_bytes())
+        raw[node] = dict(name=path.name, digest=value, archive_id=archive_views[node]["archive_id"])
+
+    observed_rows = list(rows(root / "group_membership.jsonl", count=1024))
+    members = membership(peers, spec["workload"]["job"], observed_rows)
     cut = parse(read(root / "cut.json"))
     require(identity(cut, "run_id", "attempt_id") == key, "cut for different attempt")
-    clock = common_cut(cut, rows(root / "clock.jsonl", count=8192))
-    complete = not missing and members["status"] == clock["status"] == "PASS"
+    clock_rows = list(rows(root / "clock.jsonl", count=8192))
+    clock = common_cut(cut, clock_rows)
+
+    bindings_path = root / "source_bindings.jsonl"
+    bindings = list(rows(bindings_path, count=8192)) if bindings_path.exists() else peers.get("bindings")
+    binding = verify_evidence_set(
+        peers["authority"],
+        peers,
+        bindings,
+        observed_rows,
+        archive_views,
+        cut,
+        clock_rows,
+        spec.get("binding_policy"),
+    )
+    require(binding["grade"] != "INVALID", "invalid evidence set: " + ",".join(binding["conflicts"]))
+
+    complete = (
+        not missing
+        and members["status"] == "PASS"
+        and clock["status"] == "PASS"
+        and binding["grade"] == "COLLECTED"
+    )
     result = dict(
         status="COLLECTED" if complete else "MISSING",
         run_id=key[0],
@@ -56,6 +82,7 @@ def collect(root):
         node_files=raw,
         membership=members,
         clock=clock,
+        binding=binding,
         release_eligible=False,
     )
     save(root / "collection.json", result)

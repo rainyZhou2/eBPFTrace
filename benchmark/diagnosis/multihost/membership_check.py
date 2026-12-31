@@ -70,6 +70,7 @@ def registered(spec, job):
     for group in spec["groups"]:
         key = identity(group, "group_uuid", "membership_epoch")
         kind = token(group["kind"], "group type")
+        require(kind != "model_parallel", "legacy model_parallel group is ambiguous")
         ranks = group["ranks"]
         require(
             isinstance(ranks, list) and 0 < len(ranks) <= world and len(groups) < 4096, "group exceeds limits"
@@ -79,6 +80,7 @@ def registered(spec, job):
         require(kind != "world_all" or members == set(expected), "partial world group")
         groups[key] = members
         kinds.add(kind)
+    require("model_parallel" not in job["required_groups"], "legacy model_parallel group requires explicit tp/dp or pp")
     require(set(job["required_groups"]) <= kinds and "world_all" in kinds, "required group missing")
     return expected, groups
 

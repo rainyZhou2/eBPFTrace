@@ -262,7 +262,7 @@ etrace_library(etrace_local_platform
           src/platform/lifecycle.cpp src/platform/flags.cpp src/platform/telemetry.cpp
           src/platform/ratelimit.cpp src/platform/compress.cpp src/platform/json_record.cpp
   DEPS etrace_clock etrace_digest yaml-cpp::yaml-cpp nlohmann_json::nlohmann_json prometheus-cpp::core ZLIB::ZLIB)
-etrace_library(etrace_storage SOURCES src/storage/storage.cpp src/storage/memory/memory.cpp DEPS etrace_model etrace_local_platform)
+etrace_library(etrace_storage SOURCES src/storage/storage.cpp src/storage/memory/memory.cpp src/storage/window_stream.cpp DEPS etrace_model etrace_local_platform)
 etrace_library(etrace_profile SOURCES src/query/flame.cpp src/query/pprof.cpp src/query/json.cpp src/query/service.cpp
   DEPS etrace_storage)
 if(ETRACE_FULL)
@@ -332,7 +332,7 @@ etrace_library(etrace_app
   DEPS etrace_agent etrace_doctor etrace_replay)
 if(ETRACE_FULL)
 etrace_library(etrace_graph_worker
-  SOURCES src/graph_worker/batch.cpp src/graph_worker/window_work.cpp src/graph_worker/shard_work.cpp src/graph_worker/publication.cpp src/graph_worker/device_inventory.cpp src/graph_worker/worker.cpp src/graph_worker/shadow.cpp src/graph_worker/evidence_metrics.cpp src/graph_worker/lease.cpp src/graph_worker/heartbeat.cpp src/graph_worker/k8s_lease.cpp
+  SOURCES src/graph_worker/batch.cpp src/graph_worker/window_work.cpp src/graph_worker/shard_work.cpp src/graph_worker/publication.cpp src/graph_worker/device_inventory.cpp src/graph_worker/worker.cpp src/graph_worker/shadow.cpp src/graph_worker/evidence_metrics.cpp src/graph_worker/lease.cpp src/graph_worker/heartbeat.cpp src/graph_worker/k8s_lease.cpp src/graph_worker/request_trace.cpp src/graph_worker/adaptive_poll.cpp src/graph_worker/read_coalescer.cpp
   DEPS etrace_causality etrace_platform)
 target_sources(etrace_app PRIVATE src/app/agent.cpp src/app/collector.cpp src/app/migrate.cpp src/app/query.cpp
   src/app/graph_worker.cpp src/app/causality_push.cpp)

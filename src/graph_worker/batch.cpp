@@ -53,7 +53,7 @@ class FairDispatch {
 public:
 	FairDispatch(std::span<const Job> jobs, const CostScheduling& options,
 	             const std::map<std::string, uint64_t>& debt, DispatchStats& stats)
-	    : options_(options), stats_(stats) {
+	    : jobs_(jobs), options_(options), stats_(stats) {
 		if (jobs.size() > options.capacity)
 			throw Error("worker dispatch capacity exceeded");
 		for (size_t i = 0; i < jobs.size(); ++i) {
@@ -77,11 +77,23 @@ public:
 	Ticket take(size_t count) {
 		std::lock_guard lock(mutex_);
 		Group* best = nullptr;
-		std::pair<uint64_t, size_t> first{UINT64_MAX, count};
+		std::tuple<uint64_t, uint8_t, size_t> first{UINT64_MAX, 1, count};
 		for (auto& [_, group] : groups_) {
 			if (group.cursor == group.windows.size())
 				continue;
-			std::pair candidate{group.service + group.pending, group.windows[group.cursor]};
+			const size_t idx = group.windows[group.cursor];
+			const auto& head = jobs_[idx];
+			uint64_t discount = 0;
+			if (options_.aging_credit_per_second > 0 && head.queued_ns > 0) {
+				const uint64_t sec = static_cast<uint64_t>(head.queued_ns) / 1000000000ULL;
+				const uint64_t raw_credit = sec > UINT64_MAX / options_.aging_credit_per_second
+				                                    ? UINT64_MAX
+				                                    : sec * options_.aging_credit_per_second;
+				discount = std::min(group.service, raw_credit);
+			}
+			const uint64_t effective = (group.service - discount) + group.pending;
+			const uint8_t rev_rank = (options_.prioritize_first_revision && head.revision <= 1) ? 0 : 1;
+			const std::tuple<uint64_t, uint8_t, size_t> candidate{effective, rev_rank, idx};
 			if (candidate < first) {
 				first = candidate;
 				best = &group;
@@ -91,7 +103,7 @@ public:
 			return {count, nullptr, 0};
 		++best->cursor;
 		best->pending += best->estimate;
-		return {first.second, best, best->estimate};
+		return {std::get<2>(first), best, best->estimate};
 	}
 
 	void complete(Ticket ticket, const WindowReadUsage& reads, std::optional<uint64_t> start, bool confirmed) {
@@ -128,6 +140,7 @@ public:
 	}
 
 private:
+	std::span<const Job> jobs_;
 	const CostScheduling& options_;
 	DispatchStats& stats_;
 	std::mutex mutex_;

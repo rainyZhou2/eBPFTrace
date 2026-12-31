@@ -522,11 +522,19 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 	telemetry::Registry fallback(false);
 	Metrics metrics(opts.registry ? *opts.registry : fallback, opts.pool);
 	WorkerBatch batch(opts.task_concurrency, opts.cost_scheduling);
+	AdaptivePollConfig poll_cfg = opts.adaptive_poll;
+	if (poll_cfg.enabled && poll_cfg.idle_cap < poll_cfg.active_interval)
+		poll_cfg.idle_cap = interval;
+	AdaptivePoller poller(poll_cfg);
 	constexpr size_t max_backlog_polls = 3;
 	size_t backlog_polls = 0;
 	while (!stop.stop_requested()) {
+		bool had_poll_pressure = false;
+		size_t found_count = 0;
+		size_t confirmed_count = 0;
 		try {
 			auto jobs = repository.pending(tenant, opts.batch_limit);
+			found_count = jobs.size();
 			metrics.pending.Set(static_cast<double>(jobs.size()));
 			const auto oldest = jobs.empty() ? 0 : jobs.front().oldest_pending_ns;
 			metrics.oldest.Set(
@@ -540,18 +548,50 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 					metrics.timing("queue", "ok",
 					               static_cast<double>(job.queued_ns) / 1e9 + local_queue);
 				bool published = false;
+				bool failed = false;
 				try {
 					published = process_and_confirm(stop, repository, coordinator, tenant, job,
 					                                budget, opts, solver, metrics, log);
 				} catch (const std::exception& e) {
+					failed = true;
 					metrics.failures.Increment();
 					log.warn("worker coordination failed", {{"diagnosis", job.id}, {"err", e}});
 				}
-				metrics.timing("total", published ? "published" : "deferred",
-				               std::chrono::duration<double>(Clock::now() - started).count());
-				metrics.latency.Observe(std::chrono::duration<double>(Clock::now() - started).count());
+				const auto ended = Clock::now();
+				const double elapsed_s = std::chrono::duration<double>(ended - started).count();
+				if (opts.slow_window_ring != nullptr) {
+					const auto base_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+					                             dequeued.time_since_epoch())
+					                             .count();
+					const auto run_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+					                            started.time_since_epoch())
+					                            .count();
+					const auto end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
+					                            ended.time_since_epoch())
+					                            .count();
+					RequestTraceRecord trace{
+					        .id = {.tenant_hash = sha256_hex(tenant),
+					               .job_attempt = job.request.job_id(),
+					               .diagnosis_id = job.id,
+					               .revision = job.revision,
+					               .input_cutoff = job.input_cutoff,
+					               .attempt_no = job.attempts,
+					               .worker_instance = opts.worker_id},
+					        .total_start_mono_ns = base_ns,
+					        .total_end_mono_ns = end_ns,
+					        .failed = failed,
+					        .spans = {StageSpan{.stage = RequestStage::queue,
+					                            .span_id = 1,
+					                            .start_mono_ns = base_ns,
+					                            .end_mono_ns = run_ns}},
+					};
+					opts.slow_window_ring->record(std::move(trace));
+				}
+				metrics.timing("total", published ? "published" : "deferred", elapsed_s);
+				metrics.latency.Observe(elapsed_s);
 				return published;
 			});
+			confirmed_count = confirmed;
 			if (opts.cost_scheduling.enabled) {
 				const auto& usage = batch.usage();
 				metrics.read_bytes.Increment(usage.read_bytes);
@@ -560,19 +600,31 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 				metrics.cpu_unknown.Increment(usage.missing_cpu);
 				metrics.saturated.Increment(usage.saturated);
 			}
-			// ClickHouse caps a single job at half the requested batch.
-			if (confirmed >= std::max<size_t>(1, opts.batch_limit / 2) &&
+			if (!opts.adaptive_poll.enabled && confirmed >= std::max<size_t>(1, opts.batch_limit / 2) &&
 			    backlog_polls < max_backlog_polls && !stop.stop_requested()) {
 				++backlog_polls;
 				metrics.backlog_polls.Increment();
 				continue;
 			}
 		} catch (const std::exception& e) {
+			had_poll_pressure = true;
 			metrics.failures.Increment();
 			log.warn("diagnosis polling failed", {{"err", e}});
 		}
 		backlog_polls = 0;
-		sleep_for(stop, interval);
+		if (opts.adaptive_poll.enabled) {
+			const auto delay = poller.next_delay({.found = found_count,
+			                                      .confirmed = confirmed_count,
+			                                      .batch_limit = opts.batch_limit,
+			                                      .backend_pressure = had_poll_pressure});
+			if (delay <= Duration(0) && !stop.stop_requested()) {
+				metrics.backlog_polls.Increment();
+				continue;
+			}
+			sleep_for(stop, delay);
+		} else {
+			sleep_for(stop, interval);
+		}
 	}
 }
 

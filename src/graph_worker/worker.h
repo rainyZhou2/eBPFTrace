@@ -4,7 +4,9 @@
 #include <string_view>
 
 #include "causality/engine.h"
+#include "graph_worker/adaptive_poll.h"
 #include "graph_worker/lease.h"
+#include "graph_worker/request_trace.h"
 #include "graph_worker/scheduling.h"
 #include "platform/log.h"
 #include "platform/telemetry.h"
@@ -44,6 +46,8 @@ struct WorkerOptions {
 	bool stage_results = false;
 	PartitionOptions partition;
 	CostScheduling cost_scheduling;
+	AdaptivePollConfig adaptive_poll;
+	BoundedSlowWindowRing* slow_window_ring = nullptr;
 };
 
 void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& coordinator, std::string_view tenant,

@@ -4,6 +4,7 @@
 #include "platform/digest.h"
 #include "storage/clickhouse/detail.h"
 #include "storage/clickhouse/link_index.h"
+#include "storage/window_stream.h"
 
 namespace etrace::storage::clickhouse {
 using namespace detail;
@@ -274,23 +275,78 @@ v1::WindowInput Store::read_window(std::string_view tenant, const causality::Job
 		return overflow || scanned > n;
 	};
 	bool oversized = false;
-	if (target && filter.empty()) {
-		ch::Query size(std::format(
-		        "SELECT count(),sum(bytes) FROM (SELECT length(data) AS bytes FROM {} WHERE {}{} LIMIT {}){}",
-		        table, scope, period + trace, max_events + 1, query_settings()));
-		meter(size, job);
-		size.SetParams(base.params);
-		size.OnData([&](const ch::Block& block) {
-			if (block.GetRowCount())
-				oversized = number_at<uint64_t>(block[0], 0) > max_events ||
-				            number_at<uint64_t>(block[1], 0) > max_bytes;
+	if (target && !leaf && filter.empty() && opts_.single_scan_small_window) {
+		BoundedWindowAccumulator stream_acc(max_events, max_bytes);
+		auto sql = std::format(
+		        "SELECT data FROM {} WHERE {}{} ORDER BY source,sequence,data LIMIT "
+		        "{}{},max_block_size=1024,skip_unavailable_shards=0",
+		        table, scope, period + trace, max_events + 1, query_settings());
+		ch::Query q(sql);
+		meter(q, job);
+		q.SetParams(base.params);
+		q.OnData([&](const ch::Block& block) {
+			for (size_t i = 0; !stream_acc.oversized() && i < block.GetRowCount(); ++i)
+				stream_acc.offer_raw_row(string_at(block[0], i));
 		});
 		auto conn = acquire();
-		conn->Select(size);
+		conn->Select(q);
 		conn.done();
+		oversized = stream_acc.oversized();
+		if (!oversized) {
+			for (const auto& row : stream_acc.unique_rows()) {
+				seen.emplace(sha256_hex(row));
+				v1::Event e;
+				if (!e.ParseFromString(row))
+					throw Error("invalid persisted causality event");
+				if (!leaf && e.has_topology_binding()) {
+					const auto& b = e.topology_binding();
+					if (b.observed_at_ns() > job.input_cutoff ||
+					    b.valid_until_ns() <= input.begin_ns() ||
+					    b.valid_from_ns() >= input.end_ns())
+						continue;
+				}
+				const auto* field = e.GetDescriptor()->FindFieldByNumber(e.payload_case());
+				if (e.contract_revision() > opts_.worker_contract_revision ||
+				    (!opts_.worker_payloads.empty() &&
+				     (!field || std::ranges::find(opts_.worker_payloads, field->name()) ==
+				                        opts_.worker_payloads.end())))
+					throw Error("unsupported window reader contract");
+				bytes += row.size();
+				if (context_needed) {
+					index_into(resources, e);
+					for (auto& d : e.dependencies()) {
+						if (frontier.size() >= 256)
+							break;
+						frontier.emplace(d.prerequisite().source_instance(),
+						                 d.prerequisite().sequence());
+						if (d.has_via_gate())
+							frontier.emplace(d.via_gate().source_instance(),
+							                 d.via_gate().sequence());
+					}
+				}
+				*input.add_events() = std::move(e);
+			}
+		}
+	} else {
+		if (target && filter.empty()) {
+			ch::Query size(std::format(
+			        "SELECT count(),sum(bytes) FROM (SELECT length(data) AS bytes FROM {} WHERE {}{} LIMIT "
+			        "{}){}",
+			        table, scope, period + trace, max_events + 1, query_settings()));
+			meter(size, job);
+			size.SetParams(base.params);
+			size.OnData([&](const ch::Block& block) {
+				if (block.GetRowCount())
+					oversized = number_at<uint64_t>(block[0], 0) > max_events ||
+					            number_at<uint64_t>(block[1], 0) > max_bytes;
+			});
+			auto conn = acquire();
+			conn->Select(size);
+			conn.done();
+		}
+		if (!oversized)
+			oversized = fetch(base, period + trace, target ? "" : "event_time DESC", max_events);
 	}
-	if (!oversized)
-		oversized = fetch(base, period + trace, target ? "" : "event_time DESC", max_events);
 	if (oversized)
 		input.set_truncated(true);
 	if (target && oversized && filter.empty()) {

@@ -53,6 +53,7 @@ struct Options {
 	int max_open_conns = 16;
 	bool auto_migrate = true;
 	bool causality_enabled = false;
+	bool single_scan_small_window = false;
 	std::vector<std::string> worker_jobs;
 	std::vector<std::string> worker_payloads;
 	uint32_t worker_contract_revision = 1;

@@ -17,6 +17,8 @@ struct CostScheduling {
 	size_t capacity = 256;
 	uint64_t read_bytes_per_unit = 1 << 20;
 	uint64_t cpu_us_per_unit = 10000;
+	uint64_t aging_credit_per_second = 0;
+	bool prioritize_first_revision = false;
 	std::vector<JobWeight> weights;
 	void validate() const;
 };

@@ -191,7 +191,8 @@ void decode_fields(config::Fields& f, Options& o) {
 	        "causality_enabled", o.causality_enabled)("worker_jobs", o.worker_jobs)(
 	        "worker_contract_revision", o.worker_contract_revision)("worker_payloads", o.worker_payloads)(
 	        "fact_ttl_days", o.fact_ttl_days)("retain_batch_ref", o.retain_batch_ref)("live_routes", o.live_routes)(
-	        "diagnosis_ttl_days", o.diagnosis_ttl_days)("update_causal_ttl", o.update_causal_ttl);
+	        "diagnosis_ttl_days", o.diagnosis_ttl_days)("update_causal_ttl", o.update_causal_ttl)(
+	        "single_scan_small_window", o.single_scan_small_window);
 }
 
 std::vector<std::string> schema_statements(const Options& o) {

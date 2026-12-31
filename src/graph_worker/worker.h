@@ -15,6 +15,7 @@
 
 namespace etrace::causality {
 
+class InflightWindowCoalescer;
 class ShadowInbox;
 struct Reference {
 	std::string diagnosis_id;
@@ -48,6 +49,7 @@ struct WorkerOptions {
 	CostScheduling cost_scheduling;
 	AdaptivePollConfig adaptive_poll;
 	BoundedSlowWindowRing* slow_window_ring = nullptr;
+	InflightWindowCoalescer* read_coalescer = nullptr;
 };
 
 void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& coordinator, std::string_view tenant,

@@ -12,6 +12,7 @@
 #include "graph_worker/evidence_metrics.h"
 #include "graph_worker/heartbeat.h"
 #include "graph_worker/publication.h"
+#include "graph_worker/read_coalescer.h"
 #include "graph_worker/shadow.h"
 #include "graph_worker/shard_work.h"
 #include "platform/backoff.h"
@@ -148,13 +149,39 @@ Visibility readback(Repository& repo, std::string_view tenant, const Job& job, c
 	return Visibility::confirmed;
 }
 
+int64_t mono_ns(Clock::time_point tp) noexcept {
+	return std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch()).count();
+}
+
 bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinator& coordinator, std::string_view tenant,
                          Job& job, SolveBudget budget, const WorkerOptions& opts, IncrementalSolver& solver,
-                         Metrics& metrics, const log::Logger& log) {
+                         Metrics& metrics, const log::Logger& log, RequestTraceRecord* trace = nullptr) {
+	uint32_t next_span_id = 2;
+	auto add_span = [&](RequestStage stage, Clock::time_point begin, Clock::time_point finish,
+	                    uint64_t logical_b = 0, uint64_t physical_b = 0, uint32_t queries = 0,
+	                    bool stats_known = false) {
+		if (!trace)
+			return;
+		const auto t0 = mono_ns(begin);
+		const auto t1 = std::max(t0, mono_ns(finish));
+		trace->spans.push_back(StageSpan{
+		        .stage = stage,
+		        .span_id = next_span_id++,
+		        .parent_id = 1,
+		        .start_mono_ns = t0,
+		        .end_mono_ns = t1,
+		        .logical_bytes = logical_b,
+		        .physical_read_bytes = physical_b,
+		        .sql_queries = queries,
+		        .read_stats_known = stats_known,
+		});
+	};
 	std::optional<ShardWork> work;
 	if (opts.partition.shards && !job.request.has_impact())
 		work.emplace(repo, coordinator, tenant, job, opts, log);
+	const auto lease_start = Clock::now();
 	auto acquired = coordinator.acquire(partition_key(tenant, job), opts.worker_id, opts.lease_ttl);
+	add_span(RequestStage::lease_wait, lease_start, Clock::now());
 	if (!acquired) {
 		if (work && !stop.stop_requested()) {
 			budget.stop = stop;
@@ -163,6 +190,8 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 		}
 		return false;
 	}
+	if (trace)
+		trace->id.fence = acquired->fencing_token;
 	LeaseHeartbeat guard(coordinator, *acquired, opts.lease_ttl, log);
 	const auto committed = acquired->committed;
 	if (committed.revision > job.revision)
@@ -257,7 +286,45 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 				        auto part = job;
 				        part.request.set_begin_ns(begin);
 				        part.request.set_end_ns(end);
-				        return repo.load(tenant, part, max_events, max_bytes);
+				        if (!opts.read_coalescer)
+					        return repo.load(tenant, part, max_events, max_bytes);
+				        part.window_reads = nullptr;
+				        WindowCacheKey cache_key{
+				                .tenant = std::string(tenant),
+				                .auth_digest = sha256_hex(tenant),
+				                .route_epoch = opts.partition.routing_epoch,
+				                .job_attempt = job.request.job_id(),
+				                .begin_ns = begin,
+				                .end_ns = end,
+				                .target_source = job.request.target().source_instance(),
+				                .target_sequence = job.request.target().sequence(),
+				                .trace_filter =
+				                        job.request.has_impact()
+				                                ? sha256_hex(job.request.impact().SerializeAsString())
+				                                : std::string{},
+				                .cutoff_ns = job.input_cutoff,
+				                .max_events = max_events,
+				                .max_bytes = max_bytes,
+				                .mode = job.request.has_impact() ? "impact" : "target",
+				                .immutable_snapshot = (job.input_cutoff > 0 && end <= job.input_cutoff),
+				        };
+				        auto* repo_ptr = &repo;
+				        std::string tenant_owned(tenant);
+				        auto shared = opts.read_coalescer->load(
+				                cache_key, budget.stop,
+				                [repo_ptr, tenant_owned = std::move(tenant_owned),
+				                 part = std::move(part), max_events,
+				                 max_bytes](std::stop_token tok) -> v1::WindowInput {
+					                if (tok.stop_requested())
+						                throw Error("interrupted input load");
+					                return repo_ptr->load(tenant_owned, part, max_events,
+					                                      max_bytes);
+				                });
+				        if (job.window_reads) {
+					        ++job.window_reads->queries;
+					        job.window_reads->bytes += shared->ByteSizeLong();
+				        }
+				        return *shared;
 			        });
 			if (loaded.status == WindowRead::interrupted)
 				throw Error("interrupted input load");
@@ -277,8 +344,13 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 		}();
 		if (recovery_expired(now()))
 			throw PublicationError("committed_recovery_timeout");
-		metrics.load.Observe(std::chrono::duration<double>(Clock::now() - load_start).count());
-		metrics.timing("load", "ok", std::chrono::duration<double>(Clock::now() - load_start).count());
+		const auto load_end = Clock::now();
+		metrics.load.Observe(std::chrono::duration<double>(load_end - load_start).count());
+		metrics.timing("load", "ok", std::chrono::duration<double>(load_end - load_start).count());
+		add_span(RequestStage::read_scope, load_start, load_end, input.ByteSizeLong(),
+		         job.window_reads ? job.window_reads->bytes : 0,
+		         job.window_reads ? static_cast<uint32_t>(job.window_reads->queries) : 0,
+		         job.window_reads && job.window_reads->missing == 0 && job.window_reads->queries > 0);
 		if (pinned) {
 			if (!sealed && !restore_solver_policy(input, budget)) {
 				const auto& policy = input.solver_policy();
@@ -383,8 +455,9 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 					diagnosis = solver.solve(input, budget);
 					metrics.reused.Increment(static_cast<double>(solver.reused_nodes()));
 				}
-				metrics.solve.Observe(
-				        std::chrono::duration<double>(Clock::now() - solve_start).count());
+				const auto solve_end = Clock::now();
+				add_span(RequestStage::solve, solve_start, solve_end);
+				metrics.solve.Observe(std::chrono::duration<double>(solve_end - solve_start).count());
 				metrics.timing(
 				        "solve",
 				        budget.interrupted()
@@ -392,7 +465,7 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 				                : (diagnosis.status() == "COMPLETE"
 				                           ? "ok"
 				                           : (diagnosis.status() == "PARTIAL" ? "partial" : "failed")),
-				        std::chrono::duration<double>(Clock::now() - solve_start).count());
+				        std::chrono::duration<double>(solve_end - solve_start).count());
 				if (budget.interrupted())
 					throw Error("solve interrupted");
 				diagnosis.set_snapshot_ref(fingerprint);
@@ -439,6 +512,7 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 				                   {fingerprint, std::move(bytes)});
 			if (!resuming && opts.stage_results)
 				root = artifacts.seal(diagnosis, receipt);
+			add_span(RequestStage::save_input, persist_start, Clock::now());
 		}
 		if (!guard.finish()) {
 			metrics.lost.Increment();
@@ -451,14 +525,17 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 			throw Error("publication timed out");
 		if (changed) {
 			bool confirmed = false;
+			const auto commit_start = Clock::now();
 			try {
 				confirmed = coordinator.commit(lease, {job.revision, job.input_cutoff, digest, root});
 			} catch (const std::exception&) {
+				add_span(RequestStage::commit, commit_start, Clock::now());
 				metrics.lost.Increment();
 				log.warn("publication CAS unconfirmed",
 				         {{"diagnosis", job.id}, {"revision", job.revision}});
 				return false;
 			}
+			add_span(RequestStage::commit, commit_start, Clock::now());
 			if (!confirmed) {
 				metrics.lost.Increment();
 				log.warn("diagnosis publication rejected",
@@ -472,22 +549,28 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 		}
 		if (budget.interrupted() || recovery_expired(now()))
 			throw Error("publication timed out");
+		const auto publish_call_start = Clock::now();
 		try {
 			repo.publish(tenant, job, diagnosis, same_facts ? job.previous_input_hash : fingerprint);
 		} catch (const RequestConflict&) {
+			add_span(RequestStage::publish, publish_call_start, Clock::now());
 			throw;
 		} catch (const std::exception& e) {
+			add_span(RequestStage::publish, publish_call_start, Clock::now());
 			if (!changed)
 				throw;
 			log.warn("publication acknowledgement unavailable",
 			         {{"diagnosis", job.id}, {"revision", job.revision}, {"err", e}});
 		}
+		add_span(RequestStage::publish, publish_call_start, Clock::now());
 		if (!changed)
 			return false;
 		const auto read_start = Clock::now();
 		const auto state = readback(repo, tenant, job, diagnosis);
+		const auto read_end = Clock::now();
+		add_span(RequestStage::readback, read_start, read_end);
 		metrics.timing("visibility", state == Visibility::confirmed ? "ok" : "unconfirmed",
-		               std::chrono::duration<double>(Clock::now() - read_start).count());
+		               std::chrono::duration<double>(read_end - read_start).count());
 		if (state == Visibility::missing)
 			throw PublicationError("publication_unconfirmed", true);
 		if (state == Visibility::confirmed) {
@@ -549,27 +632,11 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 					               static_cast<double>(job.queued_ns) / 1e9 + local_queue);
 				bool published = false;
 				bool failed = false;
-				try {
-					published = process_and_confirm(stop, repository, coordinator, tenant, job,
-					                                budget, opts, solver, metrics, log);
-				} catch (const std::exception& e) {
-					failed = true;
-					metrics.failures.Increment();
-					log.warn("worker coordination failed", {{"diagnosis", job.id}, {"err", e}});
-				}
-				const auto ended = Clock::now();
-				const double elapsed_s = std::chrono::duration<double>(ended - started).count();
+				std::optional<RequestTraceRecord> trace;
 				if (opts.slow_window_ring != nullptr) {
-					const auto base_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-					                             dequeued.time_since_epoch())
-					                             .count();
-					const auto run_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-					                            started.time_since_epoch())
-					                            .count();
-					const auto end_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(
-					                            ended.time_since_epoch())
-					                            .count();
-					RequestTraceRecord trace{
+					const auto base_ns = mono_ns(dequeued);
+					const auto run_ns = mono_ns(started);
+					trace.emplace(RequestTraceRecord{
 					        .id = {.tenant_hash = sha256_hex(tenant),
 					               .job_attempt = job.request.job_id(),
 					               .diagnosis_id = job.id,
@@ -578,14 +645,27 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 					               .attempt_no = job.attempts,
 					               .worker_instance = opts.worker_id},
 					        .total_start_mono_ns = base_ns,
-					        .total_end_mono_ns = end_ns,
-					        .failed = failed,
 					        .spans = {StageSpan{.stage = RequestStage::queue,
 					                            .span_id = 1,
 					                            .start_mono_ns = base_ns,
-					                            .end_mono_ns = run_ns}},
-					};
-					opts.slow_window_ring->record(std::move(trace));
+					                            .end_mono_ns = std::max(base_ns, run_ns)}},
+					});
+				}
+				try {
+					published = process_and_confirm(stop, repository, coordinator, tenant, job,
+					                                budget, opts, solver, metrics, log,
+					                                trace ? &*trace : nullptr);
+				} catch (const std::exception& e) {
+					failed = true;
+					metrics.failures.Increment();
+					log.warn("worker coordination failed", {{"diagnosis", job.id}, {"err", e}});
+				}
+				const auto ended = Clock::now();
+				const double elapsed_s = std::chrono::duration<double>(ended - started).count();
+				if (trace && opts.slow_window_ring != nullptr) {
+					trace->total_end_mono_ns = std::max(trace->total_start_mono_ns, mono_ns(ended));
+					trace->failed = failed;
+					opts.slow_window_ring->record(std::move(*trace));
 				}
 				metrics.timing("total", published ? "published" : "deferred", elapsed_s);
 				metrics.latency.Observe(elapsed_s);

@@ -12,8 +12,10 @@
 
 #include "graph_worker/adaptive_poll.h"
 #include "graph_worker/batch.h"
+#include "graph_worker/lease.h"
 #include "graph_worker/read_coalescer.h"
 #include "graph_worker/request_trace.h"
+#include "graph_worker/worker.h"
 #include "storage/causality.h"
 #include "storage/window_stream.h"
 
@@ -278,6 +280,150 @@ TEST(BoundedWindowStream, MatchesTwoPassPrecheckAtMinusOneEqualAndPlusOneWithDup
 	const auto valid_acc = single_pass(rows_4, 4, 16);
 	EXPECT_FALSE(valid_acc.oversized());
 	ASSERT_EQ(valid_acc.unique_rows().size(), 3U);
+}
+
+class CoalescedWorkerRepo final : public Repository {
+public:
+	std::stop_source stop;
+	std::atomic<int> loads{0};
+	mutable std::mutex mu;
+	bool polled = false;
+	std::map<std::string, v1::Diagnosis> published;
+	std::map<std::string, Artifact> artifacts_by_id;
+
+	std::vector<Job> pending(std::string_view, size_t) override {
+		std::lock_guard lock(mu);
+		if (polled) {
+			stop.request_stop();
+			return {};
+		}
+		polled = true;
+		std::vector<Job> jobs(2);
+		for (size_t i = 0; i < 2; ++i) {
+			jobs[i].id = std::string(63, 'a') + static_cast<char>('1' + i);
+			jobs[i].revision = 1;
+			jobs[i].input_cutoff = 500;
+			jobs[i].request.set_job_id("job-shared");
+			jobs[i].request.set_begin_ns(10);
+			jobs[i].request.set_end_ns(100);
+			jobs[i].request.mutable_target()->set_source_instance("rank-0");
+			jobs[i].request.mutable_target()->set_sequence(1);
+		}
+		return jobs;
+	}
+
+	v1::WindowInput load(std::string_view tenant, const Job& job, size_t, size_t) override {
+		loads.fetch_add(1);
+		std::this_thread::sleep_for(15ms);
+		v1::WindowInput w;
+		w.set_tenant(std::string(tenant));
+		w.set_job_id(job.request.job_id());
+		w.set_begin_ns(job.request.begin_ns());
+		w.set_end_ns(job.request.end_ns());
+		*w.mutable_target() = job.request.target();
+		auto* ev = w.add_events();
+		ev->set_job_id(w.job_id());
+		ev->set_host_id("node-0");
+		ev->set_provider("scheduler");
+		ev->set_schema_version(1);
+		*ev->mutable_id() = w.target();
+		ev->mutable_stamp()->set_domain("monotonic");
+		ev->mutable_stamp()->set_calibration_epoch(1);
+		ev->mutable_stamp()->set_raw_ns(20);
+		ev->mutable_stamp()->set_normalized_ns(20);
+		ev->mutable_stamp()->set_uncertainty_ns(0);
+		*ev->mutable_execution()->mutable_end() = ev->stamp();
+		ev->mutable_execution()->mutable_end()->set_raw_ns(50);
+		ev->mutable_execution()->mutable_end()->set_normalized_ns(50);
+		ev->mutable_execution()->set_kind(v1::RESOURCE_SERVICE);
+		ev->mutable_execution()->set_predecessors_complete(true);
+		return w;
+	}
+
+	void save_artifact(std::string_view, std::string_view id, uint64_t, int64_t, ArtifactKind,
+	                   const Artifact& item) override {
+		std::lock_guard lock(mu);
+		artifacts_by_id[std::string(id)] = item;
+	}
+
+	std::vector<Artifact> artifacts(std::string_view, std::string_view id, uint64_t, int64_t, ArtifactKind,
+	                                size_t) override {
+		std::lock_guard lock(mu);
+		const auto it = artifacts_by_id.find(std::string(id));
+		return it == artifacts_by_id.end() ? std::vector<Artifact>{} : std::vector<Artifact>{it->second};
+	}
+
+	std::optional<v1::Diagnosis> diagnosis(std::string_view, std::string_view id,
+	                                       std::optional<uint64_t>) override {
+		std::lock_guard lock(mu);
+		const auto it = published.find(std::string(id));
+		return it == published.end() ? std::nullopt : std::optional<v1::Diagnosis>(it->second);
+	}
+
+	void publish(std::string_view, const Job& job, const v1::Diagnosis& result, std::string_view) override {
+		std::lock_guard lock(mu);
+		published[job.id] = result;
+	}
+
+	void fail_job(std::string_view, const Job&, std::string_view, int64_t) override {}
+	bool cancelled(std::string_view, std::string_view) override { return false; }
+	bool cancel(std::string_view, std::string_view) override { return false; }
+	void write_facts(std::string_view, const v1::FactBatch&) override {}
+	v1::PlanAssignment probe_plan(std::string_view, const v1::PlanRequest&) override { return {}; }
+	std::vector<Followup> followups(std::string_view, std::string_view, std::string_view) override { return {}; }
+	void submit(std::string_view, std::string_view, const v1::DiagnosisRequest&) override {}
+	std::vector<v1::Event> capabilities(std::string_view, std::string_view, std::string_view) override {
+		return {};
+	}
+	int64_t snapshot_expiration(int64_t cutoff) const override { return cutoff + 3600'000'000'000LL; }
+};
+
+TEST(GraphWorkerRuntimeWiring, CoalescesConcurrentIdenticalWindowReadsAndRecordsMultiStageTraces) {
+	(void)v1::WorkKind_Name(v1::RESOURCE_SERVICE);
+	CoalescedWorkerRepo repo;
+	LocalLeaseCoordinator leases;
+	InflightWindowCoalescer coalescer(1ULL << 20, 2);
+	BoundedSlowWindowRing ring(16, 0);
+
+	WorkerOptions opts;
+	opts.task_concurrency = 2;
+	opts.batch_limit = 4;
+	opts.read_coalescer = &coalescer;
+	opts.slow_window_ring = &ring;
+
+	run_worker(repo.stop.get_token(), repo, leases, "tenant-prod", 1ms, {}, opts, log::Logger::discard());
+
+	EXPECT_EQ(repo.loads.load(), 1);
+	{
+		std::lock_guard lock(repo.mu);
+		EXPECT_EQ(repo.published.size(), 2U);
+	}
+	const auto traces = ring.snapshot();
+	ASSERT_EQ(traces.size(), 2U);
+	for (const auto& tr : traces) {
+		EXPECT_FALSE(tr.failed);
+		EXPECT_GT(tr.id.fence, 0U);
+		bool has_lease = false;
+		bool has_read = false;
+		bool has_solve = false;
+		bool has_commit = false;
+		bool has_publish = false;
+		bool has_readback = false;
+		for (const auto& sp : tr.spans) {
+			has_lease |= (sp.stage == RequestStage::lease_wait);
+			has_read |= (sp.stage == RequestStage::read_scope);
+			has_solve |= (sp.stage == RequestStage::solve);
+			has_commit |= (sp.stage == RequestStage::commit);
+			has_publish |= (sp.stage == RequestStage::publish);
+			has_readback |= (sp.stage == RequestStage::readback);
+		}
+		EXPECT_TRUE(has_lease);
+		EXPECT_TRUE(has_read);
+		EXPECT_TRUE(has_solve);
+		EXPECT_TRUE(has_commit);
+		EXPECT_TRUE(has_publish);
+		EXPECT_TRUE(has_readback);
+	}
 }
 
 }  // namespace

@@ -29,7 +29,9 @@ void decode_fields(config::Fields& f, Options& o) {
 	}
 	f("target_pid", o.target_pid)("min_block", o.min_block)("max_block", o.max_block)(
 	        "include_preempted", o.include_preempted)("user_stacks", o.user_stacks)(
-	        "sample_percent", o.sample_percent)("chain_depth", o.chain_depth)("slow_event", o.slow_event)(
+	        "cheap_target_filter", o.cheap_target_filter)("details_enabled", o.details_enabled)(
+	        "key_facts_required", o.key_facts_required)("sample_percent", o.sample_percent)(
+	        "chain_depth", o.chain_depth)("slow_event", o.slow_event)(
 	        "max_events_per_interval", o.max_events_per_interval)("drain_grace", o.drain_grace)(
 	        "state_store", o.state_store)("trace_context", o.trace_context)("unwind", o.unwind)("gpu", o.gpu)(
 	        "policy", o.policy);

@@ -107,8 +107,10 @@ struct RawStart {
 	uint8_t has_trace;
 	uint8_t in_gpu;
 	uint8_t sampled;
-	uint8_t pad[4];
+	uint8_t required;
+	uint8_t pad[3];
 };
+static_assert(sizeof(RawStart) == 72);
 
 struct RawStack {
 	uint32_t len;

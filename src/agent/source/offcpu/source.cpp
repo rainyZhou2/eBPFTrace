@@ -157,6 +157,11 @@ void Source::configure(BpfObject& obj) {
 	obj.set_const<uint64_t>("slow_event_ns", ns(opts_.slow_event));
 	obj.set_const<uint32_t>("chain_depth", static_cast<uint32_t>(opts_.chain_depth));
 	obj.set_const<uint64_t>("gpu_min_wait_ns", ns(opts_.gpu.min_wait));
+	obj.set_const<uint8_t>("cheap_target_filter", opts_.cheap_target_filter ? 1 : 0);
+	obj.set_const<uint8_t>("details_enabled", opts_.details_enabled ? 1 : 0);
+	obj.set_const<uint8_t>("key_facts_required", opts_.key_facts_required ? 1 : 0);
+	obj.set_const<uint8_t>("gpu_enabled", gpu_ ? 1 : 0);
+	obj.set_const<uint8_t>("tls_enabled", opts_.trace_context.enabled ? 1 : 0);
 	for (const auto* p : {gpu::kEnterProg, gpu::kExitProg, gpu::kNcclProg, gpu::kCreateProg, gpu::kCreateRetProg,
 	                      gpu::kDestroyProg, gpu::kEventRecordProg, gpu::kStreamWaitProg, gpu::kContextProg,
 	                      gpu::kContextRetProg, gpu::kMarkerRetProg}) {

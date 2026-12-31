@@ -273,6 +273,20 @@ void FactRuntime::observe(model::Batch& batch) {
 		event.evidence_id = model::offcpu_evidence_id(batch, batch.evidence_job, i);
 		interval->set_evidence_ref(event.evidence_id);
 		if (!emit(std::move(e)).ok()) {
+			uint64_t untried = 0;
+			int64_t min_start = unix_nano(event.start);
+			int64_t max_end = std::max(min_start + 1, unix_nano(event.end));
+			for (size_t j = i; j < batch.events.size(); ++j) {
+				const auto& rem = batch.events[j];
+				if ((options_.target_pid && rem.task.pid != options_.target_pid) ||
+				    !wire::offcpu_kind(rem.reason))
+					continue;
+				++untried;
+				min_start = std::min(min_start, unix_nano(rem.start));
+				max_end = std::max(max_end, unix_nano(rem.end));
+			}
+			pipeline_.record_tail_unclosed("offcpu", "observe_emit_rejected", untried,
+			                               {min_start, std::max(min_start + 1, max_end)});
 			log_.warn("offcpu fact rejected");
 			break;
 		}

@@ -70,6 +70,9 @@ struct Options {
 	Duration max_block{0};
 	bool include_preempted = false;
 	bool user_stacks = true;
+	bool cheap_target_filter = true;
+	bool details_enabled = true;
+	bool key_facts_required = false;
 	int sample_percent = 100;
 	int chain_depth = kMaxHops;
 	Duration slow_event{0};

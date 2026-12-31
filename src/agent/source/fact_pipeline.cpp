@@ -5,6 +5,7 @@
 #include <stdexcept>
 
 #include "core/causality/ingest.h"
+#include "platform/digest.h"
 #include "platform/hex.h"
 
 namespace etrace::agent {
@@ -273,6 +274,12 @@ causality::Status FactPipeline::emit(v1::Event event) {
 		}
 		return Status::BudgetExhausted("reorder window buffer full");
 	}
+	if (!event.has_gap()) {
+		auto& tracker = epoch_trackers_[source];
+		auto track_status = tracker.observe(id->sequence(), sha256_hex(event.SerializeAsString()));
+		if (!track_status.ok())
+			return track_status;
+	}
 	if (!reorder_.push(std::move(event)))
 		throw std::logic_error("reorder capacity changed");
 	bytes_ += size;
@@ -307,6 +314,7 @@ causality::Status FactPipeline::flush(std::stop_token stop) {
 std::vector<v1::FactBatch> FactPipeline::drain_batches(int64_t now_ns) {
 	std::vector<causality::ReorderWindow::Output> ready;
 	std::map<std::string, v1::Event> gaps;
+	std::map<std::string, v1::Event> reserved_gaps;
 	{
 		std::lock_guard lock(mu_);
 		ready = flush_requested_ ? reorder_.flush_all() : reorder_.drain_ready(now_ns);
@@ -316,6 +324,7 @@ std::vector<v1::FactBatch> FactPipeline::drain_batches(int64_t now_ns) {
 		for (const auto& item : ready)
 			bytes_ -= item.event.ByteSizeLong();
 		gaps.swap(gaps_);
+		reserved_gaps.swap(reserved_gaps_);
 	}
 	std::vector<v1::FactBatch> out;
 	struct Pending {
@@ -350,11 +359,118 @@ std::vector<v1::FactBatch> FactPipeline::drain_batches(int64_t now_ns) {
 	}
 	for (auto& [_, gap] : gaps)
 		append(std::move(gap));
+	for (auto& [_, gap] : reserved_gaps)
+		append(std::move(gap));
 	// A terminal pulse and its activity can leave reorder together. Only the spool can confirm delivery.
 	pending.clear();
 	for (auto* pulse : pulses)
 		append(std::move(*pulse));
 	return out;
+}
+
+void FactPipeline::record_pre_sequence_loss(std::string_view source, std::string_view reason, uint64_t count,
+                                            causality::CoverageInterval conservative_window) {
+	if (source.empty() || count == 0)
+		return;
+	std::lock_guard lock(mu_);
+	const std::string key(source);
+	epoch_trackers_[key].record_pre_sequence_drop(count, conservative_window);
+	if (reserved_gaps_.size() >= 256 && !reserved_gaps_.contains(key)) {
+		unclosed_gap_overflow_ = true;
+		return;
+	}
+	auto& g = reserved_gaps_[key];
+	if (!g.has_gap()) {
+		uint64_t& delivery_seq = seq_by_source_["delivery"];
+		if (delivery_seq == std::numeric_limits<uint64_t>::max()) {
+			unclosed_gap_overflow_ = true;
+			reserved_gaps_.erase(key);
+			return;
+		}
+		g.set_schema_version(1);
+		g.set_job_id(cfg_.job_id);
+		g.set_host_id(cfg_.host_id);
+		g.set_provider("etrace-agent");
+		g.mutable_id()->set_source_instance("delivery");
+		g.mutable_id()->set_sequence(++delivery_seq);
+		g.mutable_stamp()->set_domain(sync_.synced ? "unix" : "monotonic");
+		g.mutable_stamp()->set_calibration_epoch(std::max<uint64_t>(1, sync_epoch_));
+		g.mutable_stamp()->set_raw_ns(std::max<int64_t>(0, conservative_window.begin_ns));
+		normalize(*g.mutable_stamp());
+		g.mutable_gap()->set_affected_source(key);
+		g.mutable_gap()->set_reason(std::string(reason));
+	}
+	if (conservative_window.begin_ns < conservative_window.end_ns) {
+		if (!g.gap().has_first_time_ns() || g.gap().first_time_ns() > conservative_window.begin_ns)
+			g.mutable_gap()->set_first_time_ns(conservative_window.begin_ns);
+		if (!g.gap().has_last_time_ns() || g.gap().last_time_ns() < conservative_window.end_ns)
+			g.mutable_gap()->set_last_time_ns(conservative_window.end_ns);
+	}
+}
+
+void FactPipeline::record_tail_unclosed(std::string_view source, std::string_view reason, uint64_t untried_count,
+                                        causality::CoverageInterval conservative_window) {
+	if (source.empty())
+		return;
+	std::lock_guard lock(mu_);
+	const std::string key(source);
+	const std::string tail_key = key + "#tail";
+	epoch_trackers_[key].record_tail_abort(untried_count, conservative_window);
+	if (reserved_gaps_.size() >= 256 && !reserved_gaps_.contains(tail_key)) {
+		unclosed_gap_overflow_ = true;
+		return;
+	}
+	auto& g = reserved_gaps_[tail_key];
+	if (!g.has_gap()) {
+		uint64_t& delivery_seq = seq_by_source_["delivery"];
+		if (delivery_seq == std::numeric_limits<uint64_t>::max()) {
+			unclosed_gap_overflow_ = true;
+			reserved_gaps_.erase(tail_key);
+			return;
+		}
+		g.set_schema_version(1);
+		g.set_job_id(cfg_.job_id);
+		g.set_host_id(cfg_.host_id);
+		g.set_provider("etrace-agent");
+		g.mutable_id()->set_source_instance("delivery");
+		g.mutable_id()->set_sequence(++delivery_seq);
+		g.mutable_stamp()->set_domain(sync_.synced ? "unix" : "monotonic");
+		g.mutable_stamp()->set_calibration_epoch(std::max<uint64_t>(1, sync_epoch_));
+		g.mutable_stamp()->set_raw_ns(std::max<int64_t>(0, conservative_window.begin_ns));
+		normalize(*g.mutable_stamp());
+		g.mutable_gap()->set_affected_source(key);
+		g.mutable_gap()->set_reason(std::string(reason));
+	}
+	if (conservative_window.begin_ns < conservative_window.end_ns) {
+		if (!g.gap().has_first_time_ns() || g.gap().first_time_ns() > conservative_window.begin_ns)
+			g.mutable_gap()->set_first_time_ns(conservative_window.begin_ns);
+		if (!g.gap().has_last_time_ns() || g.gap().last_time_ns() < conservative_window.end_ns)
+			g.mutable_gap()->set_last_time_ns(conservative_window.end_ns);
+	}
+}
+
+causality::EpochAuditResult FactPipeline::finalize_source_epoch(std::string_view source,
+                                                                std::optional<uint64_t> expected_terminal_seq) const {
+	std::lock_guard lock(mu_);
+	const std::string key(source);
+	const auto seq_it = seq_by_source_.find(key);
+	const uint64_t assigned = seq_it == seq_by_source_.end() ? 0 : seq_it->second;
+	const uint64_t terminal = expected_terminal_seq.value_or(assigned);
+	const auto tracker_it = epoch_trackers_.find(key);
+	causality::EpochAuditResult audit;
+	if (tracker_it == epoch_trackers_.end()) {
+		audit.status = terminal == 0 ? causality::LedgerStatus::complete : causality::LedgerStatus::partial;
+		if (terminal > 0)
+			audit.missing_ranges.push_back({1, terminal});
+	} else {
+		audit = tracker_it->second.finalize(terminal);
+	}
+	if (unclosed_gap_overflow_ || gaps_.contains(key)) {
+		if (audit.status == causality::LedgerStatus::complete)
+			audit.status = causality::LedgerStatus::partial;
+		audit.unclosed_tail = true;
+	}
+	return audit;
 }
 
 }  // namespace etrace::agent

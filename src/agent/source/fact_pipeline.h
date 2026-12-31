@@ -16,6 +16,7 @@
 #include "causality/v1/service.pb.h"
 #include "core/causality/clock.h"
 #include "core/causality/contracts.h"
+#include "core/causality/epoch_ledger.h"
 
 namespace etrace::agent {
 
@@ -54,6 +55,13 @@ public:
 	std::vector<causality::v1::FactBatch> drain_batches(int64_t now_ns);
 	uint64_t dropped_count() const noexcept { return dropped_.load(std::memory_order_relaxed); }
 
+	void record_pre_sequence_loss(std::string_view source, std::string_view reason, uint64_t count,
+	                              causality::CoverageInterval conservative_window);
+	void record_tail_unclosed(std::string_view source, std::string_view reason, uint64_t untried_count,
+	                          causality::CoverageInterval conservative_window);
+	causality::EpochAuditResult finalize_source_epoch(
+	        std::string_view source, std::optional<uint64_t> expected_terminal_seq = std::nullopt) const;
+
 private:
 	bool batch_ready() const;
 	void normalize(causality::v1::ClockStamp& stamp) const;
@@ -69,11 +77,14 @@ private:
 	};
 	std::unordered_map<std::string, DeliveryCounts> activity_counts_, source_counts_;
 	std::unordered_map<std::string, uint64_t> seq_by_source_;
+	std::unordered_map<std::string, causality::BoundedSequenceTracker> epoch_trackers_;
 	std::atomic<uint64_t> dropped_{0};
 	std::map<std::string, causality::v1::Event> gaps_;
+	std::map<std::string, causality::v1::Event> reserved_gaps_;
 	size_t bytes_ = 0;
 	size_t pending_events_ = 0, pending_bytes_ = 0;
 	bool flush_requested_ = false;
+	bool unclosed_gap_overflow_ = false;
 };
 
 }  // namespace etrace::agent

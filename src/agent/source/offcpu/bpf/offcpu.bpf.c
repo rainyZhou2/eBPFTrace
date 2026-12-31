@@ -6,6 +6,7 @@
 #include <bpf/bpf_tracing.h>
 #include <bpf/bpf_core_read.h>
 #include "rate_limit.h"
+#include "sampling_decision.h"
 
 #define TASK_COMM_LEN 16
 #define MAX_STACK_DEPTH 64
@@ -161,7 +162,8 @@ struct start_rec {
 	__u8 has_trace;
 	__u8 in_gpu;
 	__u8 sampled;
-	__u8 _pad[4];
+	__u8 required;
+	__u8 _pad[3];
 };
 
 /* A thread inside a host-blocking CUDA call. Off-CPU intervals that start
@@ -394,6 +396,11 @@ const volatile __u8 emit_traced_events = 1;
 const volatile __u64 slow_event_ns = 0;
 const volatile __u32 chain_depth = MAX_HOPS;
 const volatile __u64 gpu_min_wait_ns = 1000000;
+const volatile __u8 cheap_target_filter = 1;
+const volatile __u8 details_enabled = 1;
+const volatile __u8 key_facts_required = 0;
+const volatile __u8 gpu_enabled = 1;
+const volatile __u8 tls_enabled = 1;
 
 #define GPU_WAIT_TIMEOUT_NS 60000000000ULL
 
@@ -606,21 +613,38 @@ static __always_inline bool sample_now(__u32 pid, __u64 now)
 	return mix(now, (__u64)pid) % 100 < *percent;
 }
 
-static __always_inline bool sample_wait(__u32 tid, __u64 now, bool traced)
+static __always_inline struct offcpu_sample_decision decide_wait(__u32 tid, __u64 now, bool traced)
 {
 	if (traced)
 		count_traffic(TRACE_PRESENT);
-	else if (!sample_now(tid, now))
-		return false;
+	if (!details_enabled) {
+		struct offcpu_sample_decision disabled = {key_facts_required, 0, 0};
+		return disabled;
+	}
+	bool normal_ok = traced ? false : sample_now(tid, now);
+	if (!traced && !normal_ok) {
+		struct offcpu_sample_decision skipped = {key_facts_required, 0, 0};
+		return skipped;
+	}
 	__u32 rate = traced ? trace_rate : stack_rate;
-	if (!rate)
-		return true;
-	__u32 index = traced ? 1 : 0;
-	__u64 *slot = bpf_map_lookup_elem(&stack_slots, &index);
-	if (slot && offcpu_admit(slot, now, rate))
-		return true;
-	count_traffic(traced ? TRACE_THROTTLED : STACK_THROTTLED);
-	return false;
+	if (!rate) {
+		struct offcpu_sample_decision unlimited = {key_facts_required, 1, 0};
+		return unlimited;
+	}
+	__u32 idx = traced ? 1 : 0;
+	__u64 *slot = bpf_map_lookup_elem(&stack_slots, &idx);
+	struct offcpu_sample_decision dec = offcpu_decide_sampling(
+		key_facts_required, traced ? 1 : 0, normal_ok ? 1 : 0,
+		details_enabled, now, stack_rate, trace_rate,
+		traced ? NULL : slot, traced ? slot : NULL);
+	if (dec.throttled)
+		count_traffic(traced ? TRACE_THROTTLED : STACK_THROTTLED);
+	return dec;
+}
+
+static __always_inline bool sample_wait(__u32 tid, __u64 now, bool traced)
+{
+	return decide_wait(tid, now, traced).stack != 0;
 }
 
 static __always_inline void record_sample_drop(void)
@@ -1485,14 +1509,21 @@ static __always_inline void on_block(void *ctx, struct task_struct *prev, __u64 
 		record_drop(DROP_START);
 		return;
 	}
-	struct task_gpu *g = bpf_task_storage_get(&task_gpu, prev, 0, 0);
-	rec.in_gpu = g && g->open && gpu_open(&g->wait, rec.tgid, now);
-	rec.has_trace = h->has_tls && read_trace_ref(&h->tls, rec.tgid, &rec.trace);
+	if (gpu_enabled) {
+		struct task_gpu *g = bpf_task_storage_get(&task_gpu, prev, 0, 0);
+		rec.in_gpu = g && g->open && gpu_open(&g->wait, rec.tgid, now);
+	}
+	if (tls_enabled)
+		rec.has_trace = h->has_tls && read_trace_ref(&h->tls, rec.tgid, &rec.trace);
 #else
-	rec.in_gpu = gpu_open(bpf_map_lookup_elem(&gpu_waits, &pid), rec.tgid, now);
-	rec.has_trace = read_trace_ref(bpf_map_lookup_elem(&tls_reg, &pid), rec.tgid, &rec.trace);
+	if (gpu_enabled)
+		rec.in_gpu = gpu_open(bpf_map_lookup_elem(&gpu_waits, &pid), rec.tgid, now);
+	if (tls_enabled)
+		rec.has_trace = read_trace_ref(bpf_map_lookup_elem(&tls_reg, &pid), rec.tgid, &rec.trace);
 #endif
-	rec.sampled = sample_wait(pid, now, rec.has_trace);
+	struct offcpu_sample_decision dec = decide_wait(pid, now, rec.has_trace);
+	rec.sampled = dec.stack;
+	rec.required = dec.required;
 	if (!rec.sampled)
 		record_sample_drop();
 	if (rec.sampled) {
@@ -1556,7 +1587,8 @@ static __always_inline void finish_wait(struct task_struct *next, __u64 now, str
 	intern_chain(&key, c);
 	accumulate(&key, delta, key.chain_id ? c : NULL);
 
-	if (start->sampled && ((emit_traced_events && start->has_trace) || (slow_event_ns && delta >= slow_event_ns)))
+	if ((start->sampled || start->required) &&
+	    ((emit_traced_events && start->has_trace) || (slow_event_ns && delta >= slow_event_ns)))
 		emit_event(start->ts, start->has_trace ? &start->trace : NULL, &key, now, c, 0, 0, next);
 }
 
@@ -1615,6 +1647,19 @@ static __always_inline void on_resume(struct task_struct *next, __u64 now)
 SEC("tp_btf/sched_switch")
 int BPF_PROG(on_switch, bool preempt, struct task_struct *prev, struct task_struct *next)
 {
+	if (cheap_target_filter) {
+		__u8 p = offcpu_cheap_target_possible((__u32)prev->pid, (__u32)prev->tgid, target_tgid);
+		__u8 n = offcpu_cheap_target_possible((__u32)next->pid, (__u32)next->tgid, target_tgid);
+		if (!p && !n)
+			return 0;
+		__u64 now = bpf_ktime_get_ns();
+		if (p && wanted(prev))
+			on_block(ctx, prev, now);
+		if (n && wanted(next))
+			on_resume(next, now);
+		return 0;
+	}
+
 	__u64 now = bpf_ktime_get_ns();
 
 	if (wanted(prev))

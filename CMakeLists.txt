@@ -223,7 +223,8 @@ else()
 endif()
 set(BPF_SRC ${CMAKE_SOURCE_DIR}/src/agent/source/offcpu/bpf/offcpu.bpf.c)
 set(BPF_GPU_CONTEXT ${CMAKE_SOURCE_DIR}/src/agent/source/offcpu/bpf/gpu_context.bpf.h
-                    ${CMAKE_SOURCE_DIR}/src/agent/source/offcpu/bpf/rate_limit.h)
+                    ${CMAKE_SOURCE_DIR}/src/agent/source/offcpu/bpf/rate_limit.h
+                    ${CMAKE_SOURCE_DIR}/src/agent/source/offcpu/bpf/sampling_decision.h)
 set(BPF_CLANG clang CACHE STRING "clang used for BPF programs")
 execute_process(COMMAND uname -m OUTPUT_VARIABLE HOST_MACHINE OUTPUT_STRIP_TRAILING_WHITESPACE)
 set(BPF_CFLAGS -g -O2 -Wall -Werror -target bpfel -D__TARGET_ARCH_${BPF_ARCH} -I/usr/include/${HOST_MACHINE}-linux-gnu)
@@ -299,7 +300,7 @@ etrace_library(etrace_agent
   SOURCES src/agent/pipeline.cpp src/agent/plugins.cpp src/agent/policy.cpp
           src/agent/policy/capture.cpp src/agent/source/time_sync.cpp src/agent/policy/cai.cpp src/agent/policy/control_loop.cpp src/agent/policy/cluster_profile.cpp src/agent/policy/session_budget.cpp src/agent/policy/node_budget.cpp src/agent/policy/host_budget.cpp src/agent/policy/host_monitor.cpp src/agent/delivery/flow_control.cpp
           src/agent/delivery/dispatch.cpp
-          src/agent/processor/container.cpp src/agent/processor/symbolize.cpp
+          src/agent/processor/container.cpp src/agent/processor/symbolize.cpp src/agent/processor/symbol_cache.cpp
           src/agent/source/capability.cpp src/agent/source/fact_pipeline.cpp
           src/agent/fact_options.cpp src/agent/fact_runtime.cpp
           src/agent/freeze_file.cpp

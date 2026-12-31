@@ -113,3 +113,122 @@ class AttestationTest(unittest.TestCase):
                        dict(kind="cuda_nccl_kernel"), dict(evidence_id=""), dict(begin=stamp(80))):
             with self.assertRaises(ValueError):
                 attest(self.policy, self.receipt, self.events, [self.blocked | change])
+
+    def test_a_retry_cannot_inherit_an_earlier_blocker(self):
+        from etrace_device_coverage import attest
+        self.events[-2]["collective"]["attempt"] = 1
+        with self.assertRaises(ValueError):
+            attest(self.policy, self.receipt, self.events, [self.blocked])
+
+    def native(self):
+        import copy
+
+        def ident(kind, value):
+            return dict(kind=kind, scope="node", generation=1, opaque_id=base64.b64encode(value.encode()).decode())
+
+        peer, done = self.events[-2:]
+        context = self.events[2]["resources"][0]
+        self.events.append(dict(id=ref("session", 2), stamp=stamp(100), provider="etrace-cupti", job_id="job",
+                                host_id="node", resources=[self.device], activity=dict(
+                                    activity_kind="coverage_heartbeat", coverage_heartbeat=dict(
+                                        source="dedicated", epoch=4, last_seq=2, event_count=2,
+                                        agent_received=2, agent_persisted=2, watermark=stamp(95)))))
+        for rank, ready in enumerate([copy.deepcopy(done), peer]):
+            device = ready["collective"]["device"]
+            process = dict(host_boot_id="boot", host_tgid=rank+1, namespace_tgid=1, pid_namespace=77,
+                           process=ident("process", f"boot:{rank+1}"))
+            token = ident("cuda_external", str(101+rank))
+            ready.update(provider="etrace-nccl", contract_revision=1, resources=[token],
+                         execution_scope=dict(process, device=device),
+                         stamp=dict(stamp(50), domain="unix_proxy", uncertainty_ns=48))
+            ready["collective"].update(phase="DEVICE_READY", sequence_namespace="nccl_v5:AllReduce",
+                                       operation=dict(name="AllReduce", count=1, dtype="float32"), bytes=4,
+                                       members=[0, 1], rank_space="RANK_LOCAL", phase_origin="nccl_proxy_callback")
+            kernel = dict(job_id="job", host_id="node", provider="etrace-cupti", stamp=stamp(90 if rank else 20),
+                          resources=[device, token, context], execution_scope=dict(process, device=device, context=context,
+                          physical_device=device if rank else self.parent),
+                          activity=dict(activity_kind="cuda_nccl_kernel", end=stamp(95)))
+            if rank:
+                self.events.append(dict(kernel, id=ref("other", 1)))
+                continue
+            ready["id"] = ref("local", 1)
+            self.events.append(ready)
+            done.update(copy.deepcopy(ready))
+            done["resources"] = []
+            done["id"] = ref("local", 2)
+            done["collective"].update(phase="DEVICE_COMPLETE")
+            self.events[0]["execution_scope"] = kernel["execution_scope"]
+            self.events[0]["resources"].append(context)
+            kernel["resources"].append(self.parent)
+            self.receipt["records"][1] = ["cuda_nccl_kernel", 20, 95]
+            self.events[1].update(kernel)
+            self.events[2]["execution_scope"] = dict(process, context=context)
+            self.events[5]["execution_scope"] = dict(process, device=device)
+        self.blocked.update(blocked_phase=done["id"], local_ready=ref("local", 1), local_kernel=ref("dedicated", 2),
+                            peer_kernel=ref("other", 1), end=stamp(90), observer="gpu-protocol", dropped=0,
+                            sampled=False, sealed=True, channels=[dict(channel=i, peer_rank=1, begin=stamp(20),
+                                                                       end=stamp(90)) for i in range(2)])
+
+    def pin(self):
+        import hashlib
+        import json
+        index = {(e["id"]["source_instance"], e["id"]["sequence"]): e for e in self.events}
+        body = dict(job_id="job", source="dedicated", epoch=4, observation=self.blocked,
+                    records=[index[k] for k in (("peer", 1), ("local", 2), ("local", 1), ("dedicated", 2), ("other", 1))])
+        raw = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+        digest = hashlib.sha256(raw).hexdigest()
+        self.policy["nccl_witnesses"] = {self.blocked["evidence_id"]: dict(sha256=digest, channels=2,
+                                                                          observer="gpu-protocol")}
+        return digest
+
+    def test_native_requires_an_independent_pin_and_all_channels(self):
+        from etrace_device_coverage import attest, attest_segments
+        self.native()
+        with self.assertRaises(ValueError):
+            attest(self.policy, self.receipt, self.events, [self.blocked])
+        digest = self.pin()
+        for check, receipt in [(attest, self.receipt), (attest_segments, [self.receipt])]:
+            proof = check(self.policy, receipt, self.events, [self.blocked])[-1]
+            self.assertEqual(proof["capture_ref"], "nccl-wait-v1:" + digest)
+            self.assertEqual(proof["device_stall"]["blocker_refs"], [
+                ref("peer", 1), ref("local", 2), ref("local", 1), ref("dedicated", 2), ref("other", 1)])
+        self.blocked["channels"].pop()
+        for repin in [False, True]:
+            if repin:
+                self.pin()
+            with self.assertRaises(ValueError):
+                attest(self.policy, self.receipt, self.events, [self.blocked])
+
+    def test_native_rejects_ambiguous_or_wrong_process_kernel(self):
+        from etrace_device_coverage import attest
+        import copy
+        self.native()
+        self.pin()
+        for field in ["generation", "alias", "attempt", "binding", "progress"]:
+            events = copy.deepcopy(self.events)
+            if field == "generation":
+                events[-1]["execution_scope"]["process"] = dict(events[-1]["execution_scope"]["process"], generation=9)
+            elif field == "alias":
+                events.append(dict(events[-1], id=ref("another", 2)))
+            elif field == "attempt":
+                events[-2]["collective"]["attempt"] = 2
+            elif field == "binding":
+                events[-1]["resources"] = []
+            else:
+                events[-1]["stamp"] = stamp(79)
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                attest(self.policy, self.receipt, events, [self.blocked])
+
+    def test_native_retry_preserves_proof_identity_and_detects_mutation(self):
+        import copy
+        from etrace_device_coverage import attest
+        self.native()
+        self.pin()
+        expected = attest(self.policy, self.receipt, self.events, [self.blocked])
+        repeated = [self.blocked, copy.deepcopy(self.blocked)]
+        self.assertEqual(attest(self.policy, self.receipt, self.events[::-1], repeated), expected)
+        repeated[1]["end"] = stamp(89)
+        with self.assertRaises(ValueError):
+            attest(self.policy, self.receipt, self.events, repeated)
+        with self.assertRaisesRegex(ValueError, "digest"):
+            attest(self.policy, self.receipt, self.events, repeated[1:])

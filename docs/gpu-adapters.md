@@ -149,6 +149,22 @@ python3 sdk/framework/etrace_device_coverage.py --socket /run/etrace/trusted.soc
 - The optional `--protocol` input contains `{"intervals":[...]}` from the trusted protocol instrument. Each interval needs `kind` equal to `PROTOCOL_BLOCKED`, a unique `evidence_id`, `device`, measured `begin` and `end` ClockStamps in calibrated Unix time, and `upstream_phase` and `blocked_phase` EventId references to the actual peer readiness and local completion. Without this input the verifier emits manifests only. Opaque NCCL kernel overlaps still prevent a verified lower bound.
 - Confirm that both manifests and all referenced events reached the same revision. Successful local socket writes only indicate enqueue. For rollback, stop the verifier, unset the receipt and inventory paths, and restart the workload with a fresh source identity.
 
+**Native NCCL wait witnesses**
+
+Use extended `etrace-nccl` v5 proxy phases for AllReduce, AllGather or ReduceScatter. Include both ranks' persisted CUPTI records, process scopes, READY callbacks and the local COMPLETE callback. Keep each GPU's registrations and independently verified manifests in the same solve window. A single host-scoped `cuda_external` must identify exactly one READY and one NCCL kernel. The verifier rejects fused or reused tokens. The Worker also checks both kernel owners, sealed streams, liveness and generation boundaries.
+
+The protocol observer must directly measure a stall on every participating channel. Ordinary NCCL debug logs, a proxy callback, a late kernel start and a period with no reported progress cannot supply this observation. Leave the protocol input empty when the instrument is unavailable. For a native interval, add the following fields to the measured interval above.
+
+| Field | Contract |
+| --- | --- |
+| `local_ready`, `local_kernel`, `peer_kernel` | Event IDs in the captured export. The local kernel belongs to the registered activity stream. |
+| `observer`, `sealed`, `sampled`, `dropped` | Independent observer identity, true, false and zero respectively. |
+| `channels` | One row for each channel from zero through count minus one, up to 256. Each row carries `channel`, `peer_rank`, `begin` and `end`. Every channel's conservative blocked interval must contain the full claimed interval in the same clock epoch. |
+
+The independent owner policy supplies `nccl_witnesses[evidence_id]` with `observer`, `channels` (the expected count) and `sha256`. Pin the digest over a JSON object containing `job_id`, `source`, integer `epoch`, `observation` (the full interval) and `records` (the exact five exported objects in order of upstream READY, local COMPLETE, local READY, local kernel and peer kernel). Use Python `json.dumps(body, sort_keys=True, separators=(",", ":"), ensure_ascii=True, allow_nan=False).encode()` with no trailing newline. Preserve original numeric and string representations. Store the sealed observer file, pinned policy, captured events and Query responses together under restricted access. The digest provides integrity relative to the policy. Authenticity depends on the independently provisioned policy and the trusted publisher and collector credentials.
+
+The publisher records the digest as `nccl-wait-v1:<sha256>` and those five IDs in `blocker_refs`. The Worker checks the ordered bindings and retains both closure proofs. Only the certified part of the specific kernel can contribute to exposure. Concurrent unresolved communication and incomplete frames keep the assessment partial. The resulting interval measures exposed device waiting. A separate controlled training experiment is required for any throughput claim. To roll back, stop sending native intervals, drain the affected jobs and retain their original evidence for replay.
+
 **Offline replay with reader-supplied registrations**
 
 An operator who has independently checked device ownership, attestor identity and the archive contents can pin the exact archive and source registrations. Keep the policy digest in a trusted channel separate from the capture. A hash supplied by the capture producer cannot authenticate ownership. Use the same trust boundary for the protocol observer and the persisted receiver counters as for live verification.

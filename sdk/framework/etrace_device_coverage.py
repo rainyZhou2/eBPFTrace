@@ -18,45 +18,8 @@ from etrace_capabilities import read_document, supports
 from etrace_phases import phase_name
 from etrace_owners import owner_lifetimes
 from etrace_allocator import fetch_inventory, inventory_digest
-
-
-def _integer(value: Any, bits: int = 64, minimum: int = 0) -> int:
-    if isinstance(value, str) and value.isascii() and value.isdecimal() and len(value) <= 20:
-        value = int(value)
-    if type(value) is not int or not minimum <= value < 1 << bits:
-        raise ValueError("invalid unsigned field")
-    return value
-
-
-def _gpu(identity, host_id):
-    if (identity.get("kind") not in ("gpu", "gpu_partition") or not identity.get("opaque_id")
-            or identity.get("scope") != host_id or identity.get("partial", False)):
-        raise ValueError("unstable device")
-    return dict(kind=identity["kind"], opaque_id=identity["opaque_id"], scope=host_id,
-                generation=_integer(identity["generation"], minimum=1), partial=False)
-
-
-def _id(event):
-    instance = event["id"]["source_instance"]
-    if not isinstance(instance, str) or not 0 < len(instance.encode()) <= 256:
-        raise ValueError("invalid source")
-    return dict(source_instance=instance, sequence=_integer(event["id"]["sequence"], minimum=1))
-
-
-def _bounds(event):
-    stamp = event["stamp"]
-    at, error = _integer(stamp["normalized_ns"], 63), _integer(stamp["uncertainty_ns"], 63)
-    if not stamp["domain"] or not _integer(stamp["calibration_epoch"]) or at + error >= 1 << 63:
-        raise ValueError("unbounded clock")
-    return at - error, at + error
-
-
-def _collective_key(event):
-    c = event["collective"]
-    if not c["group_uuid"] or not c["sequence_namespace"]:
-        raise ValueError("unscoped collective")
-    return (event["provider"], c["group_uuid"], _integer(c["membership_epoch"], minimum=1),
-            c["sequence_namespace"], _integer(c.get("sequence", 0)))
+from etrace_device_facts import _bounds, _collective_key, _event_key, _gpu, _id, _integer, _receipt_time
+from etrace_nccl_evidence import NativeWitnesses
 
 
 def _candidates(group, host_id, error, physical_devices):
@@ -206,19 +169,6 @@ def coverage_manifests(activities, *, job_id, host_id, device, source, attestor,
     return [begin, end]
 
 
-def _event_key(ref):
-    event_id = _id({"id": ref})
-    return event_id["source_instance"], event_id["sequence"]
-
-
-def _receipt_time(stamp):
-    _bounds({"stamp": stamp})
-    ns = _integer(stamp["raw_ns"], 63, 1)
-    if stamp["domain"] != "unix" or ns != _integer(stamp["normalized_ns"]):
-        raise ValueError("unmapped receipt clock")
-    return ns
-
-
 def attest(policy, receipt, captured, blocked, *, segmented=False):
     """Check producer receipts against persisted facts, using an independent per-device policy."""
     for key in ("host_id", "job_id", "source"):
@@ -312,17 +262,23 @@ def attest(policy, receipt, captured, blocked, *, segmented=False):
         for proof in proofs:
             proof["resources"] = [device, parent]
     refs = [p["id"] for p in proofs]
-    seen = set()
+    native = None
+    seen = {}
     for item in blocked:
         evidence = item["evidence_id"]
         start, stop = item["begin"], item["end"]
         if (not isinstance(evidence, str) or not evidence.isprintable() or not 0 < len(evidence.encode()) <= 256
-                or evidence in seen or item["kind"] != "PROTOCOL_BLOCKED" or _gpu(item["device"], host) != device
+                or item["kind"] != "PROTOCOL_BLOCKED" or _gpu(item["device"], host) != device
                 or not opened <= _receipt_time(start) < _receipt_time(stop) <= watermark
                 or _integer(start["calibration_epoch"]) != _integer(stop["calibration_epoch"])
                 or _bounds({"stamp": start})[1] >= _bounds({"stamp": stop})[0]):
             raise ValueError("invalid protocol interval")
-        seen.add(evidence)
+        if evidence in seen:
+            if (json.dumps(seen[evidence], sort_keys=True, allow_nan=False)
+                    != json.dumps(item, sort_keys=True, allow_nan=False)):
+                raise ValueError("conflicting protocol observation")
+            continue
+        seen[evidence] = item
         peer = observed.get(_event_key(item["upstream_phase"]))
         done = observed.get(_event_key(item["blocked_phase"]))
         if (not peer or not done or _collective_key(peer) != _collective_key(done) or done["host_id"] != host
@@ -333,8 +289,13 @@ def attest(policy, receipt, captured, blocked, *, segmented=False):
                 or _gpu(peer["collective"]["device"], peer["host_id"]) in (device, parent)
                 or _integer(peer["collective"].get("rank", 0), 32) == _integer(done["collective"].get("rank", 0), 32)):
             raise ValueError("protocol interval has no matching phases")
+        bindings = [_id(peer), _id(done)]
+        if done["provider"] == "etrace-nccl":
+            if native is None:
+                native = NativeWitnesses(policy, observed)
+            evidence, bindings = native.verify(item, peer, done)
         stall = dict(end=stop, device=device, physical_device=parent, upstream_phase=_id(peer), blocked_phase=_id(done),
-                     coverage_refs=refs, blocker_refs=[_id(peer), _id(done)], interval_kind="PROTOCOL_BLOCKED",
+                     coverage_refs=refs, blocker_refs=bindings, interval_kind="PROTOCOL_BLOCKED",
                      activity_coverage_complete=False, evidence_version=1)
         proofs.append(dict(schema_version=1, contract_revision=1, provider="etrace-device-coverage",
                            job_id=job, host_id=host, id=dict(source_instance=attestor, sequence=len(proofs)+1),
@@ -382,8 +343,12 @@ def attest_segments(policy, receipts, captured, blocked):
     result = []
     for _, _, receipt, records, intervals in frames:
         refs = [_event_key(item["event"]) for item in receipt["sync_contexts"]]
-        refs.extend(_event_key(item[key]) for item in intervals for key in ("upstream_phase", "blocked_phase"))
-        records.extend(phases[key] for key in refs if key in phases)
+        refs.extend(_event_key(item[key]) for item in intervals
+                    for key in ("upstream_phase", "blocked_phase", "local_ready", "peer_kernel") if key in item)
+        if intervals:
+            refs.extend(key for key, event in phases.items() if key[0] != policy["source"] and
+                        any(r.get("kind") == "cuda_external" for r in event.get("resources", [])))
+        records.extend(phases[key] for key in dict.fromkeys(refs) if key in phases)
         proofs = attest(policy, receipt, records, intervals, segmented=True)
         for sequence, proof in enumerate(proofs, len(result) + 1):
             proof["id"]["sequence"] = sequence
@@ -574,7 +539,7 @@ def _inventory_result(policy, inventory, receipts, captured, blocked):
             if ref in syncs or ref[0] != owners[source]["session"]:
                 raise ValueError("owner session changed")
             syncs[ref] = source
-    phases, observed = [], {}
+    observed = {}
     for event in captured:
         if event.get("job_id") != job:
             raise ValueError("unscoped owner evidence")
@@ -592,7 +557,6 @@ def _inventory_result(policy, inventory, receipts, captured, blocked):
             continue
         observed[ref] = event
         if "collective" in event:
-            phases.append(event)
             continue
         pulse = event.get("activity", {}).get("coverage_heartbeat")
         source = pulse["source"] if pulse else syncs.get(ref, ref[0])
@@ -621,7 +585,8 @@ def _inventory_result(policy, inventory, receipts, captured, blocked):
                         contexts=cfg["contexts"])
         events = stream["events"] + stream["pulses"]
         if protocol == source:
-            events += phases
+            events += [event for key, event in observed.items() if "collective" in event or
+                       (key[0] != source and any(r.get("kind") == "cuda_external" for r in event.get("resources", [])))]
         proofs.extend(attest(selected, receipt, events, blocked if protocol == source else []))
     if any(len(json.dumps(p, separators=(",", ":"))) > 65536 for p in proofs):
         raise ValueError("owner proof exceeds datagram limit")

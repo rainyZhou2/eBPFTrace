@@ -111,6 +111,7 @@ etrace_library(etrace_clock SOURCES src/platform/time.cpp)
 etrace_library(etrace_causality
   SOURCES src/core/causality/facts.cpp src/core/causality/evidence.cpp src/core/causality/clock.cpp src/core/causality/trigger_validation.cpp
           src/core/causality/requirements.cpp src/core/causality/epoch_ledger.cpp
+          src/core/causality/rolling_budget.cpp src/core/causality/admission_plan.cpp
           src/causality/workload_graph.cpp src/causality/solver_policy.cpp src/causality/incremental.cpp src/causality/report.cpp src/causality/replay.cpp src/causality/replay_evidence.cpp src/causality/window.cpp src/causality/rules.cpp src/causality/discovery.cpp src/causality/collective_graph.cpp src/causality/resource_graph.cpp
           src/causality/partition/frontier.cpp src/causality/partition/run.cpp
           src/causality/partition/window_graph.cpp src/causality/partition/shard.cpp src/causality/partition/execution.cpp src/causality/partition/components.cpp src/causality/partition/collective_reduction.cpp
@@ -123,6 +124,7 @@ etrace_library(etrace_causality
 etrace_library(etrace_model SOURCES src/model/model.cpp src/model/offcpu_evidence.cpp src/model/resource_attributes.cpp
   DEPS etrace_clock etrace_digest)
 etrace_library(etrace_wire SOURCES src/wire/wire.cpp DEPS etrace_model etrace_ingest_proto)
+etrace_library(etrace_coordinator SOURCES src/coordinator/grant_store.cpp DEPS etrace_causality)
 etrace_library(etrace_replay SOURCES src/toolkit/replay_service.cpp DEPS etrace_causality)
 include(cmake/analysis.cmake)
 if(ETRACE_BUILD_PROFILE STREQUAL "analysis")
@@ -283,7 +285,7 @@ etrace_library(etrace_query
   DEPS etrace_profile etrace_tracing etrace_causality)
 etrace_library(etrace_collector
   SOURCES src/collector/service.cpp src/collector/grpc.cpp src/collector/otlp.cpp src/collector/auth.cpp src/collector/causality/admission.cpp src/collector/causality/quota_slot.cpp src/collector/causality/legacy.cpp src/collector/causality/capture.cpp src/collector/causality/plan_quota.cpp
-  DEPS etrace_platform etrace_proto etrace_storage etrace_wire etrace_causality etrace_otlp_proto)
+  DEPS etrace_platform etrace_proto etrace_storage etrace_wire etrace_causality etrace_coordinator etrace_otlp_proto)
 endif()
 
 etrace_library(etrace_symbol
@@ -298,7 +300,7 @@ endif()
 etrace_library(etrace_unwind SOURCES src/unwind/unwind.cpp src/unwind/sframe.cpp src/unwind/cpython.cpp DEPS etrace_symbol)
 etrace_library(etrace_agent
   SOURCES src/agent/pipeline.cpp src/agent/plugins.cpp src/agent/policy.cpp
-          src/agent/policy/capture.cpp src/agent/source/time_sync.cpp src/agent/policy/cai.cpp src/agent/policy/control_loop.cpp src/agent/policy/cluster_profile.cpp src/agent/policy/session_budget.cpp src/agent/policy/node_budget.cpp src/agent/policy/host_budget.cpp src/agent/policy/host_monitor.cpp src/agent/delivery/flow_control.cpp
+          src/agent/policy/capture.cpp src/agent/source/time_sync.cpp src/agent/policy/cai.cpp src/agent/policy/control_loop.cpp src/agent/policy/cluster_profile.cpp src/agent/policy/session_budget.cpp src/agent/policy/node_budget.cpp src/agent/policy/node_arbiter.cpp src/agent/policy/host_budget.cpp src/agent/policy/host_monitor.cpp src/agent/delivery/flow_control.cpp
           src/agent/delivery/dispatch.cpp
           src/agent/processor/container.cpp src/agent/processor/symbolize.cpp src/agent/processor/symbol_cache.cpp
           src/agent/source/capability.cpp src/agent/source/fact_pipeline.cpp
@@ -400,7 +402,7 @@ etrace_library(etrace_recorder SOURCES src/recorder/segment.cpp src/recorder/his
   src/recorder/pin.cpp src/recorder/recovery.cpp src/recorder/revision.cpp src/recorder/followup.cpp DEPS etrace_archive_reader)
 etrace_library(etrace_capture SOURCES src/capture/batch_tap.cpp src/capture/local_config.cpp src/capture/session.cpp
           src/capture/control.cpp src/capture/publication.cpp src/capture/local_plan.cpp src/capture/static_grant.cpp src/capture/authority_file.cpp
-  DEPS etrace_recorder etrace_agent etrace_doctor etrace_inventory)
+  DEPS etrace_recorder etrace_agent etrace_doctor etrace_inventory etrace_coordinator)
 if(ETRACE_FULL)
   target_sources(etrace_capture PRIVATE src/capture/forward.cpp src/capture/forward_queue.cpp src/capture/remote_grant.cpp)
 endif()

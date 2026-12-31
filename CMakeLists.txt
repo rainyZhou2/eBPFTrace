@@ -114,7 +114,7 @@ etrace_library(etrace_causality
           src/core/causality/rolling_budget.cpp src/core/causality/admission_plan.cpp
           src/causality/workload_graph.cpp src/causality/solver_policy.cpp src/causality/incremental.cpp src/causality/report.cpp src/causality/replay.cpp src/causality/replay_evidence.cpp src/causality/window.cpp src/causality/rules.cpp src/causality/discovery.cpp src/causality/collective_graph.cpp src/causality/resource_graph.cpp
           src/causality/partition/frontier.cpp src/causality/partition/run.cpp
-          src/causality/partition/window_graph.cpp src/causality/partition/shard.cpp src/causality/partition/execution.cpp src/causality/partition/components.cpp src/causality/partition/collective_reduction.cpp
+          src/causality/partition/window_graph.cpp src/causality/partition/shard.cpp src/causality/partition/execution.cpp src/causality/partition/components.cpp src/causality/partition/collective_reduction.cpp src/causality/partition/invalidation.cpp
           src/causality/manifest.cpp src/causality/stage_replay.cpp src/causality/interval_bounds.cpp src/causality/engine.cpp src/causality/impact.cpp src/causality/impact_delay.cpp
           src/analysis/collective.cpp src/analysis/membership.cpp src/analysis/critical_path.cpp src/analysis/stall.cpp src/analysis/device_coverage.cpp src/analysis/nccl_evidence.cpp src/analysis/workload.cpp src/analysis/transfer.cpp src/analysis/storage_io.cpp src/analysis/topology.cpp
           src/analysis/probe_plan.cpp src/analysis/probe_plan_feedback.cpp src/analysis/probe_shadow.cpp
@@ -301,7 +301,7 @@ etrace_library(etrace_unwind SOURCES src/unwind/unwind.cpp src/unwind/sframe.cpp
 etrace_library(etrace_agent
   SOURCES src/agent/pipeline.cpp src/agent/plugins.cpp src/agent/policy.cpp
           src/agent/policy/capture.cpp src/agent/source/time_sync.cpp src/agent/policy/cai.cpp src/agent/policy/control_loop.cpp src/agent/policy/cluster_profile.cpp src/agent/policy/session_budget.cpp src/agent/policy/node_budget.cpp src/agent/policy/node_arbiter.cpp src/agent/policy/host_budget.cpp src/agent/policy/host_monitor.cpp src/agent/delivery/flow_control.cpp
-          src/agent/delivery/dispatch.cpp
+          src/agent/delivery/dispatch.cpp src/agent/delivery/priority_queues.cpp
           src/agent/processor/container.cpp src/agent/processor/symbolize.cpp src/agent/processor/symbol_cache.cpp
           src/agent/source/capability.cpp src/agent/source/fact_pipeline.cpp
           src/agent/fact_options.cpp src/agent/fact_runtime.cpp

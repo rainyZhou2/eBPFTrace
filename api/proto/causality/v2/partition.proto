@@ -93,3 +93,55 @@ message LeafGraph {
   repeated Run runs = 5;
   string evidence_digest = 6;
 }
+
+message JobCut {
+  string tenant = 1;
+  string cluster_uid = 2;
+  string job_attempt = 3;
+  string target_id = 4;
+  repeated string required_groups = 5;
+  string coverage_digest = 6;
+  int64 receive_cutoff_ns = 7;
+  uint64 routing_epoch = 8;
+  string policy_digest = 9;
+  uint64 boundary_budget_bytes = 10;
+}
+
+message InventoryPage {
+  message DeviceOwnership {
+    string device_uuid = 1;
+    uint64 device_generation = 2;
+    uint32 owner_rank = 3;
+    string witness_provider = 4;
+    int64 valid_from_ns = 5;
+    int64 valid_until_ns = 6;
+    string source_instance = 7;
+  }
+  uint32 page_index = 1;
+  uint32 total_pages = 2;
+  string inventory_root = 3;
+  repeated DeviceOwnership devices = 4;
+}
+
+message LeafReceipt {
+  uint32 leaf_id = 1;
+  string inventory_root = 2;
+  int64 begin_ns = 3;
+  int64 end_ns = 4;
+  string input_digest = 5;
+  repeated string predecessor_ports = 6;
+  string result_digest = 7;
+  repeated string gaps = 8;
+  uint64 holder_fence = 9;
+}
+
+message GlobalRevision {
+  string diagnosis_id = 1;
+  uint64 revision = 2;
+  string job_cut_digest = 3;
+  string inventory_root = 4;
+  string leaf_merkle_root = 5;
+  repeated string proof_refs = 6;
+  bool partial = 7;
+  repeated string unresolved_reasons = 8;
+}

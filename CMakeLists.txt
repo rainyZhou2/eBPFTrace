@@ -118,8 +118,8 @@ etrace_library(etrace_causality
           src/causality/manifest.cpp src/causality/stage_replay.cpp src/causality/interval_bounds.cpp src/causality/engine.cpp src/causality/impact.cpp src/causality/impact_delay.cpp
           src/analysis/collective.cpp src/analysis/membership.cpp src/analysis/critical_path.cpp src/analysis/stall.cpp src/analysis/device_coverage.cpp src/analysis/nccl_evidence.cpp src/analysis/workload.cpp src/analysis/transfer.cpp src/analysis/storage_io.cpp src/analysis/topology.cpp
           src/analysis/probe_plan.cpp src/analysis/probe_plan_feedback.cpp src/analysis/probe_shadow.cpp
-          src/causality/attribution_path.cpp src/causality/attribution_gates.cpp src/core/causality/common_coverage.cpp
-          src/analysis/probe_cost.cpp src/analysis/counterfactual.cpp src/analysis/validation/holdout.cpp src/analysis/chakra.cpp
+          src/causality/attribution_path.cpp src/causality/attribution_gates.cpp src/causality/explanation.cpp src/core/causality/common_coverage.cpp
+          src/analysis/measurement.cpp src/analysis/probe_cost.cpp src/analysis/counterfactual.cpp src/analysis/validation/holdout.cpp src/analysis/chakra.cpp
   DEPS etrace_digest etrace_causality_proto absl::flat_hash_map absl::flat_hash_set)
 etrace_library(etrace_model SOURCES src/model/model.cpp src/model/offcpu_evidence.cpp src/model/resource_attributes.cpp
   DEPS etrace_clock etrace_digest)

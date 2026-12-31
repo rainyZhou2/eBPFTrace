@@ -16,6 +16,7 @@ if(ETRACE_BUILD_TESTS)
     find_package(GTest CONFIG REQUIRED)
     add_executable(etrace_analysis_tests test/unit/toolkit_test.cpp test/unit/archive_test.cpp test/unit/common_coverage_test.cpp
       test/unit/requirements_ledger_test.cpp test/unit/semantic_compare_test.cpp test/unit/attribution_path_test.cpp
+      test/unit/explanation_and_measurement_test.cpp
       test/unit/collective_reduction_test.cpp test/unit/regression_archive_test.cpp test/unit/probe_shadow_test.cpp
       test/unit/holdout_validation_test.cpp test/unit/paged_facts_test.cpp)
     target_compile_definitions(etrace_analysis_tests PRIVATE ETRACE_SOURCE_DIR="${CMAKE_SOURCE_DIR}")

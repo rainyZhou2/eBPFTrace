@@ -110,6 +110,7 @@ etrace_library(etrace_digest SOURCES src/platform/digest.cpp DEPS OpenSSL::Crypt
 etrace_library(etrace_clock SOURCES src/platform/time.cpp)
 etrace_library(etrace_causality
   SOURCES src/core/causality/facts.cpp src/core/causality/evidence.cpp src/core/causality/clock.cpp src/core/causality/trigger_validation.cpp
+          src/core/causality/requirements.cpp src/core/causality/epoch_ledger.cpp
           src/causality/workload_graph.cpp src/causality/solver_policy.cpp src/causality/incremental.cpp src/causality/report.cpp src/causality/replay.cpp src/causality/replay_evidence.cpp src/causality/window.cpp src/causality/rules.cpp src/causality/discovery.cpp src/causality/collective_graph.cpp src/causality/resource_graph.cpp
           src/causality/partition/frontier.cpp src/causality/partition/run.cpp
           src/causality/partition/window_graph.cpp src/causality/partition/shard.cpp src/causality/partition/execution.cpp src/causality/partition/components.cpp src/causality/partition/collective_reduction.cpp

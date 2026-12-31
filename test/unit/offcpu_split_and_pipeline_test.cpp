@@ -2,8 +2,11 @@
 
 #include <cstdint>
 #include <string>
+#include <thread>
+#include <vector>
 
 #include "agent/processor/symbol_cache.h"
+#include "agent/processor/symbolize.h"
 #include "agent/source/fact_pipeline.h"
 #include "agent/source/offcpu/bpf/sampling_decision.h"
 
@@ -85,6 +88,155 @@ TEST(BoundedSymbolCache, ValidatesBuildIdMappingGenerationAndProcessLifecycleSco
 	auto redact_changed = exec_changed;
 	redact_changed.redact_epoch = 2;
 	EXPECT_FALSE(cache.lookup(redact_changed, key_a).has_value());
+}
+
+class ScopedCountingResolver : public symbol::Resolver {
+public:
+	uint64_t mapping_generation = 1;
+	uint64_t exec_generation = 1;
+	int user_calls = 0;
+	int invalidate_calls = 0;
+
+	symbol::Resolved kernel(uint64_t) override { return {"schedule", "[kernel]"}; }
+
+	std::optional<symbol::UserSymbolScope> user_scope(uint32_t pid, uint64_t addr) override {
+		if (pid == 0 || addr < 0x7f000000ULL) {
+			return std::nullopt;
+		}
+		return symbol::UserSymbolScope{
+		        .build_id = "nccl-build-01",
+		        .mapping_generation = mapping_generation,
+		        .module_offset = addr - 0x7f000000ULL,
+		        .exec_generation = exec_generation,
+		};
+	}
+
+	symbol::Resolved user(uint32_t, uint64_t addr) override {
+		++user_calls;
+		if (addr == 0x7f001000ULL) {
+			return {"ncclAllReduce", "libnccl.so.2"};
+		}
+		if (addr == 0x7f002000ULL) {
+			return {"triton_fused_gemm", "libcuda_kernels.so"};
+		}
+		return {};
+	}
+
+	void invalidate_pid(uint32_t) override { ++invalidate_calls; }
+};
+
+model::Batch make_symbolize_batch(uint32_t pid) {
+	model::Batch b;
+	model::OffCPUSample s;
+	s.task.pid = pid;
+	s.task.tid = pid;
+	s.task.comm = "trainer";
+	s.stack.push_back(model::Frame{.address = 0x7f001000ULL, .kind = model::FrameKind::user});
+	s.stack.push_back(model::Frame{.address = 0x7f002000ULL, .kind = model::FrameKind::gpu_kernel});
+	b.offcpu.push_back(std::move(s));
+	return b;
+}
+
+TEST(SymbolizerBoundedCacheWiring, CachesAcrossBatchesAndInvalidatesOnScopeOrRedactionChange) {
+	auto raw = std::make_unique<ScopedCountingResolver>();
+	auto* resolver = raw.get();
+	symbolize::Processor proc(std::move(raw), nullptr, 16);
+
+	auto b1 = make_symbolize_batch(4242);
+	proc.process(b1);
+	EXPECT_EQ(resolver->user_calls, 2);
+	EXPECT_EQ(proc.cached_symbols(), 2U);
+	EXPECT_EQ(b1.offcpu[0].stack[0].function, "ncclAllReduce");
+	EXPECT_EQ(b1.offcpu[0].stack[0].module, "libnccl.so.2");
+	EXPECT_EQ(b1.offcpu[0].stack[1].function, "triton_fused_gemm [triton]");
+	EXPECT_EQ(b1.offcpu[0].stack[1].module, model::kGpuKernelModule);
+
+	auto b2 = make_symbolize_batch(4242);
+	proc.process(b2);
+	EXPECT_EQ(resolver->user_calls, 2);
+	EXPECT_EQ(b2.offcpu[0].stack[0].function, "ncclAllReduce");
+	EXPECT_EQ(b2.offcpu[0].stack[1].function, "triton_fused_gemm [triton]");
+	EXPECT_EQ(b2.offcpu[0].stack[1].module, model::kGpuKernelModule);
+
+	resolver->mapping_generation = 2;
+	auto b3 = make_symbolize_batch(4242);
+	proc.process(b3);
+	EXPECT_EQ(resolver->user_calls, 4);
+
+	resolver->exec_generation = 2;
+	auto b4 = make_symbolize_batch(4242);
+	proc.process(b4);
+	EXPECT_EQ(resolver->user_calls, 6);
+
+	proc.set_redact_epoch(1);
+	auto b5 = make_symbolize_batch(4242);
+	proc.process(b5);
+	EXPECT_EQ(resolver->user_calls, 8);
+
+	proc.invalidate_pid(4242);
+	EXPECT_EQ(proc.cached_symbols(), 0U);
+	EXPECT_EQ(resolver->invalidate_calls, 1);
+	auto b6 = make_symbolize_batch(4242);
+	proc.process(b6);
+	EXPECT_EQ(resolver->user_calls, 10);
+
+	auto disabled_raw = std::make_unique<ScopedCountingResolver>();
+	auto* disabled_resolver = disabled_raw.get();
+	symbolize::Processor disabled_proc(std::move(disabled_raw), nullptr, 0);
+	auto d1 = make_symbolize_batch(4242);
+	auto d2 = make_symbolize_batch(4242);
+	disabled_proc.process(d1);
+	disabled_proc.process(d2);
+	EXPECT_EQ(disabled_proc.cached_symbols(), 0U);
+	EXPECT_EQ(disabled_resolver->user_calls, 4);
+}
+
+class ThreadSafeScopedResolver : public symbol::Resolver {
+public:
+	symbol::Resolved kernel(uint64_t) override { return {"schedule", "[kernel]"}; }
+
+	std::optional<symbol::UserSymbolScope> user_scope(uint32_t pid, uint64_t addr) override {
+		if (pid == 0 || addr < 0x7f000000ULL) {
+			return std::nullopt;
+		}
+		return symbol::UserSymbolScope{
+		        .build_id = "nccl-concurrent-01",
+		        .mapping_generation = 100 + pid,
+		        .module_offset = addr - 0x7f000000ULL,
+		        .exec_generation = 1,
+		};
+	}
+
+	symbol::Resolved user(uint32_t, uint64_t addr) override {
+		if (addr == 0x7f001000ULL) {
+			return {"ncclAllReduce", "libnccl.so.2"};
+		}
+		return {"triton_fused_gemm", "libcuda_kernels.so"};
+	}
+};
+
+TEST(SymbolizerBoundedCacheWiring, ConcurrentSymbolizationAndInvalidationStayRaceFree) {
+	symbolize::Processor proc(std::make_unique<ThreadSafeScopedResolver>(), nullptr, 8);
+	std::vector<std::thread> workers;
+	for (int t = 0; t < 4; ++t) {
+		workers.emplace_back([&proc, t] {
+			for (int iter = 0; iter < 50; ++iter) {
+				auto batch = make_symbolize_batch(static_cast<uint32_t>(100 + (iter % 3)));
+				proc.process(batch);
+				EXPECT_EQ(batch.offcpu[0].stack[0].function, "ncclAllReduce");
+				if (t == 0 && (iter % 10) == 0) {
+					proc.invalidate_pid(100);
+				}
+				if (t == 1 && (iter % 17) == 0) {
+					proc.set_redact_epoch(static_cast<uint64_t>(iter));
+				}
+			}
+		});
+	}
+	for (auto& w : workers) {
+		w.join();
+	}
+	EXPECT_LE(proc.cached_symbols(), 8U);
 }
 
 causality::v1::Event make_numbered_fact(std::string source, uint64_t seq, int64_t ts_ns) {

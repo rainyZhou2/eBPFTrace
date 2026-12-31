@@ -8,12 +8,17 @@
 namespace etrace::agent::symbolize {
 
 void decode_fields(config::Fields& f, Options& o) {
-	f("process_cache", o.process_cache)("process_ttl", o.process_ttl)("elf_cache", o.elf_cache)("debuginfod",
-	                                                                                            o.debuginfod);
+	f("process_cache", o.process_cache)("process_ttl", o.process_ttl)("elf_cache", o.elf_cache)(
+	        "symbol_cache", o.symbol_cache)("debuginfod", o.debuginfod);
 }
 
-Processor::Processor(std::unique_ptr<symbol::Resolver> r, std::unique_ptr<symbol::DebugFinder> d)
-    : debuginfod_(std::move(d)), r_(std::move(r)) {}
+Processor::Processor(std::unique_ptr<symbol::Resolver> r, std::unique_ptr<symbol::DebugFinder> d,
+                     int symbol_cache_capacity)
+    : debuginfod_(std::move(d)),
+      r_(std::move(r)),
+      cache_(symbol_cache_capacity > 0
+                     ? std::make_unique<BoundedSymbolCache>(static_cast<size_t>(symbol_cache_capacity))
+                     : nullptr) {}
 
 std::unique_ptr<Processor> Processor::from_options(const Options& o, const Deps& deps) {
 	symbol::Config rc;
@@ -31,7 +36,7 @@ std::unique_ptr<Processor> Processor::from_options(const Options& o, const Deps&
 #endif
 	}
 	auto r = std::make_unique<symbol::ProcResolver>(rc);
-	return std::make_unique<Processor>(std::move(r), std::move(d));
+	return std::make_unique<Processor>(std::move(r), std::move(d), o.symbol_cache);
 }
 
 void Processor::process(model::Batch& b) {
@@ -145,6 +150,53 @@ void Processor::label_gpu_interrupt(model::Hop& h) {
 	}
 }
 
+void Processor::invalidate_pid(uint32_t pid) {
+	if (cache_) {
+		cache_->invalidate_pid(pid);
+	}
+	if (r_) {
+		r_->invalidate_pid(pid);
+	}
+}
+
+void Processor::set_redact_epoch(uint64_t epoch) noexcept {
+	redact_epoch_.store(epoch, std::memory_order_release);
+}
+
+size_t Processor::cached_symbols() const {
+	return cache_ ? cache_->size() : 0;
+}
+
+symbol::Resolved Processor::resolve_user(uint32_t pid, uint64_t addr) {
+	if (!cache_) {
+		return r_->user(pid, addr);
+	}
+	const auto scope = r_->user_scope(pid, addr);
+	if (!scope) {
+		return r_->user(pid, addr);
+	}
+	const ProcessSymbolScope proc_scope{
+	        .pid = pid,
+	        .exec_generation = scope->exec_generation,
+	        .mapping_generation = scope->mapping_generation,
+	        .redact_epoch = redact_epoch_.load(std::memory_order_acquire),
+	};
+	const SymbolCacheKey key{
+	        .build_id = scope->build_id,
+	        .mapping_generation = scope->mapping_generation,
+	        .module_offset = scope->module_offset,
+	        .options_flags = 0,
+	};
+	if (auto hit = cache_->lookup(proc_scope, key)) {
+		return std::move(*hit);
+	}
+	auto resolved = r_->user(pid, addr);
+	if (!resolved.function.empty()) {
+		cache_->put(proc_scope, key, resolved);
+	}
+	return resolved;
+}
+
 void Processor::resolve(uint32_t pid, model::Stack& st) {
 	for (auto& f : st) {
 		if (!f.function.empty()) {
@@ -155,10 +207,10 @@ void Processor::resolve(uint32_t pid, model::Stack& st) {
 		if (f.kind == model::FrameKind::kernel) {
 			r = r_->kernel(f.address);
 		} else if (f.kind == model::FrameKind::user) {
-			r = r_->user(pid, f.address);
+			r = resolve_user(pid, f.address);
 		} else if (f.kind == model::FrameKind::gpu_kernel && f.address != 0) {
 			// The host stub of a CUDA kernel carries the kernel's name.
-			r = r_->user(pid, f.address);
+			r = resolve_user(pid, f.address);
 			r.module = model::kGpuKernelModule;
 		} else {
 			continue;

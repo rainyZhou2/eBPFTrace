@@ -51,11 +51,24 @@ struct Resolved {
 	std::string module;
 };
 
+struct UserSymbolScope {
+	std::string build_id;
+	uint64_t mapping_generation = 0;
+	uint64_t module_offset = 0;
+	uint64_t exec_generation = 0;
+};
+
 class Resolver {
 public:
 	virtual ~Resolver() = default;
 	virtual Resolved kernel(uint64_t addr) = 0;
 	virtual Resolved user(uint32_t pid, uint64_t addr) = 0;
+	virtual std::optional<UserSymbolScope> user_scope(uint32_t pid, uint64_t addr) {
+		(void)pid;
+		(void)addr;
+		return std::nullopt;
+	}
+	virtual void invalidate_pid(uint32_t pid) { (void)pid; }
 };
 
 // kDebugRetry is how long a stripped object waits before its separate
@@ -84,10 +97,18 @@ public:
 
 	Resolved kernel(uint64_t addr) override;
 	Resolved user(uint32_t pid, uint64_t addr) override;
+	std::optional<UserSymbolScope> user_scope(uint32_t pid, uint64_t addr) override;
+	void invalidate_pid(uint32_t pid) override;
 
 private:
+	struct ProcMaps {
+		std::vector<Mapping> maps;
+		uint64_t mapping_generation = 0;
+		uint64_t exec_generation = 0;
+	};
 	using ElfPtr = std::shared_ptr<ElfInfo>;
-	std::shared_ptr<const std::vector<Mapping>> load_maps(uint32_t pid);
+	std::shared_ptr<const ProcMaps> load_maps(uint32_t pid);
+	std::shared_ptr<const ProcMaps> maps_for(uint32_t pid);
 	ElfPtr elf(uint32_t pid, const std::string& path);
 	ElfPtr load(const std::string& full);
 	ElfPtr attach_debug(const std::string& root, const ElfPtr& ef);
@@ -95,7 +116,7 @@ private:
 	Config cfg_;
 	std::once_flag kernel_once_;
 	std::shared_ptr<const Table> kernel_;
-	LruCache<uint32_t, std::shared_ptr<const std::vector<Mapping>>> procs_;
+	LruCache<uint32_t, std::shared_ptr<const ProcMaps>> procs_;
 	LruCache<std::string, ElfPtr> elfs_;
 	LruCache<std::string, ElfPtr> by_id_;
 	// last_by_path keeps the object last loaded for /proc/<pid>/root/<path>.

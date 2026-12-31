@@ -38,6 +38,69 @@ std::string join(const std::string& a, const std::string& b) {
 	return (fs::path(a) / fs::path(b).relative_path()).string();
 }
 
+constexpr uint64_t kFnvOffsetBasis = 14695981039346656037ULL;
+constexpr uint64_t kFnvPrime = 1099511628211ULL;
+
+void fnv_mix_bytes(uint64_t& h, const void* data, size_t len) noexcept {
+	const auto* bytes = static_cast<const uint8_t*>(data);
+	for (size_t i = 0; i < len; ++i) {
+		h ^= bytes[i];
+		h *= kFnvPrime;
+	}
+}
+
+template <typename T>
+void fnv_mix_pod(uint64_t& h, const T& value) noexcept {
+	fnv_mix_bytes(h, &value, sizeof(T));
+}
+
+void fnv_mix_str(uint64_t& h, std::string_view sv) noexcept {
+	const uint64_t len = sv.size();
+	fnv_mix_pod(h, len);
+	fnv_mix_bytes(h, sv.data(), sv.size());
+}
+
+uint64_t compute_mapping_generation(const std::vector<Mapping>& maps) noexcept {
+	uint64_t h = kFnvOffsetBasis;
+	for (const auto& m : maps) {
+		fnv_mix_pod(h, m.start);
+		fnv_mix_pod(h, m.end);
+		fnv_mix_pod(h, m.offset);
+		const uint8_t exec_flag = m.exec ? 1U : 0U;
+		fnv_mix_pod(h, exec_flag);
+		fnv_mix_str(h, m.path);
+	}
+	return h == 0 ? 1ULL : h;
+}
+
+uint64_t compute_exec_generation(const std::string& proc_root, uint32_t pid, const std::vector<Mapping>& maps) {
+	uint64_t h = kFnvOffsetBasis;
+	const Mapping* primary = nullptr;
+	for (const auto& m : maps) {
+		if (m.exec && !m.path.empty() && m.path[0] == '/') {
+			primary = &m;
+			break;
+		}
+	}
+	if (!primary) {
+		for (const auto& m : maps) {
+			if (!m.path.empty() && m.path[0] == '/') {
+				primary = &m;
+				break;
+			}
+		}
+	}
+	if (primary) {
+		fnv_mix_pod(h, primary->start);
+		fnv_mix_pod(h, primary->end);
+		fnv_mix_pod(h, primary->offset);
+		fnv_mix_str(h, primary->path);
+		const auto root = join(proc_root, std::format("{}/root", pid));
+		fnv_mix_str(h, elf_key(join(root, primary->path)));
+	}
+	return h == 0 ? 1ULL : h;
+}
+
 }  // namespace
 
 std::optional<uint64_t> ElfInfo::file_offset_to_vaddr(uint64_t off) const {
@@ -91,7 +154,7 @@ std::shared_ptr<ElfInfo> with_debug(const ElfInfo& e, const std::string& path) {
 
 ProcResolver::ProcResolver(Config cfg)
     : cfg_(std::move(cfg)),
-      procs_(static_cast<size_t>(cfg_.process_cache), cfg_.process_ttl),
+      procs_(static_cast<size_t>(cfg_.process_cache), cfg_.process_ttl, cfg_.clock),
       elfs_(static_cast<size_t>(cfg_.elf_cache), Duration(0)),
       by_id_(static_cast<size_t>(cfg_.elf_cache), Duration(0)),
       last_by_path_(static_cast<size_t>(cfg_.elf_cache), Duration(0)) {}
@@ -110,24 +173,66 @@ Resolved ProcResolver::kernel(uint64_t addr) {
 	return {"", "[kernel]"};
 }
 
-std::shared_ptr<const std::vector<Mapping>> ProcResolver::load_maps(uint32_t pid) {
+std::shared_ptr<const ProcResolver::ProcMaps> ProcResolver::load_maps(uint32_t pid) {
 	std::ifstream in(join(cfg_.proc_root, std::format("{}/maps", pid)));
 	if (!in) {
 		return nullptr;
 	}
-	return std::make_shared<const std::vector<Mapping>>(parse_maps(in));
+	auto out = std::make_shared<ProcMaps>();
+	out->maps = parse_maps(in);
+	out->mapping_generation = compute_mapping_generation(out->maps);
+	out->exec_generation = compute_exec_generation(cfg_.proc_root, pid, out->maps);
+	return out;
+}
+
+std::shared_ptr<const ProcResolver::ProcMaps> ProcResolver::maps_for(uint32_t pid) {
+	auto pm = procs_.get(pid).value_or(nullptr);
+	if (!pm) {
+		pm = load_maps(pid);
+		if (!pm) {
+			return nullptr;
+		}
+		procs_.add(pid, pm);
+	}
+	return pm;
+}
+
+void ProcResolver::invalidate_pid(uint32_t pid) {
+	procs_.remove(pid);
+}
+
+std::optional<UserSymbolScope> ProcResolver::user_scope(uint32_t pid, uint64_t addr) {
+	auto pm = maps_for(pid);
+	if (!pm) {
+		return std::nullopt;
+	}
+	const auto* m = find_mapping(pm->maps, addr);
+	if (!m || m->path.empty() || m->path[0] != '/') {
+		return std::nullopt;
+	}
+	ElfPtr ef;
+	try {
+		ef = elf(pid, m->path);
+	} catch (const Error&) {
+		return std::nullopt;
+	}
+	if (!ef || !ef->complete || ef->build_id.empty()) {
+		return std::nullopt;
+	}
+	return UserSymbolScope{
+	        .build_id = ef->build_id,
+	        .mapping_generation = pm->mapping_generation,
+	        .module_offset = addr - m->start + m->offset,
+	        .exec_generation = pm->exec_generation,
+	};
 }
 
 Resolved ProcResolver::user(uint32_t pid, uint64_t addr) {
-	auto maps = procs_.get(pid).value_or(nullptr);
-	if (!maps) {
-		maps = load_maps(pid);
-		if (!maps) {
-			return {};
-		}
-		procs_.add(pid, maps);
+	auto pm = maps_for(pid);
+	if (!pm) {
+		return {};
 	}
-	const auto* m = find_mapping(*maps, addr);
+	const auto* m = find_mapping(pm->maps, addr);
 	if (!m) {
 		return {};
 	}

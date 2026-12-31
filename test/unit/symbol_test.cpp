@@ -3,6 +3,7 @@
 #include <format>
 #include <sstream>
 
+#include "agent/processor/symbolize.h"
 #include "agent/source/offcpu/unwinder.h"
 #include "symbol/elf.h"
 #include "symbol/resolver.h"
@@ -126,6 +127,50 @@ TEST(Resolver, KeepsSymbolsAfterProcessExit) {
 	EXPECT_EQ(r.user(1, 0x401010).function, "work");
 	fs::remove_all(f.proc / "1");
 	EXPECT_EQ(r.user(1, 0x401020).function, "work") << "after exit";
+}
+
+TEST(Resolver, UserScopeRequiresCompleteBuildIdAndTracksMapChanges) {
+	ProcFixture f;
+	FakeFinder finder;
+	auto now = std::chrono::steady_clock::time_point{} + 1h;
+	auto cfg = f.config();
+	cfg.debug = &finder;
+	cfg.clock = [&] { return now; };
+	auto r = std::make_unique<symbol::ProcResolver>(cfg);
+	auto* raw = r.get();
+
+	EXPECT_FALSE(raw->user_scope(1, 0x401010).has_value());
+
+	testing::TempDir dbg;
+	testing::write_elf(dbg / "x.debug", kTestID, kWorkSym);
+	finder.path = dbg / "x.debug";
+	now += symbol::kDebugRetry;
+	const auto scope1 = raw->user_scope(1, 0x401010);
+	ASSERT_TRUE(scope1.has_value());
+	EXPECT_EQ(scope1->build_id, kTestIDHex);
+	EXPECT_EQ(scope1->module_offset, 0x1010ULL);
+	EXPECT_NE(scope1->mapping_generation, 0ULL);
+	EXPECT_NE(scope1->exec_generation, 0ULL);
+
+	agent::symbolize::Processor proc(std::move(r), nullptr, 16);
+	model::Batch b;
+	model::OffCPUSample s;
+	s.task.pid = 1;
+	s.task.tid = 1;
+	s.stack.push_back(model::Frame{.address = 0x401010, .kind = model::FrameKind::user});
+	b.offcpu.push_back(s);
+	proc.process(b);
+	EXPECT_EQ(b.offcpu[0].stack[0].function, "work");
+	EXPECT_EQ(proc.cached_symbols(), 1U);
+
+	testing::write_file(f.proc / "1/maps",
+	                    "400000-410000 r-xp 00000000 00:00 1 /app/bin\n"
+	                    "7f000000-7f010000 r-xp 00000000 00:00 2 /app/extra.so\n");
+	proc.invalidate_pid(1);
+	EXPECT_EQ(proc.cached_symbols(), 0U);
+	const auto scope2 = raw->user_scope(1, 0x401010);
+	ASSERT_TRUE(scope2.has_value());
+	EXPECT_NE(scope2->mapping_generation, scope1->mapping_generation);
 }
 
 // EhBuilder assembles .eh_frame entries.

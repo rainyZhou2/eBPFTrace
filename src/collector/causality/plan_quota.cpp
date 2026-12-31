@@ -4,6 +4,7 @@
 #include <map>
 #include <nlohmann/json.hpp>
 #include "analysis/probe_plan.h"
+#include "coordinator/grant_store.h"
 #include "graph_worker/k8s_lease.h"
 #include "platform/digest.h"
 #include "platform/error.h"
@@ -22,6 +23,15 @@ PlanQuota::PlanQuota(uint32_t limit, causality::LeaseHttpClient* client, std::st
 	    (client &&
 	     (ns_.empty() || ns_.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789-") != std::string::npos)))
 		throw Error("invalid plan quota configuration");
+}
+
+void PlanQuota::attach_storm_grants(coordinator::FencedGrantStore* grants, std::string cluster_uid,
+                                    RackResolver rack_resolver) {
+	std::lock_guard lock(storm_mu_);
+	storm_grants_ = grants;
+	cluster_uid_ = cluster_uid.empty() ? "default" : std::move(cluster_uid);
+	rack_resolver_ = std::move(rack_resolver);
+	storm_bindings_.clear();
 }
 
 bool PlanQuota::schedule(causality::v1::PlanAssignment& assignment, const std::vector<std::string>& eligible,
@@ -87,13 +97,88 @@ uint64_t PlanQuota::apply(Budget& b, Slot& slot, uint32_t hosts, int64_t now_ns)
 	return slot.fence;
 }
 
+uint64_t PlanQuota::reserve_with_storm_gate(std::string_view tenant, std::string_view job, std::string_view host,
+                                            Slot& slot, uint32_t hosts, int64_t now_ns,
+                                            causality::v1::PlanAssignment* plan,
+                                            const std::vector<std::string>& eligible) {
+	coordinator::FencedGrantStore* store = nullptr;
+	std::string cluster_uid;
+	RackResolver resolver;
+	const StormKey key{sha256_hex(tenant), slot.job, slot.host};
+	bool already_bound_same_plan = false;
+	{
+		std::lock_guard lock(storm_mu_);
+		store = storm_grants_;
+		if (store) {
+			std::erase_if(storm_bindings_,
+			              [&](const auto& item) { return item.second.deadline <= now_ns - kExpiryMargin; });
+			cluster_uid = cluster_uid_;
+			resolver = rack_resolver_;
+			const auto it = storm_bindings_.find(key);
+			if (it != storm_bindings_.end() && it->second.plan_hash == slot.id) {
+				already_bound_same_plan = true;
+			}
+		}
+	}
+	if (!store) {
+		return transact(tenant, slot, hosts, now_ns, plan, eligible);
+	}
+
+	causality::StormCandidate candidate;
+	candidate.request_id = slot.id;
+	candidate.tenant = std::string(tenant);
+	candidate.cluster_uid = std::move(cluster_uid);
+	candidate.rack_id = resolver ? resolver(host) : "unknown_rack";
+	if (candidate.rack_id.empty()) {
+		candidate.rack_id = "unknown_rack";
+	}
+	candidate.job_attempt = std::string(job);
+	candidate.host_id = std::string(host);
+	candidate.cause_family = (plan && !plan->plan().covered_gaps().empty()) ? plan->plan().covered_gaps(0) : "plan";
+	candidate.requested_ttl_ns = slot.deadline - now_ns;
+	if (plan && plan->has_plan()) {
+		const auto& p = plan->plan();
+		candidate.resources.events_per_second = p.estimated_events_per_second();
+		if (p.has_incremental_cost()) {
+			const auto& c = p.incremental_cost();
+			candidate.resources.cpu_millicores =
+			        static_cast<uint32_t>((c.user_cpu_ppm() + c.bpf_cpu_ppm()) / 1000);
+			candidate.resources.memory_bytes = c.rss_bytes() + c.map_bytes();
+			candidate.resources.bytes_per_second = c.export_bytes_per_second();
+		}
+	}
+
+	const auto receipt = store->request_grant(candidate, now_ns);
+	if (!receipt) {
+		return 0;
+	}
+	const auto token = transact(tenant, slot, hosts, now_ns, plan, eligible);
+	if (!token) {
+		if (!already_bound_same_plan) {
+			store->revoke(receipt->grant_id, now_ns);
+			store->confirm_withdrawn(receipt->grant_id, receipt->fence, now_ns);
+		}
+		return 0;
+	}
+	{
+		std::lock_guard lock(storm_mu_);
+		storm_bindings_[key] = StormBinding{
+		        .plan_hash = slot.id,
+		        .grant_id = receipt->grant_id,
+		        .fence = receipt->fence,
+		        .deadline = slot.deadline,
+		};
+	}
+	return token;
+}
+
 uint64_t PlanQuota::reserve(std::string_view tenant, std::string_view job, std::string_view host, std::string_view id,
                             uint32_t hosts, int64_t now_ns, int64_t deadline_ns, int64_t* started) {
 	if (!hosts || now_ns >= INT64_MAX - 1 || tenant.empty() || job.empty() || host.empty() || id.empty() ||
 	    now_ns <= 0 || deadline_ns <= now_ns || deadline_ns - now_ns > kMaxLease)
 		return 0;
 	Slot slot{sha256_hex(job), sha256_hex(host), sha256_hex(id), deadline_ns, 0};
-	const auto fence = transact(tenant, slot, hosts, now_ns);
+	const auto fence = reserve_with_storm_gate(tenant, job, host, slot, hosts, now_ns, nullptr, {});
 	if (started)
 		*started = slot.started;
 	return fence;
@@ -106,8 +191,9 @@ uint64_t PlanQuota::reserve_plan(std::string_view tenant, std::string_view job, 
 	    plan.issued_ns() > now_ns || plan.expires_ns() <= now_ns ||
 	    plan.expires_ns() - plan.issued_ns() > kMaxLease)
 		return 0;
-	Slot slot{sha256_hex(job), sha256_hex(plan.plan().host()), sha256_hex(id), plan.expires_ns(), 0};
-	auto token = transact(tenant, slot, hosts, now_ns, &plan, eligible);
+	const std::string host = plan.plan().host();
+	Slot slot{sha256_hex(job), sha256_hex(host), sha256_hex(id), plan.expires_ns(), 0};
+	auto token = reserve_with_storm_gate(tenant, job, host, slot, hosts, now_ns, &plan, eligible);
 	if (token)
 		started = slot.started;
 	return token;
@@ -119,7 +205,48 @@ uint64_t PlanQuota::revoke(std::string_view tenant, std::string_view job, std::s
 		return 0;
 	Slot slot{sha256_hex(job), sha256_hex(host), std::string(capture_ref), 0, 0, 0, true};
 	auto fence = transact(tenant, slot, 0, now_ns);
-	return fence ? 2 * fence + 1 : 0;
+	if (!fence) {
+		return 0;
+	}
+	coordinator::FencedGrantStore* store = nullptr;
+	std::string grant_id;
+	{
+		std::lock_guard lock(storm_mu_);
+		store = storm_grants_;
+		if (store) {
+			const auto it = storm_bindings_.find({sha256_hex(tenant), slot.job, slot.host});
+			if (it != storm_bindings_.end()) {
+				grant_id = it->second.grant_id;
+			}
+		}
+	}
+	if (store && !grant_id.empty()) {
+		store->revoke(grant_id, now_ns);
+	}
+	return 2 * fence + 1;
+}
+
+bool PlanQuota::confirm_withdrawn(std::string_view tenant, std::string_view job, std::string_view host,
+                                  int64_t now_ns) {
+	if (tenant.empty() || job.empty() || host.empty() || now_ns <= 0) {
+		return false;
+	}
+	coordinator::FencedGrantStore* store = nullptr;
+	StormBinding binding;
+	{
+		std::lock_guard lock(storm_mu_);
+		store = storm_grants_;
+		if (!store) {
+			return false;
+		}
+		const auto it = storm_bindings_.find({sha256_hex(tenant), sha256_hex(job), sha256_hex(host)});
+		if (it == storm_bindings_.end()) {
+			return false;
+		}
+		binding = std::move(it->second);
+		storm_bindings_.erase(it);
+	}
+	return store->confirm_withdrawn(binding.grant_id, binding.fence, now_ns);
 }
 uint64_t PlanQuota::transact(std::string_view tenant, Slot& slot, uint32_t hosts, int64_t now_ns,
                              causality::v1::PlanAssignment* plan, const std::vector<std::string>& eligible) {

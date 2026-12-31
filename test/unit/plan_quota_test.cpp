@@ -3,6 +3,7 @@
 #include <nlohmann/json.hpp>
 #include <set>
 #include "analysis/probe_plan.h"
+#include "coordinator/grant_store.h"
 #include "graph_worker/k8s_lease.h"
 #include "platform/digest.h"
 
@@ -210,6 +211,58 @@ TEST(PlanQuota, RotatesAdmissionAtFixedBoundariesWithDrainMargin) {
 	EXPECT_FALSE(assigned(1, 20));
 	EXPECT_TRUE(assigned(2, 20));
 	EXPECT_FALSE(assigned(2, 30));
+}
+
+TEST(PlanQuota, HierarchicalStormGateEnforcesRackCapsAndRollsBackOnDownstreamLeaseConflict) {
+	Ledger ledger;
+	causality::HierarchicalLimits limits;
+	limits.cluster = 3;
+	limits.rack = 2;
+	limits.tenant_in_cluster = 4;
+	limits.host = 1;
+	coordinator::FencedGrantStore store("epoch-1", limits, 20'000'000'000LL, 1'000'000'000LL);
+
+	PlanQuota quota(4, &ledger, "ns");
+	quota.attach_storm_grants(&store, "cluster-a", [](std::string_view host) {
+		return host.starts_with("r0-") ? std::string("rack-0") : std::string("rack-1");
+	});
+
+	const int64_t now = 1'000'000'000LL;
+	const int64_t until = now + 10'000'000'000LL;
+	EXPECT_GT(quota.reserve("tenant", "job-1", "r0-h1", "p1", 10, now, until), 0u);
+	EXPECT_GT(quota.reserve("tenant", "job-2", "r0-h2", "p2", 10, now, until), 0u);
+	EXPECT_EQ(quota.reserve("tenant", "job-3", "r0-h3", "p3", 10, now, until), 0u);
+
+	ledger.conflict = true;
+	EXPECT_EQ(quota.reserve("tenant", "job-3", "r1-h1", "p4", 10, now, until), 0u);
+	ledger.conflict = false;
+	EXPECT_GT(quota.reserve("tenant", "job-4", "r1-h2", "p5", 10, now, until), 0u);
+}
+
+TEST(PlanQuota, HierarchicalStormGateFencesReallocationUntilWithdrawalConfirmed) {
+	causality::HierarchicalLimits limits;
+	limits.cluster = 4;
+	limits.rack = 2;
+	limits.tenant_in_cluster = 4;
+	limits.host = 1;
+	coordinator::FencedGrantStore store("epoch-1", limits, 20'000'000'000LL, 2'000'000'000LL);
+
+	PlanQuota quota(4);
+	quota.attach_storm_grants(&store, "cluster-a", [](std::string_view) { return std::string("rack-0"); });
+
+	const int64_t now = 1'000'000'000LL;
+	const int64_t until = now + 10'000'000'000LL;
+	const auto f1 = quota.reserve("tenant", "job-1", "h1", "plan-1", 20, now, until);
+	const auto f2 = quota.reserve("tenant", "job-2", "h2", "plan-2", 20, now, until);
+	ASSERT_GT(f1, 0u);
+	ASSERT_GT(f2, 0u);
+
+	const auto ref1 = causality::fenced_plan_id(sha256_hex("plan-1"), f1 * 2);
+	ASSERT_GT(quota.revoke("tenant", "job-1", "h1", ref1, now + 1), 0u);
+	EXPECT_EQ(quota.reserve("tenant", "job-3", "h3", "plan-3", 20, now + 2, until), 0u);
+
+	EXPECT_TRUE(quota.confirm_withdrawn("tenant", "job-1", "h1", now + 3));
+	EXPECT_GT(quota.reserve("tenant", "job-3", "h3", "plan-3", 20, now + 4, until), 0u);
 }
 }  // namespace
 }  // namespace etrace::collector

@@ -29,3 +29,18 @@ Register one `world_all` group. For TP, supply equal-width `tp` groups partition
 * The three `reference_observer.Feed` roles use distinct write channels with the same trial, attempt and operation. Set `replay_digest` to the pinned configuration digest. Use the existing monitor before/after records. Emit one independent workload `reference` per rank with `consumed`, `measured`, `effect_ns` and `noise_ns`. The diagnosis feed emits `claim` rows with `rank` and `level`. The scorer checks exposure against measured effects and clock uncertainty. An injected delay can be completely masked.
 
 `membership_check.py PLAN DIRECTORY`, `cut_replay.py CUT CLOCK` and `receipt_diff.py PLAN ROOT RECEIPTS` can be run independently. Each attempt is one repetition. Pair independent launches by stratum using [the scale report](../../fleet/SCALE.md). Every report keeps release authorization disabled.
+
+## Paired DDP measurements
+
+Use a dedicated allocation and register three distinct runs with fresh run and attempt IDs. Keep placement, group membership, seed, versions, warmup, steps and monitoring mode fixed. Set `synchronized_steps=true`, `injection=none`, `delay_ms=0`, `target_ranks=[]` and `delay_step=0`. Select `gradient_as_bucket_view=false` for baseline, true for treatment and false again for rollback. The option changes only the benchmark's DDP wrapper. Every synchronized step starts after a barrier and CUDA synchronization and ends after optimizer completion and CUDA synchronization. These fenced steps measure controlled latency. Measure normal unfenced throughput separately.
+
+For dedicated multi-host GPU geometries outside the fixed scale stages, use `stage=GPU_TRIAL` with an independent device monitor. It accepts DDP, FSDP and TP, including three four-GPU hosts. Preserve the existing lease, group and topology validation. A GPU trial gives no scale-stage certification.
+
+Capture one raw JSONL row per rank per launch in the private observer bundle. Use distinct private NCCL log paths per run, host and PID. Keep the original event JSONL, manifests, protocol observations and fixed-revision Query HTTP responses. Have the independent observer seal each JSONL digest before analysis. Use the resulting three pins in launch order.
+
+```sh
+python3 benchmark/diagnosis/multihost/training_effect.py baseline.jsonl treatment.jsonl rollback.jsonl \
+  --sha256 "$BASELINE_SHA" "$TREATMENT_SHA" "$ROLLBACK_SHA" --output effect.json
+```
+
+The metric is the maximum rank duration at each aligned step. Signed savings equal baseline minus treatment. Rollback drift equals rollback minus baseline. The audit rejects missing, duplicated or stale ranks and changes to workload, placement, group, runtime or final loss outside tolerance. It preserves negative savings and never approves a release. One triple yields one descriptive pair. Use independently launched, counterbalanced training and holdout pairs with the existing [intervention review](../intervention_review.py) before claiming a benefit. CPU Gloo checks exercise the DDP code path only.

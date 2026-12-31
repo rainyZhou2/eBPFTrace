@@ -85,3 +85,29 @@ class Training(unittest.TestCase):
         lease["independent_device_monitor"] = False
         with self.assertRaisesRegex(ValueError, "monitor"):
             validate_lease(lease, workload, 30, time.time_ns())
+
+
+class PairedDeployment(unittest.TestCase):
+    def test_forbid_bucket_change_without_synchronized_uninjected_ddp(self):
+        for bad in (dict(strategy="FSDP"), dict(synchronized_steps=False), dict(gradient_as_bucket_view=1),
+                    dict(delay_step=-1)):
+            workload, lease = allocation(2)
+            workload.update(synchronized_steps=True, gradient_as_bucket_view=True)
+            workload.update(bad)
+            lease["workload_digest"] = digest(encoded(workload))
+            with self.assertRaises(ValueError):
+                validate_lease(lease, workload, 60, time.time_ns())
+
+    def test_three_host_four_card_trials_remain_separate_from_scale_stages(self):
+        workload, lease = allocation(2)
+        workload.update(stage="GPU_TRIAL", synchronized_steps=True, gradient_as_bucket_view=False)
+        workload["job"].update(expected_world_size=12, hosts=3, physical_gpus_per_host=4)
+        lease["ranks"] = lease["ranks"][:12]
+        for i, row in enumerate(lease["ranks"]):
+            row.update(node_uid=f"n{i//4}", boot_id=f"boot{i//4}", local_rank=i%4)
+        lease["groups"][0]["ranks"] = list(range(12))
+        lease["workload_digest"] = digest(encoded(workload))
+        validate_lease(lease, workload, 60, time.time_ns())
+        lease["independent_device_monitor"] = False
+        with self.assertRaises(ValueError):
+            validate_lease(lease, workload, 60, time.time_ns())

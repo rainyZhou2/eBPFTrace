@@ -69,7 +69,9 @@ def layout(groups, workload, rank):
     return Layout(strategy, tensor[replica].index(rank), replica, width, groups, memberships)
 
 
-def training_model(torch, dist, device, topology, seed, timeout):
+def training_model(torch, dist, device, topology, seed, timeout, *, gradient_as_bucket_view=False):
+    require(type(gradient_as_bucket_view) is bool and (not gradient_as_bucket_view or topology.strategy == "DDP"),
+            "bucket views require DDP")
     rank = dist.get_rank()
     local_groups = {}
     # All processes construct every subgroup in one deterministic order.
@@ -96,6 +98,7 @@ def training_model(torch, dist, device, topology, seed, timeout):
             model,
             device_ids=[device.index] if device.type == "cuda" else None,
             process_group=local_groups.get("dp"),
+            gradient_as_bucket_view=gradient_as_bucket_view,
         )
     torch.manual_seed(seed + topology.replica)
     return model, local_groups.get("tp")

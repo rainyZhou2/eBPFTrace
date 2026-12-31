@@ -13,7 +13,12 @@ from multihost.training import GPU_HOSTS
 from allocation import read_json
 from assurance import cli, config, digest, encoded, identity, number, require, save, sha, token
 
-STAGES = {f"H{i}" for i in range(7)} | set(GPU_HOSTS)
+STAGES = {f"H{i}" for i in range(7)} | set(GPU_HOSTS) | {"GPU_TRIAL"}
+
+
+def delay_step(workload):
+    fallback = None if workload["delay_ms"] else 0
+    return number(workload.get("delay_step", fallback), "injection step", 0, workload["steps"] - 1)
 
 
 def validate_lease(lease, workload, duration, now):
@@ -52,6 +57,17 @@ def validate_lease(lease, workload, duration, now):
         "target outside job",
     )
     hosts = workload["job"]["hosts"]
+    synchronized = workload.get("synchronized_steps", False)
+    require(type(synchronized) is bool, "invalid step synchronization")
+    if synchronized:
+        delay_step(workload)
+    if "gradient_as_bucket_view" in workload:
+        require(type(workload["gradient_as_bucket_view"]) is bool and synchronized
+                and workload["strategy"] == "DDP" and not delay, "invalid paired DDP workload")
+    if workload["stage"] == "GPU_TRIAL":
+        require(lease.get("independent_device_monitor") is True and synchronized
+                and workload["strategy"] in ("DDP", "FSDP", "TP") and hosts >= 2
+                and 1 <= workload["job"]["physical_gpus_per_host"] <= 16, "invalid GPU trial")
     if workload["stage"] in GPU_HOSTS:
         require(
             hosts == GPU_HOSTS[workload["stage"]] and workload["job"]["physical_gpus_per_host"] == 8,

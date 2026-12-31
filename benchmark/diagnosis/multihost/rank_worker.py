@@ -12,7 +12,7 @@ import time
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from allocation import read_json
 from assurance import cli, digest, encoded, number, parse, read, require, save
-from multihost.plan import validate_lease
+from multihost.plan import delay_step, validate_lease
 from multihost.training import GPU_HOSTS, layout, train_loss, training_model, visible_entry
 
 
@@ -41,7 +41,8 @@ def run(lease, manifest, output):
     validate_lease(lease, workload, timeout, time.time_ns())
     require(
         manifest["allocation_digest"] == digest(encoded(lease))
-        and (workload["stage"] in GPU_HOSTS or (workload["stage"] == "H2" and workload["strategy"] == "DDP"))
+        and (workload["stage"] in GPU_HOSTS or workload["stage"] == "GPU_TRIAL"
+             or (workload["stage"] == "H2" and workload["strategy"] == "DDP"))
         and (workload["injection"] != "before_collective" or workload["strategy"] == "TP"),
         "unsupported training configuration",
     )
@@ -64,14 +65,15 @@ def run(lease, manifest, output):
     torch.cuda.set_device(local)
     require(torch.cuda.device_count() == workload["job"]["physical_gpus_per_host"], "device count changed")
     device = torch.device("cuda", local)
-    step = number(workload["delay_step"], "injection step", 0, workload["steps"] - 1)
+    step = delay_step(workload)
     spans, timings = [], []
     deadline = time.monotonic() + timeout
     dist.init_process_group(backend="nccl", timeout=timedelta(seconds=timeout))
     try:
         require(dist.get_rank() == rank and dist.get_world_size() == world, "unexpected training group")
         model, tensor_group = training_model(
-            torch, dist, device, topology, workload["workload_seed"], timeout
+            torch, dist, device, topology, workload["workload_seed"], timeout,
+            gradient_as_bucket_view=workload.get("gradient_as_bucket_view", False),
         )
         optimizer = torch.optim.SGD(model.parameters(), lr=0.001)
         for i in range(-workload["warmup"], workload["steps"]):
@@ -83,6 +85,9 @@ def run(lease, manifest, output):
                     time.sleep(workload["delay_ms"] / 1000)
                     spans.append(dict(stage=stage, step=i, begin_ns=begin, end_ns=time.monotonic_ns()))
 
+            if workload.get("synchronized_steps"):
+                dist.barrier(device_ids=[local])
+                torch.cuda.synchronize(device)
             begin = time.monotonic_ns()
             optimizer.zero_grad(set_to_none=True)
             data = torch.randn(128, 256, device=device)
@@ -128,6 +133,8 @@ def run(lease, manifest, output):
             clock_domain="host_monotonic",
             release_eligible=False,
         )
+        if workload.get("synchronized_steps"):
+            result.update(backend=dist.get_backend(), workload=workload, final_loss=loss.item())
         save(output, result)
     finally:
         dist.destroy_process_group()

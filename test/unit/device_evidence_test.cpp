@@ -903,6 +903,220 @@ TEST_F(DeviceEvidence, MaskedIsZeroMissingOrSampledSealUnknown) {
 	input.mutable_events()->DeleteSubrange(5, 1);
 	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
 }
+class NativeNcclEvidence : public DeviceEvidence {
+protected:
+	void SetUp() override {
+		DeviceEvidence::SetUp();
+		for (auto& event : *input.mutable_events()) {
+			event.set_provider("etrace-nccl");
+			event.set_contract_revision(1);
+			auto* c = event.mutable_collective();
+			c->set_rank_space(v1::RANK_LOCAL);
+			c->set_sequence_namespace("nccl_v5:AllReduce");
+			c->mutable_operation()->set_name("AllReduce");
+			c->set_phase_origin("nccl_proxy_callback");
+			stamp(event.mutable_stamp(), 50);
+			event.mutable_stamp()->set_domain("unix_proxy");
+			event.mutable_stamp()->set_uncertainty_ns(46);
+		}
+		for (int i = 0; i < 2; ++i)
+			seal_rank(i);
+		auto& block = add("proof0", 3, 10, "etrace-device-coverage");
+		block.set_contract_revision(1);
+		block.set_capture_ref("nccl-wait-v1:" + sha256_hex("observation"));
+		auto& stall = *block.mutable_device_stall();
+		*stall.mutable_device() = gpu;
+		*stall.mutable_physical_device() = gpu;
+		*stall.mutable_upstream_phase() = input.events(1).id();
+		*stall.mutable_blocked_phase() = input.target();
+		stall.set_evidence_version(1);
+		stall.set_interval_kind(v1::DeviceStall::PROTOCOL_BLOCKED);
+		stamp(stall.mutable_end(), 90);
+		for (auto seq : {1, 2}) {
+			auto* ref = stall.add_coverage_refs();
+			ref->set_source_instance("proof0");
+			ref->set_sequence(seq);
+		}
+		for (auto index : {1, 2, 0})
+			*stall.add_blocker_refs() = input.events(index).id();
+		for (const auto& id : kernels)
+			*stall.add_blocker_refs() = id;
+		for (const auto& event : input.events())
+			ASSERT_TRUE(valid(event)) << event.id().DebugString();
+	}
+	std::vector<v1::EventId> kernels;
+	void seal_rank(int i) {
+		auto& ready = *input.mutable_events(i);
+		const auto device = ready.collective().device();
+		const auto host = ready.host_id();
+		const auto suffix = std::to_string(i);
+		const auto source = "activities" + suffix, session = "session" + suffix, attestor = "proof" + suffix;
+		budget.device_sources.push_back({"job", host, "gpu0", 1, source, 3, attestor});
+		budget.device_sources.back().contexts = {22};
+		auto& scope = *ready.mutable_execution_scope();
+		scope.set_host_boot_id("boot");
+		scope.set_host_tgid(11);
+		scope.set_namespace_tgid(1);
+		scope.set_pid_namespace(77);
+		auto& proc = *scope.mutable_process();
+		proc.set_kind("process");
+		proc.set_scope(host);
+		proc.set_opaque_id("boot:11");
+		proc.set_generation(9);
+		*scope.mutable_device() = device;
+		if (!i)
+			*input.mutable_events(2)->mutable_execution_scope() = scope;
+		auto& token = *ready.add_resources();
+		token.set_kind("cuda_external");
+		token.set_generation(1);
+		token.set_scope(host);
+		token.set_opaque_id("101");
+		auto& sync = add(session, 1, 96, "etrace-cupti");
+		sync.set_host_id(host);
+		sync.mutable_activity()->set_activity_kind("cuda_sync");
+		stamp(sync.mutable_activity()->mutable_end(), 99);
+		auto& context = *sync.add_resources();
+		context.set_kind("cuda_context");
+		context.set_scope(host);
+		context.set_opaque_id(session + ":22");
+		context.set_generation(1);
+		*sync.mutable_execution_scope() = scope;
+		sync.mutable_execution_scope()->clear_device();
+		*sync.mutable_execution_scope()->mutable_context() = context;
+		std::string records;
+		int count = i ? 1 : 2;
+		for (int j = 0; j < count; ++j) {
+			auto& work = add(source, j + 1, j ? 25 : (i ? 90 : 10), "etrace-cupti");
+			work.set_host_id(host);
+			*work.add_resources() = device;
+			*work.add_resources() = context;
+			*work.mutable_execution_scope() = sync.execution_scope();
+			*work.mutable_execution_scope()->mutable_device() = device;
+			*work.mutable_execution_scope()->mutable_physical_device() = device;
+			work.mutable_activity()->set_activity_kind(j ? "cuda_kernel" : "cuda_nccl_kernel");
+			stamp(work.mutable_activity()->mutable_end(), j ? 35 : 95);
+			if (!j) {
+				*work.add_resources() = token;
+				kernels.push_back(work.id());
+			}
+			records += activity_record(work);
+		}
+		auto& beat = heartbeat(session, 2, source, count, 99);
+		beat.set_host_id(host);
+		*beat.mutable_resources(0) = device;
+		*beat.mutable_execution_scope() = scope;
+		*beat.mutable_execution_scope()->mutable_physical_device() = device;
+		for (auto seq : {1, 2}) {
+			auto& e = add(attestor, seq, seq == 1 ? 1 : 100, "etrace-device-coverage");
+			e.set_host_id(host);
+			auto& m = *e.mutable_coverage_manifest();
+			m.set_source(source);
+			m.set_epoch(3);
+			m.set_exclusive(true);
+			*m.mutable_scope() = device;
+			for (auto name : {"compute", "copy", "communication"})
+				m.add_classes(name);
+			m.set_first_seq(1);
+			auto* ctx = m.add_contexts();
+			ctx->set_id(22);
+			*ctx->mutable_completion() = sync.id();
+			m.set_close_kind(seq == 1 ? v1::CoverageManifest::OPEN
+			                          : v1::CoverageManifest::NATURAL_COMPLETION);
+			if (seq == 2) {
+				m.set_last_seq(count);
+				m.set_event_count(count);
+				m.set_digest(sha256_hex(records));
+				stamp(m.mutable_watermark(), 99);
+			}
+		}
+	}
+};
+
+TEST_F(NativeNcclEvidence, IntersectsSealedDeviceTimeAndMasksIndependentCompute) {
+	const auto d = solve(input, budget);
+	ASSERT_TRUE(d.has_peer_gpu_impact_ns()) << d.DebugString();
+	EXPECT_EQ(d.peer_gpu_impact_ns(), 70u);
+	EXPECT_EQ(d.peer_gpu_impact_upper_ns(), 70u);
+	for (const auto& id : kernels)
+		EXPECT_TRUE(std::ranges::any_of(d.coverage_assessments(0).evidence_refs(),
+		                                [&](const auto& ref) { return key(ref) == key(id); }));
+}
+
+TEST_F(NativeNcclEvidence, MissingOrAmbiguousRemoteEvidenceNeverCertifiesAnInterval) {
+	for (int fault = 0; fault < 12; ++fault) {
+		auto copy = input;
+		auto& obs = *copy.mutable_events(copy.events_size() - 1);
+		auto& remote = *copy.mutable_events(1);
+		switch (fault) {
+			case 0:
+				obs.clear_capture_ref();
+				break;
+			case 1:
+				obs.mutable_device_stall()->mutable_blocker_refs(4)->set_sequence(2);
+				break;
+			case 2:
+				remote.mutable_execution_scope()->mutable_process()->set_generation(11);
+				break;
+			case 3:
+				remote.mutable_resources(1)->set_opaque_id("other");
+				break;
+			case 4:
+				copy.mutable_events()->RemoveLast();
+				break;
+			case 5:
+				copy.mutable_events()->DeleteSubrange(copy.events_size() - 2, 1);
+				break;
+			case 6:
+				obs.mutable_stamp()->set_normalized_ns(12);
+				obs.mutable_stamp()->set_raw_ns(12);
+				break;
+			case 7:
+				remote.mutable_collective()->set_attempt(2);
+				break;
+			case 8:
+				*remote.add_resources() = remote.resources(1);
+				break;
+			case 9:
+				obs.set_capture_ref("nccl-wait-v1:" + std::string(64, 'X'));
+				break;
+			case 10:
+				remote.mutable_stamp()->set_uncertainty_ns(2);
+				break;
+			case 11:
+				obs.mutable_device_stall()->mutable_blocker_refs(2)->set_sequence(2);
+				break;
+		}
+		EXPECT_FALSE(solve(copy, budget).has_peer_gpu_impact_ns()) << fault;
+	}
+}
+
+TEST_F(NativeNcclEvidence, DuplicateDeliveryIsIdempotentButConflictingIdentityIsRejected) {
+	const auto proof = input.events(input.events_size() - 1);
+	*input.add_events() = proof;
+	const auto result = solve(input, budget);
+	EXPECT_EQ(result.peer_gpu_impact_ns(), 70u);
+	EXPECT_EQ(result.coverage().duplicate_events(), 1u);
+	input.mutable_events(input.events_size() - 1)->set_capture_ref("nccl-wait-v1:" + sha256_hex("changed"));
+	EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns());
+}
+
+TEST_F(NativeNcclEvidence, AConcurrentUnresolvedKernelSurvivesTheLocalWitness) {
+	auto& second = *input.mutable_events(5);
+	ASSERT_EQ(second.activity().activity_kind(), "cuda_kernel");
+	second.mutable_activity()->set_activity_kind("cuda_nccl_kernel");
+	auto* manifest = input.mutable_events(8)->mutable_coverage_manifest();
+	manifest->set_digest(sha256_hex(activity_record(input.events(4)) + activity_record(second)));
+	const auto result = solve(input, budget);
+	EXPECT_FALSE(result.has_peer_gpu_impact_ns());
+	ASSERT_EQ(result.coverage_assessments_size(), 1);
+	const auto& assessment = result.coverage_assessments(0);
+	EXPECT_EQ(assessment.state(), "PARTIAL");
+	EXPECT_TRUE(std::ranges::any_of(assessment.intervals(), [](const auto& span) {
+		return span.kind() == v1::CoverageAssessment::UNVERIFIED && span.begin_ns() == 25 &&
+		       span.end_ns() == 35;
+	}));
+}
+
 TEST_F(DeviceEvidence, MissingTailMalformedCountOrUnclassifiedKernelCannotProveLoss) {
 	activity(1, 10, 95, "cuda_nccl_kernel");
 	attest();

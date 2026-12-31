@@ -9,18 +9,27 @@
 
 namespace etrace::causality {
 
-void merge_slices(TimeSlices& slices) {
+namespace {
+void merge_slices_with_overlap(TimeSlices& slices, TimeSlices* overlap) {
 	std::ranges::sort(slices);
 	size_t count = 0;
 	for (const auto& interval : slices) {
 		if (interval.first >= interval.second)
 			continue;
-		if (count && interval.first <= slices[count - 1].second)
-			slices[count - 1].second = std::max(slices[count - 1].second, interval.second);
-		else
+		if (count && interval.first <= slices[count - 1].second) {
+			auto& stop = slices[count - 1].second;
+			if (overlap && interval.first < stop)
+				overlap->emplace_back(interval.first, std::min(stop, interval.second));
+			stop = std::max(stop, interval.second);
+		} else
 			slices[count++] = interval;
 	}
 	slices.resize(count);
+}
+}  // namespace
+
+void merge_slices(TimeSlices& slices) {
+	merge_slices_with_overlap(slices, nullptr);
 }
 
 namespace {
@@ -252,10 +261,11 @@ std::string_view verify_stream(DeviceCoverage& coverage, CoverageStream& stream,
 		                                                                             : "communication";
 		if (!classes.contains(activity_class))
 			return "activity_class_conflict";
-		if (kind == "cuda_nccl_kernel")
+		if (kind == "cuda_nccl_kernel") {
+			coverage.nccl_kernels.insert(key(e.id()));
 			coverage.opaque.emplace_back(from->earliest, to->latest);
-		else if (kind == "cuda_kernel" || kind == "cuda_memcpy" || kind == "cuda_memset" ||
-		         kind == "communication_progress") {
+		} else if (kind == "cuda_kernel" || kind == "cuda_memcpy" || kind == "cuda_memset" ||
+		           kind == "communication_progress") {
 			coverage.work.emplace_back(from->earliest, to->latest);
 			coverage.inner_work.emplace_back(from->latest, to->earliest);
 			if (kind == "cuda_kernel") {
@@ -295,6 +305,7 @@ bool merge_verified(DeviceCoverage& device, DeviceCoverage& source) {
 			return false;
 	std::erase_if(device.classes, [&](auto name) { return !source.classes.contains(name); });
 	device.proof.insert(device.proof.end(), source.proof.begin(), source.proof.end());
+	device.nccl_kernels.merge(source.nccl_kernels);
 	if (!source.partial_issue.empty())
 		device.partial_issue = source.partial_issue;
 	for (auto field : kCoverageSlices) {
@@ -526,7 +537,9 @@ void verify_page(const CoveragePage& page, const v1::WindowInput& input, const W
 			d.unknown.emplace_back(cursor, input.end_ns());
 		}
 		for (auto field : kCoverageSlices)
-			merge_slices(d.*field);
+			merge_slices_with_overlap(d.*field,
+			                          field == &DeviceCoverage::opaque ? &d.concurrent_nccl : nullptr);
+		merge_slices(d.concurrent_nccl);
 	}
 }
 }  // namespace

@@ -33,7 +33,8 @@ struct DeviceCoverage {
 	TimeSlices unknown, expired;
 	std::set<std::string_view> classes{"compute", "copy", "communication"};
 	std::string_view partial_issue;
-	TimeSlices opaque;
+	TimeSlices opaque, concurrent_nccl;
+	std::set<EventKey> nccl_kernels;
 	std::string_view issue;
 	bool conflict = false;
 };

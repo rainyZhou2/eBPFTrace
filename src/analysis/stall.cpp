@@ -1,6 +1,7 @@
 #include "analysis/stall.h"
 
 #include "analysis/device_coverage.h"
+#include "analysis/nccl_evidence.h"
 #include "causality/window.h"
 
 #include <algorithm>
@@ -127,6 +128,11 @@ struct Latest {
 
 struct Gate {
 	Events by_id;
+	std::map<EventKey, NcclBinding> kernels;
+	const v1::ClockStamp& arrival(const v1::Event& ready) const {
+		auto binding = kernels.find(key(ready.id()));
+		return binding == kernels.end() ? ready.stamp() : binding->second.kernel->stamp();
+	}
 	std::map<uint32_t, const v1::Event*> ready;
 	Latest lo, hi;
 	bool bounded = true;
@@ -227,43 +233,9 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 		evidence.insert(key(marker->id()));
 		*assessment.add_evidence_refs() = marker->id();
 	}
-	const bool opaque = intersects(coverage.opaque, outer);
-	const bool missing = intersects(coverage.unknown, outer);
-	const bool expired = intersects(coverage.expired, outer);
-	if (outer == requested && !missing && !expired)
-		for (auto name : coverage.classes)
-			if (!opaque || name != "communication")
-				assessment.add_verified_classes(std::string(name));
-	if (coverage.classes.size() != 3)
-		return fail("incomplete_activity_classes");
-	Intervals holes;
-	auto include = [&](const Intervals& slices) {
-		auto it = std::ranges::upper_bound(slices, outer.first, {}, &Interval::second);
-		for (; it != slices.end() && it->first < outer.second; ++it) {
-			if (!scans)
-				return false;
-			--scans;
-			holes.emplace_back(std::max(outer.first, it->first), std::min(outer.second, it->second));
-		}
-		return true;
-	};
-	if (opaque)
-		assessment.add_reason_codes("communication_progress_unknown");
-	if (missing)
-		assessment.add_reason_codes(coverage.partial_issue.empty() ? "incomplete_device_window"
-		                                                           : std::string(coverage.partial_issue));
-	if (expired)
-		assessment.add_reason_codes("heartbeat_expired");
-	if (!include(coverage.opaque) || !include(coverage.unknown) || !include(coverage.expired))
-		return fail("activity_budget_exhausted");
-	merge_slices(holes);
-	auto cursor = outer.first;
-	for (auto gap : holes) {
-		record_interval(assessment, Assessment::COVERED, {cursor, gap.first});
-		record_interval(assessment, Assessment::UNVERIFIED, gap);
-		cursor = gap.second;
-	}
-	record_interval(assessment, Assessment::COVERED, {cursor, outer.second});
+	const bool native = done.provider() == "etrace-nccl";
+	bool native_wait = false;
+	std::set<EventKey> additional;
 	Intervals waits, possible;
 	for (auto* event : blocked) {
 		const auto& s = event->device_stall();
@@ -315,7 +287,33 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 		const auto& device = upstream->second->collective().device();
 		if (!stable(device) || device.scope() != upstream->second->host_id() || key(device) == key(s.device()))
 			return fail("unverified_peer_device");
-		const auto peer_ready = time_range(upstream->second->stamp());
+		if (native) {
+			const auto local = gate.kernels.find(key(match->second->id()));
+			const auto peer = gate.kernels.find(peer_id);
+			if (local == gate.kernels.end() || peer == gate.kernels.end())
+				return fail("missing_nccl_kernel_binding");
+			if (!matches_nccl_wait(*event, done, local->second, peer->second, *from, *to))
+				return fail("nccl_protocol_conflict", "CONFLICT");
+			native_wait = true;
+			const auto& proof = peer->second.coverage->proof;
+			if (proof.size() + 5 > scans)
+				return fail("activity_budget_exhausted");
+			scans -= proof.size() + 5;
+			auto retain = [&](const auto& ref) {
+				if (additional.insert(key(ref)).second) {
+					evidence.insert(key(ref));
+					*assessment.add_evidence_refs() = ref;
+				}
+			};
+			for (const auto& ref : s.blocker_refs())
+				retain(ref);
+			for (const auto* marker : proof)
+				retain(marker->id());
+		} else if (s.blocker_refs_size() && (s.blocker_refs_size() != 2 || key(s.blocker_refs(0)) != peer_id ||
+		                                     key(s.blocker_refs(1)) != key(done.id()))) {
+			return fail("invalid_blocker_binding", "CONFLICT");
+		}
+		const auto peer_ready = time_range(gate.arrival(*upstream->second));
 		const auto begin = std::max(inner.first, from->latest);
 		const auto finish = std::min({inner.second, to->earliest, peer_ready->earliest});
 		const auto lo = std::max(outer.first, from->earliest);
@@ -331,10 +329,51 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 		*assessment.add_evidence_refs() = event->id();
 		evidence.insert(key(event->id()));
 	}
-	if (possible.empty())
-		return fail("missing_protocol_blocker");
 	merge_slices(waits);
 	merge_slices(possible);
+	// The native candidate lies inside its bound kernel. Other kernels remain opaque even during a verified wait.
+	const auto& uncertain = native_wait ? coverage.concurrent_nccl : coverage.opaque;
+	Intervals holes;
+	if (native_wait && !subtract({outer}, waits, holes, scans, nullptr))
+		return fail("activity_budget_exhausted");
+	const bool opaque = !holes.empty() || intersects(uncertain, outer);
+	const bool missing = intersects(coverage.unknown, outer);
+	const bool expired = intersects(coverage.expired, outer);
+	if (outer == requested && !missing && !expired)
+		for (auto name : coverage.classes)
+			if (!opaque || name != "communication")
+				assessment.add_verified_classes(std::string(name));
+	if (coverage.classes.size() != 3)
+		return fail("incomplete_activity_classes");
+	auto include = [&](const Intervals& slices) {
+		auto it = std::ranges::upper_bound(slices, outer.first, {}, &Interval::second);
+		for (; it != slices.end() && it->first < outer.second; ++it) {
+			if (!scans)
+				return false;
+			--scans;
+			holes.emplace_back(std::max(outer.first, it->first), std::min(outer.second, it->second));
+		}
+		return true;
+	};
+	if (opaque)
+		assessment.add_reason_codes("communication_progress_unknown");
+	if (missing)
+		assessment.add_reason_codes(coverage.partial_issue.empty() ? "incomplete_device_window"
+		                                                           : std::string(coverage.partial_issue));
+	if (expired)
+		assessment.add_reason_codes("heartbeat_expired");
+	if (!include(uncertain) || !include(coverage.unknown) || !include(coverage.expired))
+		return fail("activity_budget_exhausted");
+	merge_slices(holes);
+	auto cursor = outer.first;
+	for (auto gap : holes) {
+		record_interval(assessment, Assessment::COVERED, {cursor, gap.first});
+		record_interval(assessment, Assessment::UNVERIFIED, gap);
+		cursor = gap.second;
+	}
+	record_interval(assessment, Assessment::COVERED, {cursor, outer.second});
+	if (possible.empty())
+		return fail("missing_protocol_blocker");
 	if (!holes.empty()) {
 		Intervals known, potential;
 		if (!subtract(waits, holes, known, scans, nullptr) ||
@@ -420,6 +459,7 @@ void progress_service(v1::Diagnosis& out, const Events& events, std::map<Resourc
 void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Window& window, std::set<EventKey>& evidence,
               const SolveBudget& budget) {
 	const auto& events = window.events;
+	auto coverage = verify_device_coverage(input, window, budget);
 	std::map<std::string_view, Gate> indexed;
 	for (const auto& node : out.aggregate_nodes()) {
 		if (!node.complete() || node.predicate() != v1::ALL)
@@ -440,11 +480,19 @@ void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Window& wi
 				gate.bounded = false;
 				break;
 			}
+			if (ready->provider() == "etrace-nccl") {
+				auto device = coverage.find(key(ready->collective().device()));
+				if (device != coverage.end()) {
+					if (auto binding = bind_nccl(window, *ready, device->second)) {
+						gate.kernels.emplace(found->first, *binding);
+						at = time_range(binding->kernel->stamp());
+					}
+				}
+			}
 			gate.lo.add(ready, at->earliest);
 			gate.hi.add(ready, at->latest);
 		}
 	}
-	auto coverage = verify_device_coverage(input, window, budget);
 	progress_service(out, events, coverage);
 	Blockers blockers;
 	for (const auto& [_, e] : events)
@@ -489,7 +537,15 @@ void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Window& wi
 			continue;
 		}
 		const auto* ready = local->second;
-		const auto start = *time_range(ready->stamp());
+		const auto start = *time_range(gate.arrival(*ready));
+		const auto callback_finish = *finish;
+		const auto binding = gate.kernels.find(key(ready->id()));
+		if (binding != gate.kernels.end()) {
+			const auto end = *time_range(binding->second.kernel->activity().end());
+			if (end.earliest >= finish->earliest && end.latest <= finish->latest &&
+			    same_process(done.execution_scope(), ready->execution_scope()))
+				finish = end;
+		}
 		auto& assessment = *out.add_coverage_assessments();
 		*assessment.mutable_target() = done.id();
 		*assessment.mutable_scope() = c.device();
@@ -502,13 +558,17 @@ void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Window& wi
 		}
 		auto& duration = claim(out, done, "collective_elapsed_ns", "L0");
 		*duration.add_evidence_refs() = ready->id();
-		measure(duration, positive(start.latest, finish->earliest), positive(start.earliest, finish->latest));
+		const auto callback = *time_range(ready->stamp());
+		measure(duration, positive(callback.latest, callback_finish.earliest),
+		        positive(callback.earliest, callback_finish.latest));
 		const Interval inner{start.latest, std::min(peer_lo, finish->earliest)};
 		const Interval outer{start.earliest, std::min(peer_hi, finish->latest)};
 		record_interval(assessment, Assessment::CANDIDATE, outer);
 		auto& candidate = claim(out, done, "peer_arrival_delay_ns", "L1");
 		candidate.set_aggregate_id(edge.prerequisite().aggregate_id());
 		*candidate.add_evidence_refs() = ready->id();
+		if (binding != gate.kernels.end())
+			*candidate.add_evidence_refs() = binding->second.kernel->id();
 		measure(candidate, positive(inner.first, inner.second), positive(outer.first, outer.second));
 		auto& loss = claim(out, done, "exposed_wait_ns", "");
 		loss.set_aggregate_id(edge.prerequisite().aggregate_id());

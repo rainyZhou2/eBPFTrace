@@ -1,8 +1,12 @@
 #include "causality/replay.h"
 #include "causality/replay_evidence.h"
 
+#include <google/protobuf/io/coded_stream.h>
+#include <google/protobuf/io/zero_copy_stream_impl_lite.h>
+
 #include <algorithm>
 #include <format>
+#include <map>
 #include <set>
 
 #include "causality/incremental.h"
@@ -68,7 +72,19 @@ using Pool = std::pair<std::string_view, ResourceKey>;
 struct Scenario {
 	Adjustments reductions;
 	std::map<size_t, size_t> capacities;
+	auto operator<=>(const Scenario&) const = default;
 };
+
+std::string deterministic_policy_digest(const v1::SolverPolicy& policy) {
+	std::string bytes;
+	{
+		google::protobuf::io::StringOutputStream output(&bytes);
+		google::protobuf::io::CodedOutputStream wire(&output);
+		wire.SetSerializationDeterministic(true);
+		(void)policy.SerializeToCodedStream(&wire);
+	}
+	return sha256_hex(bytes);
+}
 
 struct Model {
 	std::vector<ResourcePoolSpec> pools;
@@ -429,8 +445,77 @@ struct Interventions {
 	}
 };
 
-bool effects(Model& model, const Interventions& interventions, const std::vector<v1::Intervention>& changes,
-             uint64_t baseline, uint64_t joint, v1::Simulation& output, const SolveBudget& budget) {
+struct ScenarioCacheKey {
+	Scenario scenario;
+	std::string expanded_targets_digest;
+	uint64_t revision = 0;
+	std::string model_name;
+	std::string policy_digest;
+	auto operator<=>(const ScenarioCacheKey&) const = default;
+};
+
+struct CachedScenarioRun {
+	std::optional<uint64_t> duration;
+	std::vector<uint64_t> finishes;
+	bool has_finishes = false;
+	std::string failure_status;
+};
+
+struct ScenarioEvaluator {
+	Model& model;
+	std::string expanded_targets_digest;
+	uint64_t revision = 0;
+	std::string model_name;
+	std::string policy_digest;
+	JointReplayStats* stats = nullptr;
+	std::map<ScenarioCacheKey, CachedScenarioRun> cache;
+
+	std::optional<uint64_t> run(const Scenario& scenario, const SolveBudget& budget, v1::Simulation& output,
+	                            std::vector<uint64_t>* finishes = nullptr) {
+		if (stats)
+			++stats->total_scenario_requests;
+		if (budget.interrupted())
+			return {};
+		ScenarioCacheKey key{
+		        .scenario = scenario,
+		        .expanded_targets_digest = expanded_targets_digest,
+		        .revision = revision,
+		        .model_name = model_name,
+		        .policy_digest = policy_digest,
+		};
+		if (const auto it = cache.find(key); it != cache.end()) {
+			if (!finishes || it->second.has_finishes) {
+				if (stats)
+					++stats->cache_hits;
+				if (!it->second.duration && !it->second.failure_status.empty())
+					output.set_status(it->second.failure_status);
+				if (finishes && it->second.has_finishes)
+					*finishes = it->second.finishes;
+				return it->second.duration;
+			}
+		}
+		if (stats)
+			++stats->unique_model_runs;
+		const auto prev_status = output.status();
+		std::vector<uint64_t> captured;
+		const auto res = model.run(scenario, budget, output, finishes ? &captured : nullptr);
+		CachedScenarioRun entry;
+		entry.duration = res;
+		if (!res && output.status() != prev_status)
+			entry.failure_status = output.status();
+		if (finishes && res) {
+			entry.finishes = captured;
+			entry.has_finishes = true;
+			*finishes = std::move(captured);
+		}
+		cache[std::move(key)] = std::move(entry);
+		return res;
+	}
+};
+
+bool effects(ScenarioEvaluator& evaluator, const Interventions& interventions,
+             const std::vector<v1::Intervention>& changes, uint64_t baseline, uint64_t joint, v1::Simulation& output,
+             const SolveBudget& budget) {
 	const __int128 delta = static_cast<__int128>(baseline) - joint;
 	__int128 interaction = delta;
 	auto fits = [&](const __int128 value) {
@@ -451,7 +536,7 @@ bool effects(Model& model, const Interventions& interventions, const std::vector
 			Scenario item;
 			auto rest = interventions.joint;
 			if (changes[i].has_capacity()) {
-				const auto pool = model.pool_of.at(interventions.indices[i]);
+				const auto pool = evaluator.model.pool_of.at(interventions.indices[i]);
 				item.capacities.emplace(pool, changes[i].capacity());
 				rest.capacities.erase(pool);
 			} else {
@@ -460,8 +545,8 @@ bool effects(Model& model, const Interventions& interventions, const std::vector
 					rest.reductions.erase(idx);
 				}
 			}
-			const auto single = model.run(item, budget, output);
-			const auto others = model.run(rest, budget, output);
+			const auto single = evaluator.run(item, budget, output);
+			const auto others = evaluator.run(rest, budget, output);
 			if (!single || !others)
 				return false;
 			standalone = static_cast<__int128>(baseline) - *single;
@@ -485,7 +570,8 @@ bool effects(Model& model, const Interventions& interventions, const std::vector
 }
 
 v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Intervention>& changes,
-                      CalibrationCheck calibration, const SolveBudget& budget, bool use_window_measurement) {
+                      CalibrationCheck calibration, const SolveBudget& budget, bool use_window_measurement,
+                      JointReplayStats* stats) {
 	v1::Simulation simulation;
 	simulation.set_graph_revision(input.revision());
 	simulation.set_status("model_unvalidated");
@@ -553,8 +639,17 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 		calibration.observed_baseline_ns = distance(model.earliest, finish);
 	}
 	simulation.set_observed_baseline_ns(*calibration.observed_baseline_ns);
+	ScenarioEvaluator evaluator{
+	        .model = model,
+	        .expanded_targets_digest = simulation.expanded_targets_digest(),
+	        .revision = input.revision(),
+	        .model_name = simulation.model(),
+	        .policy_digest = deterministic_policy_digest(input.solver_policy()),
+	        .stats = stats,
+	        .cache = {},
+	};
 	std::vector<uint64_t> finishes;
-	const auto baseline = model.run({}, budget, simulation, &finishes);
+	const auto baseline = evaluator.run({}, budget, simulation, &finishes);
 	if (!baseline)
 		return simulation;
 	simulation.set_predicted_baseline_ns(*baseline);
@@ -564,13 +659,15 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 	}
 	const auto before = detail::gpu_busy_time(result, model.node_durations, finishes, {});
 	const auto baseline_finishes = finishes;
-	const auto scenario = model.run(interventions.joint, budget, simulation, &finishes);
+	const auto scenario = evaluator.run(interventions.joint, budget, simulation, &finishes);
 	if (!scenario)
 		return simulation;
 	simulation.set_scenario_ns(*scenario);
-	const auto slow = interventions.sensitivity ? model.run(interventions.minimum, budget, simulation) : scenario;
-	const auto fast = interventions.sensitivity ? model.run(interventions.maximum, budget, simulation) : scenario;
-	if (!slow || !fast || !effects(model, interventions, changes, *baseline, *scenario, simulation, budget)) {
+	const auto slow =
+	        interventions.sensitivity ? evaluator.run(interventions.minimum, budget, simulation) : scenario;
+	const auto fast =
+	        interventions.sensitivity ? evaluator.run(interventions.maximum, budget, simulation) : scenario;
+	if (!slow || !fast || !effects(evaluator, interventions, changes, *baseline, *scenario, simulation, budget)) {
 		simulation.clear_effects();
 		simulation.clear_scenario_ns();
 		return simulation;
@@ -617,8 +714,11 @@ v1::Simulation replay(const v1::WindowInput& input, const std::vector<v1::Interv
 }
 
 v1::Simulation checked_replay(const v1::WindowInput& input, const std::vector<v1::Intervention>& changes,
-                              const CalibrationCheck& calibration, const SolveBudget& budget, bool window) {
-	auto result = replay(input, changes, calibration, budget, window);
+                              const CalibrationCheck& calibration, const SolveBudget& budget, bool window,
+                              JointReplayStats* stats) {
+	if (stats)
+		*stats = {};
+	auto result = replay(input, changes, calibration, budget, window, stats);
 	if (budget.interrupted()) {
 		result.Clear();
 		result.set_graph_revision(input.revision());
@@ -634,14 +734,25 @@ v1::Simulation checked_replay(const v1::WindowInput& input, const std::vector<v1
 
 }  // namespace
 
+v1::Simulation simulate_with_stats(const v1::WindowInput& input, const std::vector<v1::Intervention>& changes,
+                                   const CalibrationCheck& calibration, JointReplayStats* stats,
+                                   const SolveBudget& budget) {
+	return checked_replay(input, changes, calibration, budget, false, stats);
+}
+
+v1::Simulation simulate_with_stats(const v1::WindowInput& input, const std::vector<v1::Intervention>& changes,
+                                   bool calibrated, JointReplayStats* stats, const SolveBudget& budget) {
+	return checked_replay(input, changes, CalibrationCheck{.calibrated = calibrated}, budget, true, stats);
+}
+
 v1::Simulation simulate(const v1::WindowInput& input, const std::vector<v1::Intervention>& changes,
                         const CalibrationCheck& calibration, const SolveBudget& budget) {
-	return checked_replay(input, changes, calibration, budget, false);
+	return simulate_with_stats(input, changes, calibration, nullptr, budget);
 }
 
 v1::Simulation simulate(const v1::WindowInput& input, const std::vector<v1::Intervention>& changes, bool calibrated,
                         const SolveBudget& budget) {
-	return checked_replay(input, changes, CalibrationCheck{.calibrated = calibrated}, budget, true);
+	return simulate_with_stats(input, changes, calibrated, nullptr, budget);
 }
 
 }  // namespace etrace::causality

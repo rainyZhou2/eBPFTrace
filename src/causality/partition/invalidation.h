@@ -3,9 +3,12 @@
 #include <cstdint>
 #include <map>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
+
+#include "causality/v2/partition.pb.h"
 
 namespace etrace::causality::partition {
 
@@ -46,5 +49,14 @@ private:
 	std::map<std::string, std::set<uint32_t>> source_to_leaves_;
 	std::map<std::string, std::set<uint32_t>> port_to_consumers_;
 };
+
+InvalidationResult evaluate_plan_invalidation(const v2::RevisionManifest& root, const v2::PlanManifest& prior,
+                                              const v2::PlanManifest& current,
+                                              std::span<const v2::LeafGraph> prior_leaves = {},
+                                              double max_dirty_ratio = 0.30);
+
+InvalidationResult apply_plan_reuse(const v2::RevisionManifest& root, const v2::PlanManifest& prior,
+                                    v2::PlanManifest& current, std::span<const v2::LeafGraph> prior_leaves = {},
+                                    double max_dirty_ratio = 0.30);
 
 }  // namespace etrace::causality::partition

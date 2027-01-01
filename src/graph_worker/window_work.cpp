@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <format>
+#include "causality/partition/invalidation.h"
 #include "causality/partition/window_graph.h"
 #include "causality/solver_policy.h"
 #include "graph_worker/heartbeat.h"
@@ -37,28 +38,7 @@ bool matches(const Inventory& inventory, const v2::PlanManifest& plan) {
 	return true;
 }
 void reuse(const v2::RevisionManifest& root, const v2::PlanManifest& prior, v2::PlanManifest& plan) {
-	if (prior.tenant() != plan.tenant() || prior.diagnosis_id() != plan.diagnosis_id() ||
-	    prior.revision() != root.revision() || prior.cutoff() != root.cutoff() ||
-	    prior.algorithm() != plan.algorithm() || prior.request_digest() != plan.request_digest() ||
-	    prior.policy_digest() != plan.policy_digest() || prior.route_digest() != plan.route_digest() ||
-	    prior.segment_size() != plan.segment_size() || prior.routing_epoch() != plan.routing_epoch() ||
-	    prior.cluster_uid() != plan.cluster_uid() || prior.shard_inputs_size() != plan.shard_inputs_size() ||
-	    root.shard_results_size() != plan.shard_inputs_size() ||
-	    prior.row_counts_size() != plan.shard_inputs_size())
-		return;
-	size_t changed = 0, total = 0;
-	for (int i = 0; i < plan.shard_inputs_size(); ++i) {
-		if (prior.row_counts(i) > plan.max_events())
-			return;
-		total += plan.row_counts(i);
-		if (plan.shard_inputs(i) != prior.shard_inputs(i))
-			changed += std::max(plan.row_counts(i), prior.row_counts(i));
-	}
-	if (changed * 10 > total * 3)
-		return;
-	plan.set_previous_cutoff(prior.cutoff());
-	for (int i = 0; i < plan.shard_inputs_size(); ++i)
-		plan.add_reuse_results(plan.shard_inputs(i) == prior.shard_inputs(i) ? root.shard_results(i) : "");
+	(void)partition::apply_plan_reuse(root, prior, plan);
 }
 }  // namespace
 

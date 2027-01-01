@@ -9,6 +9,7 @@
 
 #include "capture/local_config.h"
 #include "capture/static_grant.h"
+#include "core/causality/rolling_budget.h"
 
 namespace etrace::capture {
 
@@ -24,6 +25,9 @@ public:
 	void pressure(bool high);
 	uint64_t rejected() const { return rejected_.load(); }
 	uint64_t triggered() const { return triggered_.load(); }
+	bool reserve_rolling_budget(const std::string& plan_key, uint64_t generation, int64_t now_s,
+	                            uint32_t duration_s);
+	uint64_t rolling_spent_ppm_s(int64_t now_s, int64_t window_s) const;
 
 private:
 	using Clock = std::chrono::steady_clock;
@@ -40,9 +44,10 @@ private:
 	Assignment checked();
 	const LocalConfig& config_;
 	StaticGrantGate permits_;
+	causality::RollingPpmBudget rolling_budget_;
 	recorder::History& history_;
 	log::Logger log_;
-	std::mutex mutex_;
+	mutable std::mutex mutex_;
 	std::atomic<uint64_t> rejected_{0}, triggered_{0};
 	bool pressure_ = false;
 	uint64_t generation_ = 0;

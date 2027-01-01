@@ -50,7 +50,8 @@ void decode_fields(config::Fields& f, Config& o) {
 	        "min_sample_percent", o.min_sample_percent)("target_event_rate", o.target_event_rate)(
 	        "max_cpu_ratio", o.max_cpu_ratio)("max_drop_rate", o.max_drop_rate)("max_bpf_ratio", o.max_bpf_ratio)(
 	        "max_ringbuf_drop_rate", o.max_ringbuf_drop_rate)("max_queue_saturation", o.max_queue_saturation)(
-	        "max_processes", o.max_processes)("allow_mode_switch", o.allow_mode_switch);
+	        "max_processes", o.max_processes)("allow_mode_switch", o.allow_mode_switch)("sample_ladder",
+	                                                                                    o.sample_ladder);
 }
 
 void Config::validate() const {
@@ -74,6 +75,15 @@ void Config::validate() const {
 	if (target_event_rate <= 0 || max_cpu_ratio < 0 || max_drop_rate < 0 || max_bpf_ratio < 0 ||
 	    max_ringbuf_drop_rate < 0 || max_queue_saturation <= 0 || max_queue_saturation > 1) {
 		throw Error("policy thresholds must be non-negative and target_event_rate positive");
+	}
+	if (sample_ladder.size() > 16) {
+		throw Error("policy sample_ladder must have at most 16 steps");
+	}
+	for (size_t i = 0; i < sample_ladder.size(); ++i) {
+		if (sample_ladder[i] == 0 || sample_ladder[i] > 100 ||
+		    (i > 0 && sample_ladder[i] <= sample_ladder[i - 1])) {
+			throw Error("policy sample_ladder must contain strictly increasing percentages in [1, 100]");
+		}
 	}
 }
 
@@ -133,7 +143,13 @@ Controller::Controller(Config cfg, Decision initial, Sampler sampler, Sink sink,
       planner_(cfg_),
       sampler_(std::move(sampler)),
       sink_(std::move(sink)),
-      log_(std::move(log).with({{"component", "policy"}})) {}
+      log_(std::move(log).with({{"component", "policy"}})) {
+	if (!cfg_.sample_ladder.empty()) {
+		const uint32_t startup_ceiling =
+		        std::clamp(current_.sample_percent, cfg_.sample_ladder.front(), cfg_.sample_ladder.back());
+		arbiter_.emplace(cfg_.sample_ladder, startup_ceiling);
+	}
+}
 
 ApplyResult Controller::apply(const Decision& decision) {
 	try {
@@ -142,6 +158,72 @@ ApplyResult Controller::apply(const Decision& decision) {
 		log_.warn("policy apply failed", {{"err", e}});
 		return {false, current_};
 	}
+}
+
+Decision Controller::arbitrate(const Signals& previous, const Signals& current, Duration elapsed, Decision proposed,
+                               std::optional<ArbiterState>& selected_state) {
+	if (!arbiter_)
+		return proposed;
+	const double seconds = std::max(std::chrono::duration<double>(elapsed).count(), 1e-6);
+	const double cpu_util =
+	        cfg_.max_cpu_ratio > 0 ? cpu_ratio(previous, current, seconds) / cfg_.max_cpu_ratio : 0.0;
+	const double bpf_util =
+	        cfg_.max_bpf_ratio > 0 ? bpf_ratio(previous, current, seconds) / cfg_.max_bpf_ratio : 0.0;
+	NodeSignals ns{};
+	ns.budget_utilization = std::max(cpu_util, bpf_util);
+	ns.hard_limit_exceeded = ns.budget_utilization > 1.0;
+	ns.trace_saturated = current.queue_saturation > cfg_.max_queue_saturation ||
+	                     delta(previous.ringbuf_drops, current.ringbuf_drops) > 0 ||
+	                     delta(previous.capacity_drops, current.capacity_drops) > 0;
+	ns.counter_wrapped =
+	        current.raw_waits < previous.raw_waits || current.bpf_run_time_ns < previous.bpf_run_time_ns;
+
+	const TierProposal tier{
+	        .sample_percent = cfg_.max_sample_percent,
+	        .max_events_per_interval = proposed.max_events_per_interval,
+	        .allow_enhanced = !ns.hard_limit_exceeded,
+	        .allow_trace_stacks = !ns.trace_saturated,
+	};
+	const auto selected = arbiter_->evaluate(ns, std::span(&tier, 1));
+	selected_state = selected;
+	proposed.sample_percent = clamp_sample(selected.sample_percent, cfg_);
+	proposed.max_events_per_interval = clamp_events(selected.max_events_per_interval, cfg_);
+	if (!selected.trace_stacks_enabled && cfg_.allow_mode_switch && current.dwarf_available) {
+		proposed.unwind_mode = "frame_pointer";
+	}
+	return proposed;
+}
+
+Decision Controller::step(const Signals& previous, const Signals& current, Duration elapsed) {
+	std::optional<ArbiterState> selected_state;
+	auto next = arbitrate(previous, current, elapsed, planner_.decide(previous, current, elapsed, current_),
+	                      selected_state);
+	if (next == current_)
+		return current_;
+	auto result = apply(next);
+	if (!result.success) {
+		log_.warn("policy change was not applied; retrying next interval");
+		return current_;
+	}
+	if (arbiter_ && selected_state) {
+		ArbiterState readback = *selected_state;
+		readback.sample_percent = result.actual.sample_percent;
+		readback.max_events_per_interval = result.actual.max_events_per_interval;
+		const auto audit = arbiter_->verify_readback(*selected_state, readback);
+		if (!audit.verified) {
+			readback_failures_.fetch_add(1, std::memory_order_acq_rel);
+			log_.warn("policy arbiter readback mismatch",
+			          {{"expected_sample", selected_state->sample_percent},
+			           {"actual_sample", result.actual.sample_percent}});
+			return current_;
+		}
+	}
+	current_ = std::move(result.actual);
+	log_.info("policy adjusted", {{"max_events", current_.max_events_per_interval},
+	                              {"unwind_depth", current_.unwind_depth},
+	                              {"sample_percent", current_.sample_percent},
+	                              {"unwind_mode", current_.unwind_mode}});
+	return current_;
 }
 
 void Controller::run(std::stop_token st) {
@@ -173,21 +255,10 @@ void Controller::run(std::stop_token st) {
 			previous_at = now;
 			continue;
 		}
-		auto next = planner_.decide(previous, current, now - previous_at, current_);
-		if (next != current_ && now - last_change >= cfg_.cooldown) {
-			auto result = apply(next);
-			if (!result.success) {
-				log_.warn("policy change was not applied; retrying next interval");
-				previous = std::move(current);
-				previous_at = now;
-				continue;
-			}
-			current_ = std::move(result.actual);
-			log_.info("policy adjusted", {{"max_events", current_.max_events_per_interval},
-			                              {"unwind_depth", current_.unwind_depth},
-			                              {"sample_percent", current_.sample_percent},
-			                              {"unwind_mode", current_.unwind_mode}});
-			last_change = now;
+		if (now - last_change >= cfg_.cooldown) {
+			const auto before = current_;
+			if (step(previous, current, now - previous_at) != before)
+				last_change = now;
 		}
 		previous = std::move(current);
 		previous_at = now;

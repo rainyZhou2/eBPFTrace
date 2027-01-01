@@ -27,5 +27,6 @@ void explain(Json&, const causality::v1::WindowInput&, const causality::v1::Diag
 void explain(Json&, const causality::v1::WindowInput&, const causality::v1::Diagnosis&, const causality::SolveBudget&,
              WitnessOutput&);
 void attach_profiles(Json& result, const recorder::ArchiveReader& reader, const causality::SolveBudget& budget);
+Json audit_claim_requirements(const causality::v1::WindowInput& window, const causality::v1::Diagnosis& diagnosis);
 std::string offline_html(const Json& result);
 }  // namespace etrace::report

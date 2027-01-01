@@ -34,12 +34,15 @@ struct QueuedEnvelope {
 };
 
 uint64_t stagger_recovery_delay_ms(std::string_view node_uid, uint64_t max_stagger_ms);
+TrafficLane classify_fact_lane(bool is_control_or_gap, bool is_optional_detail, bool is_backfill) noexcept;
 
 class FourQueueDispatcher {
 public:
 	explicit FourQueueDispatcher(FourQueueConfig cfg = {});
 
 	bool enqueue(TrafficLane lane, std::string payload, Pressure pressure);
+	bool admit_with_flow_control(FlowControl& flow, FlowControl::Clock::time_point now, double pending_ratio,
+	                             bool lost, bool emergency, TrafficLane lane, std::string payload);
 	std::optional<QueuedEnvelope> dequeue_next(bool allow_backfill);
 	size_t lane_bytes(TrafficLane lane) const;
 	bool unclosed_shutdown_marked() const noexcept { return unclosed_mark_.load(std::memory_order_acquire); }

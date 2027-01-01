@@ -76,10 +76,22 @@ void decode_fields(config::Fields& f, Baseline& b) {
 	        "chain_depth", b.chain_depth)("user_stacks", b.user_stacks)("gpu_host_wait", b.gpu_host_wait)(
 	        "gpu_launches", b.gpu_launches);
 }
+void RollingPpmPolicy::validate() const {
+	if (!enabled)
+		return;
+	if (!max_duration_s || max_duration_s > 300 || enhanced_ppm > 1'000'000 ||
+	    base_ppm > UINT32_MAX - reserve_ppm || enhanced_ppm <= base_ppm + reserve_ppm)
+		throw Error("invalid rolling ppm budget policy");
+}
+void decode_fields(config::Fields& f, RollingPpmPolicy& p) {
+	f("enabled", p.enabled)("base_ppm", p.base_ppm)("enhanced_ppm", p.enhanced_ppm)("reserve_ppm", p.reserve_ppm)(
+	        "max_duration_s", p.max_duration_s);
+}
 void decode_fields(config::Fields& f, Incident& i) {
 	f("enabled", i.enabled)("before", i.before)("after", i.after)("max_probe_ttl", i.max_probe_ttl)(
 	        "max_rounds", i.max_rounds)("max_active_per_host", i.max_active_per_host)(
-	        "max_incidents_per_hour", i.max_incidents_per_hour)("min_free_bytes", i.min_free_bytes);
+	        "max_incidents_per_hour", i.max_incidents_per_hour)("min_free_bytes", i.min_free_bytes)("rolling_ppm",
+	                                                                                                i.rolling_ppm);
 }
 void decode_fields(config::Fields& f, LocalConfig& c) {
 	Retention r;
@@ -198,6 +210,7 @@ void LocalConfig::validate() {
 		throw Error("local recorder or fact frame exceeds bounded storage and runtime limits");
 	facts.batch_bytes(static_cast<int>(frame_limit()));
 	const auto& i = incident;
+	i.rolling_ppm.validate();
 	if (i.enabled != facts.adaptive ||
 	    (i.enabled && (!facts.triggers() || i.before < 0s || i.before > r.history || i.after < 0s ||
 	                   i.after > 300s || i.max_probe_ttl < 1s || i.max_probe_ttl > 300s || !i.max_rounds ||

@@ -15,6 +15,16 @@ uint64_t stagger_recovery_delay_ms(std::string_view node_uid, uint64_t max_stagg
 	return prefix % max_stagger_ms;
 }
 
+TrafficLane classify_fact_lane(bool is_control_or_gap, bool is_optional_detail, bool is_backfill) noexcept {
+	if (is_control_or_gap)
+		return TrafficLane::control_and_gaps;
+	if (is_backfill)
+		return TrafficLane::history_backfill;
+	if (is_optional_detail)
+		return TrafficLane::optional_details;
+	return TrafficLane::core_facts;
+}
+
 FourQueueDispatcher::FourQueueDispatcher(FourQueueConfig cfg) {
 	lanes_[0].cap_bytes = cfg.control_max_bytes;
 	lanes_[1].cap_bytes = cfg.core_facts_max_bytes;
@@ -44,6 +54,13 @@ bool FourQueueDispatcher::enqueue(TrafficLane lane, std::string payload, Pressur
 	slot.used_bytes += payload.size();
 	slot.items.push_back(std::move(payload));
 	return true;
+}
+
+bool FourQueueDispatcher::admit_with_flow_control(FlowControl& flow, FlowControl::Clock::time_point now,
+                                                  double pending_ratio, bool lost, bool emergency, TrafficLane lane,
+                                                  std::string payload) {
+	const auto pressure = flow.update(now, pending_ratio, lost, emergency);
+	return enqueue(lane, std::move(payload), pressure);
 }
 
 std::optional<QueuedEnvelope> FourQueueDispatcher::dequeue_next(bool allow_backfill) {

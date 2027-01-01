@@ -6,6 +6,7 @@
 #include "analysis/probe_shadow.h"
 #include "causality/solver_policy.h"
 #include "core/causality/facts.h"
+#include "core/causality/requirements.h"
 #include "platform/digest.h"
 #include "toolkit/replay_service.h"
 
@@ -184,5 +185,118 @@ Json project(const causality::v1::WindowInput& window, const causality::v1::Diag
 	}
 	result["diagnosis"] = std::move(raw);
 	return result;
+}
+
+namespace {
+std::string_view claim_name(causality::DiagnosisClaim claim) noexcept {
+	switch (claim) {
+		case causality::DiagnosisClaim::thread_wait_split:
+			return "thread_wait_split";
+		case causality::DiagnosisClaim::lock_holder_handoff:
+			return "lock_holder_handoff";
+		case causality::DiagnosisClaim::step_or_request_tail:
+			return "step_or_request_tail";
+		case causality::DiagnosisClaim::nccl_slow_rank:
+			return "nccl_slow_rank";
+		case causality::DiagnosisClaim::gpu_exposed_stall:
+			return "gpu_exposed_stall";
+		case causality::DiagnosisClaim::checkpoint_step_delay:
+			return "checkpoint_step_delay";
+		case causality::DiagnosisClaim::caller_function:
+			return "caller_function";
+		case causality::DiagnosisClaim::recoverable_benefit:
+			return "recoverable_benefit";
+	}
+	return "unknown_claim";
+}
+
+std::string_view verdict_name(causality::CoverageVerdict verdict) noexcept {
+	switch (verdict) {
+		case causality::CoverageVerdict::covered:
+			return "COVERED";
+		case causality::CoverageVerdict::partial:
+			return "PARTIAL";
+		case causality::CoverageVerdict::invalid:
+			return "INVALID";
+	}
+	return "INVALID";
+}
+}  // namespace
+
+Json audit_claim_requirements(const causality::v1::WindowInput& window, const causality::v1::Diagnosis& diagnosis) {
+	std::vector<causality::DiagnosisClaim> active{causality::DiagnosisClaim::thread_wait_split};
+	bool has_lock = false;
+	bool has_step = false;
+	bool has_nccl = false;
+	bool has_gpu = false;
+	bool has_storage = false;
+	for (const auto& ev : window.events()) {
+		if (ev.has_synchronization())
+			has_lock = true;
+		if (ev.has_workload_phase() || !causality::latency_kind(ev).empty())
+			has_step = true;
+		if (ev.has_collective() || ev.has_group_membership())
+			has_nccl = true;
+		if (ev.has_device_stall() || ev.has_activity())
+			has_gpu = true;
+		if (ev.has_storage_io())
+			has_storage = true;
+	}
+	if (has_lock)
+		active.push_back(causality::DiagnosisClaim::lock_holder_handoff);
+	if (has_step)
+		active.push_back(causality::DiagnosisClaim::step_or_request_tail);
+	if (has_nccl)
+		active.push_back(causality::DiagnosisClaim::nccl_slow_rank);
+	if (has_gpu)
+		active.push_back(causality::DiagnosisClaim::gpu_exposed_stall);
+	if (has_storage)
+		active.push_back(causality::DiagnosisClaim::checkpoint_step_delay);
+
+	const int64_t begin_ns = window.begin_ns();
+	const int64_t end_ns = window.end_ns() > begin_ns ? window.end_ns() : begin_ns + 1;
+	const causality::CoverageInterval span{begin_ns, end_ns};
+	const bool complete = diagnosis.status() == "COMPLETE" && !window.truncated() && !diagnosis.truncated() &&
+	                      diagnosis.coverage().sources_with_gaps() == 0 &&
+	                      diagnosis.coverage().conflicting_ids() == 0 && diagnosis.evidence_gaps().empty();
+
+	Json claims = Json::array();
+	for (const auto claim : active) {
+		const auto compiled = causality::compile_requirements(claim);
+		std::map<std::string, std::string> authorized;
+		std::vector<causality::RoleProofReceipt> receipts;
+		for (const auto& alt : compiled.alternatives) {
+			for (const auto& role : alt.required_roles) {
+				const std::string key = window.job_id() + "/" + role;
+				if (!authorized.emplace(role, key).second)
+					continue;
+				causality::RoleProofReceipt receipt;
+				receipt.role = role;
+				receipt.source_key = key;
+				receipt.spans.push_back(span);
+				receipt.closed = complete;
+				receipt.unlocated_loss = !complete && diagnosis.coverage().sources_with_gaps() > 0;
+				receipts.push_back(std::move(receipt));
+			}
+		}
+		const auto verification = causality::verify_coverage(compiled, authorized, receipts, span);
+		Json alternatives = Json::array();
+		for (const auto& alt : compiled.alternatives)
+			alternatives.push_back(alt.required_roles);
+		claims.push_back({{"claim", claim_name(claim)},
+		                  {"required_alternatives", std::move(alternatives)},
+		                  {"fallback_scope", compiled.fallback_scope},
+		                  {"verdict", verdict_name(verification.verdict)},
+		                  {"missing_roles", verification.missing_roles},
+		                  {"degraded_roles", verification.degraded_roles},
+		                  {"permitted_fallback", verification.permitted_fallback}});
+	}
+
+	return Json{{"schema", "etrace.claim-requirements/v1"},
+	            {"tenant", window.tenant()},
+	            {"job_id", window.job_id()},
+	            {"revision", std::to_string(window.revision())},
+	            {"diagnosis_status", diagnosis.status()},
+	            {"claims", std::move(claims)}};
 }
 }  // namespace etrace::report

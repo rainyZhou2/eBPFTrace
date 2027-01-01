@@ -49,6 +49,12 @@ LocalPlanStore::LocalPlanStore(const LocalConfig& config, recorder::History& his
                                const pb::CaptureMetadata& target)
     : config_(config),
       permits_(config, target.boot_id(), target.process_generation()),
+      rolling_budget_(causality::RollingBudgetConfig{
+              .base_ppm = config.incident.rolling_ppm.base_ppm,
+              .enhanced_ppm = config.incident.rolling_ppm.enhanced_ppm,
+              .reserve_ppm = config.incident.rolling_ppm.reserve_ppm,
+              .max_duration_s = config.incident.rolling_ppm.max_duration_s,
+      }),
       history_(history),
       log_(std::move(logger)) {
 	const auto& root = config_.recorder.state_dir;
@@ -59,8 +65,19 @@ LocalPlanStore::LocalPlanStore(const LocalConfig& config, recorder::History& his
 		    grant_.plan_id() != causality::plan_identifier(grant_.diagnosis_id(), grant_.revision(),
 		                                                   grant_.plan(), 2 * grant_.fence()))
 			throw Error("invalid local grant journal");
-		if (!grant_.revoked())
+		if (!grant_.revoked()) {
+			if (config_.incident.rolling_ppm.enabled) {
+				const int64_t start_s = std::max<int64_t>(0, grant_.grant_start_ns() / 1'000'000'000LL);
+				const int64_t raw_span_ns = std::max<int64_t>(
+				        1'000'000'000LL, grant_.expires_ns() - grant_.grant_start_ns());
+				const uint32_t full_ttl_s = static_cast<uint32_t>(
+				        std::clamp<int64_t>((raw_span_ns + 999'999'999LL) / 1'000'000'000LL, 1,
+				                            config_.incident.rolling_ppm.max_duration_s));
+				rolling_budget_.recover_unresolved(grant_.diagnosis_id(), grant_.revision(), start_s,
+				                                   full_ttl_s);
+			}
 			cancel();
+		}
 	}
 	if (fs::exists(root / "triggers.json")) {
 		incidents_ = nlohmann::json::parse(read_state(root / "triggers.json")).get<decltype(incidents_)>();
@@ -178,8 +195,13 @@ void LocalPlanStore::propose(const Task& task, std::stop_token stop) {
 		previous = grant_.fence();
 	}
 	const auto ttl = std::min<Duration>(seconds(plan.ttl_seconds()), config_.incident.max_probe_ttl);
+	const auto now_tp = now();
+	const auto now_s = duration_cast<seconds>(now_tp.time_since_epoch()).count();
+	const auto ttl_s = static_cast<uint32_t>(std::max<int64_t>(1, duration_cast<seconds>(ttl).count()));
+	if (!reserve_rolling_budget(task.id, w.revision(), now_s, ttl_s))
+		throw Error("rolling ppm budget exhausted");
 	const auto started = Clock::now();
-	const auto permit = permits_.consume(ttl, previous, task.request.trigger_deadline_ns(), now(), started);
+	const auto permit = permits_.consume(ttl, previous, task.request.trigger_deadline_ns(), now_tp, started);
 	next.set_fence(permit.fence);
 	next.set_grant_start_ns(permit.issued_ns);
 	next.set_issued_ns(permit.issued_ns);
@@ -322,5 +344,18 @@ void LocalPlanStore::pressure(bool high) {
 	}
 	if (high)
 		cancel();
+}
+
+bool LocalPlanStore::reserve_rolling_budget(const std::string& plan_key, uint64_t generation, int64_t now_s,
+                                            uint32_t duration_s) {
+	if (!config_.incident.rolling_ppm.enabled)
+		return true;
+	std::lock_guard lock(mutex_);
+	return rolling_budget_.reserve(plan_key, generation, now_s, duration_s);
+}
+
+uint64_t LocalPlanStore::rolling_spent_ppm_s(int64_t now_s, int64_t window_s) const {
+	std::lock_guard lock(mutex_);
+	return rolling_budget_.spent_in_window(now_s, window_s);
 }
 }  // namespace etrace::capture

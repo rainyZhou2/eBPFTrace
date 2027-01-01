@@ -1,11 +1,15 @@
 #pragma once
 
+#include <atomic>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <utility>
+#include <vector>
 
+#include "agent/policy/node_arbiter.h"
 #include "platform/config.h"
 #include "platform/log.h"
 #include "platform/time.h"
@@ -32,6 +36,7 @@ struct Config {
 	double max_queue_saturation = 0.90;
 	uint32_t max_processes = 2048;
 	bool allow_mode_switch = true;
+	std::vector<uint32_t> sample_ladder;
 
 	void validate() const;
 };
@@ -90,14 +95,20 @@ public:
 
 	Controller(Config cfg, Decision initial, Sampler sampler, Sink sink, log::Logger log);
 
+	Decision step(const Signals& previous, const Signals& current, Duration elapsed);
+	uint64_t readback_failures() const noexcept { return readback_failures_.load(std::memory_order_acquire); }
 	void run(std::stop_token st);
 
 private:
 	ApplyResult apply(const Decision& decision);
+	Decision arbitrate(const Signals& previous, const Signals& current, Duration elapsed, Decision proposed,
+	                   std::optional<ArbiterState>& selected_state);
 
 	Config cfg_;
 	Decision current_;
 	Planner planner_;
+	std::optional<NodePolicyArbiter> arbiter_;
+	std::atomic<uint64_t> readback_failures_{0};
 	Sampler sampler_;
 	Sink sink_;
 	log::Logger log_;

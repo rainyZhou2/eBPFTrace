@@ -20,11 +20,22 @@ struct Baseline {
 	bool user_stacks = false, gpu_host_wait = false, gpu_launches = false;
 };
 
+struct RollingPpmPolicy {
+	bool enabled = false;
+	uint32_t base_ppm = 6000;
+	uint32_t enhanced_ppm = 50000;
+	uint32_t reserve_ppm = 1000;
+	uint32_t max_duration_s = 30;
+	void validate() const;
+};
+void decode_fields(config::Fields& fields, RollingPpmPolicy& p);
+
 struct Incident {
 	bool enabled = false;
 	Duration before = 120s, after = 30s, max_probe_ttl = 20s;
 	uint32_t max_rounds = 1, max_active_per_host = 1, max_incidents_per_hour = 6;
 	uint64_t min_free_bytes = 1ULL << 30;
+	RollingPpmPolicy rolling_ppm;
 };
 
 struct LocalConfig {

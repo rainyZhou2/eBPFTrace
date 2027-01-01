@@ -7,6 +7,7 @@
 
 #include "core/causality/epoch_ledger.h"
 #include "core/causality/requirements.h"
+#include "report/result.h"
 
 namespace etrace::causality {
 namespace {
@@ -192,6 +193,82 @@ TEST(EpochLedger, TracksOutOfOrderSequencesWithoutBitmapAndDetectsConflictsAndPr
 	const auto tail_audit = tail_aborted.finalize(1);
 	EXPECT_EQ(tail_audit.status, LedgerStatus::partial);
 	EXPECT_TRUE(tail_audit.unclosed_tail);
+}
+
+TEST(ReportClaimRequirementsAudit, ProjectsCompiledRequirementsAndVerdictsWithoutMutatingResultV1) {
+	v1::WindowInput window;
+	window.set_tenant("tenant-a");
+	window.set_job_id("train-job");
+	window.set_revision(2);
+	window.set_begin_ns(100);
+	window.set_end_ns(500);
+	window.mutable_target()->set_source_instance("sched");
+	window.mutable_target()->set_sequence(1);
+
+	auto* wait_ev = window.add_events();
+	wait_ev->set_job_id("train-job");
+	wait_ev->set_host_id("node-0");
+	wait_ev->set_provider("etrace-linux");
+	wait_ev->set_schema_version(1);
+	*wait_ev->mutable_id() = window.target();
+	wait_ev->mutable_stamp()->set_domain("unix");
+	wait_ev->mutable_stamp()->set_raw_ns(150);
+	wait_ev->mutable_stamp()->set_normalized_ns(150);
+	wait_ev->mutable_stamp()->set_calibration_epoch(1);
+	*wait_ev->mutable_wait()->mutable_end() = wait_ev->stamp();
+	wait_ev->mutable_wait()->mutable_end()->set_raw_ns(350);
+	wait_ev->mutable_wait()->mutable_end()->set_normalized_ns(350);
+
+	auto* coll_ev = window.add_events();
+	coll_ev->set_job_id("train-job");
+	coll_ev->set_host_id("node-0");
+	coll_ev->set_provider("etrace-nccl");
+	coll_ev->set_schema_version(1);
+	coll_ev->mutable_id()->set_source_instance("nccl");
+	coll_ev->mutable_id()->set_sequence(1);
+	*coll_ev->mutable_stamp() = wait_ev->stamp();
+	coll_ev->mutable_collective()->set_sequence_namespace("tp");
+	coll_ev->mutable_collective()->mutable_operation()->set_name("allreduce");
+
+	v1::Diagnosis partial_diag;
+	partial_diag.set_job_id("train-job");
+	partial_diag.set_graph_revision(2);
+	partial_diag.set_status("PARTIAL");
+	*partial_diag.mutable_target() = window.target();
+	partial_diag.mutable_coverage()->set_sources_with_gaps(1);
+
+	const auto audit = report::audit_claim_requirements(window, partial_diag);
+	EXPECT_EQ(audit.at("schema"), "etrace.claim-requirements/v1");
+	EXPECT_EQ(audit.at("job_id"), "train-job");
+	EXPECT_EQ(audit.at("diagnosis_status"), "PARTIAL");
+	ASSERT_TRUE(audit.at("claims").is_array());
+	ASSERT_GE(audit.at("claims").size(), 2u);
+
+	bool saw_wait = false;
+	bool saw_nccl = false;
+	for (const auto& row : audit.at("claims")) {
+		if (row.at("claim") == "thread_wait_split") {
+			saw_wait = true;
+			EXPECT_EQ(row.at("fallback_scope"), "offcpu_total_only");
+			EXPECT_EQ(row.at("verdict"), "PARTIAL");
+		}
+		if (row.at("claim") == "nccl_slow_rank") {
+			saw_nccl = true;
+			EXPECT_EQ(row.at("fallback_scope"), "observed_members_partial");
+			EXPECT_EQ(row.at("verdict"), "PARTIAL");
+		}
+	}
+	EXPECT_TRUE(saw_wait);
+	EXPECT_TRUE(saw_nccl);
+
+	v1::Diagnosis complete_diag = partial_diag;
+	complete_diag.set_status("COMPLETE");
+	complete_diag.mutable_coverage()->set_sources_with_gaps(0);
+	const auto complete_audit = report::audit_claim_requirements(window, complete_diag);
+	EXPECT_EQ(complete_audit.at("claims").front().at("verdict"), "COVERED");
+
+	const auto projected = report::project(window, partial_diag, window.SerializeAsString(), false);
+	EXPECT_FALSE(projected.contains("claim_requirements"));
 }
 
 }  // namespace

@@ -334,7 +334,7 @@ etrace_library(etrace_app
   DEPS etrace_agent etrace_doctor etrace_replay)
 if(ETRACE_FULL)
 etrace_library(etrace_graph_worker
-  SOURCES src/graph_worker/batch.cpp src/graph_worker/window_work.cpp src/graph_worker/shard_work.cpp src/graph_worker/publication.cpp src/graph_worker/device_inventory.cpp src/graph_worker/worker.cpp src/graph_worker/shadow.cpp src/graph_worker/evidence_metrics.cpp src/graph_worker/lease.cpp src/graph_worker/heartbeat.cpp src/graph_worker/k8s_lease.cpp src/graph_worker/request_trace.cpp src/graph_worker/adaptive_poll.cpp src/graph_worker/read_coalescer.cpp
+  SOURCES src/graph_worker/batch.cpp src/graph_worker/window_work.cpp src/graph_worker/shard_work.cpp src/graph_worker/publication.cpp src/graph_worker/device_inventory.cpp src/graph_worker/worker.cpp src/graph_worker/shadow.cpp src/graph_worker/evidence_metrics.cpp src/graph_worker/lease.cpp src/graph_worker/heartbeat.cpp src/graph_worker/k8s_lease.cpp src/graph_worker/request_trace.cpp src/graph_worker/adaptive_poll.cpp src/graph_worker/read_coalescer.cpp src/graph_worker/wake_hint.cpp
   DEPS etrace_causality etrace_platform)
 target_sources(etrace_app PRIVATE src/app/agent.cpp src/app/collector.cpp src/app/migrate.cpp src/app/query.cpp
   src/app/graph_worker.cpp src/app/causality_push.cpp)

@@ -15,6 +15,7 @@
 #include "graph_worker/read_coalescer.h"
 #include "graph_worker/shadow.h"
 #include "graph_worker/shard_work.h"
+#include "graph_worker/wake_hint.h"
 #include "platform/backoff.h"
 #include "platform/digest.h"
 #include "platform/sync.h"
@@ -602,13 +603,28 @@ bool process_and_confirm(std::stop_token stop, Repository& repo, LeaseCoordinato
 
 void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& coordinator, std::string_view tenant,
                 Duration interval, const SolveBudget& budget, const WorkerOptions& opts, const log::Logger& log) {
+	const std::string tenant_owned(tenant);
 	telemetry::Registry fallback(false);
 	Metrics metrics(opts.registry ? *opts.registry : fallback, opts.pool);
-	WorkerBatch batch(opts.task_concurrency, opts.cost_scheduling);
+	const bool use_slot_pool = opts.slot_refill && opts.task_concurrency > 1;
+	std::optional<WorkerBatch> batch;
+	std::optional<WorkerSlotPool> slot_pool;
+	if (use_slot_pool) {
+		slot_pool.emplace(opts.task_concurrency, opts.cost_scheduling);
+	} else {
+		batch.emplace(opts.task_concurrency, opts.cost_scheduling);
+	}
 	AdaptivePollConfig poll_cfg = opts.adaptive_poll;
 	if (poll_cfg.enabled && poll_cfg.idle_cap < poll_cfg.active_interval)
 		poll_cfg.idle_cap = interval;
 	AdaptivePoller poller(poll_cfg);
+	auto wait_next = [&](Duration delay) {
+		if (opts.wake_hints != nullptr) {
+			(void)opts.wake_hints->wait_or_sleep(stop, tenant_owned, delay);
+		} else {
+			sleep_for(stop, delay);
+		}
+	};
 	constexpr size_t max_backlog_polls = 3;
 	size_t backlog_polls = 0;
 	while (!stop.stop_requested()) {
@@ -616,14 +632,14 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 		size_t found_count = 0;
 		size_t confirmed_count = 0;
 		try {
-			auto jobs = repository.pending(tenant, opts.batch_limit);
+			auto jobs = repository.pending(tenant_owned, opts.batch_limit);
 			found_count = jobs.size();
 			metrics.pending.Set(static_cast<double>(jobs.size()));
 			const auto oldest = jobs.empty() ? 0 : jobs.front().oldest_pending_ns;
 			metrics.oldest.Set(
 			        oldest > 0 ? std::max(0., static_cast<double>(unix_nano(now()) - oldest) / 1e9) : 0.);
 			const auto dequeued = Clock::now();
-			const auto confirmed = batch.run(stop, jobs, [&](Job& job, IncrementalSolver& solver) {
+			auto execute_job = [&, dequeued, tenant_owned](Job& job, IncrementalSolver& solver) {
 				auto started = Clock::now();
 				const double local_queue = std::chrono::duration<double>(started - dequeued).count();
 				metrics.timing("queue_after_poll", "ok", local_queue);
@@ -637,7 +653,7 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 					const auto base_ns = mono_ns(dequeued);
 					const auto run_ns = mono_ns(started);
 					trace.emplace(RequestTraceRecord{
-					        .id = {.tenant_hash = sha256_hex(tenant),
+					        .id = {.tenant_hash = sha256_hex(tenant_owned),
 					               .job_attempt = job.request.job_id(),
 					               .diagnosis_id = job.id,
 					               .revision = job.revision,
@@ -652,8 +668,8 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 					});
 				}
 				try {
-					published = process_and_confirm(stop, repository, coordinator, tenant, job,
-					                                budget, opts, solver, metrics, log,
+					published = process_and_confirm(stop, repository, coordinator, tenant_owned,
+					                                job, budget, opts, solver, metrics, log,
 					                                trace ? &*trace : nullptr);
 				} catch (const std::exception& e) {
 					failed = true;
@@ -670,10 +686,12 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 				metrics.timing("total", published ? "published" : "deferred", elapsed_s);
 				metrics.latency.Observe(elapsed_s);
 				return published;
-			});
+			};
+			const auto confirmed = use_slot_pool ? slot_pool->submit_available(jobs, execute_job)
+			                                     : batch->run(stop, jobs, execute_job);
 			confirmed_count = confirmed;
 			if (opts.cost_scheduling.enabled) {
-				const auto& usage = batch.usage();
+				const auto usage = use_slot_pool ? slot_pool->consume_usage() : batch->usage();
 				metrics.read_bytes.Increment(usage.read_bytes);
 				metrics.cpu_us.Increment(usage.thread_cpu_us);
 				metrics.read_unknown.Increment(usage.missing_reads);
@@ -701,10 +719,13 @@ void run_worker(std::stop_token stop, Repository& repository, LeaseCoordinator& 
 				metrics.backlog_polls.Increment();
 				continue;
 			}
-			sleep_for(stop, delay);
+			wait_next(delay);
 		} else {
-			sleep_for(stop, interval);
+			wait_next(interval);
 		}
+	}
+	if (slot_pool) {
+		slot_pool->drain();
 	}
 }
 

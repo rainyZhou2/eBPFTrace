@@ -41,6 +41,13 @@ struct Config {
 	Duration task_timeout = 60s;
 	size_t batch_limit = 8;
 	size_t task_concurrency = 1;
+	bool slot_refill = false;
+	bool read_coalesce_enabled = false;
+	size_t read_coalesce_max_bytes = 64ULL << 20;
+	size_t read_coalesce_max_inflight = 64;
+	size_t slow_window_ring_capacity = 0;
+	uint64_t slow_window_threshold_ns = 1'400'000'000ULL;
+	causality::AdaptivePollConfig adaptive_poll;
 	std::vector<causality::Reference> references;
 	causality::CostScheduling cost_scheduling;
 

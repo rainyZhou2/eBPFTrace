@@ -9,6 +9,8 @@
 #include "causality/solver_policy.h"
 #include "graph_worker/batch.h"
 #include "graph_worker/k8s_lease.h"
+#include "graph_worker/read_coalescer.h"
+#include "graph_worker/request_trace.h"
 #include "graph_worker/shadow.h"
 #include "graph_worker/worker.h"
 #include "platform/hex.h"
@@ -23,7 +25,13 @@ void decode_fields(config::Fields& f, JobWeight& entry) {
 
 void decode_fields(config::Fields& f, CostScheduling& c) {
 	f("enabled", c.enabled)("capacity", c.capacity)("read_bytes_per_unit", c.read_bytes_per_unit)(
-	        "cpu_us_per_unit", c.cpu_us_per_unit)("weights", c.weights);
+	        "cpu_us_per_unit", c.cpu_us_per_unit)("aging_credit_per_second", c.aging_credit_per_second)(
+	        "prioritize_first_revision", c.prioritize_first_revision)("weights", c.weights);
+}
+
+void decode_fields(config::Fields& f, AdaptivePollConfig& c) {
+	f("enabled", c.enabled)("active_interval", c.active_interval)("idle_cap", c.idle_cap)(
+	        "max_immediate_polls", c.max_immediate_polls)("jitter_ppm", c.jitter_ppm)("seed", c.seed);
 }
 
 void decode_fields(config::Fields& f, DeviceSource& d) {
@@ -70,6 +78,11 @@ void decode_fields(config::Fields& f, Config& c) {
 	        "max_events", c.budget.max_events)("max_edges", c.budget.max_edges)(
 	        "max_input_bytes", c.budget.max_input_bytes)("lease", c.lease)("task_timeout", c.task_timeout)(
 	        "max_attempts", c.max_attempts)("batch_limit", c.batch_limit)("task_concurrency", c.task_concurrency)(
+	        "slot_refill", c.slot_refill)("read_coalesce_enabled", c.read_coalesce_enabled)(
+	        "read_coalesce_max_bytes", c.read_coalesce_max_bytes)(
+	        "read_coalesce_max_inflight", c.read_coalesce_max_inflight)("slow_window_ring_capacity",
+	                                                                    c.slow_window_ring_capacity)(
+	        "slow_window_threshold_ns", c.slow_window_threshold_ns)("adaptive_poll", c.adaptive_poll)(
 	        "cost_scheduling", c.cost_scheduling)("references", c.references)(
 	        "device_sources", c.budget.device_sources)("trusted_memberships", c.budget.trusted_memberships)(
 	        "max_result_bytes", c.budget.max_result_bytes);
@@ -95,6 +108,16 @@ void Config::validate() const {
 	    batch_limit > 256 || !task_concurrency || task_concurrency > causality::WorkerBatch::max_concurrency ||
 	    references.size() > 256 || budget.max_result_bytes < 4096 || budget.max_result_bytes > 8 * 1024 * 1024)
 		throw Error("invalid worker limits");
+	if (read_coalesce_max_bytes > (64ULL << 20) || (read_coalesce_enabled && !read_coalesce_max_bytes) ||
+	    !read_coalesce_max_inflight || read_coalesce_max_inflight > 1024)
+		throw Error("invalid worker read coalescer limits");
+	if (slow_window_ring_capacity > 4096)
+		throw Error("invalid slow window ring capacity");
+	if (adaptive_poll.enabled &&
+	    (adaptive_poll.active_interval < 50ms || adaptive_poll.idle_cap < adaptive_poll.active_interval ||
+	     adaptive_poll.idle_cap > 1min || adaptive_poll.max_immediate_polls > 16 ||
+	     adaptive_poll.jitter_ppm > 500000))
+		throw Error("invalid adaptive poll configuration");
 	std::set<std::pair<std::string, uint64_t>> ids;
 	for (auto& ref : references)
 		if (!is_lower_hex(ref.diagnosis_id, 64) || !ref.revision || !ref.baseline_ns || ref.model.empty() ||
@@ -147,6 +170,8 @@ void run(std::stop_token stop, const Config& c) {
 	        .stage_results = c.stage_results,
 	        .partition = c.partition,
 	        .cost_scheduling = c.cost_scheduling,
+	        .adaptive_poll = c.adaptive_poll,
+	        .slot_refill = c.slot_refill,
 	};
 
 	std::unique_ptr<causality::InClusterLeaseHttpClient> k8s_http;
@@ -172,6 +197,18 @@ void run(std::stop_token stop, const Config& c) {
 	if (!c.shadow_inbox.empty()) {
 		shadow = std::make_unique<causality::ShadowInbox>(c.shadow_inbox, registry);
 		worker_opts.shadow = shadow.get();
+	}
+	std::unique_ptr<causality::InflightWindowCoalescer> coalescer;
+	if (c.read_coalesce_enabled) {
+		coalescer = std::make_unique<causality::InflightWindowCoalescer>(c.read_coalesce_max_bytes,
+		                                                                 c.read_coalesce_max_inflight);
+		worker_opts.read_coalescer = coalescer.get();
+	}
+	std::unique_ptr<causality::BoundedSlowWindowRing> slow_ring;
+	if (c.slow_window_ring_capacity > 0) {
+		slow_ring = std::make_unique<causality::BoundedSlowWindowRing>(c.slow_window_ring_capacity,
+		                                                               c.slow_window_threshold_ns);
+		worker_opts.slow_window_ring = slow_ring.get();
 	}
 	telemetry::Admin admin(c.common.admin, registry, log);
 	admin.add_readiness_check("storage", [&](Duration timeout) { storage->ping(timeout); });

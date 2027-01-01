@@ -233,4 +233,222 @@ size_t WorkerBatch::run(std::stop_token stop, std::span<Job> jobs, const Task& t
 	}
 	return confirmed;
 }
+
+struct WorkerSlotPool::InflightItem {
+	Job job;
+	Task task;
+	std::string group_id;
+	uint64_t weight = 1;
+	uint64_t reservation = 0;
+};
+
+WorkerSlotPool::WorkerSlotPool(size_t concurrency, CostScheduling options)
+    : solvers_(std::min(concurrency, WorkerBatch::max_concurrency)), options_(std::move(options)) {
+	if (!concurrency || concurrency > WorkerBatch::max_concurrency)
+		throw Error("invalid worker task concurrency");
+	options_.validate();
+	threads_.reserve(solvers_.size());
+	for (size_t slot = 0; slot < solvers_.size(); ++slot) {
+		threads_.emplace_back([this, slot](std::stop_token st) { worker_loop(st, slot); });
+	}
+}
+
+WorkerSlotPool::~WorkerSlotPool() {
+	{
+		std::lock_guard lock(mu_);
+		closing_ = true;
+	}
+	for (auto& t : threads_) {
+		t.request_stop();
+	}
+	work_cv_.notify_all();
+	idle_cv_.notify_all();
+}
+
+size_t WorkerSlotPool::submit_available(std::span<const Job> candidates, const Task& task) {
+	if (candidates.empty()) {
+		return 0;
+	}
+	size_t admitted = 0;
+	{
+		std::lock_guard lock(mu_);
+		if (closing_ || active_or_queued_ >= solvers_.size()) {
+			return 0;
+		}
+		std::map<std::string, uint64_t> weight_by_job;
+		for (const auto& share : options_.weights) {
+			weight_by_job.emplace(share.job, share.weight);
+		}
+		std::vector<size_t> order;
+		order.reserve(candidates.size());
+		for (size_t i = 0; i < candidates.size(); ++i) {
+			const auto& c = candidates[i];
+			if (c.id.empty() || inflight_.contains({c.id, c.revision})) {
+				continue;
+			}
+			if (options_.enabled &&
+			    (c.request.job_id().empty() || c.request.job_id().size() > 256 || c.window_reads)) {
+				continue;
+			}
+			order.push_back(i);
+		}
+		if (options_.enabled && order.size() > 1) {
+			std::sort(order.begin(), order.end(), [&](size_t a, size_t b) {
+				auto rank_of = [&](size_t idx) {
+					const auto& j = candidates[idx];
+					const auto& gid = j.request.job_id();
+					const uint64_t svc = debt_.contains(gid) ? debt_.at(gid) : 0;
+					const uint64_t pend = pending_.contains(gid) ? pending_.at(gid) : 0;
+					uint64_t discount = 0;
+					if (options_.aging_credit_per_second > 0 && j.queued_ns > 0) {
+						const uint64_t sec = static_cast<uint64_t>(j.queued_ns) / 1000000000ULL;
+						const uint64_t raw = sec > UINT64_MAX / options_.aging_credit_per_second
+						                             ? UINT64_MAX
+						                             : sec * options_.aging_credit_per_second;
+						discount = std::min(svc, raw);
+					}
+					const uint8_t rev_rank =
+					        (options_.prioritize_first_revision && j.revision <= 1) ? 0 : 1;
+					return std::tuple<uint64_t, uint8_t, size_t>{(svc - discount) + pend, rev_rank,
+					                                             idx};
+				};
+				return rank_of(a) < rank_of(b);
+			});
+		}
+		for (size_t idx : order) {
+			if (active_or_queued_ >= solvers_.size()) {
+				break;
+			}
+			const auto& src = candidates[idx];
+			if (!inflight_.emplace(src.id, src.revision).second) {
+				continue;
+			}
+			auto item = std::make_shared<InflightItem>();
+			item->job = src;
+			item->task = task;
+			if (options_.enabled) {
+				item->group_id = src.request.job_id();
+				const auto wit = weight_by_job.find(item->group_id);
+				item->weight = wit != weight_by_job.end() ? wit->second : 1;
+				const auto eit = estimates_.find(item->group_id);
+				item->reservation =
+				        eit != estimates_.end() ? eit->second : units(weight_scale, item->weight);
+				pending_[item->group_id] += item->reservation;
+			}
+			ready_.push_back(std::move(item));
+			++active_or_queued_;
+			++admitted;
+		}
+	}
+	if (admitted > 0) {
+		work_cv_.notify_all();
+	}
+	return admitted;
+}
+
+void WorkerSlotPool::worker_loop(std::stop_token stop, size_t slot) {
+	while (!stop.stop_requested()) {
+		std::shared_ptr<InflightItem> item;
+		{
+			std::unique_lock lock(mu_);
+			work_cv_.wait(lock, stop, [&] { return closing_ || !ready_.empty(); });
+			if (stop.stop_requested() || (closing_ && ready_.empty())) {
+				break;
+			}
+			if (ready_.empty()) {
+				continue;
+			}
+			item = std::move(ready_.front());
+			ready_.pop_front();
+		}
+
+		std::optional<uint64_t> start_cpu;
+		std::shared_ptr<WindowReadUsage> reads;
+		if (options_.enabled) {
+			reads = std::make_shared<WindowReadUsage>();
+			item->job.window_reads = reads;
+			start_cpu = thread_cpu_ns();
+		}
+		bool confirmed = false;
+		try {
+			confirmed = item->task(item->job, solvers_[slot]);
+		} catch (...) {
+			confirmed = false;
+		}
+		if (options_.enabled) {
+			item->job.window_reads.reset();
+		}
+		const auto end_cpu = options_.enabled ? thread_cpu_ns() : std::nullopt;
+
+		bool became_idle = false;
+		{
+			std::lock_guard lock(mu_);
+			if (confirmed) {
+				++confirmed_total_;
+			}
+			if (options_.enabled && reads) {
+				const bool measured = start_cpu && end_cpu && *end_cpu >= *start_cpu;
+				const auto cpu = measured ? units(*end_cpu - *start_cpu, 1000) : 0;
+				const bool missing = !reads->queries || reads->missing;
+				const auto cost = std::max({uint64_t{1}, units(cpu, options_.cpu_us_per_unit),
+				                            units(reads->bytes, options_.read_bytes_per_unit)});
+				const bool overflow = reads->bytes > UINT64_MAX - usage_.read_bytes;
+				usage_.read_bytes = overflow ? UINT64_MAX : usage_.read_bytes + reads->bytes;
+				usage_.thread_cpu_us += cpu;
+				usage_.missing_cpu += !measured;
+				usage_.missing_reads += missing;
+				usage_.saturated += overflow || reads->saturated || cost > max_units;
+				auto& pend = pending_[item->group_id];
+				pend = pend >= item->reservation ? pend - item->reservation : 0;
+				auto charge = units(std::min(cost, max_units) * weight_scale, item->weight);
+				if (missing || !measured || !confirmed) {
+					charge = std::max(charge, item->reservation);
+				}
+				auto& svc = debt_[item->group_id];
+				svc = std::min(svc + charge, max_units * weight_scale);
+				estimates_[item->group_id] = charge;
+				if (debt_.size() > 1) {
+					uint64_t floor = UINT64_MAX;
+					for (const auto& [_, val] : debt_) {
+						floor = std::min(floor, val);
+					}
+					if (floor > 0) {
+						for (auto& [_, val] : debt_) {
+							val -= floor;
+						}
+					}
+				}
+			}
+			inflight_.erase({item->job.id, item->job.revision});
+			if (active_or_queued_ > 0) {
+				--active_or_queued_;
+			}
+			became_idle = (active_or_queued_ == 0);
+		}
+		if (became_idle) {
+			idle_cv_.notify_all();
+		}
+	}
+}
+
+void WorkerSlotPool::drain(std::stop_token stop) {
+	std::unique_lock lock(mu_);
+	idle_cv_.wait(lock, stop, [&] { return active_or_queued_ == 0; });
+}
+
+DispatchStats WorkerSlotPool::consume_usage() {
+	std::lock_guard lock(mu_);
+	return std::exchange(usage_, DispatchStats{});
+}
+
+size_t WorkerSlotPool::confirmed_total() const {
+	std::lock_guard lock(mu_);
+	return confirmed_total_;
+}
+
+size_t WorkerSlotPool::active_slots() const {
+	std::lock_guard lock(mu_);
+	return active_or_queued_;
+}
+
 }  // namespace etrace::causality

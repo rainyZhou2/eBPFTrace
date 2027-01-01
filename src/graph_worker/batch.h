@@ -1,9 +1,17 @@
 #pragma once
 
+#include <condition_variable>
+#include <deque>
 #include <functional>
 #include <map>
+#include <memory>
+#include <mutex>
+#include <set>
 #include <span>
 #include <stop_token>
+#include <string>
+#include <thread>
+#include <utility>
 #include <vector>
 
 #include "causality/incremental.h"
@@ -26,4 +34,41 @@ private:
 	std::map<std::string, uint64_t> debt_;
 	DispatchStats usage_;
 };
+
+class WorkerSlotPool {
+public:
+	using Task = WorkerBatch::Task;
+	explicit WorkerSlotPool(size_t concurrency, CostScheduling options = {});
+	~WorkerSlotPool();
+
+	WorkerSlotPool(const WorkerSlotPool&) = delete;
+	WorkerSlotPool& operator=(const WorkerSlotPool&) = delete;
+
+	size_t submit_available(std::span<const Job> candidates, const Task& task);
+	void drain(std::stop_token stop = {});
+	DispatchStats consume_usage();
+	size_t confirmed_total() const;
+	size_t active_slots() const;
+
+private:
+	struct InflightItem;
+	void worker_loop(std::stop_token stop, size_t slot);
+
+	std::vector<IncrementalSolver> solvers_;
+	CostScheduling options_;
+	mutable std::mutex mu_;
+	std::condition_variable_any work_cv_;
+	std::condition_variable_any idle_cv_;
+	std::deque<std::shared_ptr<InflightItem>> ready_;
+	std::set<std::pair<std::string, uint64_t>> inflight_;
+	std::map<std::string, uint64_t> debt_;
+	std::map<std::string, uint64_t> pending_;
+	std::map<std::string, uint64_t> estimates_;
+	DispatchStats usage_;
+	size_t active_or_queued_ = 0;
+	size_t confirmed_total_ = 0;
+	bool closing_ = false;
+	std::vector<std::jthread> threads_;
+};
+
 }  // namespace etrace::causality

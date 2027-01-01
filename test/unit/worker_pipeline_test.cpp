@@ -10,12 +10,15 @@
 #include <thread>
 #include <vector>
 
+#include "app/graph_worker.h"
 #include "graph_worker/adaptive_poll.h"
 #include "graph_worker/batch.h"
 #include "graph_worker/lease.h"
 #include "graph_worker/read_coalescer.h"
 #include "graph_worker/request_trace.h"
+#include "graph_worker/wake_hint.h"
 #include "graph_worker/worker.h"
+#include "platform/config.h"
 #include "storage/causality.h"
 #include "storage/window_stream.h"
 
@@ -424,6 +427,121 @@ TEST(GraphWorkerRuntimeWiring, CoalescesConcurrentIdenticalWindowReadsAndRecords
 		EXPECT_TRUE(has_publish);
 		EXPECT_TRUE(has_readback);
 	}
+}
+
+TEST(WakeHintChannelTest, CoalescesRateLimitsPerTenantAndWakesWorkerWithoutSkippingPeriodicFallback) {
+	WakeHintChannel hints(50ms, 16);
+	EXPECT_FALSE(hints.notify(""));
+	EXPECT_TRUE(hints.notify("tenant-a"));
+	EXPECT_FALSE(hints.notify("tenant-a"));
+	EXPECT_TRUE(hints.notify("tenant-b"));
+
+	const auto t0 = std::chrono::steady_clock::now();
+	EXPECT_TRUE(hints.wait_or_sleep(std::stop_token{}, "tenant-a", 2s));
+	EXPECT_LT(std::chrono::steady_clock::now() - t0, 500ms);
+
+	const auto t1 = std::chrono::steady_clock::now();
+	EXPECT_FALSE(hints.wait_or_sleep(std::stop_token{}, "tenant-a", 15ms));
+	EXPECT_GE(std::chrono::steady_clock::now() - t1, 10ms);
+}
+
+TEST(WorkerSlotPoolTest, RefillsFreeSlotWhileSlowJobRunsAndDeduplicatesInflightWindowGeneration) {
+	WorkerSlotPool pool(2, CostScheduling{.enabled = true, .capacity = 16});
+	std::latch slow_started(1);
+	std::latch release_slow(1);
+	std::atomic<int> fast_completed{0};
+	std::atomic<int> slow_executions{0};
+
+	auto make_job = [](const std::string& id, const std::string& job_name, uint64_t rev) {
+		Job j;
+		j.id = id;
+		j.revision = rev;
+		j.request.set_job_id(job_name);
+		return j;
+	};
+
+	auto handler = [&](Job& j, IncrementalSolver&) -> bool {
+		if (j.window_reads) {
+			j.window_reads->queries = 1;
+			j.window_reads->bytes = 1024;
+		}
+		if (j.id == "diag-slow") {
+			slow_executions.fetch_add(1);
+			slow_started.count_down();
+			release_slow.wait();
+			return true;
+		}
+		fast_completed.fetch_add(1);
+		return true;
+	};
+
+	std::vector<Job> wave1{make_job("diag-slow", "job-s", 1), make_job("diag-fast-1", "job-f", 1)};
+	EXPECT_EQ(pool.submit_available(wave1, handler), 2U);
+	slow_started.wait();
+
+	const auto deadline = std::chrono::steady_clock::now() + 2s;
+	while (fast_completed.load() < 1 && std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::sleep_for(2ms);
+	}
+	ASSERT_EQ(fast_completed.load(), 1);
+
+	std::vector<Job> wave2{make_job("diag-slow", "job-s", 1), make_job("diag-fast-2", "job-f", 1)};
+	EXPECT_EQ(pool.submit_available(wave2, handler), 1U);
+
+	while (fast_completed.load() < 2 && std::chrono::steady_clock::now() < deadline) {
+		std::this_thread::sleep_for(2ms);
+	}
+	EXPECT_EQ(fast_completed.load(), 2);
+	EXPECT_EQ(slow_executions.load(), 1);
+
+	release_slow.count_down();
+	pool.drain();
+	EXPECT_EQ(pool.confirmed_total(), 3U);
+}
+
+TEST(GraphWorkerAppConfig, DecodesAndValidatesAdaptivePollCoalescerTraceRingSlotRefillAndAging) {
+	const auto cfg = config::parse<app::graph_worker::Config>(R"(
+tenant: prod-tenant
+storage:
+  driver: clickhouse
+  options:
+    addrs: ["127.0.0.1:9000"]
+    causality_enabled: true
+poll_interval: 2s
+batch_limit: 8
+task_concurrency: 2
+slot_refill: true
+read_coalesce_enabled: true
+read_coalesce_max_bytes: 16777216
+read_coalesce_max_inflight: 32
+slow_window_ring_capacity: 64
+slow_window_threshold_ns: 1400000000
+adaptive_poll:
+  enabled: true
+  active_interval: 150ms
+  idle_cap: 2s
+  max_immediate_polls: 3
+  jitter_ppm: 100000
+cost_scheduling:
+  enabled: true
+  capacity: 16
+  aging_credit_per_second: 2500
+  prioritize_first_revision: true
+)");
+	cfg.validate();
+	EXPECT_TRUE(cfg.slot_refill);
+	EXPECT_TRUE(cfg.read_coalesce_enabled);
+	EXPECT_EQ(cfg.read_coalesce_max_bytes, 16777216ULL);
+	EXPECT_EQ(cfg.read_coalesce_max_inflight, 32U);
+	EXPECT_EQ(cfg.slow_window_ring_capacity, 64U);
+	EXPECT_TRUE(cfg.adaptive_poll.enabled);
+	EXPECT_EQ(cfg.adaptive_poll.active_interval, 150ms);
+	EXPECT_EQ(cfg.cost_scheduling.aging_credit_per_second, 2500ULL);
+	EXPECT_TRUE(cfg.cost_scheduling.prioritize_first_revision);
+
+	auto over_cap = cfg;
+	over_cap.read_coalesce_max_bytes = 128ULL << 20;
+	EXPECT_THROW(over_cap.validate(), Error);
 }
 
 }  // namespace

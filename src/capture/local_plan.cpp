@@ -108,8 +108,10 @@ void LocalPlanStore::committed(const v1::FactBatch& batch) {
 	const auto id = sha256_hex(config_.tenant + "/" + opt.job_id + "/" + config_.host_id + "/" + batch.batch_id());
 	while (!incidents_.empty() && incidents_.front().first < now_ns - duration_cast<Duration>(1h).count())
 		incidents_.pop_front();
-	if (std::ranges::any_of(incidents_, [&](const auto& row) { return row.second == id; }))
+	if (std::ranges::any_of(incidents_, [&](const auto& row) { return row.second == id; })) {
+		++coalesced_;
 		return;
+	}
 	if (incidents_.size() >= policy.max_incidents_per_hour ||
 	    (!incidents_.empty() && incidents_.back().first > now_ns) ||
 	    fs::space(config_.recorder.state_dir).available < policy.min_free_bytes) {
@@ -132,6 +134,7 @@ void LocalPlanStore::committed(const v1::FactBatch& batch) {
 		log_.warn("local trigger failed validation", {{"incident", id}});
 		return;
 	}
+	const auto pin_begin = Clock::now();
 	try {
 		history_.pin(id, id, duration_cast<milliseconds>(policy.before),
 		             duration_cast<milliseconds>(policy.after), toolkit::proto_json(request->target()));
@@ -140,6 +143,9 @@ void LocalPlanStore::committed(const v1::FactBatch& batch) {
 		log_.warn("trigger pin rejected", {{"incident", id}, {"err", e}});
 		return;
 	}
+	trigger_pin_ns_.fetch_add(static_cast<uint64_t>(
+	        std::max<int64_t>(0, duration_cast<nanoseconds>(Clock::now() - pin_begin).count())));
+	++trigger_pin_count_;
 	auto next = incidents_;
 	next.emplace_back(now_ns, id);
 	io::replace(config_.recorder.state_dir / "triggers.json", nlohmann::json(next).dump());
@@ -216,6 +222,7 @@ void LocalPlanStore::propose(const Task& task, std::stop_token stop) {
 	std::lock_guard lock(mutex_);
 	grant_ = std::move(next);
 	deadline_ = permit.deadline;
+	grant_issued_at_ = started;
 	permit_id_ = permit.grant_id;
 	applied_ = false;
 }
@@ -301,6 +308,12 @@ void LocalPlanStore::outcome(const v1::PlanOutcome& receipt) {
 		if (grant_.plan_id() != receipt.plan_id() || grant_.revoked())
 			return;
 		if (receipt.state() == "APPLIED") {
+			if (!applied_ && grant_issued_at_ != Clock::time_point{}) {
+				const auto elapsed =
+				        duration_cast<nanoseconds>(Clock::now() - grant_issued_at_).count();
+				plan_active_ns_.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, elapsed)));
+				++plan_active_count_;
+			}
 			applied_ = true;
 			return;
 		}
@@ -326,6 +339,7 @@ void LocalPlanStore::revoke(const std::string& expected) {
 		deadline_ = {};
 		if (!grant_.has_plan() || grant_.revoked())
 			return;
+		++withdrawn_;
 		revoked = grant_;
 		revoked.set_revoked(true);
 		revoked.set_policy_epoch(grant_.policy_epoch() + 1);

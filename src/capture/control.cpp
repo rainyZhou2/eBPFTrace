@@ -19,6 +19,7 @@
 #include "platform/digest.h"
 #include "platform/hex.h"
 #include "platform/sync.h"
+#include "toolkit/replay_service.h"
 
 namespace etrace::capture {
 namespace {
@@ -177,8 +178,30 @@ Response request(std::stop_token stop, const std::string& path, const json& body
 }
 
 ControlServer::ControlServer(const LocalConfig& config, const pb::CaptureMetadata& meta, recorder::History& history,
-                             LocalPlanStore& plans, const BatchTap& tap, log::Logger logger)
-    : config_(config), metadata_(meta), history_(history), plans_(plans), tap_(tap), log_(std::move(logger)) {
+                             LocalPlanStore& plans, const BatchTap& tap, log::Logger logger,
+                             telemetry::Registry* registry)
+    : config_(config),
+      metadata_(meta),
+      history_(history),
+      plans_(plans),
+      tap_(tap),
+      log_(std::move(logger)),
+      prom_capture_total_(
+              registry ? &registry->counter_family("etrace_local_capture_total", "Local capture lifecycle counts")
+                       : nullptr),
+      prom_capture_seconds_(registry ? &registry->histogram_family("etrace_local_capture_seconds",
+                                                                   "Local capture stage latency in seconds")
+                                     : nullptr),
+      prom_solver_bytes_(
+              registry ? &registry->counter_family("etrace_local_solver_bytes", "Local solver byte totals by stage")
+                       : nullptr),
+      prom_result_total_(
+              registry ? &registry->counter_family("etrace_local_result_total", "Local published archive verdicts")
+                       : nullptr) {
+	stage_timings_["trigger_to_pin"] = {};
+	stage_timings_["plan_to_active"] = {};
+	stage_timings_["freeze_to_visible"] = {};
+	stage_timings_["replay"] = {};
 	auto& c = config_.control;
 	auto& path = c.socket;
 	auto addr = address(path);
@@ -212,6 +235,60 @@ ControlServer::~ControlServer() {
 void ControlServer::update(const RuntimeSample& sample) {
 	std::lock_guard lock(usage_mutex_);
 	usage_ = sample;
+}
+
+void ControlServer::record_capture_stage(std::string_view stage, Duration elapsed) {
+	const uint64_t ns = static_cast<uint64_t>(std::max<int64_t>(0, duration_cast<nanoseconds>(elapsed).count()));
+	{
+		std::lock_guard lock(metrics_mutex_);
+		auto& slot = stage_timings_[std::string(stage)];
+		++slot.count;
+		slot.sum_ns += ns;
+		slot.max_ns = std::max(slot.max_ns, ns);
+	}
+	if (prom_capture_seconds_) {
+		prom_capture_seconds_
+		        ->Add({{"stage", std::string(stage)}}, telemetry::exponential_buckets(0.001, 2.0, 14))
+		        .Observe(static_cast<double>(ns) / 1e9);
+	}
+}
+
+void ControlServer::record_solver_bytes(uint64_t read, uint64_t decoded, uint64_t result, uint64_t context) {
+	{
+		std::lock_guard lock(metrics_mutex_);
+		solver_bytes_.read += read;
+		solver_bytes_.decoded += decoded;
+		solver_bytes_.result += result;
+		solver_bytes_.context += context;
+	}
+	if (prom_solver_bytes_) {
+		prom_solver_bytes_->Add({{"stage", "read"}}).Increment(static_cast<double>(read));
+		prom_solver_bytes_->Add({{"stage", "decoded"}}).Increment(static_cast<double>(decoded));
+		prom_solver_bytes_->Add({{"stage", "result"}}).Increment(static_cast<double>(result));
+		prom_solver_bytes_->Add({{"stage", "context"}}).Increment(static_cast<double>(context));
+	}
+}
+
+void ControlServer::record_local_result(std::string_view verdict) {
+	std::string label = "FAILED";
+	{
+		std::lock_guard lock(metrics_mutex_);
+		if (verdict == "COMPLETE") {
+			++result_totals_.complete;
+			label = "COMPLETE";
+		} else if (verdict == "PARTIAL") {
+			++result_totals_.partial;
+			label = "PARTIAL";
+		} else if (verdict == "profile_only") {
+			++result_totals_.profile_only;
+			label = "profile_only";
+		} else {
+			++result_totals_.failed;
+		}
+	}
+	if (prom_result_total_) {
+		prom_result_total_->Add({{"verdict", label}}).Increment();
+	}
 }
 
 Response ControlServer::handle(const json& body, agent::FactRuntime& facts) {
@@ -312,6 +389,24 @@ Response ControlServer::handle(const json& body, agent::FactRuntime& facts) {
 			               {"comm", wait.comm},
 			               {"blocked_ns", std::to_string(wait.blocked_ns)},
 			               {"count", std::to_string(wait.count)}});
+		std::map<std::string, StageTiming, std::less<>> stages;
+		SolverBytes solver;
+		ResultTotals results;
+		{
+			std::lock_guard lock(metrics_mutex_);
+			stages = stage_timings_;
+			solver = solver_bytes_;
+			results = result_totals_;
+		}
+		stages["trigger_to_pin"].count += plans_.trigger_to_pin_count();
+		stages["trigger_to_pin"].sum_ns += plans_.trigger_to_pin_ns();
+		stages["plan_to_active"].count += plans_.plan_to_active_count();
+		stages["plan_to_active"].sum_ns += plans_.plan_to_active_ns();
+		auto stage_json = [](const StageTiming& s) {
+			return json{{"count", s.count},
+			            {"sum_seconds", static_cast<double>(s.sum_ns) / 1e9},
+			            {"max_seconds", static_cast<double>(s.max_ns) / 1e9}};
+		};
 		return {json{{"code", 0},
 		             {"job", o.job_id},
 		             {"capture_id", metadata_.session_id()},
@@ -351,8 +446,26 @@ Response ControlServer::handle(const json& body, agent::FactRuntime& facts) {
 		             {"etrace_local_capture_total",
 		              {{"triggered", plans_.triggered()},
 		               {"rejected", plans_.rejected()},
+		               {"coalesced", plans_.coalesced()},
 		               {"published", published_.load()},
+		               {"no_recurrence", no_recurrence_.load()},
+		               {"withdrawn", plans_.withdrawn()},
 		               {"failed", failed_.load()}}},
+		             {"etrace_local_capture_seconds",
+		              {{"trigger_to_pin", stage_json(stages["trigger_to_pin"])},
+		               {"plan_to_active", stage_json(stages["plan_to_active"])},
+		               {"freeze_to_visible", stage_json(stages["freeze_to_visible"])},
+		               {"replay", stage_json(stages["replay"])}}},
+		             {"etrace_local_solver_bytes",
+		              {{"read", solver.read},
+		               {"decoded", solver.decoded},
+		               {"result", solver.result},
+		               {"context", solver.context}}},
+		             {"etrace_local_result_total",
+		              {{"COMPLETE", results.complete},
+		               {"PARTIAL", results.partial},
+		               {"FAILED", results.failed},
+		               {"profile_only", results.profile_only}}},
 		             {"window_end_ns", std::to_string(unix_nano(summary.end))},
 		             {"batches", std::to_string(summary.batches)},
 		             {"events", std::to_string(summary.events)},
@@ -390,8 +503,10 @@ Response ControlServer::handle(const json& body, agent::FactRuntime& facts) {
 		const auto binding = op + "/" + request_id + "/" + before.dump() + "/" + after.dump() +
 		                     (starting ? "/" + body.at("events_per_second").dump() : "") +
 		                     (constraints.empty() ? "" : "/" + constraints.dump());
+		const auto pin_begin = steady_clock::now();
 		history_.pin(incident, sha256_hex(binding), milliseconds(before.get<int64_t>()),
 		             milliseconds(after.get<int64_t>()));
+		record_capture_stage("trigger_to_pin", steady_clock::now() - pin_begin);
 		return {json{{"code", 0},
 		             {"state", history_.status(incident)},
 		             {"incident_id", incident},
@@ -507,6 +622,7 @@ void ControlServer::publish(std::stop_token stop, agent::FactRuntime& facts) {
 			if (stop.stop_requested())
 				return;
 			try {
+				const auto freeze_begin = steady_clock::now();
 				std::vector<std::string> gaps;
 				if (history_.status(id) == "pending") {
 					const auto deadline = steady_clock::now() + 2s;
@@ -528,11 +644,48 @@ void ControlServer::publish(std::stop_token stop, agent::FactRuntime& facts) {
 					gaps.emplace_back("fact_delivery_loss");
 				if (tap_.lost())
 					gaps.emplace_back("profile_truncated");
-				history_.publish(id, gaps, seal_windows, stop);
+				const auto archive_path = history_.publish(id, gaps, seal_windows, stop);
+				record_capture_stage("freeze_to_visible", steady_clock::now() - freeze_begin);
 				++published_;
+				if (prom_capture_total_)
+					prom_capture_total_->Add({{"outcome", "published"}}).Increment();
+				try {
+					recorder::ArchiveReader reader(archive_path);
+					if (reader.followup() == "no_recurrence") {
+						++no_recurrence_;
+						if (prom_capture_total_)
+							prom_capture_total_->Add({{"outcome", "no_recurrence"}})
+							        .Increment();
+					}
+					bool saw_window = false;
+					for (const auto& frame : reader.index().frames()) {
+						if (frame.kind() != pb::WINDOW_INPUT)
+							continue;
+						saw_window = true;
+						const auto raw = reader.read(frame.ordinal());
+						causality::v1::WindowInput win;
+						if (!win.ParseFromString(raw)) {
+							record_local_result("FAILED");
+							continue;
+						}
+						const auto replay_begin = steady_clock::now();
+						const auto diag = toolkit::replay(win);
+						record_capture_stage("replay", steady_clock::now() - replay_begin);
+						record_solver_bytes(frame.stored_len(), raw.size(), diag.ByteSizeLong(),
+						                    diag.witness_bytes());
+						record_local_result(diag.status());
+					}
+					if (!saw_window)
+						record_local_result("profile_only");
+				} catch (const std::exception&) {
+					record_local_result("FAILED");
+				}
 				log_.info("local incident sealed", {{"incident", id}});
 			} catch (const std::exception& e) {
 				++failed_;
+				if (prom_capture_total_)
+					prom_capture_total_->Add({{"outcome", "failed"}}).Increment();
+				record_local_result("FAILED");
 				log_.error("incident publication failed", {{"incident", id}, {"err", e}});
 				if (!sleep_for(stop, 1s))
 					return;

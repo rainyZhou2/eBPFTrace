@@ -643,7 +643,7 @@ void local_agent(std::stop_token stop, const LocalConfig& c, const std::string& 
 		history.append(kind, bytes, id, stream);
 	};
 	BatchTap tap(append, c.frame_limit(), nullptr, ProfileMode::best_effort);
-	ControlServer control(c, meta, history, plans, tap, deps.log);
+	ControlServer control(c, meta, history, plans, tap, deps.log, &deps.registry);
 	auto profile = c.profile();
 	profile.target_birth_ns = target.generation();
 	agent::offcpu::Source source(profile, deps);

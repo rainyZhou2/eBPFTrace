@@ -528,6 +528,96 @@ TEST_F(LocalCapture, LocalWalAndSnapshotUsePeerScopedReadOnlyFile) {
 	EXPECT_EQ(history.stats().pins, 0u);
 }
 
+TEST_F(LocalCapture, ExposesStageLatenciesSolverBytesAndSeparatedVerdictsWithoutHighCardinalityLabels) {
+	cfg.facts.linux_events = false;
+	recorder::History history(cfg.recorder, meta);
+	Append append = [&](auto kind, auto data, const auto& id, const auto& stream) {
+		history.append(kind, data, id, stream);
+	};
+	BatchTap tap(append, cfg.frame_limit());
+	auto logger = log::Logger::discard();
+	LocalPlanStore plans(cfg, history, logger);
+	telemetry::Registry metrics(false);
+	agent::FactRuntime facts(cfg.facts, local_delivery(append, cfg.frame_limit(), &plans), meta.host_id(),
+	                         (dir / "delivery-metrics").string(), cfg.fact_wal(), {}, {logger, metrics, "/proc"});
+
+	model::Batch profile_batch;
+	profile_batch.resource = {meta.host_id(), meta.session_id(), "test", {}};
+	profile_batch.id = "prof-1";
+	profile_batch.window_start = now() - 1s;
+	profile_batch.window_end = profile_batch.window_start + 50ms;
+	auto& pe = profile_batch.events.emplace_back();
+	pe.task.pid = getpid();
+	pe.task.tid = getpid();
+	pe.reason = model::OffCPUReason::blocked;
+	pe.start = profile_batch.window_start;
+	pe.end = profile_batch.window_end;
+	tap.write_batch(profile_batch);
+
+	ControlServer control(cfg, meta, history, plans, tap, logger, &metrics);
+	std::jthread service([&](std::stop_token stop) { control.serve(stop, facts); });
+	std::jthread publisher([&](std::stop_token stop) { control.publish(stop, facts); });
+
+	std::ostringstream out1, err1;
+	const auto snap1 = dir / "prof.etrace";
+	ASSERT_EQ(app::snapshot::run("snapshot",
+	                             {"--socket", cfg.control.socket, "--before", "5s", "--after", "0s", "--out",
+	                              snap1.string(), "--request-id", "prof-only", "--timeout", "3s"},
+	                             out1, err1),
+	          0)
+	        << err1.str();
+
+	facts.observe(profile_batch);
+	facts.finish();
+	facts.drain({});
+	control.record_capture_stage("plan_to_active", 25ms);
+
+	std::ostringstream out2, err2;
+	const auto snap2 = dir / "with-window.etrace";
+	ASSERT_EQ(app::snapshot::run("snapshot",
+	                             {"--socket", cfg.control.socket, "--before", "5s", "--after", "0s", "--out",
+	                              snap2.string(), "--request-id", "with-window", "--timeout", "3s"},
+	                             out2, err2),
+	          0)
+	        << err2.str();
+
+	std::ostringstream status_raw, status_err;
+	ASSERT_EQ(app::snapshot::run("status", {"--socket", cfg.control.socket}, status_raw, status_err), 0)
+	        << status_err.str();
+	const auto st = json::parse(status_raw.str());
+
+	const auto& cap_total = st.at("etrace_local_capture_total");
+	for (const char* key :
+	     {"triggered", "rejected", "coalesced", "published", "no_recurrence", "withdrawn", "failed"}) {
+		EXPECT_TRUE(cap_total.contains(key)) << key;
+	}
+	EXPECT_EQ(cap_total.at("published").get<uint64_t>(), 2u);
+
+	const auto& stages = st.at("etrace_local_capture_seconds");
+	EXPECT_GE(stages.at("trigger_to_pin").at("count").get<uint64_t>(), 2u);
+	EXPECT_EQ(stages.at("plan_to_active").at("count").get<uint64_t>(), 1u);
+	EXPECT_GE(stages.at("freeze_to_visible").at("count").get<uint64_t>(), 2u);
+	EXPECT_GE(stages.at("replay").at("count").get<uint64_t>(), 1u);
+
+	const auto& solver_bytes = st.at("etrace_local_solver_bytes");
+	EXPECT_GT(solver_bytes.at("read").get<uint64_t>(), 0u);
+	EXPECT_GT(solver_bytes.at("decoded").get<uint64_t>(), 0u);
+	EXPECT_GT(solver_bytes.at("result").get<uint64_t>(), 0u);
+	EXPECT_TRUE(solver_bytes.contains("context"));
+
+	const auto& verdicts = st.at("etrace_local_result_total");
+	EXPECT_EQ(verdicts.at("profile_only").get<uint64_t>(), 1u);
+	EXPECT_EQ(verdicts.at("COMPLETE").get<uint64_t>() + verdicts.at("PARTIAL").get<uint64_t>(), 1u);
+	EXPECT_EQ(verdicts.at("FAILED").get<uint64_t>(), 0u);
+
+	const auto prom = metrics.text();
+	EXPECT_NE(prom.find("etrace_local_capture_seconds"), std::string::npos);
+	EXPECT_NE(prom.find("etrace_local_solver_bytes"), std::string::npos);
+	EXPECT_NE(prom.find("etrace_local_result_total"), std::string::npos);
+	EXPECT_EQ(prom.find("incident_id="), std::string::npos);
+	EXPECT_EQ(prom.find("job=\"" + meta.job_id() + "\""), std::string::npos);
+}
+
 TEST(LocalBudget, BpfStackAndTraceAdmissionHasIndependentBoundedBursts) {
 	__u64 ordinary = 0, trace = 0;
 	constexpr __u64 epoch = 10000000000ULL;

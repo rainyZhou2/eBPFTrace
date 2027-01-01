@@ -74,6 +74,10 @@ class SessionTests(unittest.TestCase):
             copies = [e for e in facts if e.get("activity", {}).get("activity_kind") == "cuda_memcpy"]
             self.assertEqual(len(copies), 1)
             resources = copies[0]["resources"]
+            self.assertEqual([base64.b64decode(r["opaque_id"]) for r in resources if r["kind"] == "cuda_memcpy_kind"],
+                             [b"H2D"])
+            self.assertEqual([base64.b64decode(r["opaque_id"]) for r in resources if r["kind"] == "cuda_memcpy_bytes"],
+                             [str(ctypes.sizeof(ctypes.c_int)).encode()])
             self.assertEqual([base64.b64decode(r["opaque_id"]) for r in resources if r["kind"] == "cuda_external"],
                              [str(token).encode()])
             command, = [r for r in resources if r["kind"] == "cuda_command"]

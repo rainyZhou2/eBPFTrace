@@ -3,6 +3,7 @@
 #include <unistd.h>
 #include <cstring>
 #include <format>
+#include <string_view>
 
 namespace etrace::sdk {
 static_assert(CUPTI_SYNCHRONIZATION_INVALID_VALUE == UINT32_MAX);
@@ -35,6 +36,21 @@ std::string uuid_string(const CUuuid& uuid) {
 	for (unsigned char byte : uuid.bytes)
 		value += std::format("{:02x}", byte);
 	return value;
+}
+
+std::string_view copy_direction(const ActivityRecord& r) noexcept {
+	if (r.kind == CUPTI_ACTIVITY_KIND_MEMCPY2)
+		return "P2P";
+	switch (r.copy_kind) {
+		case CUPTI_ACTIVITY_MEMCPY_KIND_HTOD:
+			return "H2D";
+		case CUPTI_ACTIVITY_MEMCPY_KIND_DTOH:
+			return "D2H";
+		case CUPTI_ACTIVITY_MEMCPY_KIND_DTOD:
+			return "D2D";
+		default:
+			return "UNKNOWN";
+	}
 }
 
 bool pending_query(const ActivityRecord& r) noexcept {
@@ -189,9 +205,13 @@ std::optional<ActivityRecord> decode(const void* activity) noexcept {
 			r.copy_dst = copy.dstDeviceId;
 			break;
 		}
-		case CUPTI_ACTIVITY_KIND_MEMCPY:
-			device_interval(r, *static_cast<const CUpti_ActivityMemcpy6*>(activity));
+		case CUPTI_ACTIVITY_KIND_MEMCPY: {
+			const auto& copy = *static_cast<const CUpti_ActivityMemcpy6*>(activity);
+			device_interval(r, copy);
+			r.copy_kind = copy.copyKind;
+			r.copy_bytes = copy.bytes;
 			break;
+		}
 		case CUPTI_ACTIVITY_KIND_GRAPH_TRACE:
 			device_interval(r, *static_cast<const CUpti_ActivityGraphTrace2*>(activity));
 			break;
@@ -443,7 +463,13 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 	activity["correlation_id"] = r.correlation;
 	activity["end"] = out.stamp(r.end);
 	if (api) {
-		activity["activity_kind"] = r.status && !pending ? "cuda_api_error" : "cuda_api";
+		const bool failed = r.status && !pending;
+		activity["activity_kind"] = failed ? "cuda_api_error" : "cuda_api";
+		if (failed) {
+			const auto domain = r.kind == CUPTI_ACTIVITY_KIND_DRIVER ? "driver" : "runtime";
+			resources.push_back(identity("cuda_api_result",
+			                             std::format("{}:{}:{}", domain, r.cbid, r.status), 1, out.host()));
+		}
 		if (tracker_ && r.status == 0)
 			activity["predecessors_complete"] = true;
 		fact["actor"] = out.thread(r.pid, r.tid);
@@ -464,15 +490,28 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 		return;
 	}
 	const auto nccl_it = nccl_correlations_.find(r.correlation);
-	const bool is_nccl_device_op = (nccl_it != nccl_correlations_.end());
+	// Connection setup and the collective share CUSTOM1. Only the kernel owns the ready token.
+	const bool kernel = r.kind == CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL;
+	const bool peer_copy = r.kind == CUPTI_ACTIVITY_KIND_MEMCPY2;
+	std::vector<uint64_t> tokens;
+	if ((kernel || peer_copy) && nccl_it != nccl_correlations_.end()) {
+		// CUSTOM1 stores a session-local scope ID which cannot substitute for an evicted launch token.
+		if (tracker_)
+			tokens = tracker_->nccl_tokens(nccl_it->second);
+		if (tokens.empty() && (kernel || !coverage_.enabled()))
+			out.gap(1, "cupti_nccl_scope_unavailable");
+	}
 	if (is_graph_trace)
 		activity["activity_kind"] = "cuda_graph";
 	else if (r.kind == CUPTI_ACTIVITY_KIND_MEMSET)
 		activity["activity_kind"] = "cuda_memset";
-	else if (r.kind == CUPTI_ACTIVITY_KIND_MEMCPY || r.kind == CUPTI_ACTIVITY_KIND_MEMCPY2)
+	else if (r.kind == CUPTI_ACTIVITY_KIND_MEMCPY || r.kind == CUPTI_ACTIVITY_KIND_MEMCPY2) {
 		activity["activity_kind"] = "cuda_memcpy";
-	else
-		activity["activity_kind"] = is_nccl_device_op ? "cuda_nccl_kernel" : "cuda_kernel";
+		resources.push_back(identity("cuda_memcpy_kind", copy_direction(r), 1, out.host()));
+		if (r.copy_bytes)
+			resources.push_back(identity("cuda_memcpy_bytes", std::to_string(r.copy_bytes), 1, out.host()));
+	} else
+		activity["activity_kind"] = tokens.empty() ? "cuda_kernel" : "cuda_nccl_kernel";
 	if (r.graph && r.correlation)
 		activity["launch_instance"] = r.correlation;
 	if (resolved.sequence) {
@@ -512,26 +551,20 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 	if (auto it = correlations_.find(r.correlation); it != correlations_.end())
 		resources.push_back(identity("cuda_external", std::to_string(it->second), 1, out.host()));
 	bool measured_copy = false;
-	if (is_nccl_device_op) {
-		std::vector<uint64_t> tokens =
-		        tracker_ ? tracker_->nccl_tokens(nccl_it->second) : std::vector<uint64_t>{};
-		if (r.kind == CUPTI_ACTIVITY_KIND_MEMCPY2 && tokens.size() == 1 && tokens[0] && r.copy_bytes &&
-		    r.end > r.start && !r.graph && resolved.sequence && r.copy_src != r.copy_dst &&
-		    (r.device == r.copy_src || r.device == r.copy_dst)) {
-			const bool sending = r.device == r.copy_src;
-			if (coverage_.peer_copy(r.device, sending ? r.copy_dst : r.copy_src, resources)) {
-				activity["activity_kind"] = "communication_progress";
-				resources.push_back(
-				        identity("nccl_copy_scope", std::to_string(tokens[0]), 1, out.host()));
-				resources.push_back(identity(sending ? "nccl_send_bytes" : "nccl_recv_bytes",
-				                             std::to_string(r.copy_bytes), 1, out.host()));
-				measured_copy = true;
-			}
+	if (peer_copy && tokens.size() == 1 && tokens[0] && r.copy_bytes && r.end > r.start && !r.graph &&
+	    resolved.sequence && r.copy_src != r.copy_dst && (r.device == r.copy_src || r.device == r.copy_dst)) {
+		const bool sending = r.device == r.copy_src;
+		if (coverage_.peer_copy(r.device, sending ? r.copy_dst : r.copy_src, resources)) {
+			activity["activity_kind"] = "communication_progress";
+			resources.push_back(identity("nccl_copy_scope", std::to_string(tokens[0]), 1, out.host()));
+			resources.push_back(identity(sending ? "nccl_send_bytes" : "nccl_recv_bytes",
+			                             std::to_string(r.copy_bytes), 1, out.host()));
+			measured_copy = true;
 		}
-		if (tokens.empty() && nccl_it->second != 0)
-			tokens.push_back(nccl_it->second);
+	}
+	if (kernel) {
 		for (uint64_t tok : tokens) {
-			if (measured_copy || !tok || emitted_nccl_tokens_.contains(tok))
+			if (!tok || emitted_nccl_tokens_.contains(tok))
 				continue;
 			while (emitted_nccl_tokens_.size() >= StreamOrderTracker::kMaxCorrelations &&
 			       !emitted_nccl_ring_.empty()) {
@@ -543,7 +576,7 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 			resources.push_back(identity("cuda_external", std::to_string(tok), 1, out.host()));
 		}
 	}
-	if (r.kind == CUPTI_ACTIVITY_KIND_MEMCPY2 && !measured_copy && coverage_.enabled())
+	if (peer_copy && !measured_copy && coverage_.enabled())
 		out.gap(1, "cupti_peer_copy_scope_incomplete");
 	coverage_.send(out, r.device, r.context, std::move(fact), r.start);
 	if (resolved.sequence) {

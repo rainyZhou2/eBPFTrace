@@ -409,6 +409,26 @@ int main() {
 		nccl_ext.kind = CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION;
 		nccl_ext.externalKind = CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM1;
 		nccl_ext.externalId = 77;
+		// Lazy NCCL connection setup submits memory operations in the same scope as the kernel.
+		nccl_ext.correlationId = 191;
+		tracked_codec(out, *decode(&nccl_ext));
+		CUpti_ActivityMemcpy6 setup{};
+		setup.kind = CUPTI_ACTIVITY_KIND_MEMCPY;
+		setup.contextId = 1;
+		setup.streamId = 11;
+		setup.correlationId = nccl_ext.correlationId;
+		setup.copyKind = CUPTI_ACTIVITY_MEMCPY_KIND_HTOD;
+		setup.bytes = 1ULL << 33;
+		setup.start = 300;
+		setup.end = 302;
+		const auto copy = submit_tracked(setup);
+		const auto token = identity("cuda_external", std::to_string(nccl_tok), 1, "node");
+		assert(copy.at("activity").at("activity_kind") == "cuda_memcpy");
+		const auto& resources = copy.at("resources");
+		assert(std::ranges::find(resources, token) == resources.end());
+		assert(std::ranges::find(resources, identity("cuda_memcpy_kind", "H2D", 1, "node")) != resources.end());
+		assert(std::ranges::find(resources, identity("cuda_memcpy_bytes", "8589934592", 1, "node")) !=
+		       resources.end());
 		nccl_ext.correlationId = 204;
 		tracked_codec(out, *decode(&nccl_ext));
 
@@ -467,8 +487,21 @@ int main() {
 		kernel.end = 420;
 		auto nccl_k = submit_tracked(kernel);
 		assert(nccl_k["activity"]["activity_kind"] == "cuda_nccl_kernel" &&
-		       nccl_k["activity"]["stream_sequence"] == 1 &&
-		       nccl_k["resources"].back()["kind"] == "cuda_external");
+		       nccl_k["activity"]["stream_sequence"] == 1 && nccl_k["resources"].back() == token);
+		nccl_ext.correlationId = 208;
+		tracked_codec(out, *decode(&nccl_ext));
+		kernel.correlationId = 208;
+		const auto another = submit_tracked(kernel);
+		assert(std::ranges::find(another.at("resources"), token) == another.at("resources").end());
+		nccl_ext.externalId = 99;
+		nccl_ext.correlationId = 209;
+		tracked_codec(out, *decode(&nccl_ext));
+		kernel.correlationId = 209;
+		assert(submit_tracked(kernel).at("gap").at("reason") == "cupti_nccl_scope_unavailable");
+		const auto unmapped = receive();
+		assert(unmapped.at("activity").at("activity_kind") == "cuda_kernel");
+		assert(std::ranges::none_of(unmapped.at("resources"),
+		                            [](const auto& r) { return r.at("kind") == "cuda_external"; }));
 		scope = stream_tracker->begin_observation();
 		stream_tracker->on_enqueue_enter(205, 1, 10, false);
 		stream_tracker->on_enqueue_exit(205, true, 1, 10, false);
@@ -499,7 +532,7 @@ int main() {
 			std::memset(gpu.uuid.bytes, id ? 0x22 : 0x11, 16);
 			progress(out, *decode(&gpu));
 		}
-		for (auto id : {301u, 302u, 303u}) {
+		for (auto id : {301u, 302u, 303u, 304u}) {
 			order->on_enqueue_enter(id, 1, 9, false);
 			order->on_enqueue_exit(id, true, 1, 9, false);
 			const uint64_t tokens[] = {10001, 10002};
@@ -516,24 +549,55 @@ int main() {
 			copy.streamId = 9;
 			copy.contextId = 1;
 			copy.bytes = 1024;
+			copy.deviceId = id == 304 ? 1 : 0;
 			copy.srcDeviceId = 0;
 			copy.dstDeviceId = id == 303 ? 2 : 1;
 			copy.start = 510;
 			copy.end = 520;
 			progress(out, *decode(&copy));
 			auto record = receive();
-			if (id == 301) {
+			const auto& resources = record.at("resources");
+			assert(std::ranges::none_of(resources,
+			                            [](const auto& r) { return r.at("kind") == "cuda_external"; }));
+			assert(std::ranges::find(resources, identity("cuda_memcpy_kind", "P2P", 1, "node")) !=
+			       resources.end());
+			assert(std::ranges::find(resources, identity("cuda_memcpy_bytes", "1024", 1, "node")) !=
+			       resources.end());
+			if (id == 301 || id == 304) {
 				assert(record["activity"]["activity_kind"] == "communication_progress");
 				assert(record["activity"]["end"]["raw_ns"] == 520);
-				assert(std::ranges::find(record["resources"],
-				                         identity("nccl_copy_scope", "10001", 1, "node")) !=
-				       record["resources"].end());
-				assert(std::ranges::find(record["resources"],
-				                         identity("nccl_send_bytes", "1024", 1, "node")) !=
-				       record["resources"].end());
-			} else
+				assert(std::ranges::find(resources, identity("nccl_copy_scope", "10001", 1, "node")) !=
+				       resources.end());
+				const auto direction = id == 301 ? "nccl_send_bytes" : "nccl_recv_bytes";
+				assert(std::ranges::find(resources, identity(direction, "1024", 1, "node")) !=
+				       resources.end());
+			} else {
 				assert(record["activity"]["activity_kind"] == "cuda_memcpy");
+				assert(std::ranges::none_of(
+				        resources, [](const auto& r) { return r.at("kind") == "nccl_copy_scope"; }));
+			}
 		}
+		// A peer copy in the same launch scope must not consume the kernel's ready token.
+		CUpti_ActivityExternalCorrelation launch{};
+		launch.kind = CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION;
+		launch.externalKind = CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM1;
+		launch.externalId = 301;
+		launch.correlationId = 305;
+		progress(out, *decode(&launch));
+		KernelActivity peer_kernel{};
+		peer_kernel.kind = CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL;
+		peer_kernel.correlationId = launch.correlationId;
+		peer_kernel.contextId = 1;
+		peer_kernel.streamId = 9;
+		peer_kernel.start = 525;
+		peer_kernel.end = 565;
+		order->on_enqueue_enter(305, 1, 9, false);
+		order->on_enqueue_exit(305, true, 1, 9, false);
+		progress(out, *decode(&peer_kernel));
+		const auto after_copy = receive();
+		const auto& bound = after_copy.at("resources");
+		assert(after_copy.at("activity").at("activity_kind") == "cuda_nccl_kernel");
+		assert(std::ranges::count(bound, identity("cuda_external", "10001", 1, "node")) == 1);
 		assert(!unsetenv("ETRACE_DEVICE_MAP_FILE"));
 	}
 	Publisher network("etrace-rdma");

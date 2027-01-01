@@ -26,6 +26,7 @@ struct ActivityRecord {
 	uint64_t start = 0, end = 0, external = 0, event_sync_id = 0, stream_generation = 0;
 	uint64_t copy_bytes = 0;
 	uint32_t copy_src = 0, copy_dst = 0;
+	uint8_t copy_kind = 0;
 	uint32_t correlation = 0, context = 0, stream = 0, device = 0, graph = 0, event = 0;
 	uint32_t tid = 0, pid = 0, status = 0, cbid = 0;
 	CUpti_ActivitySynchronizationType sync{};

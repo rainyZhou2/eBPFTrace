@@ -139,7 +139,18 @@ int main() {
 		call.end = 112;
 		call.returnValue = status;
 		polls(out, *decode(&call));
-		return read().at("activity").at("activity_kind").get<std::string>();
+		auto record = read();
+		const auto& resources = record.at("resources");
+		const auto activity = record.at("activity").at("activity_kind").get<std::string>();
+		if (activity == "cuda_api_error") {
+			const std::string domain = kind == CUPTI_ACTIVITY_KIND_DRIVER ? "driver:" : "runtime:";
+			const auto value = domain + std::to_string(cbid) + ":" + std::to_string(status);
+			assert(resources.size() == 2 && resources.front().at("kind") == "cuda_command");
+			assert(resources.back() == identity("cuda_api_result", value, 1, "node"));
+		} else {
+			assert(resources.empty());
+		}
+		return activity;
 	};
 	assert(query(CUPTI_ACTIVITY_KIND_RUNTIME, CUPTI_RUNTIME_TRACE_CBID_cudaEventQuery_v3020,
 	             CUDA_ERROR_NOT_READY) == "cuda_api");

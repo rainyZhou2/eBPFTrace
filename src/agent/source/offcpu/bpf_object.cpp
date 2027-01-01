@@ -4,11 +4,13 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <format>
 #include <mutex>
+#include <vector>
 
 namespace etrace::agent::offcpu {
 
@@ -151,45 +153,68 @@ uint64_t fit_map_budget(bpf_object* object, uint64_t limit) {
 	const int cpus = libbpf_num_possible_cpus();
 	if (cpus <= 0)
 		throw Error("cannot account per-CPU BPF maps");
-	auto hash = [](auto type) {
-		return type == BPF_MAP_TYPE_HASH || type == BPF_MAP_TYPE_PERCPU_HASH || type == BPF_MAP_TYPE_LRU_HASH ||
-		       type == BPF_MAP_TYPE_LRU_PERCPU_HASH;
+	struct HashCapacity {
+		bpf_map* map;
+		uint32_t minimum;
+		uint64_t quantum;
+		uint64_t extra_units;
+		__uint128_t unit_bytes;
 	};
-	// Hash tables also reserve buckets and per-entry allocator metadata.
-	auto bytes = [&](bpf_map* map) -> uint64_t {
-		const auto type = bpf_map__type(map);
-		const uint64_t count = bpf_map__max_entries(map);
-		const bool per_cpu = type == BPF_MAP_TYPE_PERCPU_ARRAY || type == BPF_MAP_TYPE_PERCPU_HASH ||
-		                     type == BPF_MAP_TYPE_LRU_PERCPU_HASH;
-		if (type == BPF_MAP_TYPE_RINGBUF)
-			return count + 8192;
-		const uint64_t value = (uint64_t{bpf_map__value_size(map)} + 7) & ~uint64_t{7};
-		return 4096 + count * (bpf_map__key_size(map) + value * (per_cpu ? cpus : 1) + (hash(type) ? 64 : 0));
-	};
-	uint64_t fixed = 0, variable = 0;
+	std::vector<HashCapacity> hashes;
+	__uint128_t fixed = 0, reserved = 0, elastic = 0;
 	bpf_map* map;
 	bpf_object__for_each_map(map, object) {
-		if (bpf_map__type(map) == BPF_MAP_TYPE_TASK_STORAGE)
+		const auto type = bpf_map__type(map);
+		if (type == BPF_MAP_TYPE_TASK_STORAGE)
 			throw Error("task storage lacks fixed map accounting");
-		(hash(bpf_map__type(map)) ? variable : fixed) += bytes(map);
-	}
-	if (fixed >= limit)
-		throw Error("fixed BPF maps exceed local budget");
-	if (variable <= limit - fixed)
-		return fixed + variable;
-	uint64_t result = fixed;
-	bpf_object__for_each_map(map, object) {
-		if (!hash(bpf_map__type(map)))
+		const auto count = bpf_map__max_entries(map);
+		if (type == BPF_MAP_TYPE_RINGBUF) {
+			fixed += uint64_t{count} + 8192;
 			continue;
-		const uint64_t n = bpf_map__max_entries(map);
-		const uint64_t count = n * (limit - fixed) / variable * 9 / 10;
-		if (count < 64 || bpf_map__set_max_entries(map, count))
-			throw Error("BPF map budget cannot fit minimum capacity");
-		result += bytes(map);
+		}
+		fixed += 4096;
+		const bool per_cpu = type == BPF_MAP_TYPE_PERCPU_ARRAY || type == BPF_MAP_TYPE_PERCPU_HASH ||
+		                     type == BPF_MAP_TYPE_LRU_PERCPU_HASH;
+		const uint64_t value = (uint64_t{bpf_map__value_size(map)} + 7) & ~uint64_t{7};
+		const __uint128_t entry = bpf_map__key_size(map) + value * (per_cpu ? cpus : 1);
+		const bool lru = type == BPF_MAP_TYPE_LRU_HASH || type == BPF_MAP_TYPE_LRU_PERCPU_HASH;
+		if (!lru && type != BPF_MAP_TYPE_HASH && type != BPF_MAP_TYPE_PERCPU_HASH) {
+			fixed += count * entry;
+			continue;
+		}
+		// The kernel rounds per-CPU LRU freelists to equal lengths, independently of value replication.
+		const uint64_t quantum = lru && (bpf_map__map_flags(map) & BPF_F_NO_COMMON_LRU) ? cpus : 1;
+		const auto minimum = std::min(count, 64u);
+		const auto floor_units = (minimum + quantum - 1) / quantum;
+		const auto extra_units = (count + quantum - 1) / quantum - floor_units;
+		const auto unit_bytes = (entry + 64) * quantum;  // Includes hash buckets and allocator metadata.
+		reserved += floor_units * unit_bytes;
+		elastic += extra_units * unit_bytes;
+		hashes.push_back({map, minimum, quantum, extra_units, unit_bytes});
+	}
+	if (fixed > limit)
+		throw Error("fixed BPF maps exceed local budget");
+	const auto required = fixed + reserved;
+	if (required > limit)
+		throw Error("BPF map budget cannot fit minimum capacity");
+	if (elastic <= limit - required)
+		return static_cast<uint64_t>(required + elastic);
+
+	// Keep the existing 10% sizing margin only on discretionary entries, never on a map's minimum.
+	const auto available = (limit - required) * 9 / 10;
+	auto result = required;
+	for (const auto& hash : hashes) {
+		const auto units = hash.extra_units * available / elastic;
+		const auto count = hash.minimum + units * hash.quantum;
+		if (count < bpf_map__max_entries(hash.map)) {
+			if (int err = bpf_map__set_max_entries(hash.map, static_cast<uint32_t>(count)); err != 0)
+				throw Error(std::format("size map {}: {}", bpf_map__name(hash.map), errstr(err)));
+		}
+		result += units * hash.unit_bytes;
 	}
 	if (result > limit)
 		throw Error("BPF map reservation exceeded");
-	return result;
+	return static_cast<uint64_t>(result);
 }
 
 void BpfObject::load() {

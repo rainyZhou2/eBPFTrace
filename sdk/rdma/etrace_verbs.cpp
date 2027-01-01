@@ -69,12 +69,17 @@ extern "C" int etrace_poll_send(etrace_qp* state, int count, ibv_wc* wc) {
 	for (int i = 0; i < n; ++i) {
 		try {
 			uint64_t generation = 0;
+			auto sent = state->sent.extract(wc[i].wr_id);
 			if (!state->tracker.complete(wc[i].qp_num, wc[i].wr_id, wc[i].status == IBV_WC_SUCCESS, when,
 			                             &generation)) {
 				state->lost();
-			} else if (state->epoch && generation) {
+			} else if (generation && !sent.empty()) {
+				if (generation != sent.mapped().generation || wc[i].opcode != sent.mapped().expected) {
+					state->lost();
+					continue;
+				}
 				auto& completed = state->completed_sends;
-				completed.emplace(generation, wc[i].wr_id);
+				completed.emplace(generation, sent.mapped().wire);
 				if (completed.size() > etrace_qp::capacity)
 					completed.erase(completed.begin());
 			}

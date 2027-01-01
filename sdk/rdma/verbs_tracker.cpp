@@ -9,11 +9,14 @@ VerbsTracker::VerbsTracker(Publisher& out, std::string device, uint8_t port, uin
 	if (device.empty() || device.size() > 128 || !port || !qp || !lifetime)
 		throw std::invalid_argument("invalid QP identity");
 }
+Json VerbsTracker::resource(uint64_t generation) const {
+	return identity("rdma_wr", key_, generation, out_.host());
+}
 bool VerbsTracker::publish(uint64_t generation, uint64_t when, std::string_view action, bool success) {
 	Json rdma = {{"action", action}};
 	rdma["outcome"] = success ? "SATISFIED" : "ERROR";
 	return out_.send({{"actor", out_.thread(getpid(), gettid())},
-	                  {"resources", Json::array({identity("rdma_wr", key_, generation, out_.host())})},
+	                  {"resources", Json::array({resource(generation)})},
 	                  {"rdma", rdma}},
 	                 when);
 }

@@ -39,6 +39,10 @@ struct etrace_transport_fact {
 };
 int etrace_qp_endpoint(const struct etrace_qp* tracker, struct etrace_endpoint* local);
 int etrace_qp_connect(struct etrace_qp* tracker, const struct etrace_endpoint* peer, uint64_t epoch, int exclusive_cqs);
+struct rdma_cm_id;
+// Optional established CM binding. The caller owns the CM ID and its QP throughout this call.
+int etrace_qp_connect_cm(struct etrace_qp* tracker, const struct rdma_cm_id* id, const struct etrace_endpoint* peer,
+                         uint64_t epoch, int exclusive_cqs);
 // Register once after connect. The profiler must outlive this tracker.
 int etrace_qp_profile_device(struct etrace_qp* tracker, int device, etrace_receive_probe probe);
 // Verbs wrappers return the original provider status. Only single, signaled requests produce a receipt.

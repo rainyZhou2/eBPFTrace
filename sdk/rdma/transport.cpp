@@ -7,6 +7,11 @@
 #include <cerrno>
 #include <cstring>
 #include <format>
+#include <string_view>
+#if __has_include(<rdma/rdma_cma.h>)
+#include <rdma/rdma_cma.h>
+#include <unistd.h>
+#endif
 
 namespace {
 using etrace::sdk::identity;
@@ -79,7 +84,7 @@ bool matches(const etrace_qp& state, const etrace_segment& expected, const etrac
 enum class Stage { post, visible, consumed };
 
 int encode(etrace_qp& state, const etrace_post_receipt& receipt, Stage stage, uint64_t previous, uint64_t when,
-           etrace_transport_fact& out, const etrace_receive_tag& tag = {}) {
+           etrace_transport_fact& out, const etrace_qp::Visible* consumption = nullptr) {
 	if (state.sequence == UINT64_MAX)
 		return EOVERFLOW;
 	const auto& src = stage == Stage::post ? state.local : state.peer;
@@ -129,7 +134,13 @@ int encode(etrace_qp& state, const etrace_post_receipt& receipt, Stage stage, ui
 	              {"contract_revision", 1},
 	              {"resources", Json::array({key})},
 	              {"transfer_segment", std::move(payload)}};
-	if (stage == Stage::consumed && tag.epoch) {
+	if (consumption && consumption->generation) {
+		auto local = state.receiver.resource(consumption->generation);
+		local["generation"] = std::to_string(consumption->generation);
+		event["resources"].push_back(std::move(local));
+	}
+	if (consumption && consumption->tag.epoch) {
+		const auto& tag = consumption->tag;
 		auto marker = identity("rdma_receive", tag.value, tag.epoch, state.out.job());
 		marker["generation"] = std::to_string(tag.epoch);
 		event["resources"].push_back(std::move(marker));
@@ -153,7 +164,38 @@ extern "C" int etrace_qp_endpoint(const etrace_qp* state, etrace_endpoint* local
 	return 0;
 }
 
-extern "C" int etrace_qp_connect(etrace_qp* state, const etrace_endpoint* peer, uint64_t epoch, int exclusive_cqs) {
+namespace {
+#if __has_include(<rdma/rdma_cma.h>)
+bool single_erdma_port(ibv_context* context) {
+	// Some eRDMA providers leave IBV_QP_PORT unset. Only a single active port on the
+	// exact CM device can resolve that omission. Never override a reported port.
+	if (!context || !context->device)
+		return false;
+	const auto& name = context->device->name;
+	const auto size = strnlen(name, sizeof(name));
+	std::string_view device(name, size);
+	if (size == sizeof(name) || !device.starts_with("erdma_") || size <= 6 ||
+	    device.find_first_not_of("0123456789", 6) != std::string_view::npos)
+		return false;
+	std::array<char, 256> path{};
+	auto end = std::format_to_n(path.begin(), path.size() - 1, "/sys/class/infiniband/{}/device/driver", device);
+	if (end.size >= static_cast<ptrdiff_t>(path.size()))
+		return false;
+	std::array<char, 512> target{};
+	const auto length = readlink(path.data(), target.data(), target.size());
+	if (length <= 0 || static_cast<size_t>(length) >= target.size() ||
+	    !std::string_view(target.data(), length).ends_with("/erdma"))
+		return false;
+	ibv_device_attr physical{};
+	ibv_port_attr port{};
+	return !ibv_query_device(context, &physical) && physical.phys_port_cnt == 1 &&
+	       !ibv_query_port(context, 1, &port) && port.state == IBV_PORT_ACTIVE &&
+	       port.link_layer == IBV_LINK_LAYER_ETHERNET;
+}
+#endif
+
+int connect_tracker(etrace_qp* state, const etrace_endpoint* peer, uint64_t epoch, int exclusive_cqs,
+                    const rdma_cm_id* cm) {
 	if (!state || !peer || !epoch || !valid(*peer) || !valid(state->local) || state->epoch ||
 	    !std::strcmp(peer->instance, state->local.instance))
 		return EINVAL;
@@ -165,11 +207,40 @@ extern "C" int etrace_qp_connect(etrace_qp* state, const etrace_endpoint* peer, 
 	int rc = ibv_query_qp(state->qp, &attr, IBV_QP_STATE | IBV_QP_DEST_QPN | IBV_QP_PORT, &init);
 	if (rc)
 		return rc;
-	if (attr.qp_state != IBV_QPS_RTS || attr.dest_qp_num != peer->qp || attr.port_num != state->local.port)
+	if (attr.qp_state != IBV_QPS_RTS || attr.dest_qp_num != peer->qp)
 		return ENOTCONN;
+#if __has_include(<rdma/rdma_cma.h>)
+	if (cm && (cm->qp != state->qp || cm->verbs != qp.context || cm->port_num != state->local.port ||
+	           cm->ps != RDMA_PS_TCP))
+		return ENOTCONN;
+	if (attr.port_num != state->local.port &&
+	    (attr.port_num || !cm || cm->port_num != 1 || !single_erdma_port(qp.context)))
+		return ENOTCONN;
+#else
+	if (cm)
+		return ENOTSUP;
+	if (attr.port_num != state->local.port)
+		return ENOTCONN;
+#endif
 	state->peer = *peer;
 	state->epoch = epoch;
 	return 0;
+}
+}  // namespace
+
+extern "C" int etrace_qp_connect(etrace_qp* state, const etrace_endpoint* peer, uint64_t epoch, int exclusive_cqs) {
+	return connect_tracker(state, peer, epoch, exclusive_cqs, nullptr);
+}
+
+extern "C" int etrace_qp_connect_cm(etrace_qp* state, const rdma_cm_id* id, const etrace_endpoint* peer, uint64_t epoch,
+                                    int exclusive_cqs) {
+	if (!id)
+		return EINVAL;
+	try {
+		return connect_tracker(state, peer, epoch, exclusive_cqs, id);
+	} catch (...) {
+		return EIO;
+	}
 }
 
 extern "C" int etrace_post_segment(etrace_qp* state, ibv_send_wr* wr, ibv_send_wr** bad, const etrace_segment* segment,
@@ -240,13 +311,25 @@ extern "C" int etrace_post_segments(etrace_qp* state, ibv_send_wr* wr, ibv_send_
 			record.segment = segments[i];
 			record.connection_epoch = state->epoch;
 			record.wr_id = request.wr_id;
-			if (encode(*state, record, Stage::post, 0, when, posts[i])) {
+			if (state->sent.size() >= etrace_qp::capacity ||
+			    encode(*state, record, Stage::post, 0, when, posts[i])) {
 				state->lost();
 				continue;
 			}
 			record.sequence = posts[i].sequence;
+			const auto expected = request.opcode == IBV_WR_SEND        ? IBV_WC_SEND
+			                      : request.opcode == IBV_WR_RDMA_READ ? IBV_WC_RDMA_READ
+			                                                           : IBV_WC_RDMA_WRITE;
+			etrace_qp::Sent sent{record.wr_generation, expected, {}};
+			if (etrace_encode_receipt(&record, &sent.wire) ||
+			    !state->sent.emplace(record.wr_id, sent).second) {
+				posts[i] = {};
+				state->lost();
+				continue;
+			}
 			receipts[i] = record;
 		} catch (...) {
+			posts[i] = {};
 			state->lost();
 		}
 	}
@@ -258,8 +341,11 @@ extern "C" int etrace_send_resume(etrace_qp* state, const etrace_post_receipt* r
 	    !token(receipt->source) || std::strcmp(receipt->source, state->local.instance))
 		return EINVAL;
 	auto pending = state->completed_sends.find(receipt->wr_generation);
-	if (pending == state->completed_sends.end() || pending->second != receipt->wr_id)
+	if (pending == state->completed_sends.end())
 		return ENOENT;
+	etrace_wire_receipt wire{};
+	if (etrace_encode_receipt(receipt, &wire) || std::memcmp(&pending->second, &wire, sizeof(wire)))
+		return EINVAL;
 	state->completed_sends.erase(pending);
 	try {
 		if (state->tracker.resume(receipt->wr_generation, unix_ns()))
@@ -335,7 +421,7 @@ extern "C" int etrace_remote_consume(etrace_qp* state, uint64_t sequence, etrace
 	const auto generation = position->second.generation;
 	try {
 		if (auto rc = encode(*state, position->second.post, Stage::consumed, sequence, when, *consumed,
-		                     position->second.tag))
+		                     &position->second))
 			return rc;
 		state->pending.erase(position);
 	} catch (...) {

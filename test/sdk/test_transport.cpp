@@ -10,12 +10,15 @@
 #include <iostream>
 #include <memory>
 #include <nlohmann/json.hpp>
+#if __has_include(<rdma/rdma_cma.h>)
+#include <rdma/rdma_cma.h>
+#endif
 
 using Json = nlohmann::json;
 
 extern "C" int ibv_query_qp(ibv_qp* qp, ibv_qp_attr* attr, int, ibv_qp_init_attr*) {
 	attr->qp_state = IBV_QPS_RTS;
-	attr->port_num = 1;
+	attr->port_num = qp->qp_num == 11 ? 0 : 1;
 	attr->dest_qp_num = qp->qp_num == 9 ? 10 : 9;
 	return 0;
 }
@@ -92,9 +95,34 @@ int main() {
 		return Json::parse(buffer, buffer + bytes);
 	};
 	Provider sender(9), receiver(10);
+	sender.wc.opcode = IBV_WC_SEND;
 	auto tx = tracker(sender, "node-1"), rx = tracker(receiver, "node-2");
 	etrace_endpoint left{}, right{};
 	assert(!etrace_qp_endpoint(tx.get(), &left) && !etrace_qp_endpoint(rx.get(), &right));
+	assert(etrace_qp_connect_cm(tx.get(), nullptr, &right, 2, 1) == EINVAL);
+#if __has_include(<rdma/rdma_cma.h>)
+	{
+		Provider missing(11);
+		auto unknown = tracker(missing, "node-2");
+		rdma_cm_id cm{};
+		cm.qp = &missing.qp;
+		cm.verbs = &missing.context;
+		cm.port_num = 1;
+		cm.ps = RDMA_PS_TCP;
+		assert(etrace_qp_connect(unknown.get(), &left, 2, 1) == ENOTCONN);
+		assert(etrace_qp_connect_cm(unknown.get(), &cm, &left, 2, 1) == ENOTCONN);
+		assert(etrace_qp_connect_cm(tx.get(), &cm, &right, 2, 1) == ENOTCONN);
+		cm.qp = &sender.qp;
+		assert(etrace_qp_connect_cm(tx.get(), &cm, &right, 2, 1) == ENOTCONN);
+		cm.verbs = &sender.context;
+		cm.port_num = 2;
+		assert(etrace_qp_connect_cm(tx.get(), &cm, &right, 2, 1) == ENOTCONN);
+		cm.port_num = 1;
+		auto wrong = right;
+		++wrong.qp;
+		assert(etrace_qp_connect_cm(tx.get(), &cm, &wrong, 2, 1) == ENOTCONN);
+	}
+#endif
 	assert(etrace_qp_connect(tx.get(), &right, 0, 1));
 	assert(etrace_qp_connect(tx.get(), &right, 2, 0));
 	receiver.qp.recv_cq = receiver.qp.send_cq;
@@ -137,6 +165,15 @@ int main() {
 	assert(etrace_poll_send(tx.get(), 1, &completion) == 1);
 	auto send_completion = read_local();
 	assert(send_completion["rdma"]["action"] == "COMPLETION");
+	auto altered = receipt;
+	++altered.sequence;
+	assert(etrace_send_resume(tx.get(), &altered));
+	altered = receipt;
+	++altered.segment.bytes;
+	assert(etrace_send_resume(tx.get(), &altered));
+	altered = receipt;
+	altered.destination[0] = 'z';
+	assert(etrace_send_resume(tx.get(), &altered));
 	assert(!etrace_send_resume(tx.get(), &receipt));
 	auto send_resumed = read_local();
 	assert(send_resumed["rdma"]["action"] == "WAITER_RESUME");
@@ -178,11 +215,16 @@ int main() {
 		std::cout << consumed.json << '\n';
 	assert(applied["transfer_segment"]["previous"] == received["id"]);
 	assert(applied["transfer_segment"]["proof"] == "consumed");
+	auto linked = applied.at("resources").at(1);
+	assert(linked.at("kind") == "rdma_wr");
+	assert(linked.at("generation") == std::to_string(generation));
+	assert(linked.at("opaque_id") == completed.at("resources").at(0).at("opaque_id"));
 	assert(applied["resources"].back()["kind"] == "rdma_receive");
 	receiver.wc.wr_id = receive.wr_id = 1;
 	assert(etrace_remote_consume(rx.get(), 1, &consumed));
 	for (auto op : {IBV_WR_RDMA_WRITE, IBV_WR_RDMA_READ, IBV_WR_RDMA_WRITE_WITH_IMM}) {
 		send.opcode = op;
+		sender.wc.opcode = op == IBV_WR_RDMA_READ ? IBV_WC_RDMA_READ : IBV_WC_RDMA_WRITE;
 		++segment.segment;
 		send.imm_data = htonl(segment.segment);
 		assert(!etrace_post_segment(tx.get(), &send, &bad, &segment, &receipt, &post));
@@ -226,6 +268,7 @@ int main() {
 	};
 	etrace_receive_result result{};
 	send.opcode = IBV_WR_SEND;
+	sender.wc.opcode = IBV_WC_SEND;
 	receiver.wc.opcode = IBV_WC_RECV;
 	receiver.wc.wc_flags = 0;
 	for (int mode : {0, 1, 2}) {
@@ -313,6 +356,13 @@ int main() {
 	send.send_flags = 0;
 	assert(!etrace_post_segment(tx.get(), &send, &bad, &segment, &receipt, &post));
 	assert(!post.sequence && !receipt.wr_generation && read_local().contains("gap"));
+	send.send_flags = IBV_SEND_SIGNALED;
+	sender.wc.opcode = IBV_WC_RDMA_READ;
+	assert(!etrace_post_segment(tx.get(), &send, &bad, &segment, &receipt, &post));
+	assert(receipt.sequence && read_local()["rdma"]["action"] == "POST");
+	assert(etrace_poll_send(tx.get(), 1, &completion) == 1 && completion.opcode == IBV_WC_RDMA_READ);
+	assert(read_local()["rdma"]["action"] == "COMPLETION" && read_local().contains("gap"));
+	assert(etrace_send_resume(tx.get(), &receipt));
 	assert(!etrace_post_recv(rx.get(), &receive, &bad_recv));
 	read_local();
 	receiver.wc.status = IBV_WC_GENERAL_ERR;

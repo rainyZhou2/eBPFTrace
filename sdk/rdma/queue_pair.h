@@ -22,6 +22,11 @@ struct etrace_qp {
 		etrace_post_receipt post;
 		uint64_t generation;
 	};
+	struct Sent {
+		uint64_t generation;
+		ibv_wc_opcode expected;
+		etrace_wire_receipt wire;
+	};
 	static constexpr size_t capacity = 16384;
 	ibv_qp* qp;
 	etrace::sdk::Publisher out{"etrace-rdma"};
@@ -33,7 +38,9 @@ struct etrace_qp {
 	std::unordered_map<uint64_t, TaggedPost> tags;
 	std::unordered_map<uint64_t, Received> received;
 	std::unordered_map<uint64_t, Visible> pending;
-	std::map<uint64_t, uint64_t> peer_posts, completed_sends;
+	std::map<uint64_t, uint64_t> peer_posts;
+	std::unordered_map<uint64_t, Sent> sent;
+	std::map<uint64_t, etrace_wire_receipt> completed_sends;
 	uint64_t retired_through = 0;
 
 	etrace_qp(ibv_qp* q, uint8_t port, uint64_t lifetime);

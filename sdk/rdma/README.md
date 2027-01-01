@@ -12,6 +12,14 @@ Each tracker borrows a fresh RC QP, its dedicated send CQ and a distinct dedicat
 4. Poll the initiator with `etrace_poll_send`. At the actual waiting application's resumption call `etrace_send_resume` with its receipt. On the receiving side use `etrace_poll_recv` with an array of generations as long as the WC array. Use only the first returned count of entries. Zero generation forbids a CQE proof.
 5. Pass the independently decoded receiver-side message descriptor, matching sender receipt and the applicable proof to `etrace_remote_visible`. It returns a local visibility fact. Save its sequence until the application actually reads or acknowledges those bytes. Only then call `etrace_remote_consume` with that sequence. A second call for the same sequence fails. Both APIs return zero on success and an errno value on rejection. Posting and polling preserve the provider's return codes.
 
+The initiator retains the canonical 175-byte receipt through completion and verifies its opcode and full contents before publishing WAITER_RESUME. A mismatched receipt leaves the genuine confirmation available. A peer consumption backed by a CQE also carries the receiving `rdma_wr` identity, including its receive generation. The optional identity lets the [offline fabric checks](../../test/ecs_gpu/fabric/README.md) match local records to remote consumption without assuming equal send and receive generations. Allow up to 16,384 pending receipts and 16,384 completed confirmations per QP. The two tables can retain about 6 MiB of payload plus container overhead at saturation. Earlier facts remain readable but omit the new local binding.
+
+## Optional RDMA CM binding
+
+Applications using librdmacm may call `etrace_qp_connect_cm` in step 2 after receiving ESTABLISHED. The borrowed CM ID must own the same QP, verbs context and local port in the TCP port space. The adapter still requires RC, RTS, dedicated queues and the exact peer QPN. Call this on both endpoints. Keep the CM ID valid throughout the call.
+
+Some Linux eRDMA providers return zero for `IBV_QP_PORT` on an established QP. Only the CM API accepts that omission, and only for CM port 1 on an `erdma_<number>` device with the `erdma` driver, one physical port and an active Ethernet link. A conflicting nonzero port always fails. Without the RDMA CM development headers at SDK build time the CM API returns `ENOTSUP` for otherwise valid connections. The original `etrace_qp_connect` keeps its strict port check. No CM library is required by the SDK itself.
+
 | Operation | Required receiver evidence |
 | --- | --- |
 | SEND | `ETRACE_RECV_CQE` with a matching successful receive generation and byte count. The application must bind that CQE to the decoded message. |

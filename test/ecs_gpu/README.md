@@ -53,6 +53,8 @@ done
 python3 "$LAB_SRC/verify.py" old16 trace16 restart16
 ```
 
+将 `ring16` 和 `tree16` 分别传给 `run.py` 和 `verify.py` 可限定原版 NCCL 的 AllReduce 算法，其他集合操作保留默认选择。保留运行清单、NCCL 日志、原始活动和两组 Query 导出。用相同目标和时间窗口检查 `nccl_proxy_early_completion`，不要将回调时间差当作损失时间。使用 [Ring 协议观测器](protocol/observer.md) 另行测量设备上实际失败的等待条件。使用 [DDP 独立复验](../../benchmark/nccl/benefit/README.md) 在无探针、无注入的两台主机上评估优化，不能将通信实验中的可控延迟当作训练收益。
+
 ## 负载和回传
 
 在两台主机的私有目录安装匹配的 PyTorch 2.7.1 Linux CPython 3.10 wheel。torch_stage.py 支持从另一台已核验的主机在内网传送该公开 wheel。只传递固定大小和哈希的公开文件。也可独立下载并按下列命令核验。严禁使用系统级 pip 安装。
@@ -73,6 +75,46 @@ bash distributed_ab.sh "$NODE" "$MASTER" ab16
 bash distributed_ab.sh "$NODE" "$MASTER" abcheckpoint --checkpoints
 ```
 
+### 训练与设备采集开销
+
+按 [训练 SDK 说明](../../sdk/framework/inference/README.md#bound-host-training-phases) 构建可选的原生库。预先记录两机相同的库摘要、CPU 放置及试验顺序。去掉 `--native-library` 可恢复原始回调。每个作业用独立名称，在每台机器的工作目录运行。需要验证 IB 时先运行 [HCA 快照](fabric/README.md)，只在本次作业期间独占相应设备，将两个端口的前后快照分别放入归档内 `counters/<HCA>-before.json` 与 `counters/<HCA>-after.json`，再回传。缺少这些快照时下方 IB 验收会失败。
+
+```bash
+export NCCL_NET=IB NCCL_IB_DISABLE=0 NCCL_IB_HCA='=erdma_0:1,erdma_1:1'
+bash distributed_ab.sh "$NODE" "$MASTER" abnative --native-library "${LIBRARY:?}" --steps 100
+cd "$EVIDENCE"
+python3 "$LAB_SRC/business.py" --training-job abnative --steps 100 \
+    --native-sha256 "${PIN:?}" --hca erdma_0:1 --hca erdma_1:1
+```
+
+默认每臂先预热 12 步，再测 100 步。可通过 `--steps` 选取 100 至 500 步。显式传入 `--cpu-plan` 时，参数为 8 个整数数组组成的 JSON，按本地 rank 排列。各数组前部为工作线程 CPU，倒数第三和倒数第二项供采集子进程和发布线程继承，末项为训练线程 CPU。先按 GPU 所在 NUMA 节点选择互不重叠的物理核，排除同核超线程。两臂保持相同的训练放置。仅在 CPU 布局合适的专用主机上启用。测量输出含最慢 rank 的窗口时长、每步最慢 rank 的 P99 和包含采集器启动、预热、关闭的整段会话。吞吐损失以 12 个随机配对为统计单位，95% 区间上限不超过 1% 才达标。异常、丢失、跨 rank 误配或结果不一致时拒绝出分。
+
+使用 `--reuse-collector` 时每个 rank 启动一个独立接收进程。每个观测窗口使用新的数据套接字、发送器和文件，关闭确认后才进入下一窗口。对照窗口的接收进程空闲。此时 `session_ns` 包含单个窗口的打开、预热、训练与关闭，进程启动和退出另记在 `receiver.json`。去掉该参数恢复逐窗口启动。任何断开、超时或未排空都使本次试验无效。
+
+稳定性验收使用预先指定的四个独立作业和固定 CPU 放置。按上文保存每次两端的设备计数器、NCCL 日志、摘要与原始文件。控制机在归档目录运行以下命令。脚本逐一校验通信组、事件序号与所有权、关闭回执和进程放置。分别报告单轮、合并配对以及按启动批次再按配对重采样的区间。每轮和分层区间的吞吐损失上限都不超过 1% 才标记为稳定。
+
+```bash
+python3 "$LAB_SRC/training_stability.py" abrun1 abrun2 abrun3 abrun4 \
+    --steps 500 --native-sha256 "${PIN:?}" --hca erdma_0:1 --hca erdma_1:1
+```
+
+测量环境波动时，两机以相同的 `--steps` 和 `--cpu-plan` 参数另跑 `--noise-control`，两臂均关闭采集，不指定原生库或常驻接收器。用 `business.py --training-job abnoise --noise-control --steps 500 --hca erdma_0:1 --hca erdma_1:1` 复算。这份报告只用于评估波动，不得从实测开销中扣除。
+
+在全新目录分别使用 `python3 -B trials.py` 和 `python3 -B trials.py --timing-only`。输出目录分别为 `trials` 和 `timing`。回传后分别调用 `metrics.ab(host)` 和 `metrics.ab(host, "timing", timing_only=True)`。每臂 38 步，前 6 步只预热。每个采集步都须有完整的 H2D、D2D、内核、D2H 活动和关闭回执。计时模式必须携带模式标识，禁止将其结果计入完整因果模式验收。
+
+完整模式还要运行 `python3 "$LAB_SRC/full_proof.py" "$EVIDENCE" trials`。两机分别检查 12 个配对中的采集窗口和 6 个单列压力窗口。包括每步的 API、设备操作、事件记录和完成时序、流顺序、等待与门控、覆盖心跳及回执。该校验针对固定的 GPU 试验程序，不能推断其它负载或 NCCL 内部所有通道都有相同覆盖。查询导出见[离线回放](replay/README.md)。
+
+在独立诊断进程中，可对比只开内核和内存拷贝的 CUPTI 与开启全部 Activity 类型的 CUPTI。两者都不加载 eTrace 发布器，不计入 SDK 性能验收。保持 GPU、CPU 放置、运行库和原始内核一致。在已准备的远端工作目录构建并分别执行，再按原有方式回传 `refdevice` 和 `refactivities`。控制机执行 `python3 "$LAB_SRC/reference_report.py" "$EVIDENCE" device 0`，替换模式和节点号即可核查其余组合。
+
+```bash
+cuda=/usr/local/cuda-12.8
+./cxx -std=c++20 -O2 -Wall -Wextra -Wpedantic -fPIC -shared -pthread \
+    -isystem "$cuda/include" -isystem "$cuda/extras/CUPTI/include" cupti_reference.cpp \
+    -L"$cuda/extras/CUPTI/lib64" -lcupti -ldl -o libreference.so
+python3 -B trials.py --reference device
+python3 -B trials.py --reference activities
+```
+
 在节点 0 单独运行 CUDA 干扰与 vLLM，每次确认上一个程序正常退出。vLLM 使用本机生成的权重和 token，不依赖线上模型。依赖哈希在 vllm-sha256.txt。对照、注入、恢复保持请求计划不变。超出版本约束应拒绝使用该调度器适配。
 
 ```bash
@@ -89,7 +131,9 @@ CUDA_VISIBLE_DEVICES=0 bash inference/run.sh --blocks 256 --out infer/wide --clo
 
 ### R1 Distill 真实权重验收
 
-在同一套 vLLM 环境中使用离线快照。32B 对应 `deepseek-ai/DeepSeek-R1-Distill-Qwen-32B`，70B 对应 `deepseek-ai/DeepSeek-R1-Distill-Llama-70B`。版本及元数据摘要在 `inference/deepseek.py`，各分片 SHA-256 取自对应版本的 Git LFS 对象，见 `inference/shards.json`。只读取已完成下载、由测试账号独占的快照目录，测试中禁止替换文件。入口逐次核验配置、索引、分片集合、数据长度和完整内容。通过这些校验仅能证明快照身份。
+需要独立的回环 API 服务、70B 双机 P/D、V4 FP8 或 R1-0528 INT4 时使用[固定版本服务验收入口](inference/README.md)。该入口与下方离线调度测试的依赖环境分开。
+
+在同一套 vLLM 环境中使用离线快照。32B 对应 `deepseek-ai/DeepSeek-R1-Distill-Qwen-32B`，70B 对应 `deepseek-ai/DeepSeek-R1-Distill-Llama-70B`。版本及元数据摘要在 `inference/snapshots.json`，各分片 SHA-256 取自对应版本的 Git LFS 对象，见 `inference/shards.json`。只读取已完成下载、由测试账号独占的快照目录，测试中禁止替换文件。入口逐次核验配置、索引、分片集合、数据长度和完整内容。通过这些校验仅能证明快照身份。
 
 每次在独立目录运行。以下为两卡配置，四卡和八卡需同步修改设备清单、TP 和任务名。时钟误差预算依据两端时钟观测配置。仅在空闲测试节点执行。
 

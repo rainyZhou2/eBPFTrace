@@ -147,6 +147,16 @@ jobs:
           PYTHONPATH=sdk/framework python3 -m unittest discover -s test/sdk
           node --check src/query/ui/app.js
 
+      - name: Verify offline GPU acceptance and evidence checks
+        run: |
+          docker run --rm --network none -v "$PWD:/src:ro" -v etrace-build:/build:ro -w /src \
+            -e ETRACE_REPLAY_BIN=/build/etrace -e PYTHONPATH=sdk/framework:test/sdk \
+            "${BUILDER_IMAGE}" python3 -B -m unittest test_checkpoint_gpu
+          export PYTHONPATH=sdk/framework:test/ecs_gpu:test/ecs_gpu/inference
+          for suite in test/ecs_gpu test/ecs_gpu/host test/ecs_gpu/inference test/ecs_gpu/replay test/ecs_gpu/fabric test/ecs_gpu/protocol benchmark/nccl/benefit; do
+            python3 -B -m unittest discover -s "$suite"
+          done
+
       - name: Verify the diagnosis UI in Chrome
         if: matrix.arch == 'amd64'
         run: |

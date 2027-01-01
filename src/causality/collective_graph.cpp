@@ -396,8 +396,11 @@ bool CollectiveGraph::discover(size_t output) {
 		return false;
 	const auto& finish = start(event);
 	const auto raw = gate.latest_raw.find({event.host_id(), finish.domain(), finish.calibration_epoch()});
+	// The NCCL proxy stores the midpoint of a callback bracket, not a clock reading of device completion.
+	const bool proxy_interval = finish.domain() == "unix_proxy" && event.provider() == "etrace-nccl" &&
+	                            c.phase_origin() == "nccl_proxy_callback";
 	if (node.maximum_ready_ns() > time_range(finish)->latest ||
-	    (raw != gate.latest_raw.end() && raw->second > finish.raw_ns())) {
+	    (!proxy_interval && raw != gate.latest_raw.end() && raw->second > finish.raw_ns())) {
 		reasons_.insert("clock_order_conflict");
 		return false;
 	}

@@ -960,6 +960,45 @@ TEST_F(CollectiveGraphTest, UncertaintyAndIncompleteReadySetRemainVisible) {
 	EXPECT_EQ(report.status(), "PARTIAL");
 }
 
+TEST_F(CollectiveGraphTest, NcclProxyMidpointsDoNotOrderOverlappingObservations) {
+	phase(0, v1::DEVICE_READY, 2);
+	auto& late = phase(1, v1::DEVICE_READY, 2);
+	auto& done = phase(0, v1::DEVICE_COMPLETE, 2);
+	for (auto& event : *input.mutable_events()) {
+		event.set_provider("etrace-nccl");
+		event.set_host_id("same-host");
+		event.mutable_stamp()->set_domain("unix_proxy");
+		event.mutable_collective()->set_phase_origin("nccl_proxy_callback");
+		event.mutable_collective()->set_sequence_namespace("nccl_v5:AllReduce");
+	}
+	late.mutable_stamp()->set_raw_ns(60000);
+	late.mutable_stamp()->set_normalized_ns(60000);
+	late.mutable_stamp()->set_uncertainty_ns(8000);
+	done.mutable_stamp()->set_uncertainty_ns(4000);
+	auto conflict = [](const auto& report) {
+		return std::ranges::count(report.unknown_reasons(), "clock_order_conflict");
+	};
+	const auto overlap = solve(input);
+	EXPECT_EQ(conflict(overlap), 0);
+	ASSERT_EQ(overlap.aggregate_nodes_size(), 1);
+	EXPECT_EQ(overlap.aggregate_nodes(0).maximum_ready_ns(), 52000);
+	EXPECT_EQ(overlap.aggregate_edges_size(), 3);
+	EXPECT_FALSE(overlap.has_peer_gpu_impact_ns());
+	EXPECT_FALSE(overlap.has_critical_path_delay_ns());
+
+	late.mutable_stamp()->set_uncertainty_ns(3000);
+	const auto disjoint = solve(input);
+	EXPECT_EQ(conflict(disjoint), 1);
+	EXPECT_TRUE(disjoint.aggregate_edges().empty());
+
+	late.mutable_stamp()->set_uncertainty_ns(8000);
+	for (auto& event : *input.mutable_events())
+		event.mutable_stamp()->set_domain("monotonic");
+	const auto local = solve(input);
+	EXPECT_EQ(conflict(local), 1);
+	EXPECT_TRUE(local.aggregate_edges().empty());
+}
+
 TEST_F(CollectiveGraphTest, MultipleConsumersShareOneZeroDurationGate) {
 	constexpr uint32_t size = 32;
 	for (uint32_t rank = 0; rank < size; ++rank) {

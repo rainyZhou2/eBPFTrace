@@ -20,7 +20,7 @@ ROLES = {
     "client": {"3FS", "OBJECT", "COMMIT", "MULTIPART", "S3_RETRY"},
     "server": KINDS | {"MINIO_BIND", "ISSUE", "MERGE", "DISPATCH", "COMPLETE", "DURABLE", "ACK",
                "COMPLETE_WRITE", "WRITEBACK", "MERGED_ACK", "3FS_BIND"},
-    "trainer": {"CHECKPOINT", "JOIN"},
+    "trainer": {"CHECKPOINT", "JOIN", "GPU_KERNEL"},
 }
 
 
@@ -213,9 +213,13 @@ def assemble(base, sources):
     remaining = [MAX_BYTES]
     service_log = _ServiceLog(base)
     seen = set()
+    trainer = None
     for role, host, boot, path in sources:
         identity = (role, token(host), token(boot))
         require(role in ROLES and identity not in seen, "duplicate source or role")
+        if role == "trainer":
+            require(trainer is None, "inconsistent trainer host or boot")
+            trainer = identity
         seen.add(identity)
         scope = [token(base[k]) for k in ("job", "cluster", "capture_id", "snapshot_ref")] + [host, boot, role]
         device = Callbacks(base, host, boot) if role == "server" else None
@@ -253,6 +257,16 @@ def assemble(base, sources):
                 future, generation, begin, end, status = row
                 result["join"] = dict(host=host, future_id=token(future), generation=integer(generation),
                                       begin_ns=integer(begin), end_ns=integer(end), status=outcome(status))
+            elif kind == "GPU_KERNEL":
+                join = result.get("join")
+                generation, external, gpu, birth, pid, pidns, session, context, stream, lifetime = row
+                require(join and join["status"] == "SATISFIED" and join["generation"] == integer(generation)
+                        and "gpu_kernel" not in join, "unbound or duplicate checkpoint kernel")
+                join["gpu_kernel"] = dict(boot=boot, external=integer(external, 1, (1 << 64) - 1),
+                                          device=token(gpu), process_generation=integer(birth), pid=integer(pid),
+                                          pid_namespace=integer(pidns), session=token(session),
+                                          context=integer(context), stream=integer(stream, 0),
+                                          stream_generation=integer(lifetime))
         if device and device.count:
             for hit in device.hits():
                 require(hit["io_id"] not in service_log.rows and len(service_log.rows) < 16384,

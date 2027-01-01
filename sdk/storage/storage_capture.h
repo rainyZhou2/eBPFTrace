@@ -132,6 +132,10 @@ public:
 	[[nodiscard]] uint64_t dropped() const noexcept;
 
 private:
+	friend class CheckpointGpu;
+	[[nodiscard]] bool claim_join(std::string_view future, uint64_t generation, std::string_view boot,
+	                              uint64_t now_ns) noexcept;
+	[[nodiscard]] bool checkpoint_kernel(std::string_view binding) noexcept;
 	friend class ThreeFSObserver;
 	friend class LinuxWriteback;
 	[[nodiscard]] bool reject() noexcept;

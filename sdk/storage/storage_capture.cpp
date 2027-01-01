@@ -105,11 +105,18 @@ int open_private(int directory, const std::string& name, size_t limit) {
 }  // namespace
 
 struct Journal::Impl {
+	struct Join {
+		std::string_view future;
+		uint64_t generation, end_ns;
+	};
 	const std::thread::id owner = std::this_thread::get_id();
 	const pid_t pid = getpid();
 	Role role;
 	size_t capacity;
 	std::string name, staging;
+	const std::string boot;
+	std::string joined_future;
+	uint64_t joined_generation = 0, joined_end_ns = 0;
 	Descriptor directory, file;
 	std::atomic<uint64_t> lost{0};
 	std::mutex mutex;
@@ -123,6 +130,7 @@ struct Journal::Impl {
 	      capacity(limit),
 	      name(token(filename)),
 	      staging(name + ".pending"),
+	      boot(scope.boot),
 	      directory(open(path.c_str(), O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)),
 	      file(open_private(directory.fd, name, limit)) {
 		constexpr std::array roles{"client", "server", "trainer"};
@@ -135,7 +143,7 @@ struct Journal::Impl {
 	}
 
 	template <typename Format>
-	bool enqueue(Role expected, Format format) noexcept {
+	bool enqueue(Role expected, Format format, const Join* joined = nullptr) noexcept {
 		try {
 			if (pid == getpid() && role == expected) {
 				auto row = format();
@@ -144,6 +152,11 @@ struct Journal::Impl {
 				if (!closed && queue.size() < capacity && count < max_records &&
 				    row.size() <= max_line && bytes + row.size() + 64 <= max_bytes) {
 					queue.push_back(std::move(row));
+					if (joined) {
+						joined_future = joined->future;
+						joined_generation = joined->generation;
+						joined_end_ns = joined->end_ns;
+					}
 					bytes += queue.back().size();
 					++count;
 					return true;
@@ -312,10 +325,35 @@ bool Journal::checkpoint(const Checkpoint& c) noexcept {
 }
 
 bool Journal::join(std::string_view id, uint64_t generation, uint64_t first, uint64_t last, Outcome outcome) noexcept {
-	return impl_->enqueue(Role::Trainer, [&] {
-		return "JOIN\t" + token(id) + "\t" + std::to_string(generation) + "\t" + std::to_string(first) + "\t" +
-		       std::to_string(last) + "\t" + status(outcome);
-	});
+	Impl::Join joined{id, generation, last};
+	return impl_->enqueue(
+	        Role::Trainer,
+	        [&] {
+		        return "JOIN\t" + token(id) + "\t" + std::to_string(generation) + "\t" + std::to_string(first) +
+		               "\t" + std::to_string(last) + "\t" + status(outcome);
+	        },
+	        outcome == Outcome::Satisfied && first && first <= last ? &joined : nullptr);
+}
+
+bool Journal::claim_join(std::string_view future, uint64_t generation, std::string_view boot,
+                         uint64_t now_ns) noexcept {
+	if (!generation || impl_->pid != getpid() || impl_->boot != boot)
+		return false;
+	try {
+		std::lock_guard lock(impl_->mutex);
+		if (impl_->closed || impl_->lost || impl_->joined_generation != generation ||
+		    impl_->joined_future != future || impl_->joined_end_ns > now_ns)
+			return false;
+		impl_->joined_generation = 0;
+		return true;
+	} catch (...) {
+		++impl_->lost;
+		return false;
+	}
+}
+
+bool Journal::checkpoint_kernel(std::string_view binding) noexcept {
+	return impl_->enqueue(Role::Trainer, [&] { return "GPU_KERNEL\t" + std::string(binding); });
 }
 
 bool Journal::flush() {

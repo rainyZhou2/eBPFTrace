@@ -15,6 +15,24 @@ def request_key(record):
     return token(record["request_id"]), number(record["attempt"])
 
 
+def kernel_resources(join):
+    binding, host = join["gpu_kernel"], join["host"]
+    require(join["status"] == "SATISFIED" and all(re.fullmatch(r"[0-9a-f]{32}", token(binding[k]))
+            and binding[k] != "0" * 32 for k in ("device", "session")), "invalid checkpoint GPU identity")
+    boot = token(binding["boot"])
+    require(re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", boot), "invalid trainer boot")
+    pid = number(binding["pid"], 1, (1 << 32) - 1)
+    ns = number(binding["pid_namespace"])
+    context = number(binding["context"], 1, (1 << 32) - 1)
+    stream = number(binding["stream"], 0, (1 << 32) - 2)
+    external = number(binding["external"], 1, (1 << 64) - 1)
+    return [identity("cuda_external", host, str(external), 1),
+            identity("checkpoint_gpu", host, binding["device"], join["generation"]),
+            identity("checkpoint_process", host, f"{boot}:{pid}:{ns}", binding["process_generation"]),
+            identity("checkpoint_stream", host, f"{binding['session']}:{context}:{stream}",
+                     binding["stream_generation"])]
+
+
 def extent(record):
     begin = number(record["offset"], 0, (1 << 64) - 1)
     return begin, number(record["length"], 1, (1 << 64) - 1 - begin)
@@ -345,7 +363,8 @@ class Trace:
                      result=join["status"], boundary_ref=consumed, measurement_scope="training",
                      engine_version="storage-v1", engine_epoch=str(self.generation),
                      rank=number(c["rank"], 0, (1 << 32) - 1), global_step=str(number(c["step"], 0)))
-        b.emit(join["host"], "checkpoint_wait", begin, workload_phase=phase)
+        resources = {"resources": kernel_resources(join)} if "gpu_kernel" in join else {}
+        b.emit(join["host"], "checkpoint_wait", begin, workload_phase=phase, **resources)
 
 
 def export(capture, *, job, host, cluster, topology_only=False, manifest=False):
@@ -388,6 +407,7 @@ def main():
         raw = sys.stdin.buffer.read(limit + 1)
         require(len(raw) <= limit, "capture exceeds input limit")
         capture = json.loads(raw, object_pairs_hook=unique_object)
+        require("gpu_kernel" not in capture.get("join", {}), "checkpoint GPU binding requires a native journal")
         path = vars(args).pop("agent_socket")
         result = export(capture, **vars(args))
         if path is not None:

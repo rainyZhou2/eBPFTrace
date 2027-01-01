@@ -66,6 +66,24 @@ class NativeStorage(unittest.TestCase):
                 for batch in (server, trainer):
                     ParseDict(batch, FactBatch())
 
+    def test_future_cannot_resume_in_another_trainer_boot(self):
+        import storage_capture
+        import zlib
+        root, base = self.prepare("3fs")
+        header, checkpoint, join, _ = (root / "trainer").read_bytes().splitlines(keepends=True)
+        for name, boot, row in [("trainer", b"trainer-boot", checkpoint), ("restart", b"restarted", join)]:
+            body = header.replace(b"trainer-boot", boot) + row
+            path = root / name
+            path.write_bytes(body + f"SEAL\t1\t{zlib.crc32(body)}\n".encode())
+            path.chmod(0o600)
+        sources = [("client", "trainer", "trainer-boot", root / "client"),
+                   ("server", "server", "boot", root / "server"),
+                   ("trainer", "trainer", "trainer-boot", root / "trainer"),
+                   ("trainer", "trainer", "restarted", root / "restart")]
+        for order in (sources, sources[::-1]):
+            with self.assertRaisesRegex(ValueError, "trainer"):
+                storage_capture.assemble(base, order)
+
     def test_missing_flush_or_corrupt_source_never_exports(self):
         for failure in ("missing", "tail", "crc", "job", "device", "generation", "symlink"):
             root, base = self.prepare(failure)

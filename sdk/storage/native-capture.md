@@ -2,6 +2,16 @@
 
 Build the C++20 library with `make -C sdk/storage OUT=/tmp/etrace-storage-build`. Link the application with `libetrace_storage_capture.a`, zlib and pthreads. Include [storage_capture.h](storage_capture.h). No server binary is patched. Integrate at the client request, actual target I/O and application future boundaries. [The native integration test](../../test/sdk/storage_capture.cpp) exercises the API without requiring a storage cluster.
 
+## Joining a checkpoint before a GPU submission
+
+On Linux, include [checkpoint_gpu.h](checkpoint_gpu.h) and link the trainer with `-ldl`. Use the actual boot ID from `/proc/sys/kernel/random/boot_id` in the trainer scope. Keep the CHECKPOINT, JOIN and optional GPU_KERNEL in a single trainer journal. A future cannot be consumed on a different trainer boot.
+
+After recording a successful `Journal::join`, use `CheckpointGpu::submit` only for the single CUDA kernel launch whose input or ordering actually depends on that future. Supply the journal, exact future ID and generation, the trusted absolute path of the already loaded eTrace CUPTI adapter, a synchronous `int(void*) noexcept` launch function and its borrowed argument. The callback must return zero only for a successful submission. It runs once on the caller's thread even if telemetry fails. Check the returned application status independently of `recorded`. A failed observation consumes the claim to prevent a later launch from inheriting the dependency. Do not retry a submission for telemetry.
+
+The helper checks the process incarnation, current CUDA device, one observed stream and a balanced CUPTI CUSTOM2 scope. Its optional GPU_KERNEL row adds four host-scoped resources to the existing `storage-v1` CHECKPOINT_WAIT. The `cuda_external` resource holds a nonzero decimal token with generation one. The `checkpoint_gpu` resource holds the 32-character GPU UUID and checkpoint generation. The `checkpoint_process` resource binds the boot, namespace PID and PID namespace inode to the process start in nanoseconds. The `checkpoint_stream` resource binds the CUPTI session, context and stream to its observed generation. Publish through the trusted native journal importer. The generic JSON CLI refuses direct GPU bindings.
+
+A recorded submission needs a matching persisted CUPTI kernel and a verified Query edge. Its duration cannot establish exposed device wait or optimization benefit. Upgrade the Worker and journal importer before enabling this optional producer. Older captures keep their original fields. To roll back, disable the call wrapper, preserve sealed journals with their matching reader and retain the original kernel submissions. See [fabric checks](../../test/ecs_gpu/fabric/README.md).
+
 ## Source lifecycle
 
 Use one `etrace::storage::Journal` for each role, host, boot and capture. Supply the same job, cluster, immutable placement snapshot reference and unique capture ID to participating processes through the trusted job control plane. A capture covers one checkpoint shard and future generation. Use an owner-only local directory, short opaque identifiers and Unix nanoseconds with the calibration uncertainty in the placement envelope. Paths, bucket names, object keys, request bodies and credentials must stay outside all hook arguments.

@@ -10,8 +10,12 @@ $(OUT)/storage_capture.o: storage_capture.cpp storage_capture.h
 	mkdir -p "$(OUT)"
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++20 -Wall -Wextra -Wpedantic -pthread -fPIC -c "$<" -o "$@"
 
-$(OUT)/libetrace_storage_capture.a: $(OUT)/storage_capture.o
-	$(AR) rcs "$@" "$<"
+$(OUT)/checkpoint_gpu.o: checkpoint_gpu.cpp checkpoint_gpu.h storage_capture.h ../cupti/etrace_activity.h
+	mkdir -p "$(OUT)"
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -std=c++20 -Wall -Wextra -Wpedantic -pthread -fPIC -c "$<" -o "$@"
+
+$(OUT)/libetrace_storage_capture.a: $(OUT)/storage_capture.o $(if $(filter Linux,$(shell uname -s)),$(OUT)/checkpoint_gpu.o)
+	$(AR) rcs "$@" $^
 
 BPF_CLANG ?= clang
 .PHONY: writeback

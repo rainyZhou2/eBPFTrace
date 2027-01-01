@@ -41,7 +41,14 @@ def load_plan(root):
             any(type(pid) is not int for pid in doc.get("nodes", {}).values())):
         raise ValueError("invalid inventory")
     targets = [f"{host}={pid}" for host, pid in doc.get("nodes", {}).items()]
-    plan = inventory(doc["profile"], doc.get("tenant"), doc.get("job"), targets, doc.get("cluster", ""))
+    plan = inventory(
+        doc["profile"],
+        doc.get("tenant"),
+        doc.get("job"),
+        targets,
+        doc.get("cluster", ""),
+        overrides=doc.get("overrides"),
+    )
     if plan != doc:
         raise ValueError("inventory does not match deployment format")
     return plan

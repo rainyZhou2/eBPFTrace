@@ -43,3 +43,39 @@ class MeasurementTest(unittest.TestCase):
         row["samples"][-1]["status"]["archived"] = "0"
         with self.assertRaises(RuntimeError):
             local.resources(row)
+
+    def test_orthogonal_templates_and_audited_config_digest(self):
+        expected_matrix = {
+            (5, 1500, False),
+            (5, 1500, True),
+            (5, 2500, False),
+            (5, 2500, True),
+            (10, 1500, False),
+            (10, 1500, True),
+            (10, 2500, False),
+            (10, 2500, True),
+        }
+        observed = {
+            (spec["sample_percent"], spec["events_per_second"], spec["linux_events"])
+            for spec in local.TEMPLATES.values()
+        }
+        self.assertTrue(expected_matrix.issubset(observed))
+
+        yaml_a, meta_a = local.render_local_template(
+            "node-0", Path("/tmp/ws"), Path("/tmp/ws/c.sock"), 0, 4321, template="p5_e1500_linux"
+        )
+        yaml_b, meta_b = local.render_local_template(
+            "node-0", Path("/tmp/ws"), Path("/tmp/ws/c.sock"), 0, 4321, template="p5_e1500_linux"
+        )
+        self.assertEqual(yaml_a, yaml_b)
+        self.assertEqual(meta_a["config_digest"], meta_b["config_digest"])
+        self.assertEqual(len(meta_a["config_digest"]), 64)
+        self.assertEqual(meta_a["sample_percent"], 5)
+        self.assertEqual(meta_a["events_per_second"], 1500)
+        self.assertTrue(meta_a["linux_events"])
+        self.assertIn("sample_percent: 5", yaml_a)
+        self.assertIn("events_per_second: 1500", yaml_a)
+        self.assertIn("linux_events: true", yaml_a)
+
+        with self.assertRaises(ValueError):
+            local.render_local_template("node-0", Path("/tmp/ws"), Path("/tmp/ws/c.sock"), 0, 4321, sample_percent=0)

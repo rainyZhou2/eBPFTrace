@@ -18,6 +18,12 @@ def main():
     build.add_argument("--job")
     build.add_argument("--cluster", default="")
     build.add_argument("--target", action="append", default=[], metavar="HOST=PID")
+    build.add_argument("--sample-percent", type=int)
+    build.add_argument("--event-rate", type=int)
+    cal = commands.add_parser("calibrate")
+    cal.add_argument("--candidates", type=Path, required=True)
+    cal.add_argument("--scope", type=Path, required=True)
+    cal.add_argument("--out", type=Path)
     issue = commands.add_parser("allocate")
     for name in ("inventory", "requests", "ledger", "out"):
         issue.add_argument("--" + name, type=Path, required=True)
@@ -63,7 +69,22 @@ def main():
             return supervise(args)
         if args.command == "smoke":
             return 0 if smoke(args.dir, args.role, args.node, args.diagnose, args.html) else 1
-        plan = inventory(args.profile, args.tenant, args.job, args.target, args.cluster)
+        if args.command == "calibrate":
+            from .calibrate import run_cli
+            return run_cli(args)
+        overrides = {}
+        if args.sample_percent is not None:
+            overrides["sample_percent"] = args.sample_percent
+        if args.event_rate is not None:
+            overrides["event_rate"] = args.event_rate
+        plan = inventory(
+            args.profile,
+            args.tenant,
+            args.job,
+            args.target,
+            args.cluster,
+            overrides=overrides or None,
+        )
         render(plan, args.out)
     except (Failure, ValueError, OSError, RecursionError, http.client.HTTPException,
             subprocess.TimeoutExpired) as exc:

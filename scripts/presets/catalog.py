@@ -2,7 +2,7 @@ import json
 import re
 import shutil
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 
@@ -50,7 +50,37 @@ def required(name):
     return "${" + name + ":?" + name + " required}"
 
 
-def inventory(profile, tenant, job, targets, cluster):
+def validate_overrides(profile_name, overrides):
+    if not overrides:
+        return None
+    if profile_name == "doctor" or not isinstance(overrides, dict):
+        raise ValueError("overrides require a target profile mapping")
+    unknown = set(overrides) - {"sample_percent", "event_rate"}
+    if unknown:
+        raise ValueError("unsupported profile override key")
+    cleaned = {}
+    if "sample_percent" in overrides and overrides["sample_percent"] is not None:
+        val = overrides["sample_percent"]
+        min_pct = 0 if profile_name == "sdk-only" else 1
+        if type(val) is not int or not (min_pct <= val <= 100):
+            raise ValueError("sample_percent override out of range")
+        cleaned["sample_percent"] = val
+    if "event_rate" in overrides and overrides["event_rate"] is not None:
+        val = overrides["event_rate"]
+        if type(val) is not int or not (100 <= val <= 50000):
+            raise ValueError("event_rate override out of range")
+        cleaned["event_rate"] = val
+    return cleaned or None
+
+
+def effective_profile(plan):
+    base = PROFILES[plan["profile"]]
+    overrides = validate_overrides(plan["profile"], plan.get("overrides"))
+    return replace(base, **overrides) if overrides else base
+
+
+def inventory(profile, tenant, job, targets, cluster, overrides=None):
+    clean_overrides = validate_overrides(profile, overrides)
     if profile == "doctor":
         if tenant or job or targets or cluster:
             raise ValueError("doctor runs locally without a deployment inventory")
@@ -70,7 +100,10 @@ def inventory(profile, tenant, job, targets, cluster):
                 not re.fullmatch(r"[1-9][0-9]{0,9}", pid) or int(pid) > 2147483647):
             raise ValueError("expected a unique host=pid per target")
         nodes[host] = int(pid)
-    return dict(profile=profile, tenant=tenant, job=job, nodes=nodes, cluster=cluster)
+    plan = dict(profile=profile, tenant=tenant, job=job, nodes=nodes, cluster=cluster)
+    if clean_overrides:
+        plan["overrides"] = clean_overrides
+    return plan
 
 
 def storage(cluster, migrate=False):
@@ -127,7 +160,7 @@ def local(profile, tenant, job, host, pid):
 
 
 def configs(plan):
-    profile = PROFILES[plan["profile"]]
+    profile = effective_profile(plan)
     tenant, job = plan["tenant"], plan["job"]
     if plan["profile"] in LOCAL:
         for host, pid in plan["nodes"].items():

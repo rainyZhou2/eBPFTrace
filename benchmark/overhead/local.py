@@ -25,6 +25,64 @@ from etrace_capture import CaptureClient
 LIMITS = dict(cpu_cores=0.2, rss_bytes=256 << 20, map_bytes_estimate=64 << 20,
               write_bytes_s=2 << 20, throughput_loss=0.01, latency_growth=0.03)
 
+TEMPLATES = {
+    "default": dict(sample_percent=10, events_per_second=2500, linux_events=False),
+    "p5_e1500_profile": dict(sample_percent=5, events_per_second=1500, linux_events=False),
+    "p5_e1500_linux": dict(sample_percent=5, events_per_second=1500, linux_events=True),
+    "p5_e2500_profile": dict(sample_percent=5, events_per_second=2500, linux_events=False),
+    "p5_e2500_linux": dict(sample_percent=5, events_per_second=2500, linux_events=True),
+    "p10_e1500_profile": dict(sample_percent=10, events_per_second=1500, linux_events=False),
+    "p10_e1500_linux": dict(sample_percent=10, events_per_second=1500, linux_events=True),
+    "p10_e2500_profile": dict(sample_percent=10, events_per_second=2500, linux_events=False),
+    "p10_e2500_linux": dict(sample_percent=10, events_per_second=2500, linux_events=True),
+}
+
+
+def render_local_template(
+    host_id,
+    workspace,
+    sock,
+    uid,
+    target_pid,
+    *,
+    template="default",
+    sample_percent=None,
+    events_per_second=None,
+    linux_events=None,
+):
+    if template not in TEMPLATES:
+        raise ValueError(f"unknown overhead template: {template}")
+    spec = dict(TEMPLATES[template])
+    if sample_percent is not None:
+        spec["sample_percent"] = sample_percent
+    if events_per_second is not None:
+        spec["events_per_second"] = events_per_second
+    if linux_events is not None:
+        spec["linux_events"] = linux_events
+    if type(spec["sample_percent"]) is not int or not (1 <= spec["sample_percent"] <= 100):
+        raise ValueError("sample_percent must be an integer in [1, 100]")
+    if type(spec["events_per_second"]) is not int or not (100 <= spec["events_per_second"] <= 50000):
+        raise ValueError("events_per_second must be an integer in [100, 50000]")
+    if type(spec["linux_events"]) is not bool:
+        raise ValueError("linux_events must be a boolean")
+    linux_str = "true" if spec["linux_events"] else "false"
+    text = f"""schema: etrace.local/v1
+host_id: {host_id}
+tenant: local
+state_dir: {workspace}/state
+control: {{socket: {sock}, allowed_uids: [{uid}]}}
+baseline: {{sample_percent: {spec['sample_percent']}, min_block: 2ms, interval: 1s, chain_depth: 1, user_stacks: false}}
+causality: {{job_id: overhead, target_pid: {target_pid}, linux_events: {linux_str}, events_per_second: {spec['events_per_second']}}}
+"""
+    cfg_digest = hashlib.sha256(text.encode("utf-8")).hexdigest()
+    return text, dict(
+        template=template,
+        sample_percent=spec["sample_percent"],
+        events_per_second=spec["events_per_second"],
+        linux_events=spec["linux_events"],
+        config_digest=cfg_digest,
+    )
+
 
 def digest(path):
     h = hashlib.sha256()
@@ -77,18 +135,24 @@ def child(command, log, **kw):
                     raise
 
 
-def start_agent(stack, binary, target, folder, row):
+def start_agent(stack, binary, target, folder, row, options=None):
     workspace = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="et-local-", dir="/tmp")))
     sock = workspace / "control.sock"
     config = folder / "local.yaml"
-    config.write_text(f"""schema: etrace.local/v1
-host_id: {platform.node()}
-tenant: local
-state_dir: {workspace}/state
-control: {{socket: {sock}, allowed_uids: [{os.geteuid()}]}}
-baseline: {{sample_percent: 10, min_block: 2ms, interval: 1s, chain_depth: 1, user_stacks: false}}
-causality: {{job_id: overhead, target_pid: {target.pid}, linux_events: false}}
-""")
+    yaml_text, meta = render_local_template(
+        platform.node(),
+        workspace,
+        sock,
+        os.geteuid(),
+        target.pid,
+        template=getattr(options, "template", "default"),
+        sample_percent=getattr(options, "sample_percent", None),
+        events_per_second=getattr(options, "events_per_second", None),
+        linux_events=getattr(options, "linux_events", None),
+    )
+    config.write_text(yaml_text)
+    row["template"] = meta["template"]
+    row["config_digest"] = meta["config_digest"]
     log = stack.enter_context((folder / "agent.log").open("xb"))
     agent = stack.enter_context(child([binary, "agent", "--local", "--config", config],
                                       log, stdout=log, stdin=subprocess.DEVNULL))
@@ -113,7 +177,7 @@ def trial(options, row):
         target = stack.enter_context(child([options.out / "lockchain", str(30 * (options.seconds + 40))],
                                            log, stdin=subprocess.PIPE, stdout=output))
         if row["mode"] == "local":
-            agent, client = start_agent(stack, options.binary, target, folder, row)
+            agent, client = start_agent(stack, options.binary, target, folder, row, options)
         target.stdin.write(b"x")
         target.stdin.flush()
         time.sleep(2)
@@ -238,7 +302,13 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=int, default=5)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--revision", default=os.getenv("GIT_SHA"))
+    parser.add_argument("--template", choices=sorted(TEMPLATES), default="default")
+    parser.add_argument("--sample-percent", type=int)
+    parser.add_argument("--events-per-second", type=int)
+    parser.add_argument("--linux-events", choices=("true", "false"))
     args = parser.parse_args()
+    if args.linux_events is not None:
+        args.linux_events = args.linux_events == "true"
     if not (1 <= args.pairs <= 200 and 5 <= args.seconds <= 300):
         parser.error("require 1–200 pairs and 5–300 seconds")
     args.binary = args.binary.resolve(strict=True)

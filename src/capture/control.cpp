@@ -238,18 +238,15 @@ void ControlServer::update(const RuntimeSample& sample) {
 }
 
 void ControlServer::record_capture_stage(std::string_view stage, Duration elapsed) {
-	const uint64_t ns = static_cast<uint64_t>(std::max<int64_t>(0, duration_cast<nanoseconds>(elapsed).count()));
+	const auto sample = CaptureStageTiming::sample(elapsed);
 	{
 		std::lock_guard lock(metrics_mutex_);
-		auto& slot = stage_timings_[std::string(stage)];
-		++slot.count;
-		slot.sum_ns += ns;
-		slot.max_ns = std::max(slot.max_ns, ns);
+		stage_timings_[std::string(stage)].merge(sample);
 	}
 	if (prom_capture_seconds_) {
 		prom_capture_seconds_
 		        ->Add({{"stage", std::string(stage)}}, telemetry::exponential_buckets(0.001, 2.0, 14))
-		        .Observe(static_cast<double>(ns) / 1e9);
+		        .Observe(static_cast<double>(sample.sum_ns) / 1e9);
 	}
 }
 
@@ -389,7 +386,7 @@ Response ControlServer::handle(const json& body, agent::FactRuntime& facts) {
 			               {"comm", wait.comm},
 			               {"blocked_ns", std::to_string(wait.blocked_ns)},
 			               {"count", std::to_string(wait.count)}});
-		std::map<std::string, StageTiming, std::less<>> stages;
+		std::map<std::string, CaptureStageTiming, std::less<>> stages;
 		SolverBytes solver;
 		ResultTotals results;
 		{
@@ -398,11 +395,10 @@ Response ControlServer::handle(const json& body, agent::FactRuntime& facts) {
 			solver = solver_bytes_;
 			results = result_totals_;
 		}
-		stages["trigger_to_pin"].count += plans_.trigger_to_pin_count();
-		stages["trigger_to_pin"].sum_ns += plans_.trigger_to_pin_ns();
-		stages["plan_to_active"].count += plans_.plan_to_active_count();
-		stages["plan_to_active"].sum_ns += plans_.plan_to_active_ns();
-		auto stage_json = [](const StageTiming& s) {
+		const auto plan_timings = plans_.timings();
+		stages["trigger_to_pin"].merge(plan_timings.trigger_to_pin);
+		stages["plan_to_active"].merge(plan_timings.plan_to_active);
+		auto stage_json = [](const CaptureStageTiming& s) {
 			return json{{"count", s.count},
 			            {"sum_seconds", static_cast<double>(s.sum_ns) / 1e9},
 			            {"max_seconds", static_cast<double>(s.max_ns) / 1e9}};

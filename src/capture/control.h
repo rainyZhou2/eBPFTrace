@@ -42,11 +42,6 @@ public:
 	doctor::CollectionBarrier& profile_barrier() { return profile_barrier_; }
 
 private:
-	struct StageTiming {
-		uint64_t count = 0;
-		uint64_t sum_ns = 0;
-		uint64_t max_ns = 0;
-	};
 	struct SolverBytes {
 		uint64_t read = 0;
 		uint64_t decoded = 0;
@@ -70,7 +65,7 @@ private:
 	std::mutex usage_mutex_;
 	RuntimeSample usage_;
 	mutable std::mutex metrics_mutex_;
-	std::map<std::string, StageTiming, std::less<>> stage_timings_;
+	std::map<std::string, CaptureStageTiming, std::less<>> stage_timings_;
 	SolverBytes solver_bytes_;
 	ResultTotals result_totals_;
 	prometheus::Family<prometheus::Counter>* prom_capture_total_ = nullptr;

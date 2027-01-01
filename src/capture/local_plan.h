@@ -6,6 +6,7 @@
 #include <semaphore>
 
 #include "platform/log.h"
+#include "platform/time.h"
 
 #include "capture/local_config.h"
 #include "capture/static_grant.h"
@@ -13,8 +14,21 @@
 
 namespace etrace::capture {
 
+struct CaptureStageTiming {
+	uint64_t count = 0;
+	uint64_t sum_ns = 0;
+	uint64_t max_ns = 0;
+
+	static CaptureStageTiming sample(Duration elapsed);
+	void merge(const CaptureStageTiming& other);
+};
+
 class LocalPlanStore {
 public:
+	struct Timings {
+		CaptureStageTiming trigger_to_pin;
+		CaptureStageTiming plan_to_active;
+	};
 	LocalPlanStore(const LocalConfig& config, recorder::History& history, log::Logger logger,
 	               const recorder::pb::CaptureMetadata& target = {});
 	void committed(const causality::v1::FactBatch& batch);
@@ -27,10 +41,7 @@ public:
 	uint64_t triggered() const { return triggered_.load(); }
 	uint64_t coalesced() const { return coalesced_.load(); }
 	uint64_t withdrawn() const { return withdrawn_.load(); }
-	uint64_t trigger_to_pin_count() const { return trigger_pin_count_.load(); }
-	uint64_t trigger_to_pin_ns() const { return trigger_pin_ns_.load(); }
-	uint64_t plan_to_active_count() const { return plan_active_count_.load(); }
-	uint64_t plan_to_active_ns() const { return plan_active_ns_.load(); }
+	Timings timings() const;
 	bool reserve_rolling_budget(const std::string& plan_key, uint64_t generation, int64_t now_s,
 	                            uint32_t duration_s);
 	uint64_t rolling_spent_ppm_s(int64_t now_s, int64_t window_s) const;
@@ -55,8 +66,7 @@ private:
 	log::Logger log_;
 	mutable std::mutex mutex_;
 	std::atomic<uint64_t> rejected_{0}, triggered_{0}, coalesced_{0}, withdrawn_{0};
-	std::atomic<uint64_t> trigger_pin_count_{0}, trigger_pin_ns_{0};
-	std::atomic<uint64_t> plan_active_count_{0}, plan_active_ns_{0};
+	Timings timings_;
 	bool pressure_ = false;
 	uint64_t generation_ = 0;
 	Assignment grant_;

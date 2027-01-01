@@ -6,6 +6,7 @@
 #include <thread>
 
 #include "agent/delivery/flow_control.h"
+#include "agent/policy/capture.h"
 #include "agent/policy/node_budget.h"
 #include "agent/source/offcpu/bpf/rate_limit.h"
 #include "app/doctor.h"
@@ -528,6 +529,84 @@ TEST_F(LocalCapture, LocalWalAndSnapshotUsePeerScopedReadOnlyFile) {
 	EXPECT_EQ(history.stats().pins, 0u);
 }
 
+TEST(LocalCaptureTiming, MergePreservesBothExtremesAndClampsNegativeDurations) {
+	CaptureStageTiming timing;
+	timing.merge(CaptureStageTiming::sample(-1ns));
+	EXPECT_EQ(timing.sum_ns, 0u);
+	EXPECT_EQ(timing.max_ns, 0u);
+	auto group = CaptureStageTiming::sample(17ns);
+	group.merge(CaptureStageTiming::sample(7ns));
+	timing.merge(group);
+	EXPECT_EQ(timing.count, 3u);
+	EXPECT_EQ(timing.sum_ns, 24u);
+	EXPECT_EQ(timing.max_ns, 17u);
+	timing.merge(CaptureStageTiming::sample(19ns));
+	EXPECT_EQ(timing.max_ns, 19u);
+}
+
+TEST_F(LocalCapture, AutomaticPinLatencyIncludesMaximumAcrossControlPaths) {
+	cfg.facts.linux_events = false;
+	cfg.facts.trigger_wait_ns = 1000;
+	cfg.facts.auto_followups = false;
+	cfg.incident.enabled = true;
+	cfg.incident.min_free_bytes = 1;
+	cfg.incident.after = 1s;
+	recorder::History history(cfg.recorder, meta);
+	auto logger = log::Logger::discard();
+	LocalPlanStore plans(cfg, history, logger, meta);
+	agent::policy::Capture capture(cfg.facts.trigger_wait_ns, 0, false);
+	agent::policy::HistoryRing ring(8);
+	v1::FactBatch batch;
+	batch.set_batch_id("latency");
+	auto& event = *batch.add_events();
+	event.set_provider("etrace-linux");
+	event.set_host_id(cfg.host_id);
+	event.set_job_id(cfg.facts.job_id);
+	event.set_workload_class("train");
+	event.mutable_id()->set_source_instance("linux");
+	event.mutable_id()->set_sequence(1);
+	const auto stamp = unix_nano(now()) - 1000000;
+	event.mutable_stamp()->set_domain("unix");
+	event.mutable_stamp()->set_raw_ns(stamp);
+	event.mutable_stamp()->set_normalized_ns(stamp);
+	event.mutable_stamp()->set_calibration_epoch(1);
+	auto& end = *event.mutable_wait()->mutable_end();
+	end = event.stamp();
+	end.set_raw_ns(stamp + 2000);
+	end.set_normalized_ns(stamp + 2000);
+	ASSERT_TRUE(capture.detect(batch, ring, stamp + 3000));
+	plans.committed(batch);
+	plans.committed(batch);
+	ASSERT_EQ(plans.triggered(), 1u);
+	ASSERT_EQ(plans.coalesced(), 1u);
+
+	Append append = [&](auto kind, auto data, const auto& id, const auto& stream) {
+		history.append(kind, data, id, stream);
+	};
+	BatchTap tap(append, cfg.frame_limit());
+	telemetry::Registry metrics(false);
+	agent::FactRuntime facts(cfg.facts, local_delivery(append, cfg.frame_limit(), &plans), meta.host_id(),
+	                         (dir / "delivery").string(), cfg.fact_wal(), {}, {logger, metrics, "/proc"});
+	ControlServer control(cfg, meta, history, plans, tap, logger);
+	std::jthread service([&](std::stop_token stop) { control.serve(stop, facts); });
+	auto timing = [&] {
+		std::ostringstream output, errors;
+		EXPECT_EQ(app::snapshot::run("status", {"--socket", cfg.control.socket}, output, errors), 0)
+		        << errors.str();
+		return json::parse(output.str()).at("etrace_local_capture_seconds").at("trigger_to_pin");
+	};
+	const auto automatic = timing();
+	ASSERT_EQ(automatic.at("count"), 1u);
+	const double seconds = automatic.at("sum_seconds");
+	ASSERT_GT(seconds, 0.0);
+	EXPECT_EQ(automatic.at("max_seconds"), seconds);
+	control.record_capture_stage("trigger_to_pin", 1ns);
+	const auto combined = timing();
+	EXPECT_EQ(combined.at("count"), 2u);
+	EXPECT_DOUBLE_EQ(combined.at("sum_seconds").get<double>(), seconds + 1e-9);
+	EXPECT_EQ(combined.at("max_seconds"), seconds);
+}
+
 TEST_F(LocalCapture, ExposesStageLatenciesSolverBytesAndSeparatedVerdictsWithoutHighCardinalityLabels) {
 	cfg.facts.linux_events = false;
 	recorder::History history(cfg.recorder, meta);
@@ -596,6 +675,7 @@ TEST_F(LocalCapture, ExposesStageLatenciesSolverBytesAndSeparatedVerdictsWithout
 	const auto& stages = st.at("etrace_local_capture_seconds");
 	EXPECT_GE(stages.at("trigger_to_pin").at("count").get<uint64_t>(), 2u);
 	EXPECT_EQ(stages.at("plan_to_active").at("count").get<uint64_t>(), 1u);
+	EXPECT_EQ(stages.at("plan_to_active").at("max_seconds"), 0.025);
 	EXPECT_GE(stages.at("freeze_to_visible").at("count").get<uint64_t>(), 2u);
 	EXPECT_GE(stages.at("replay").at("count").get<uint64_t>(), 1u);
 

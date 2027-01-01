@@ -45,6 +45,22 @@ std::string read_state(const fs::path& path) {
 }
 }  // namespace
 
+CaptureStageTiming CaptureStageTiming::sample(Duration elapsed) {
+	const auto ns = static_cast<uint64_t>(std::max(Duration::zero(), elapsed).count());
+	return {1, ns, ns};
+}
+
+void CaptureStageTiming::merge(const CaptureStageTiming& other) {
+	count += other.count;
+	sum_ns += other.sum_ns;
+	max_ns = std::max(max_ns, other.max_ns);
+}
+
+LocalPlanStore::Timings LocalPlanStore::timings() const {
+	std::lock_guard lock(mutex_);
+	return timings_;
+}
+
 LocalPlanStore::LocalPlanStore(const LocalConfig& config, recorder::History& history, log::Logger logger,
                                const pb::CaptureMetadata& target)
     : config_(config),
@@ -143,9 +159,11 @@ void LocalPlanStore::committed(const v1::FactBatch& batch) {
 		log_.warn("trigger pin rejected", {{"incident", id}, {"err", e}});
 		return;
 	}
-	trigger_pin_ns_.fetch_add(static_cast<uint64_t>(
-	        std::max<int64_t>(0, duration_cast<nanoseconds>(Clock::now() - pin_begin).count())));
-	++trigger_pin_count_;
+	const auto sample = CaptureStageTiming::sample(Clock::now() - pin_begin);
+	{
+		std::lock_guard lock(mutex_);
+		timings_.trigger_to_pin.merge(sample);
+	}
 	auto next = incidents_;
 	next.emplace_back(now_ns, id);
 	io::replace(config_.recorder.state_dir / "triggers.json", nlohmann::json(next).dump());
@@ -308,12 +326,9 @@ void LocalPlanStore::outcome(const v1::PlanOutcome& receipt) {
 		if (grant_.plan_id() != receipt.plan_id() || grant_.revoked())
 			return;
 		if (receipt.state() == "APPLIED") {
-			if (!applied_ && grant_issued_at_ != Clock::time_point{}) {
-				const auto elapsed =
-				        duration_cast<nanoseconds>(Clock::now() - grant_issued_at_).count();
-				plan_active_ns_.fetch_add(static_cast<uint64_t>(std::max<int64_t>(0, elapsed)));
-				++plan_active_count_;
-			}
+			if (!applied_ && grant_issued_at_ != Clock::time_point{})
+				timings_.plan_to_active.merge(
+				        CaptureStageTiming::sample(Clock::now() - grant_issued_at_));
 			applied_ = true;
 			return;
 		}

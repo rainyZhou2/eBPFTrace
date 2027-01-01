@@ -10,7 +10,7 @@ from etrace_process_group import ActivitySession
 
 
 @contextlib.contextmanager
-def record(rank, size):
+def record(rank, size, *, timing_only=False):
     base = Path(__file__).resolve().parent
     adapter = base / ("old" if os.environ.get("OLD") == "1" else "adapter")
     host = socket.gethostname()
@@ -46,12 +46,15 @@ def record(rank, size):
         ETRACE_MEMBERSHIP_EPOCH="1",
         ETRACE_CLOCK_ERROR_NS="50000000",
         ETRACE_DEVICE_MAP_FILE=str(Path.cwd() / "map.json"),
-        ETRACE_COVERAGE_RECEIPT=str(Path.cwd() / "receipt"),
-        NCCL_PROFILER_PLUGIN=str(adapter / "libnccl-profiler-etrace.so"),
     )
+    if not timing_only:
+        os.environ.update(
+            ETRACE_COVERAGE_RECEIPT=str(Path.cwd() / "receipt"),
+            NCCL_PROFILER_PLUGIN=str(adapter / "libnccl-profiler-etrace.so"),
+        )
     stop = threading.Event()
     errors = []
-    stats = dict(events=0, control=0)
+    stats = dict(events=0, control=0, timing_only=timing_only)
 
     def collect():
         try:
@@ -89,7 +92,7 @@ def record(rank, size):
         worker = threading.Thread(target=collect)
         worker.start()
         try:
-            with ActivitySession(str(adapter / "libetrace-cupti.so")) as session:
+            with ActivitySession(str(adapter / "libetrace-cupti.so"), timing_only=timing_only) as session:
                 yield
             stats.update(cupti_dropped=session.dropped, shutdown_error=session.shutdown_error)
         finally:

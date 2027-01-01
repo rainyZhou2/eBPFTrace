@@ -4,6 +4,7 @@ import contextlib
 import ctypes as C
 import json
 import os
+import select
 import statistics
 import sys
 import time
@@ -100,7 +101,22 @@ def peer():
                     )
 
 
-def workload(mode, *, iterations=38):
+def stress_steps(control):
+    deadline = time.monotonic() + 25
+    for i in range(16384):
+        if select.select([control], [], [], 0)[0]:
+            if control.read(1):
+                raise ValueError("unexpected stress control data")
+            return
+        if time.monotonic() >= deadline:
+            raise TimeoutError("stress deadline")
+        yield i
+    raise RuntimeError("stress step budget exhausted")
+
+
+def workload(mode, *, iterations=38, stop_pipe=None):
+    if stop_pipe is not None and mode != "stress":
+        raise ValueError("control pipe is only valid for stress")
     rt = runtime()
     lib = C.CDLL(str(BASE / "kernel.so"))
     call(rt.cudaSetDevice, 0)
@@ -114,7 +130,7 @@ def workload(mode, *, iterations=38):
             stack.callback(call, rt.cudaStreamDestroy, s)
         pairs = {k: events(rt, stack) for k in ("h2d", "d2d", "compute", "d2h")}
         count = iterations if mode != "stress" else 350
-        for i in range(count):
+        for i in range(count) if stop_pipe is None else stress_steps(stop_pipe):
             slow = mode == "faults" and 12 <= i < 17
             host_start = time.time_ns()
             launch = None
@@ -166,6 +182,9 @@ def workload(mode, *, iterations=38):
                 cpu=sorted(os.sched_getaffinity(0)),
                 value=value,
             )
+        # The last per-stream fence does not close a context-wide coverage interval.
+        # Keep this final fence outside all timed steps, including on the control arm.
+        call(rt.cudaDeviceSynchronize)
         if mode == "faults":
             free, total = C.c_size_t(), C.c_size_t()
             call(rt.cudaMemGetInfo, C.byref(free), C.byref(total))
@@ -196,11 +215,13 @@ if __name__ == "__main__":
     mode = sys.argv[1]
     if mode == "peer":
         peer()
-    elif mode in ("control", "faults", "stress", "trace"):
-        if mode in ("trace", "faults"):
+    elif mode == "stress" and sys.argv[2:] == ["--until-eof"]:
+        workload(mode, stop_pipe=sys.stdin.buffer)
+    elif mode in ("control", "faults", "stress", "trace", "timing"):
+        if mode in ("trace", "faults", "timing"):
             from observe import record
 
-            with record(0, 1):
+            with record(0, 1, timing_only=mode == "timing"):
                 workload(mode)
         else:
             workload(mode)

@@ -5,6 +5,7 @@ import csv
 import json
 import math
 import random
+import re
 import statistics as st
 import tarfile
 from collections import Counter, defaultdict
@@ -14,6 +15,20 @@ from pathlib import Path
 def require(ok, detail):
     if not ok:
         raise ValueError(detail)
+
+
+def verify_contention(background, samples):
+    require(
+        0 < len(background) <= 16384
+        and all(
+            row["mode"] == "stress" and row["i"] == i and 0 < row["start_ns"] < row["end_ns"]
+            for i, row in enumerate(background)
+        )
+        and all(a["end_ns"] <= b["start_ns"] for a, b in zip(background, background[1:]))
+        and background[0]["start_ns"] <= samples[0]["start_ns"]
+        and background[-1]["end_ns"] >= samples[-1]["end_ns"],
+        "background work did not span the foreground trial",
+    )
 
 
 def write_csv(name, rows):
@@ -128,6 +143,16 @@ def validate(t, prefix):
     return events
 
 
+def copy_direction(event):
+    attrs = {
+        v["kind"]: base64.b64decode(v["opaque_id"], validate=True).decode()
+        for v in event["resources"]
+        if v["kind"].startswith("cuda_memcpy")
+    }
+    require(int(attrs["cuda_memcpy_bytes"]) == 16 << 20, attrs)
+    return attrs["cuda_memcpy_kind"]
+
+
 def device(index):
     with tarfile.open(f"device-{index}.tgz") as t:
         raw = lines(t, "device/peer.jsonl")
@@ -164,13 +189,7 @@ def device(index):
                 if kind == "cuda_api":
                     entries[act["correlation_id"]] = e["stamp"]["raw_ns"]
                 if kind == "cuda_memcpy":
-                    attrs = {
-                        v["kind"]: base64.b64decode(v["opaque_id"]).decode()
-                        for v in e["resources"]
-                        if v["kind"].startswith("cuda_memcpy")
-                    }
-                    require(int(attrs["cuda_memcpy_bytes"]) == 16 << 20, attrs)
-                    copies[attrs["cuda_memcpy_kind"]] += 1
+                    copies[copy_direction(e)] += 1
             require(copies == {"H2D": 38, "D2H": 38, "D2D": 38} and len(kernels) == 38, copies)
             kernels.sort(key=lambda e: e["stamp"]["raw_ns"])
             durations = [e["activity"]["end"]["raw_ns"] - e["stamp"]["raw_ns"] for e in kernels]
@@ -208,26 +227,94 @@ def device(index):
         return peers, stats
 
 
-def ab():
+def verify_gpu_steps(events, samples):
+    """Each synchronous window must cover the full two-stream dependency chain."""
+    operations = []
+    for event in events:
+        activity = event.get("activity", {})
+        kind = activity.get("activity_kind")
+        if kind not in ("cuda_kernel", "cuda_memcpy"):
+            continue
+        operation = copy_direction(event) if kind == "cuda_memcpy" else kind
+        operations.append((int(event["stamp"]["raw_ns"]), int(activity["end"]["raw_ns"]), operation))
+    verify_gpu_sequence(operations, samples)
+
+
+def verify_gpu_sequence(operations, samples):
+    chain = ("H2D", "D2D", "cuda_kernel", "D2H")
+    require(len(operations) == len(chain) * len(samples), "incomplete GPU trace")
+    ordered = iter(sorted(operations))
+    last_end = 0
+    for sample in samples:
+        require(last_end <= sample["start_ns"], "overlapping GPU windows")
+        for expected in chain:
+            start, end, actual = next(ordered)
+            require(
+                actual == expected and sample["start_ns"] <= start < end <= sample["end_ns"],
+                "missing or misattributed GPU operation",
+            )
+        last_end = sample["end_ns"]
+
+
+def verify_gpu_samples(samples, expected):
+    require(len(samples) == 38 and all(
+        e["i"] == step and e["warmup"] is (step < 6) and e["mode"] == expected
+        and e["host_elapsed_ns"] == e["end_ns"] - e["start_ns"] > 0
+        for step, e in enumerate(samples)
+    ), "GPU window schedule or timing mismatch")
+
+
+def verify_timing_profile(events, identity):
+    marker = base64.b64encode(b"timing_v1").decode()
+    gpu = base64.b64encode(identity["device"].encode()).decode()
+    for event in events:
+        activity = event["activity"]
+        resources = event["resources"]
+        require(
+            event["provider"] == "etrace-cupti" and event["host_id"] == identity["host"]
+            and event["actor"]["kind"] == "cuda_timing_stream"
+            and activity["activity_kind"] in ("cuda_kernel", "cuda_memcpy", "cuda_memset")
+            and not activity.get("predecessors_complete") and not activity.get("stream_sequence")
+            and not any(r["kind"] in ("cuda_command", "cuda_stream", "cuda_external") for r in resources)
+            and [r["opaque_id"] for r in resources if r["kind"] == "cuda_capture_mode"] == [marker]
+            and [r["opaque_id"] for r in resources if r["kind"] == "gpu" and int(r["generation"]) == 1] == [gpu],
+            "wrong device identity or causal fields in a timing-only record",
+        )
+
+
+def ab(index=0, job="trials", *, timing_only=False):
+    require(type(index) is int and index in (0, 1), "invalid host")
+    require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", job), "invalid job")
     obs = []
     stress = []
-    with tarfile.open("trials-0.tgz") as t:
-        schedule = json.loads(read(t, "trials/schedule.json"))
-        require(len(schedule) == 12 and sum(p[0] == "control" for p in schedule) == 6, "schedule")
+    traced = "timing" if timing_only else "trace"
+    with tarfile.open(f"{job}-{index}.tgz") as t:
+        schedule = json.loads(read(t, f"{job}/schedule.json"))
+        require(
+            schedule.count(["control", traced]) == schedule.count([traced, "control"]) == 6
+            and len(schedule) == 12, "schedule"
+        )
         for i, modes in enumerate(schedule + [["control", "runqueue", "shared", "peer", "distant", "control"]]):
             values = {}
             for j, mode in enumerate(modes):
-                root = f"trials/{i}-{j}-{mode}"
+                root = f"{job}/{i}-{j}-{mode}"
                 inject = json.loads(read(t, root + "/inject.json"))
                 require(all(inject["active_at_end"]), root)
-                if i == len(schedule) or mode == "trace":
-                    events = validate(t, root + "/trial")
-                    require(
-                        sum(e.get("activity", {}).get("activity_kind") == "cuda_kernel" for e in events) == 38,
-                        root,
-                    )
-                rows = [e for e in lines(t, root + "/trial/steps.jsonl") if not e["warmup"]]
-                require(len(rows) == 32, root)
+                samples = lines(t, root + "/trial/steps.jsonl")
+                if mode in ("shared", "peer", "distant"):
+                    verify_contention(lines(t, root + "/background/steps.jsonl"), samples)
+                if i == len(schedule) or mode == traced:
+                    prefix = root + "/trial"
+                    events = validate(t, prefix)
+                    verify_gpu_steps(events, samples)
+                    stats = json.loads(read(t, prefix + "/stats.json"))
+                    require(stats.get("timing_only", False) is timing_only, "capture mode mismatch")
+                    if timing_only:
+                        require(prefix + "/receipt" not in t.getnames(), "unexpected coverage receipt")
+                        verify_timing_profile(events, json.loads(read(t, prefix + "/identity.json")))
+                expected = traced if i == len(schedule) else mode
+                verify_gpu_samples(samples, expected)
+                rows = samples[6:]
                 ns = [e["host_elapsed_ns"] for e in rows]
                 values[mode] = dict(mean=st.mean(ns), p99=percentile(ns, 0.99), median=st.median(ns))
                 if i == len(schedule):
@@ -242,7 +329,7 @@ def ab():
                     )
             if i == len(schedule):
                 continue
-            a, b = values["control"], values["trace"]
+            a, b = values["control"], values[traced]
             obs.append(
                 dict(
                     pair=i,
@@ -254,8 +341,9 @@ def ab():
                     p99_growth=100 * (b["p99"] / a["p99"] - 1),
                 )
             )
-    write_csv("gpu-ab.csv", obs)
-    write_csv("contention.csv", stress)
+    suffix = (f"-{index}" if index else "") if job == "trials" else f"-{job}-{index}"
+    write_csv(f"gpu-ab{suffix}.csv", obs)
+    write_csv(f"contention{suffix}.csv", stress)
     return {k: interval([o[k] for o in obs]) for k in ("throughput_loss", "latency_growth", "p99_growth")}
 
 

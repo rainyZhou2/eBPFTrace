@@ -1,5 +1,6 @@
 """Paired GPU overhead and isolated adversarial runs, outside profiler sessions."""
 
+import argparse
 import contextlib
 import json
 import os
@@ -12,7 +13,7 @@ from pathlib import Path
 ROOT = Path.cwd()
 
 
-def command(device, mode, core, folder):
+def command(device, mode, core, folder, *, reference=None):
     rt = ROOT / "rt"
     runner = [
         str(rt / "ld-linux-x86-64.so.2"),
@@ -23,11 +24,17 @@ def command(device, mode, core, folder):
     env = dict(
         os.environ, CUDA_VISIBLE_DEVICES=device, TEST_JOB="gpuab", PYTHONPATH=str(ROOT / "sdk/framework")
     )
+    program = [str(ROOT / "gpu.py"), mode]
+    if mode == "stress":
+        program.append("--until-eof")
+    if reference is not None:
+        program = [str(ROOT / "reference.py"), reference, mode]
     folder.mkdir(mode=0o700)
     with (folder / "steps.jsonl").open("xb") as rows, (folder / "session.log").open("xb") as log:
         return sp.Popen(
-            ["taskset", "-c", str(core), *runner, "-B", str(ROOT / "gpu.py"), mode],
+            ["taskset", "-c", str(core), *runner, "-B", *program],
             env=env,
+            stdin=sp.PIPE if mode == "stress" else None,
             cwd=folder,
             stdout=rows,
             stderr=log,
@@ -62,6 +69,8 @@ def perturbation(kind, uuids, path):
         observation = time.time_ns()
         active = [p.poll() is None for p in tasks]
         for p in tasks:
+            if p.stdin is not None:
+                p.stdin.close()
             if kind == "runqueue" and p.poll() is None:
                 p.terminate()
             try:
@@ -86,8 +95,9 @@ def perturbation(kind, uuids, path):
         )
 
 
-def run():
-    root = ROOT / "trials"
+def run(reference=None, *, timing_only=False):
+    instrumented = "timing" if timing_only else "trace"
+    root = ROOT / ("timing" if timing_only else "trials" if reference is None else f"ref{reference}")
     root.mkdir(mode=0o700)
 
     def smi(q):
@@ -98,16 +108,18 @@ def run():
     if smi("compute-apps=pid"):
         raise RuntimeError("occupied")
     ids = smi("gpu=uuid")
-    pairs = [["control", "trace"], ["trace", "control"]] * 6
+    pairs = [["control", instrumented], [instrumented, "control"]] * 6
     random.Random(3701).shuffle(pairs)
     (root / "schedule.json").write_text(json.dumps(pairs))
-    for i, modes in enumerate(pairs + [["control", "runqueue", "shared", "peer", "distant", "control"]]):
+    extra = [["control", "runqueue", "shared", "peer", "distant", "control"]] if reference is None else []
+    for i, modes in enumerate(pairs + extra):
         for j, mode in enumerate(modes):
             path = root / f"{i}-{j}-{mode}"
             path.mkdir()
             with perturbation(mode, ids, path):
                 trial = command(
-                    ids[0], "trace" if mode == "trace" or i == len(pairs) else "control", 4, path / "trial"
+                    ids[0], instrumented if mode == instrumented or i == len(pairs) else "control", 4, path / "trial",
+                    reference=reference,
                 )
                 try:
                     rc = trial.wait(timeout=20)
@@ -125,4 +137,9 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    parser = argparse.ArgumentParser(description=__doc__)
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--reference", choices=("device", "activities"))
+    group.add_argument("--timing-only", action="store_true")
+    args = parser.parse_args()
+    run(args.reference, timing_only=args.timing_only)

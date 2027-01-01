@@ -5,9 +5,29 @@ umask 077
 export HOME=$PWD TMPDIR=$PWD
 mkdir -p extra/nlohmann toolchain rt
 download() {
-    local url=$1 output=$2 hash=$3
+    local url=$1 output=$2 hash=$3 partial="$2.part" attempt rc
     if ! echo "$hash  $output" | sha256sum -c --status - 2>/dev/null; then
-        curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 12 --max-time 160 --retry 2 "$url" -o "$output"
+        for attempt in 1 2 3; do
+            if [[ -f "$partial" ]] && echo "$hash  $partial" | sha256sum -c --status -; then
+                break
+            fi
+            if curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 12 \
+                --max-time 360 --max-filesize 67108864 --continue-at - "$url" -o "$partial"; then
+                echo "$hash  $partial" | sha256sum -c --status - && break
+                mv -- "$partial" "$output.rejected.$$"
+                echo "digest mismatch for $output" >&2
+                return 1
+            else
+                rc=$?
+            fi
+            case "$rc" in
+                6|7|18|28|52|56) ;;
+                *) return "$rc" ;;
+            esac
+            if (( attempt == 3 )); then return "$rc"; fi
+            sleep "$(( attempt * 2 + RANDOM % 3 ))"
+        done
+        mv -- "$partial" "$output"
     fi
     echo "$hash  $output" | sha256sum -c -
 }

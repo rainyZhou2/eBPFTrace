@@ -1,0 +1,6 @@
+#!/bin/sh
+# Run only a verified x86_64 CI artifact, under its private glibc loader.
+set -eu
+base=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+libs=$base/runtime/usr/lib/x86_64-linux-gnu
+exec "$libs/ld-linux-x86-64.so.2" --library-path "$libs" "$base/etrace-linux-amd64" "$@"

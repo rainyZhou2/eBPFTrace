@@ -1,0 +1,5 @@
+#!/bin/sh
+set -eu
+base=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
+libs=$base/runtime/usr/lib/x86_64-linux-gnu
+exec "$libs/ld-linux-x86-64.so.2" --library-path "$libs:$base/test/scenario" "$base/test/scenario/traced-amd64" "$@"

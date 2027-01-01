@@ -1,0 +1,12 @@
+#!/usr/bin/env bash
+set -eu
+base=$(cd "$(dirname "$0")" && pwd)
+root=$base/toolchain/usr
+for arg in "$@"; do
+    case "$arg" in -c|--version) compile=1;; esac
+done
+if [[ -z ${compile:-} ]]; then set -- "$@" -L"$base/rt" -Wl,-rpath-link,"$base/rt" -l:libc.so.6 -l:libm.so.6 -l:ld-linux-x86-64.so.2; fi
+exec "$base/rt/ld-linux-x86-64.so.2" --library-path "$base/rt" "$root/bin/x86_64-linux-gnu-g++-13" \
+  -B"$root/libexec/gcc/x86_64-linux-gnu/13/" -B"$root/lib/gcc/x86_64-linux-gnu/13/" \
+  -wrapper "$base/wrap" -fno-use-linker-plugin -isystem "$base/extra" \
+  -Wl,--dynamic-linker="$base/rt/ld-linux-x86-64.so.2",-rpath,"$base/rt" "$@"

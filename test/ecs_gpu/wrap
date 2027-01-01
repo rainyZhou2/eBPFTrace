@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+set -eu
+base=$(cd "$(dirname "$0")" && pwd)
+case "$1" in
+  */cc1*|*/collect2) exec "$base/rt/ld-linux-x86-64.so.2" --library-path "$base/rt" "$@" ;;
+  *) exec "$@" ;;
+esac

@@ -1,0 +1,46 @@
+{
+  "r1-32b": {
+    "repository": "deepseek-ai/DeepSeek-R1-Distill-Qwen-32B",
+    "revision": "711ad2ea6aa40cfca18895e8aca02ab92df1a746",
+    "sha256": {
+      "config.json": "2c003fe40b13d2d1f372254d77177ed753176150f3d424d1b5ad22ff1d78a987",
+      "model.safetensors.index.json": "6bd0c2b1bdb158258e07fcfee6e6347edae0540a68c84182e8ef12388158a4e0"
+    }
+  },
+  "r1-70b": {
+    "repository": "deepseek-ai/DeepSeek-R1-Distill-Llama-70B",
+    "revision": "b1c0b44b4369b597ad119a196caf79a9c40e141e",
+    "sha256": {
+      "config.json": "95ef9768e4741543dbfaf0c274f101855883ff338b235c99eca2b6a4f4abee12",
+      "model.safetensors.index.json": "3b91e78c60e2708c9354d46fe4fc20520d0a12713e13d5ffab60118305c96620",
+      "tokenizer.json": "b9c9eb63a8e03059914880f918cd28a880dec8b6e15e4461e1ff677e3743dbb8",
+      "tokenizer_config.json": "8ac8c85fb242563c2260baec0909debd69d718af6a0b3d90e6cab62b4d341cd5",
+      "generation_config.json": "cd5194726d1e8f7361a8c8425fc11d33ade5e69de1fd7615eb23fae5601af68b"
+    },
+    "shard_bytes": 141107497606
+  },
+  "v4-flash-fp8": {
+    "repository": "sgl-project/DeepSeek-V4-Flash-FP8",
+    "revision": "ae01d80c06cdfe30581edfd0e1c5449dc7ed7f17",
+    "sha256": {
+      "config.json": "52b5a1aa87606cb5be4f3158d706594edb1c4ce97ce6b1cd6079f15df075d7f5",
+      "model.safetensors.index.json": "7e975ba3bef8947a94e7da0abd60888375b232b4dfad883d59653e65c6ba522a",
+      "tokenizer.json": "8f9f37ca37fdc4f5fd36d5cf4d3b0e8392edb4e894fd10cc0d70b4957c8633cf",
+      "tokenizer_config.json": "6ac8c8dc065ed118161d02dd532749ae3f52c243deac27872134fae2f50d8547",
+      "generation_config.json": "5fccff80f55a4d455bbe516bdd552edf3e9623df95e99fbf2a3c3389fdf91af0"
+    },
+    "shard_bytes": 294038841472
+  },
+  "r1-0528-int4": {
+    "repository": "RedHatAI/DeepSeek-R1-0528-quantized.w4a16",
+    "revision": "4d73302e8554399f73a4bc2d020e30e1365bb944",
+    "sha256": {
+      "config.json": "ec7d3974c8c0f499ef3756496ca6ca625195ac27229e3090b9aa0c489992ba67",
+      "model.safetensors.index.json": "22ee4aade1e65e8daafd9d47e7f0c100f85f17daacfc52b52eae59ed47319e0a",
+      "tokenizer.json": "ecb6f9fc369894346f0511f4074ca75cee5cd5f3b06d02f1ba35fcd39f8e121d",
+      "tokenizer_config.json": "a58700120f68f96faf27a8921876e5e3dbb95f66355c6b331312354cbbf792f9",
+      "generation_config.json": "0ef9febae6b6087f4822b02bc9a1c03a83263dabaa931fb9155d061c8951ca07"
+    },
+    "shard_bytes": 386848810320
+  }
+}

@@ -2,7 +2,6 @@
 """Offline, fixed-token R1 Distill acceptance on revision-pinned HF snapshots."""
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 import hashlib
 import importlib.metadata
@@ -14,76 +13,31 @@ import struct
 import time
 
 from facts import audit, capture
+from weights import CATALOG, INDEX, SHARDS, inspect_shards, metadata
 from workload import percentiles, run
 
 
-SHARDS = json.loads(Path(__file__).with_name("shards.json").read_bytes())
 SNAPSHOTS = {
-    # SHA256(config.json), SHA256(model.safetensors.index.json) at each HF revision.
-    (
-        "2c003fe40b13d2d1f372254d77177ed753176150f3d424d1b5ad22ff1d78a987",
-        "6bd0c2b1bdb158258e07fcfee6e6347edae0540a68c84182e8ef12388158a4e0",
-    ): ("DeepSeek-R1-Distill-Qwen-32B", "711ad2ea6aa40cfca18895e8aca02ab92df1a746"),
-    (
-        "95ef9768e4741543dbfaf0c274f101855883ff338b235c99eca2b6a4f4abee12",
-        "3b91e78c60e2708c9354d46fe4fc20520d0a12713e13d5ffab60118305c96620",
-    ): ("DeepSeek-R1-Distill-Llama-70B", "b1c0b44b4369b597ad119a196caf79a9c40e141e"),
+    (pin["sha256"]["config.json"], pin["sha256"][INDEX]): (
+        pin["repository"].split("/")[-1], pin["revision"]
+    )
+    for pin in (CATALOG["r1-32b"], CATALOG["r1-70b"])
 }
-
-
-def metadata(path):
-    if not path.is_file() or not 0 < path.stat().st_size <= 1 << 20:
-        raise ValueError(f"missing or oversized {path.name}")
-    data = path.read_bytes()
-    return json.loads(data), hashlib.sha256(data).hexdigest()
-
-
-def shard_digest(path):
-    sha = hashlib.sha256()
-    with path.open("rb") as stream:
-        while data := stream.read(4 << 20):
-            sha.update(data)
-    return sha.hexdigest()
 
 
 def inspect_snapshot(path):
     config, config_hash = metadata(path / "config.json")
-    index, index_hash = metadata(path / "model.safetensors.index.json")
+    index, index_hash = metadata(path / INDEX)
     if (config_hash, index_hash) not in SNAPSHOTS:
         raise ValueError(f"unrecognized R1 config/index SHA256: {config_hash}, {index_hash}")
     model, revision = SNAPSHOTS[config_hash, index_hash]
-    names = set(index["weight_map"].values())
-    expected = SHARDS[revision]
-    if not names or names != expected.keys() or names != {p.name for p in path.glob("*.safetensors")}:
-        raise ValueError("missing or unexpected safetensors shards")
-    size = 0
-    for name in sorted(names):
-        shard = path / name
-        if not re.fullmatch(r"model-\d+-of-\d+\.safetensors", name) or not shard.is_file():
-            raise ValueError("invalid safetensors shard")
-        with shard.open("rb") as stream:
-            header = int.from_bytes(stream.read(8), "little")
-            payload = os.fstat(stream.fileno()).st_size - header - 8
-            if not 0 < header <= 1 << 20 or payload <= 0:
-                raise ValueError(f"invalid safetensors header in {name}")
-            size += payload
-    if size != index["metadata"]["total_size"]:
-        raise ValueError("safetensors payload size disagrees with index")
-    ordered = sorted(names)
-    with ThreadPoolExecutor(max_workers=4) as workers:
-        hashes = dict(zip(ordered, workers.map(shard_digest, (path / n for n in ordered))))
-    for name, sha in hashes.items():
-        if sha != expected[name]:
-            raise ValueError(f"SHA256 mismatch for {name}")
     return dict(
         model=model,
         revision=revision,
         config_sha256=config_hash,
         index_sha256=index_hash,
-        shards=len(names),
-        shard_sha256=hashes,
-        tensor_bytes=size,
-        vocab_size=config["vocab_size"],
+        vocab_size=json.loads(config)["vocab_size"],
+        **inspect_shards(path, json.loads(index), SHARDS[revision]),
     )
 
 

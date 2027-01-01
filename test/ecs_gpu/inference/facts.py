@@ -14,7 +14,7 @@ import tempfile
 import time
 
 
-def receive(fd, sender_pid, out):
+def receive(fd, sender_pid, out, *, ready=None):
     cred = struct.Struct("3i")
     deadline = time.monotonic() + 240
     with (
@@ -23,7 +23,10 @@ def receive(fd, sender_pid, out):
         (out / "receipts.jsonl").open("xb") as receipts,
     ):
         receiver.settimeout(90)
-        Path(receiver.getsockname() + ".ready").touch(exist_ok=False)
+        if ready is None:
+            Path(receiver.getsockname() + ".ready").touch(exist_ok=False)
+        else:
+            ready()
         for _ in range(20000):
             payload, meta, flags, _ = receiver.recvmsg(65536, socket.CMSG_SPACE(cred.size))
             pids = [
@@ -84,7 +87,38 @@ def audit(out):
 
 
 @contextmanager
-def capture(out, version, epoch, error_ns, *, callback=None, job=None):
+def _cold_window(receiver, out):
+    path = receiver.getsockname()
+    fd = receiver.fileno()
+    proc = subprocess.Popen(
+        [sys.executable, "-B", __file__, str(fd), str(os.getpid()), str(out)], pass_fds=(fd,)
+    )
+    try:
+        for _ in range(500):
+            if Path(path + ".ready").exists():
+                break
+            if proc.poll() is not None:
+                raise RuntimeError("collector failed during startup")
+            time.sleep(0.01)
+        else:
+            raise TimeoutError("collector startup timeout")
+        yield
+    finally:
+        try:
+            if proc.poll() is None:
+                with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as control:
+                    control.settimeout(2)
+                    control.sendto(b"", path)
+            if proc.wait(timeout=5):
+                raise RuntimeError("local inference collector failed")
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
+@contextmanager
+def capture(out, version, epoch, error_ns, *, callback=None, job=None, collector=None):
     from etrace_flight_recorder import EventSender
     from inference import InferenceCallbacks
 
@@ -97,52 +131,29 @@ def capture(out, version, epoch, error_ns, *, callback=None, job=None):
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
             receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             receiver.bind(path)
-            fd = receiver.fileno()
-            proc = subprocess.Popen(
-                [sys.executable, "-B", __file__, str(fd), str(os.getpid()), str(out)], pass_fds=(fd,)
-            )
-        counts = {}
-        try:
-            for _ in range(500):
-                if Path(path + ".ready").exists():
-                    break
-                if proc.poll() is not None:
-                    raise RuntimeError("collector failed during startup")
-                time.sleep(0.01)
-            else:
-                raise TimeoutError("collector startup timeout")
-            with EventSender(
-                path, job_id=job, host_id=socket.gethostname(), clock_error_ns=error_ns
-            ) as sender:
-                hooks = (
-                    callback(sender)
-                    if callback
-                    else InferenceCallbacks(
-                        sender, "vllm", run_key=job, engine_epoch=epoch, engine_version=version
+            window = _cold_window if collector is None else collector.window
+            counts = {}
+            with window(receiver, out):
+                with EventSender(
+                    path, job_id=job, host_id=socket.gethostname(), clock_error_ns=error_ns
+                ) as sender:
+                    hooks = (
+                        callback(sender)
+                        if callback
+                        else InferenceCallbacks(
+                            sender, "vllm", run_key=job, engine_epoch=epoch, engine_version=version
+                        )
                     )
+                    with hooks as cb:
+                        yield cb, counts
+                counts.update(
+                    queue_drops=cb.dropped,
+                    delivery_errors=cb.delivery_errors,
+                    sender_drops=sender.dropped,
+                    unsupported=cb.unsupported_contract,
+                    receipt_errors=sender.receipt_errors,
+                    invalid=sender.invalid,
                 )
-                with hooks as cb:
-                    yield cb, counts
-            counts.update(
-                queue_drops=cb.dropped,
-                delivery_errors=cb.delivery_errors,
-                sender_drops=sender.dropped,
-                unsupported=cb.unsupported_contract,
-                receipt_errors=sender.receipt_errors,
-                invalid=sender.invalid,
-            )
-        finally:
-            try:
-                if proc.poll() is None:
-                    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as control:
-                        control.settimeout(2)
-                        control.sendto(b"", path)
-                if proc.wait(timeout=5):
-                    raise RuntimeError("local inference collector failed")
-            finally:
-                if proc.poll() is None:
-                    proc.kill()
-                    proc.wait(timeout=5)
 
 
 if __name__ == "__main__":

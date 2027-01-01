@@ -11,7 +11,11 @@ test -z "$(nvidia-smi --query-compute-apps=pid --format=csv,noheader)"
 [[ $1 =~ ^[01]$ && $3 =~ ^ab[a-z0-9]+$ ]]
 mkdir "$3"
 export NCCL_DEBUG_FILE="$PWD/$3/%p.nccl.log"
-timeout -k 8 240 taskset -c 0-31,64-95 python3 -m torch.distributed.run --nnodes=2 --nproc-per-node=8 \
+affinity=(taskset -c 0-31,64-95)
+for arg in "${@:4}"; do
+    if [[ $arg == --cpu-plan || $arg == --cpu-plan=* ]]; then affinity=(); fi
+done
+timeout -k 8 240 "${affinity[@]}" python3 -m torch.distributed.run --nnodes=2 --nproc-per-node=8 \
     --master-addr="$2" --node-rank="$1" --master-port=35756 --max-restarts=0 \
     distributed_ab.py "$3" "${@:4}" >"$3/launch.log" 2>&1 || { tail -n65 "$3/launch.log"; exit 1; }
 tail -n15 "$3/launch.log"

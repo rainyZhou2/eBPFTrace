@@ -1,10 +1,14 @@
 """Offline paired estimates with one statistical unit per randomized block."""
 
 from collections import defaultdict
+import argparse
 import gzip
+import hashlib
 import io
 import json
 from pathlib import Path
+import re
+import statistics
 
 from evidence import archive, require, receipt_audit
 from metrics import interval, percentile, write_csv
@@ -183,22 +187,94 @@ def overlap(raw):
     return dict(kernels=len(kernels), nccl=len(nccl), overlap_us=total)
 
 
-def rank_groups(job, field):
+def verify_training_events(files, prefix, window, steps):
+    events = rows(files[prefix + "events.jsonl"])
+    require(
+        len(events) == 3 * steps and window["evidence"]["events"] == len(events),
+        "partial training window",
+    )
+    verify_stream(files, prefix, len(events))
+    phases, observations = {}, []
+    rank = window["rank"]
+    membership = hashlib.sha256(
+        json.dumps(list(range(16)), separators=(",", ":")).encode()
+    ).hexdigest()
+    for event in events:
+        begin = int(event["stamp"]["raw_ns"])
+        require(event["job_id"] == f"arm-{window['pair']}", "wrong training arm")
+        if "workload_phase" in event:
+            phase = event["workload_phase"]
+            step = int(phase["global_step"])
+            key = phase["phase"], step
+            token = hashlib.sha256(f'[{step},0,0,"world",{rank}]'.encode()).hexdigest()
+            require(
+                event["provider"] == "etrace-workload"
+                and key not in phases
+                and key[0] in ("STEP", "COLLECTIVE")
+                and 0 <= step < steps
+                and phase["unit_key"] == token
+                and phase["rank"] == rank
+                and phase["world_size"] == 16
+                and phase["run_key"] == event["job_id"]
+                and phase["rank_set_digest"] == membership
+                and int(phase["microbatch"]) == 0
+                and phase["pipeline_stage"] == 0
+                and phase["parallel_group"] == "world"
+                and phase["result"] == "SATISFIED"
+                and phase["step_contract"] == "ALL"
+                and phase["parallel_mode"] == "DDP",
+                "invalid training phase",
+            )
+            end = int(phase["end"]["raw_ns"])
+            phases[key] = begin, end
+        else:
+            require(
+                event["provider"] == "etrace-pytorch"
+                and event["observation"]["kind"] == "STEP",
+                "invalid training latency",
+            )
+            end = int(event["observation"]["end"]["raw_ns"])
+            observations.append((begin, end))
+        require(
+            window["begin"] <= begin < end <= window["end"],
+            "unbounded training interval",
+        )
+    require(
+        len(phases) == 2 * steps
+        and observations == [phases["STEP", i] for i in range(steps)],
+        "step latency mismatch",
+    )
+    ordered = [phases[kind, i] for kind in ("STEP", "COLLECTIVE") for i in range(steps)]
+    require(
+        all(a[1] <= b[0] for a, b in zip(ordered, ordered[1:])),
+        "overlapping training steps",
+    )
+
+
+def rank_groups(job, field, *, steps=100, library_sha256=None):
+    require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", job), "invalid job")
+    require(
+        library_sha256 is None or re.fullmatch(r"[0-9a-f]{64}", library_sha256),
+        "invalid library digest",
+    )
+    noise = field == "second_control"
+    training = field == "traced" or noise
     groups = defaultdict(list)
     orders = set()
     devices = set()
     profile = None
     for host in range(2):
         files = archive(Path("."), job, host)
-        if job in ("ab16", "abfast") and host == 0:
+        if noise:
+            require(
+                not any("/arm-" in p or p.endswith("/receiver.json") for p in files),
+                "capture evidence in noise controls",
+            )
+        if training and host == 0:
             profile = overlap(files["0/torch.trace.json.gz"])
         for rank in range(host * 8, host * 8 + 8):
             records = rows(
-                files[
-                    f"{rank}/windows.jsonl"
-                    if job in ("ab16", "abfast")
-                    else f"{rank}.jsonl"
-                ]
+                files[f"{rank}/windows.jsonl" if training else f"{rank}.jsonl"]
             )
             order = tuple((r["pair"], r[field]) for r in records)
             require(
@@ -212,19 +288,39 @@ def rank_groups(job, field):
             orders.add(order)
             for r in records:
                 require(rank == r["rank"], "bad rank")
+                if noise:
+                    require(
+                        r["traced"] is False and type(r[field]) is bool
+                        and r.get("collector_pid") is None and "delivery" not in r and "evidence" not in r,
+                        "instrumented noise control",
+                    )
+                elif training:
+                    require("second_control" not in r, "noise controls cannot measure collection overhead")
                 pair = r["pair"]
                 groups[pair, r[field]].append(r)
-                if job in ("ab16", "abfast") and r[field]:
+                if training:
+                    require(
+                        r.get("training_library_sha256") == library_sha256,
+                        "unexpected training library",
+                    )
+                if training and not noise and r[field]:
                     require(not any(r["delivery"].values()), "delivery failure")
-                    verify_stream(files, f"{rank}/arm-{pair}/", r["evidence"]["events"])
+                    verify_training_events(files, f"{rank}/arm-{pair}/", r, steps)
     require(len(devices) == 16 and len(orders) == 1, "mismatched worker schedules")
     first = [arm for _, arm in next(iter(orders))[::2]]
     require(sum(first) == 6, "unbalanced")
     return groups, first, profile
 
 
-def distributed(job="ab16"):
-    groups, first, profile = rank_groups(job, "traced")
+def distributed(job="ab16", *, library_sha256=None, steps=100):
+    require(type(steps) is int and 100 <= steps <= 500, "invalid measurement length")
+    groups, first, profile = rank_groups(
+        job, "traced", steps=steps, library_sha256=library_sha256
+    )
+    return training_pairs(groups, first, steps), profile
+
+
+def training_pairs(groups, first, steps):
     data = []
     for i in range(12):
         for name in ("ddp", "reduce"):
@@ -232,7 +328,15 @@ def distributed(job="ab16"):
             checks = []
             for traced in (False, True):
                 runs = [r[name] for r in groups[i, traced]]
-                require(all(len(r["steps"]) == 100 for r in runs), "missing steps")
+                require(
+                    all(
+                        len(r["steps"]) == steps
+                        and all(type(v) is int and v > 0 for v in r["steps"])
+                        and sum(r["steps"]) <= r["elapsed"]
+                        for r in runs
+                    ),
+                    "missing steps",
+                )
                 checks.append([r["checksum"] for r in runs])
                 arm.append(
                     (
@@ -245,7 +349,67 @@ def distributed(job="ab16"):
                 )
             require(checks[0] == checks[1], "result changed")
             data.append(difference(name, i, first[i], *arm))
-    return data, profile
+    return data
+
+
+def session_overhead(groups):
+    growth = []
+    closes = []
+    for i in range(12):
+        durations = []
+        for traced in (False, True):
+            windows = groups[i, traced]
+            for row in windows:
+                require(
+                    0 <= row["close_ns"] <= row["session_ns"]
+                    and row["session_ns"]
+                    >= row["close_ns"]
+                    + row["ddp"]["elapsed"]
+                    + row["reduce"]["elapsed"],
+                    "invalid capture lifecycle",
+                )
+                if traced:
+                    closes.append(row["close_ns"])
+            durations.append(max(r["session_ns"] for r in windows))
+        growth.append(100 * (durations[1] / durations[0] - 1))
+    return dict(growth_percent=interval(growth), close_p50_ns=statistics.median(closes))
+
+
+def training_report(job, library_sha256, steps, ports, *, noise_control=False):
+    require(type(steps) is int and 100 <= steps <= 500, "invalid measurement length")
+    require(not noise_control or library_sha256 is None, "noise controls require no library")
+    groups, first, profile = rank_groups(
+        job, "second_control" if noise_control else "traced", steps=steps, library_sha256=library_sha256
+    )
+    data = training_pairs(groups, first, steps)
+    report = dict(
+        job=job,
+        library=library_sha256,
+        pairs=data,
+        profile=profile,
+        measurements={
+            case: summarize([r for r in data if r["case"] == case])
+            for case in ("ddp", "reduce")
+        },
+        combined_capture_session=session_overhead(groups),
+    )
+    if ports:
+        from fabric import nccl_routes
+
+        report["network"] = nccl_routes.audit(Path("."), job, ports)
+        require(
+            report["network"]["port_activity_correlated"],
+            "missing hardware counter coverage",
+        )
+    if noise_control:
+        report["mode"] = "uninstrumented_noise_control"
+        report["control_session"] = report.pop("combined_capture_session")
+        for case in report["measurements"].values():
+            for value in case.values():
+                if isinstance(value, dict):
+                    value.pop("status")
+        report["control_session"]["growth_percent"].pop("status")
+    return report
 
 
 def checkpoints():
@@ -286,6 +450,21 @@ def checkpoints():
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--training-job")
+    parser.add_argument("--noise-control", action="store_true")
+    parser.add_argument("--native-sha256")
+    parser.add_argument("--steps", type=int, default=100)
+    parser.add_argument("--hca", action="append")
+    args = parser.parse_args()
+    if args.training_job is not None:
+        report = training_report(
+            args.training_job, args.native_sha256, args.steps, args.hca, noise_control=args.noise_control
+        )
+        print(json.dumps(report, allow_nan=False, indent=2))
+        return
+    if args.native_sha256 is not None or args.hca or args.steps != 100 or args.noise_control:
+        parser.error("training options require --training-job")
     if Path("abfast-0.tgz").exists() and Path("inferfast-0.tgz").exists():
         fast, kineto = distributed("abfast")
         fast += inference_pairs(archive(Path("."), "inferfast", 0))

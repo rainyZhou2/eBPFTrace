@@ -16,23 +16,26 @@ class ActivitySession:
     """One CUPTI session per process, started before CUDA initialization."""
 
     @classmethod
-    def for_visible_devices(cls, adapters):
+    def for_visible_devices(cls, adapters, *, timing_only=False):
         """Select one compatible ABI before loading any adapter into this process."""
         from etrace_cupti_compat import ABIS, select, visible_devices
 
         driver, devices = visible_devices()
         toolkit = select(driver, devices, adapters)
-        session = cls(adapters[toolkit])
+        session = cls(adapters[toolkit], timing_only=timing_only)
         version = ctypes.c_uint32()
         if session.lib.cuptiGetVersion(ctypes.byref(version)) or version.value != ABIS[toolkit]:
             raise RuntimeError(f"CUPTI {toolkit} runtime ABI mismatch")
         session.toolkit = toolkit
         return session
 
-    def __init__(self, library):
+    def __init__(self, library, *, timing_only=False):
+        if type(timing_only) is not bool:
+            raise ValueError("timing_only must be a boolean")
         if not os.path.isabs(library):
             raise ValueError("absolute CUPTI adapter path required")
         self.lib = ctypes.CDLL(library)
+        self._timing_only = timing_only
         self.toolkit = None
         self.lib.etrace_activity_dropped.restype = ctypes.c_uint64
         for name in ("etrace_activity_push", "etrace_activity_pop"):
@@ -41,7 +44,15 @@ class ActivitySession:
         self.shutdown_error = False
 
     def __enter__(self):
-        if self.lib.etrace_activity_start():
+        if self._timing_only:
+            if "ETRACE_COVERAGE_RECEIPT" in os.environ:
+                raise RuntimeError("device timing cannot provide a coverage receipt")
+            start = getattr(self.lib, "etrace_activity_start_timing_v1", None)
+            if start is None:
+                raise RuntimeError("CUPTI adapter does not support device timing sessions")
+        else:
+            start = self.lib.etrace_activity_start
+        if start():
             raise RuntimeError("CUPTI unavailable, check SDK configuration or profiler conflict")
         return self
 
@@ -50,6 +61,8 @@ class ActivitySession:
         self.dropped = self.lib.etrace_activity_dropped()
 
     def enable_uvm(self, seconds=30):
+        if self._timing_only:
+            raise RuntimeError("UVM requires a full CUPTI session")
         if not isinstance(seconds, int) or not 1 <= seconds <= 300:
             raise ValueError("UVM duration outside [1, 300] seconds")
         return self.lib.etrace_activity_enable_uvm(seconds) == 0
@@ -57,6 +70,8 @@ class ActivitySession:
     @contextmanager
     def prerequisite(self):
         """Wrap only CUDA work required by the next collective on this stream."""
+        if self._timing_only:
+            raise RuntimeError("CUDA correlation requires a full CUPTI session")
         token = secrets.randbits(64) or 1
         if self.lib.etrace_activity_push(token):
             raise RuntimeError("CUPTI correlation push failed")

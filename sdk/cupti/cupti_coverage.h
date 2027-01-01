@@ -16,6 +16,7 @@ public:
 	bool enabled() const { return !path_.empty(); }
 	void device(Publisher& out, uint32_t ordinal, const std::string& uuid, const std::string& physical);
 	void context(Publisher& out, uint32_t ordinal, uint32_t id);
+	bool registered(uint32_t ordinal) const;
 	bool peer_copy(uint32_t device, uint32_t peer, Json& resources);
 	void synchronized(uint32_t id, uint64_t ns, uint64_t sequence);
 	void send(Publisher& out, uint32_t ordinal, uint32_t context, Json fact, uint64_t ns);

@@ -1,8 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cupti_codec.h"
 #include <unistd.h>
+#include <cstdlib>
 #include <cstring>
 #include <format>
+#include <stdexcept>
 #include <string_view>
 
 namespace etrace::sdk {
@@ -51,6 +53,13 @@ std::string_view copy_direction(const ActivityRecord& r) noexcept {
 		default:
 			return "UNKNOWN";
 	}
+}
+
+void describe_copy(Publisher& out, const ActivityRecord& r, Json& activity, Json& resources) {
+	activity["activity_kind"] = "cuda_memcpy";
+	resources.push_back(identity("cuda_memcpy_kind", copy_direction(r), 1, out.host()));
+	if (r.copy_bytes)
+		resources.push_back(identity("cuda_memcpy_bytes", std::to_string(r.copy_bytes), 1, out.host()));
 }
 
 bool pending_query(const ActivityRecord& r) noexcept {
@@ -284,6 +293,12 @@ void CuptiCodec::emit_cuda_event(Publisher& out, const ActivityRecord& r,
 	out.send(std::move(fact), r.start);
 }
 
+CuptiCodec::CuptiCodec(std::shared_ptr<StreamOrderTracker> tracker, CuptiMode mode)
+    : mode_(mode), tracker_(std::move(tracker)) {
+	if (mode_ == CuptiMode::timing_v1 && (tracker_ || std::getenv("ETRACE_COVERAGE_RECEIPT")))
+		throw std::invalid_argument("device timing cannot certify coverage or submission order");
+}
+
 void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 	// ActivityAPI lacks the reset target. The source generation ends because an ordinal cannot disambiguate reuse.
 	if (generation_lost_)
@@ -335,6 +350,35 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 		coverage_.context(out, r.device, r.context);
 		return;
 	}
+	if (mode_ == CuptiMode::timing_v1) {
+		if (!r.start || r.end < r.start || r.end > INT64_MAX) {
+			out.gap(1, "cupti_missing_time");
+			return;
+		}
+		Json fact;
+		auto& resources = fact["resources"];
+		resources.push_back(identity("cuda_capture_mode", "timing_v1", 1, out.host()));
+		// A stream handle can be recycled. This profile observes no stream lifecycle.
+		fact["actor"] = identity("cuda_timing_stream",
+		                         std::format("{}:{}:{}", out.instance(), r.context, r.stream), 0, out.host());
+		auto& activity = fact["activity"];
+		activity["end"] = out.stamp(r.end);
+		activity["correlation_id"] = r.correlation;
+		if (r.kind == CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL)
+			activity["activity_kind"] = "cuda_kernel";
+		else if (r.kind == CUPTI_ACTIVITY_KIND_MEMSET)
+			activity["activity_kind"] = "cuda_memset";
+		else if (r.kind == CUPTI_ACTIVITY_KIND_MEMCPY || r.kind == CUPTI_ACTIVITY_KIND_MEMCPY2)
+			describe_copy(out, r, activity, resources);
+		else {
+			out.gap(1, "cupti_unexpected_timing_activity");
+			return;
+		}
+		if (!coverage_.registered(r.device))
+			out.gap(1, "cupti_unmapped_device");
+		coverage_.send(out, r.device, r.context, std::move(fact), r.start);
+		return;
+	}
 	if (r.kind == CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION) {
 		auto& table = r.is_nccl_external ? nccl_correlations_ : correlations_;
 		if (table.size() >= 65536) {
@@ -379,9 +423,16 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 	const bool is_graph_trace = r.kind == CUPTI_ACTIVITY_KIND_GRAPH_TRACE;
 	const bool api = r.kind == CUPTI_ACTIVITY_KIND_DRIVER || r.kind == CUPTI_ACTIVITY_KIND_RUNTIME;
 	const bool sync = r.kind == CUPTI_ACTIVITY_KIND_SYNCHRONIZATION;
-	const bool completed = r.kind == CUPTI_ACTIVITY_KIND_CUDA_EVENT;
+	if (r.kind == CUPTI_ACTIVITY_KIND_CUDA_EVENT) {
+		const auto marker =
+		        (tracker_ && valid_stream)
+		                ? tracker_->resolve_marker(r.correlation, r.context, r.stream)
+		                : StreamOrderTracker::ResolvedMarker{valid_stream ? 1ULL : 0ULL, std::nullopt, false};
+		emit_cuda_event(out, r, marker);
+		return;
+	}
 	StreamOrderTracker::ResolvedOrder resolved{valid_stream ? 1ULL : 0ULL, std::nullopt, false};
-	if (tracker_ && valid_stream && !api && !sync && !completed) {
+	if (tracker_ && valid_stream && !api && !sync) {
 		resolved = tracker_->consume(r.correlation, r.context, r.stream, is_graph_trace, r.graph);
 	}
 	auto stream = identity("cuda_stream", std::format("{}:{}:{}", out.instance(), r.context, r.stream),
@@ -390,22 +441,14 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 	                        r.correlation ? 1 : 0, out.host());
 	Json fact;
 	auto& resources = fact["resources"];
-	if (completed || (sync && (r.sync == CUPTI_ACTIVITY_SYNCHRONIZATION_TYPE_EVENT_SYNCHRONIZE ||
-	                           r.sync == CUPTI_ACTIVITY_SYNCHRONIZATION_TYPE_STREAM_WAIT_EVENT))) {
+	if (sync && (r.sync == CUPTI_ACTIVITY_SYNCHRONIZATION_TYPE_EVENT_SYNCHRONIZE ||
+	             r.sync == CUPTI_ACTIVITY_SYNCHRONIZATION_TYPE_STREAM_WAIT_EVENT)) {
 		auto generation = r.event_sync_id;
-		if (!r.context || (sync && r.status) || generation == CUPTI_SYNCHRONIZATION_INVALID_VALUE ||
+		if (!r.context || r.status || generation == CUPTI_SYNCHRONIZATION_INVALID_VALUE ||
 		    generation == UINT64_MAX || r.event == CUPTI_SYNCHRONIZATION_INVALID_VALUE)
 			generation = 0;
 		auto id = identity("cuda_event_record", std::format("{}:{}:{}", out.instance(), r.context, r.event),
 		                   generation, out.host());
-		if (completed) {
-			const auto marker = (tracker_ && valid_stream)
-			                            ? tracker_->resolve_marker(r.correlation, r.context, r.stream)
-			                            : StreamOrderTracker::ResolvedMarker{valid_stream ? 1ULL : 0ULL,
-			                                                                 std::nullopt, false};
-			emit_cuda_event(out, r, marker);
-			return;
-		}
 		resources.push_back(id);
 		if (r.sync == CUPTI_ACTIVITY_SYNCHRONIZATION_TYPE_EVENT_SYNCHRONIZE) {
 			fact["wait"] = {{"mode", generation ? "ALL" : "OPAQUE"},
@@ -506,10 +549,7 @@ void CuptiCodec::operator()(Publisher& out, const ActivityRecord& r) {
 	else if (r.kind == CUPTI_ACTIVITY_KIND_MEMSET)
 		activity["activity_kind"] = "cuda_memset";
 	else if (r.kind == CUPTI_ACTIVITY_KIND_MEMCPY || r.kind == CUPTI_ACTIVITY_KIND_MEMCPY2) {
-		activity["activity_kind"] = "cuda_memcpy";
-		resources.push_back(identity("cuda_memcpy_kind", copy_direction(r), 1, out.host()));
-		if (r.copy_bytes)
-			resources.push_back(identity("cuda_memcpy_bytes", std::to_string(r.copy_bytes), 1, out.host()));
+		describe_copy(out, r, activity, resources);
 	} else
 		activity["activity_kind"] = tokens.empty() ? "cuda_kernel" : "cuda_nccl_kernel";
 	if (r.graph && r.correlation)

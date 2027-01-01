@@ -7,6 +7,7 @@ import os
 import socket
 import tempfile
 import threading
+import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
@@ -21,11 +22,26 @@ class SessionTests(unittest.TestCase):
         with patch.dict(os.environ):
             os.environ.pop("ETRACE_FACT_SOCKET", None)
             self.assertNotEqual(library.etrace_activity_start(), 0)
+            self.assertNotEqual(library.etrace_activity_start_timing_v1(), 0)
             self.assertNotEqual(library.etrace_activity_push(1), 0)
             self.assertNotEqual(library.etrace_activity_flush(), 0)
             self.assertNotEqual(library.etrace_activity_enable_uvm(0), 0)
             self.assertNotEqual(library.etrace_activity_enable_uvm(301), 0)
             self.assertEqual(library.etrace_activity_stop(), 0)
+
+    def test_timing_abi_refuses_coverage_before_registration(self):
+        library = ctypes.CDLL(os.environ["ETRACE_TEST_LIBRARY"])
+        with tempfile.TemporaryDirectory() as folder, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as sink:
+            path = os.path.join(folder, "sink")
+            sink.bind(path)
+            for value in ("", os.path.join(folder, "receipt")):
+                with self.subTest(value=value), patch.dict(
+                        os.environ, ETRACE_JOB_ID="timing", ETRACE_FACT_SOCKET=path,
+                        ETRACE_CLOCK_ERROR_NS="1000000", ETRACE_COVERAGE_RECEIPT=value):
+                    self.assertNotEqual(library.etrace_activity_start_timing_v1(), 0)
+                    self.assertNotEqual(library.etrace_activity_flush(), 0)
+                    self.assertEqual(library.etrace_activity_stop(), 0)
+            self.assertEqual(os.listdir(folder), ["sink"])
 
     def _copy_to_device(self, session):
         cuda = ctypes.CDLL("libcudart.so")
@@ -64,7 +80,9 @@ class SessionTests(unittest.TestCase):
                 result = pool.submit(collect)
                 try:
                     with ActivitySession(os.environ["ETRACE_TEST_LIBRARY"]) as session:
+                        begin_ns = time.time_ns()
                         token = self._copy_to_device(session)
+                        end_ns = time.time_ns()
                         self.assertEqual(session.lib.etrace_activity_flush(), 0)
                 finally:
                     done.set()
@@ -81,8 +99,14 @@ class SessionTests(unittest.TestCase):
             self.assertEqual([base64.b64decode(r["opaque_id"]) for r in resources if r["kind"] == "cuda_external"],
                              [str(token).encode()])
             command, = [r for r in resources if r["kind"] == "cuda_command"]
-            self.assertTrue(any(e.get("activity", {}).get("activity_kind") == "cuda_api"
-                                and command in e["resources"] for e in facts))
+            apis = [e for e in facts if e.get("activity", {}).get("activity_kind") == "cuda_api"
+                    and command in e["resources"]]
+            self.assertTrue(apis)
+            for event in apis + copies:
+                for stamp in (event["stamp"], event["activity"]["end"]):
+                    self.assertEqual(stamp["domain"], "unix")
+                    self.assertLessEqual(begin_ns - stamp["uncertainty_ns"], stamp["raw_ns"])
+                    self.assertLessEqual(stamp["raw_ns"], end_ns + stamp["uncertainty_ns"])
 
 
 if __name__ == "__main__":

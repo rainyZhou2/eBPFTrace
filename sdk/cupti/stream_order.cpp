@@ -2,6 +2,38 @@
 #include <algorithm>
 
 namespace etrace::sdk {
+namespace {
+template <typename Table, typename Pending>
+void insert_ticket(Table& table, std::deque<uint32_t>& order, uint32_t id, typename Table::mapped_type ticket,
+                   Pending pending, std::atomic<uint64_t>& lost) {
+	// Callers reject duplicate ids under the tracker lock. Keep the FIFO and index
+	// paired even if allocating a new bucket or a deque block fails.
+	order.push_back(id);
+	try {
+		if (order.size() <= StreamOrderTracker::kMaxCorrelations) {
+			table.emplace(id, ticket);
+			return;
+		}
+		auto node = table.extract(order.front());
+		order.pop_front();
+		if (pending(node.mapped()))
+			++lost;
+		node.key() = id;
+		node.mapped() = ticket;
+		table.insert(std::move(node));
+	} catch (...) {
+		order.pop_back();
+		throw;
+	}
+}
+}  // namespace
+
+StreamOrderTracker::StreamOrderTracker() {
+	constexpr size_t initial_capacity = 1024;
+	tickets_.reserve(initial_capacity);
+	markers_.reserve(initial_capacity);
+}
+
 void StreamOrderTracker::retire_observations() noexcept {
 	std::lock_guard lock(mu_);
 	observations_closed_ = true;
@@ -159,17 +191,12 @@ void StreamOrderTracker::record_enter_locked(uint32_t correlation, uint32_t cont
 	if (st->capturing)
 		return;
 	try {
-		while (order_.size() >= kMaxCorrelations) {
-			auto old = tickets_.find(order_.front());
-			if (old != tickets_.end() && !old->second.consumed && !old->second.aborted)
-				++lost_;
-			tickets_.erase(order_.front());
-			order_.pop_front();
-		}
 		const uint64_t seq = ++st->sequence;
 		const bool prev_synced = (seq > 1 && !st->poisoned && st->synced_sequence >= seq - 1);
-		order_.push_back(correlation);
-		tickets_.emplace(correlation, Ticket{context, stream, st->generation, seq, is_graph, prev_synced});
+		insert_ticket(
+		        tickets_, order_, correlation,
+		        Ticket{context, stream, st->generation, seq, is_graph, prev_synced},
+		        [](const Ticket& old) { return !old.consumed && !old.aborted; }, lost_);
 	} catch (...) {
 		st->poisoned = true;
 		++lost_;
@@ -251,17 +278,12 @@ void StreamOrderTracker::record_marker_locked(uint32_t correlation, uint32_t con
 	if (!st || st->capturing)
 		return;
 	try {
-		while (marker_order_.size() >= kMaxCorrelations) {
-			if (auto old = markers_.find(marker_order_.front());
-			    old != markers_.end() && !old->second.aborted && !old->second.committed)
-				++lost_;
-			markers_.erase(marker_order_.front());
-			marker_order_.pop_front();
-		}
 		const uint64_t prefix = st->sequence;
 		const bool prev_synced = (prefix > 0 && !st->poisoned && st->synced_sequence >= prefix);
-		marker_order_.push_back(correlation);
-		markers_.emplace(correlation, MarkerTicket{context, stream, st->generation, prefix, prev_synced});
+		insert_ticket(
+		        markers_, marker_order_, correlation,
+		        MarkerTicket{context, stream, st->generation, prefix, prev_synced},
+		        [](const MarkerTicket& old) { return !old.aborted && !old.committed; }, lost_);
 	} catch (...) {
 		st->poisoned = true;
 		++lost_;
@@ -278,7 +300,9 @@ void StreamOrderTracker::on_marker_exit(uint32_t correlation, bool succeeded, ui
 	std::lock_guard lock(mu_);
 	if (auto it = markers_.find(correlation); it != markers_.end()) {
 		auto& m = it->second;
-		if (m.context != context || m.stream != stream) {
+		auto live = streams_.find({m.context, m.stream});
+		if (m.context != context || m.stream != stream || live == streams_.end() ||
+		    live->second.generation != m.generation) {
 			m.aborted = true;
 			++lost_;
 		}

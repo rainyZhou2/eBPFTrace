@@ -5,6 +5,8 @@ extern "C" {
 #endif
 // Start before the first CUDA operation. One session per process.
 int etrace_activity_start(void);
+// Device intervals only. No coverage receipts, API, synchronization or causal evidence.
+int etrace_activity_start_timing_v1(void);
 // Call once after CUDA driver initialization. Disabled unless explicitly requested.
 int etrace_activity_enable_uvm(uint32_t ttl_seconds);
 // Only for measured device progress intervals in the same calibrated Unix clock as CUPTI.

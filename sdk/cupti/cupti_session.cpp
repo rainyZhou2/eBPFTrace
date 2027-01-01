@@ -7,8 +7,11 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
+#include <cstring>
 #include <memory>
 #include <new>
+#include <span>
 #include <thread>
 #include <vector>
 #include "cupti_codec.h"
@@ -30,6 +33,9 @@ constexpr std::array kinds = {CUPTI_ACTIVITY_KIND_DEVICE, CUPTI_ACTIVITY_KIND_DR
                               CUPTI_ACTIVITY_KIND_CUDA_EVENT,
 #endif
                               CUPTI_ACTIVITY_KIND_EXTERNAL_CORRELATION, CUPTI_ACTIVITY_KIND_GRAPH_TRACE};
+constexpr std::array timing_kinds = {CUPTI_ACTIVITY_KIND_DEVICE,  CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL,
+                                     CUPTI_ACTIVITY_KIND_MEMCPY,  CUPTI_ACTIVITY_KIND_MEMSET,
+                                     CUPTI_ACTIVITY_KIND_MEMCPY2, CUPTI_ACTIVITY_KIND_CONTEXT};
 constexpr size_t kBufferBytes = 256 * 1024;
 constexpr size_t kShedBufferBytes = 4096;
 constexpr size_t kMaxHeapBuffers = 64;
@@ -49,13 +55,21 @@ struct Session {
 	std::atomic<uint64_t> dropped{0};
 	std::atomic<bool> invalid_device{false};
 	CUpti_SubscriberHandle subscriber = nullptr;
-	size_t enabled = 0;
+	std::span<const CUpti_ActivityKind> enabled;
 	bool registered = false;
+	bool restore_buffer_zeroing = false;
 	std::jthread uvm;
 };
 Session& session() {
 	static Session state;
 	return state;
+}
+
+uint8_t* allocate_buffer(size_t bytes) noexcept {
+	auto* data = static_cast<uint8_t*>(::operator new[](bytes, std::align_val_t{16}, std::nothrow));
+	if (data)
+		std::memset(data, 0, bytes);
+	return data;
 }
 
 // CUPTI writes an internal header into *buffer without checking for nullptr,
@@ -75,9 +89,7 @@ void CUPTIAPI request(uint8_t** buffer, size_t* size, size_t* limit) noexcept {
 		while (cur < kMaxHeapBuffers) {
 			if (session().heap_buffers.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel,
 			                                                 std::memory_order_relaxed)) {
-				auto* mem = static_cast<uint8_t*>(
-				        ::operator new[](kBufferBytes, std::align_val_t{16}, std::nothrow));
-				if (mem) {
+				if (auto* mem = allocate_buffer(kBufferBytes)) {
 					*buffer = mem;
 					*size = kBufferBytes;
 					return;
@@ -88,8 +100,7 @@ void CUPTIAPI request(uint8_t** buffer, size_t* size, size_t* limit) noexcept {
 		}
 		q->lose(1);
 	}
-	if (auto* shed =
-	            static_cast<uint8_t*>(::operator new[](kShedBufferBytes, std::align_val_t{16}, std::nothrow))) {
+	if (auto* shed = allocate_buffer(kShedBufferBytes)) {
 		*buffer = shed;
 		*size = kShedBufferBytes;
 		*limit = 1;
@@ -135,6 +146,8 @@ void CUPTIAPI complete(CUcontext context, uint32_t stream, uint8_t* buffer, size
 	}
 	for (auto& slot : session().buffers) {
 		if (slot.data.data() == buffer) {
+			// CUPTI can write past validSize. Publish an entirely zeroed slot on reuse.
+			slot.data.fill(0);
 			slot.busy.clear(std::memory_order_release);
 			return;
 		}
@@ -458,14 +471,27 @@ void CUPTIAPI subscriber(void*, CUpti_CallbackDomain domain, CUpti_CallbackId cb
 			tracker->retire_observations();
 		return;
 	}
+	const bool entry = info->callbackSite == CUPTI_API_ENTER;
+	if ((parsed.action == CallbackAction::capture_begin && parsed.ok) ||
+	    (parsed.action == CallbackAction::capture_end && entry))
+		return;
+	// A sync uses correlationData for its prefix ticket. Never retain a handle or an ID
+	// across separate API calls, since CUDA can recycle a destroyed stream immediately.
+	const bool remember =
+	        info->correlationData &&
+	        (parsed.action == CallbackAction::launch || parsed.action == CallbackAction::graph_launch ||
+	         parsed.action == CallbackAction::stream_marker || parsed.action == CallbackAction::stream_destroy);
 	uint32_t stream_id = CUPTI_SYNCHRONIZATION_INVALID_VALUE;
-	if (parsed.action == CallbackAction::stream_destroy && info->callbackSite == CUPTI_API_EXIT) {
-		if (info->correlationData && *info->correlationData != 0)
-			stream_id = static_cast<uint32_t>(*info->correlationData - 1);
-	} else if (parsed.action != CallbackAction::context_sync && info->context) {
+	if (remember && !entry)
+		stream_id = entry_stream(info->contextUid, *info->correlationData);
+	const bool destroyed = parsed.action == CallbackAction::stream_destroy && !entry;
+	if (!destroyed && parsed.action != CallbackAction::context_sync && info->context &&
+	    stream_id == CUPTI_SYNCHRONIZATION_INVALID_VALUE) {
 		if (cuptiGetStreamIdEx(info->context, parsed.stream, parsed.per_thread, &stream_id) != CUPTI_SUCCESS)
 			stream_id = CUPTI_SYNCHRONIZATION_INVALID_VALUE;
 	}
+	if (remember && entry)
+		*info->correlationData = stream_cookie(info->contextUid, stream_id);
 	const bool is_graph = parsed.action == CallbackAction::graph_launch;
 	switch (parsed.action) {
 		case CallbackAction::launch:
@@ -510,11 +536,12 @@ void CUPTIAPI subscriber(void*, CUpti_CallbackDomain domain, CUpti_CallbackId cb
 			break;
 		}
 		case CallbackAction::stream_destroy:
-			if (info->callbackSite == CUPTI_API_ENTER) {
-				if (info->correlationData && stream_id != CUPTI_SYNCHRONIZATION_INVALID_VALUE)
-					*info->correlationData = static_cast<uint64_t>(stream_id) + 1;
-			} else if (info->callbackSite == CUPTI_API_EXIT && parsed.ok &&
-			           stream_id != CUPTI_SYNCHRONIZATION_INVALID_VALUE) {
+			if (info->callbackSite == CUPTI_API_EXIT && parsed.ok) {
+				if (stream_id == CUPTI_SYNCHRONIZATION_INVALID_VALUE) {
+					if (auto q = session().queue.load())
+						q->lose(1);
+					break;
+				}
 				const uint64_t gen = tracker->on_stream_destroy(info->contextUid, stream_id);
 				if (gen) {
 					if (auto q = session().queue.load()) {
@@ -537,6 +564,35 @@ uint64_t CUPTIAPI timestamp() noexcept {
 	return unix_ns();
 }
 
+bool configure_clock() noexcept {
+	// Native Linux CUPTI uses CLOCK_REALTIME. WSL and injected clients can use a different epoch.
+	uint64_t native = 0;
+	const auto before = unix_ns();
+	if (cuptiGetTimestamp(&native) == CUPTI_SUCCESS && before <= native && native <= unix_ns())
+		return true;
+	return cuptiActivityRegisterTimestampCallback(timestamp) == CUPTI_SUCCESS;
+}
+
+CUptiResult set_buffer_zeroing(uint8_t client_zeroes) noexcept {
+	size_t bytes = sizeof(client_zeroes);
+	return cuptiActivitySetAttribute(CUPTI_ACTIVITY_ATTR_ZEROED_OUT_ACTIVITY_BUFFER, &bytes, &client_zeroes);
+}
+
+bool configure_buffers(Session& state) noexcept {
+	uint8_t client_zeroes = 0;
+	size_t bytes = sizeof(client_zeroes);
+	if (cuptiActivityGetAttribute(CUPTI_ACTIVITY_ATTR_ZEROED_OUT_ACTIVITY_BUFFER, &bytes, &client_zeroes) !=
+	            CUPTI_SUCCESS ||
+	    bytes != sizeof(client_zeroes))
+		return false;
+	if (client_zeroes)
+		return true;
+	if (set_buffer_zeroing(1) != CUPTI_SUCCESS)
+		return false;
+	state.restore_buffer_zeroing = true;
+	return true;
+}
+
 void report(bool active, const char* reason) noexcept {
 	std::fprintf(stderr,
 	             "{\"provider\":\"etrace-cupti\",\"abi\":%u,\"active\":%s,\"reason\":\"%s\",\"dropped\":%llu}\n",
@@ -556,8 +612,9 @@ int close_session(Session& state) noexcept {
 		state.uvm.request_stop();
 		state.uvm.join();
 	}
-	while (state.enabled) {
-		const auto rc = cuptiActivityDisable(kinds[--state.enabled]);
+	while (!state.enabled.empty()) {
+		const auto rc = cuptiActivityDisable(state.enabled.back());
+		state.enabled = state.enabled.first(state.enabled.size() - 1);
 		if (rc != CUPTI_SUCCESS && rc != CUPTI_ERROR_NOT_INITIALIZED)
 			failed = true;
 	}
@@ -565,6 +622,12 @@ int close_session(Session& state) noexcept {
 		const auto rc = cuptiActivityFlushAll(CUPTI_ACTIVITY_FLAG_FLUSH_FORCED);
 		if (rc != CUPTI_SUCCESS && rc != CUPTI_ERROR_NOT_INITIALIZED)
 			failed = true;
+	}
+	if (state.restore_buffer_zeroing) {
+		const auto rc = set_buffer_zeroing(0);
+		if (rc != CUPTI_SUCCESS && rc != CUPTI_ERROR_NOT_INITIALIZED)
+			failed = true;
+		state.restore_buffer_zeroing = false;
 	}
 	if (state.subscriber) {
 		const auto rc = cuptiUnsubscribe(state.subscriber);
@@ -583,16 +646,17 @@ int close_session(Session& state) noexcept {
 	}
 	return failed ? -1 : 0;
 }
-}  // namespace
-
-extern "C" int etrace_activity_start() {
+int start_session(CuptiMode mode) {
+	const bool timing = mode == CuptiMode::timing_v1;
+	if (timing && std::getenv("ETRACE_COVERAGE_RECEIPT"))
+		return -1;
 	auto& state = session();
 	std::lock_guard lock(state.control);
 	if (state.registered || state.queue.load())
 		return -1;
 	try {
-		auto tracker = std::make_shared<StreamOrderTracker>();
-		auto queue = std::make_shared<Queue>("etrace-cupti", kActivityQueueCapacity, CuptiCodec(tracker));
+		auto tracker = timing ? nullptr : std::make_shared<StreamOrderTracker>();
+		auto queue = std::make_shared<Queue>("etrace-cupti", kActivityQueueCapacity, CuptiCodec(tracker, mode));
 		uint32_t version = 0;
 		if (cuptiGetVersion(&version) != CUPTI_SUCCESS || version != CUPTI_API_VERSION) {
 			report(false, "cupti_abi_mismatch");
@@ -698,37 +762,51 @@ extern "C" int etrace_activity_start() {
 		        CUPTI_RUNTIME_TRACE_CBID_cudaStreamDestroy_v3020,
 		        CUPTI_RUNTIME_TRACE_CBID_cudaStreamDestroy_v5050,
 		};
-		for (auto id : driver_cbids) {
-			if (cuptiEnableCallback(1, state.subscriber, CUPTI_CB_DOMAIN_DRIVER_API, id) != CUPTI_SUCCESS)
-				return fail("cupti_callback_enable_error");
+		if (!timing) {
+			for (auto id : driver_cbids) {
+				if (cuptiEnableCallback(1, state.subscriber, CUPTI_CB_DOMAIN_DRIVER_API, id) !=
+				    CUPTI_SUCCESS)
+					return fail("cupti_callback_enable_error");
+			}
+			for (auto id : runtime_cbids) {
+				if (cuptiEnableCallback(1, state.subscriber, CUPTI_CB_DOMAIN_RUNTIME_API, id) !=
+				    CUPTI_SUCCESS)
+					return fail("cupti_callback_enable_error");
+			}
 		}
-		for (auto id : runtime_cbids) {
-			if (cuptiEnableCallback(1, state.subscriber, CUPTI_CB_DOMAIN_RUNTIME_API, id) != CUPTI_SUCCESS)
-				return fail("cupti_callback_enable_error");
-		}
-		if (cuptiSetThreadIdType(CUPTI_ACTIVITY_THREAD_ID_TYPE_SYSTEM) != CUPTI_SUCCESS ||
-		    cuptiActivityRegisterTimestampCallback(timestamp) != CUPTI_SUCCESS ||
+		if (!configure_buffers(state))
+			return fail("cupti_buffer_setup_error");
+		if (cuptiSetThreadIdType(CUPTI_ACTIVITY_THREAD_ID_TYPE_SYSTEM) != CUPTI_SUCCESS || !configure_clock() ||
 		    cuptiActivityRegisterCallbacks(request, complete) != CUPTI_SUCCESS)
 			return fail("cupti_registration_error");
 		state.registered = true;
+		if (!timing) {
 #if CUPTI_API_VERSION == 130001
-		if (cuptiActivityEnableCudaEventDeviceTimestamps(1) != CUPTI_SUCCESS)
-			return fail("cupti_event_timing_error");
+			if (cuptiActivityEnableCudaEventDeviceTimestamps(1) != CUPTI_SUCCESS)
+				return fail("cupti_event_timing_error");
 #else
-		if (auto fn = reinterpret_cast<CUptiResult(CUPTIAPI*)(uint8_t)>(
-		            dlsym(RTLD_DEFAULT, "cuptiActivityEnableCudaEventDeviceTimestamps"))) {
-			(void)fn(1);
-		}
+			if (auto fn = reinterpret_cast<CUptiResult(CUPTIAPI*)(uint8_t)>(
+			            dlsym(RTLD_DEFAULT, "cuptiActivityEnableCudaEventDeviceTimestamps"))) {
+				if (fn(1) != CUPTI_SUCCESS)
+					return fail("cupti_event_timing_error");
+			}
 #endif
+		}
 		if (cuptiActivityFlushPeriod(100) != CUPTI_SUCCESS)
 			return fail("cupti_flush_period_error");
-		for (auto kind : kinds) {
+		const auto selected = timing ? std::span<const CUpti_ActivityKind>(timing_kinds)
+		                             : std::span<const CUpti_ActivityKind>(kinds);
+		for (auto kind : selected) {
 			if (cuptiActivityEnable(kind) != CUPTI_SUCCESS)
 				return fail("cupti_activity_enable_error");
-			++state.enabled;
+			state.enabled = selected.first(state.enabled.size() + 1);
 		}
 		if (std::atexit([] { etrace_activity_stop(); }) != 0)
 			return fail("cupti_shutdown_registration_error");
+		if (timing) {
+			report(true, "timing_v1");
+			return 0;
+		}
 		ActivityRecord open{};
 		open.coverage_opened = true;
 		open.start = unix_ns();
@@ -741,11 +819,19 @@ extern "C" int etrace_activity_start() {
 		return -1;
 	}
 }
+}  // namespace
+
+extern "C" int etrace_activity_start() {
+	return start_session(CuptiMode::full);
+}
+extern "C" int etrace_activity_start_timing_v1() {
+	return start_session(CuptiMode::timing_v1);
+}
 extern "C" int etrace_activity_enable_uvm(uint32_t seconds) {
 	auto& state = session();
 	std::lock_guard guard(state.control);
 	auto queue = state.queue.load();
-	if (!seconds || seconds > 300 || !queue || state.uvm.joinable())
+	if (!seconds || seconds > 300 || !queue || !state.tracker.load() || state.uvm.joinable())
 		return -1;
 	constexpr std::array counters = {CUPTI_ACTIVITY_UNIFIED_MEMORY_COUNTER_KIND_GPU_PAGE_FAULT,
 	                                 CUPTI_ACTIVITY_UNIFIED_MEMORY_COUNTER_KIND_BYTES_TRANSFER_HTOD,
@@ -787,7 +873,7 @@ extern "C" int etrace_activity_enable_uvm(uint32_t seconds) {
 extern "C" int etrace_activity_communication_progress(uint32_t device, uint32_t context, uint64_t begin_ns,
                                                       uint64_t end_ns) {
 	auto q = session().queue.load();
-	if (!q || !context || !begin_ns || begin_ns >= end_ns || end_ns > INT64_MAX)
+	if (!q || !session().tracker.load() || !context || !begin_ns || begin_ns >= end_ns || end_ns > INT64_MAX)
 		return -1;
 	ActivityRecord progress{};
 	progress.progress = true;
@@ -840,12 +926,12 @@ bool correlated(CUptiResult result, bool matches = true) noexcept {
 }  // namespace
 
 extern "C" int etrace_activity_push(uint64_t id) {
-	if (!id || !session().queue.load())
+	if (!id || !session().queue.load() || !session().tracker.load())
 		return -1;
 	return correlated(cuptiActivityPushExternalCorrelationId(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM2, id)) ? 0 : -1;
 }
 extern "C" int etrace_activity_pop(uint64_t id) {
-	if (!id || !session().queue.load())
+	if (!id || !session().queue.load() || !session().tracker.load())
 		return -1;
 	uint64_t found = 0;
 	const auto result = cuptiActivityPopExternalCorrelationId(CUPTI_EXTERNAL_CORRELATION_KIND_CUSTOM2, &found);

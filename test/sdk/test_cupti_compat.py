@@ -1,3 +1,4 @@
+import os
 import subprocess
 import unittest
 from unittest.mock import patch
@@ -7,6 +8,46 @@ from etrace_process_group import ActivitySession
 
 
 class CuptiCompatibility(unittest.TestCase):
+    @patch("etrace_process_group.ctypes.CDLL")
+    def test_timing_cannot_fall_back_or_open_coverage(self, load):
+        session = ActivitySession("/v12.so", timing_only=True)
+        with patch.dict("os.environ", ETRACE_COVERAGE_RECEIPT="/test/receipt"):
+            with self.assertRaisesRegex(RuntimeError, "coverage receipt"):
+                session.__enter__()
+        load.return_value.etrace_activity_start_timing_v1.assert_not_called()
+        del load.return_value.etrace_activity_start_timing_v1
+        with patch.dict(os.environ):
+            os.environ.pop("ETRACE_COVERAGE_RECEIPT", None)
+            with self.assertRaisesRegex(RuntimeError, "does not support"):
+                session.__enter__()
+        load.return_value.etrace_activity_start.assert_not_called()
+
+    @patch("etrace_process_group.ctypes.CDLL")
+    def test_timing_lifecycle_and_forbidden_correlations(self, load):
+        lib = load.return_value
+        lib.etrace_activity_start_timing_v1.return_value = 0
+        lib.etrace_activity_stop.return_value = 0
+        lib.etrace_activity_dropped.return_value = 2
+        with patch.dict(os.environ):
+            os.environ.pop("ETRACE_COVERAGE_RECEIPT", None)
+            with ActivitySession("/v12.so", timing_only=True) as session:
+                with self.assertRaisesRegex(RuntimeError, "full CUPTI"):
+                    session.enable_uvm()
+                with self.assertRaisesRegex(RuntimeError, "full CUPTI"), session.prerequisite():
+                    self.fail("timing session entered a causal scope")
+        lib.etrace_activity_start_timing_v1.assert_called_once_with()
+        lib.etrace_activity_start.assert_not_called()
+        lib.etrace_activity_push.assert_not_called()
+        lib.etrace_activity_stop.assert_called_once_with()
+        self.assertEqual(session.dropped, 2)
+        self.assertFalse(session.shutdown_error)
+
+    @patch("etrace_process_group.ctypes.CDLL")
+    def test_invalid_mode_fails_before_load(self, load):
+        with self.assertRaises(ValueError):
+            ActivitySession("/v12.so", timing_only="false")
+        load.assert_not_called()
+
     def test_volta_and_mixed_visibility_require_12(self):
         for devices in ([70], [80, 70], [60, 75]):
             self.assertEqual(compat.select(13000, devices, {"13.0", "12.8"}), "12.8")

@@ -124,6 +124,11 @@ void CuptiCoverage::context(Publisher& out, uint32_t ordinal, uint32_t id) {
 		out.gap(1, "cupti_context_reuse_or_capacity");
 }
 
+bool CuptiCoverage::registered(uint32_t ordinal) const {
+	const auto it = devices_.find(ordinal);
+	return it != devices_.end() && !it->second.invalid && json_uint(it->second.scope.at("generation"));
+}
+
 bool CuptiCoverage::peer_copy(uint32_t device, uint32_t peer, Json& resources) {
 	const auto local = devices_.find(device);
 	const auto remote = devices_.find(peer);

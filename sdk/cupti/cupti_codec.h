@@ -39,9 +39,10 @@ struct ActivityRecord {
 
 bool ends_context_generation(CUpti_ActivityKind kind, uint32_t cbid) noexcept;
 std::optional<ActivityRecord> decode(const void* source) noexcept;
+enum class CuptiMode { full, timing_v1 };
 class CuptiCodec {
 public:
-	explicit CuptiCodec(std::shared_ptr<StreamOrderTracker> tracker = nullptr) : tracker_(std::move(tracker)) {}
+	explicit CuptiCodec(std::shared_ptr<StreamOrderTracker> tracker = nullptr, CuptiMode mode = CuptiMode::full);
 	void operator()(Publisher& destination, const ActivityRecord& record);
 	bool heartbeats() const { return coverage_.enabled(); }
 	void heartbeat(Publisher& out, uint64_t lost);
@@ -62,6 +63,7 @@ private:
 	void emit_cuda_event(Publisher& destination, const ActivityRecord& record,
 	                     const StreamOrderTracker::ResolvedMarker& marker);
 
+	CuptiMode mode_;
 	std::shared_ptr<StreamOrderTracker> tracker_;
 	std::unordered_map<uint32_t, uint64_t> correlations_;
 	std::unordered_map<uint32_t, uint64_t> nccl_correlations_;

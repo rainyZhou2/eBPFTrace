@@ -7,6 +7,7 @@
 #include <cassert>
 #include <cstring>
 #include <fstream>
+#include <stdexcept>
 
 using namespace etrace::sdk;
 
@@ -129,6 +130,62 @@ int main() {
 	assert(registration["device"] == identity("gpu_partition", part, 3, "node"));
 	assert(registration["sync_contexts"][0]["event"] == captured.back()["id"]);
 	std::ofstream(socket_path + ".captured") << captured.dump();
+	for (const auto* value : {receipt.c_str(), ""}) {
+		assert(!setenv("ETRACE_COVERAGE_RECEIPT", value, 1));
+		bool rejected_timing = false;
+		try {
+			CuptiCodec invalid(nullptr, CuptiMode::timing_v1);
+		} catch (const std::invalid_argument&) {
+			rejected_timing = true;
+		}
+		assert(rejected_timing);
+	}
+	assert(!unsetenv("ETRACE_COVERAGE_RECEIPT"));
+	Publisher timer("etrace-cupti");
+	CuptiCodec timing(nullptr, CuptiMode::timing_v1);
+	assert(!timing.heartbeats());
+	timing(timer, *decode(&set));
+	assert(read().at("gap").at("reason") == "cupti_unmapped_device");
+	assert(read().at("activity").at("activity_kind") == "cuda_memset");
+	timing(timer, *decode(&device));
+	timing(timer, *decode(&context));
+	for (auto kind : {CUPTI_ACTIVITY_KIND_MEMSET, CUPTI_ACTIVITY_KIND_MEMCPY, CUPTI_ACTIVITY_KIND_MEMCPY2,
+	                  CUPTI_ACTIVITY_KIND_CONCURRENT_KERNEL}) {
+		auto row = *decode(&set);
+		row.kind = kind;
+		row.correlation = 42;
+		row.graph = 7;
+		row.stream = 5;
+		row.copy_kind = CUPTI_ACTIVITY_MEMCPY_KIND_HTOD;
+		row.copy_bytes = 4096;
+		timing(timer, row);
+		const auto event = read();
+		const auto& activity = event.at("activity");
+		assert(event.at("actor").at("kind") == "cuda_timing_stream" && event.at("actor").at("partial") == true);
+		assert(activity.at("correlation_id") == 42 && !activity.contains("stream_sequence") &&
+		       !activity.contains("predecessors_complete") && !activity.contains("launch_instance"));
+		const auto& ids = event.at("resources");
+		auto has = [&](const Json& id) { return std::ranges::find(ids, id) != ids.end(); };
+		assert(has(identity("gpu_partition", part, 3, "node")) && has(identity("gpu", card, 9, "node")));
+		assert(has(identity("cuda_capture_mode", "timing_v1", 1, "node")));
+		assert(std::ranges::none_of(ids, [](const Json& id) {
+			return id.at("kind") == "cuda_command" || id.at("kind") == "cuda_stream" ||
+			       id.at("kind") == "cuda_external";
+		}));
+		if (kind == CUPTI_ACTIVITY_KIND_MEMCPY || kind == CUPTI_ACTIVITY_KIND_MEMCPY2) {
+			assert(activity.at("activity_kind") == "cuda_memcpy");
+			assert(has(identity("cuda_memcpy_bytes", "4096", 1, "node")));
+			const char* direction = kind == CUPTI_ACTIVITY_KIND_MEMCPY2 ? "P2P" : "H2D";
+			assert(has(identity("cuda_memcpy_kind", direction, 1, "node")));
+		} else {
+			assert(activity.at("activity_kind") ==
+			       (kind == CUPTI_ACTIVITY_KIND_MEMSET ? "cuda_memset" : "cuda_kernel"));
+		}
+	}
+	timing(timer, *decode(&sync));
+	assert(read().at("gap").at("reason") == "cupti_unexpected_timing_activity");
+	timing.finish(timer, 0);
+	assert(!setenv("ETRACE_COVERAGE_RECEIPT", receipt.c_str(), 1));
 	CuptiCodec polls;
 	auto query = [&](CUpti_ActivityKind kind, uint32_t cbid, uint32_t status) {
 		CUpti_ActivityAPI call{};

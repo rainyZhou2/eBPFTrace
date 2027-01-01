@@ -10,6 +10,16 @@
 #include <vector>
 
 namespace etrace::sdk {
+// CUPTI gives one 64-bit word per API invocation, shared only by its entry and exit.
+// Zero denotes no valid observation; a real stream ID of zero must round-trip.
+[[nodiscard]] constexpr uint64_t stream_cookie(uint32_t context, uint32_t stream) noexcept {
+	return context && stream != UINT32_MAX ? (uint64_t{context} << 32) | (uint64_t{stream} + 1) : 0;
+}
+
+[[nodiscard]] constexpr uint32_t entry_stream(uint32_t context, uint64_t cookie) noexcept {
+	return context && (cookie >> 32) == context ? static_cast<uint32_t>(cookie) - 1 : UINT32_MAX;
+}
+
 // Thread-safe host-side CUDA stream enqueue tracker populated by synchronous
 // CUPTI API callbacks and consumed by CuptiCodec on the async worker thread.
 class StreamOrderTracker {
@@ -34,6 +44,7 @@ public:
 		bool operator==(const SubmissionScope&) const = default;
 	};
 
+	StreamOrderTracker();
 	uint64_t begin_observation() noexcept;
 	void retire_observations() noexcept;
 	std::optional<SubmissionScope> end_observation(uint64_t token) noexcept;

@@ -13,7 +13,7 @@ sys.path[:0] = [str(ROOT / "benchmark/fleet"), str(ROOT / "benchmark/diagnosis")
 
 from assurance import config, digest, encoded, file_digest, save
 from multihost.collect import collect
-from multihost.evidence_binding import inspect_archive_bytes, verify_bound_slots, verify_evidence_set
+from multihost.evidence_binding import verify_bound_slots
 from multihost.layout_spec import migrate_scale_plan, resolve_layout
 from multihost.plan import prepare, validate_lease
 from multihost.test_multihost import MultiHost

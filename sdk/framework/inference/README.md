@@ -81,6 +81,41 @@ For distributed training use `DistributedTraining.from_torch(sender, run_key=...
 
 Wrap synchronous host work with `with callbacks.span(unit, phase)` or send measured intervals with `phase`. Phase names include DATALOADER, H2D, FORWARD, BACKWARD, OPTIMIZER, COLLECTIVE, CHECKPOINT_START, CHECKPOINT_WAIT and STEP. A thrown exception reports ERROR and propagates. No implicit barrier or device synchronization is inserted. For asynchronous work, publish the completion boundary separately with the application-observed `boundary_ref=(source_instance, sequence)`. A local step cannot prove completion of missing ranks. Run the opt-in CPU integration with `ETRACE_TORCH_TEST=1 PYTHONPATH=sdk/framework python3 -m unittest discover -s test/sdk -p test_scheduler.py`.
 
+### Bound host training phases
+
+For repeated, synchronous `STEP` and `COLLECTIVE` observations, bind a callable once per phase on a `DistributedTraining` instance. Pass the observed global step and the original Unix nanosecond boundaries. Each call is equivalent to a satisfied phase with microbatch and pipeline stage zero, attempt one and the local rank. Use one parallel group for both bound phases. Operations with dependencies, non-default fields, errors or retries continue to use `phase`.
+
+```python
+with DistributedTraining.from_torch(
+    sender, run_key=attempt_id, engine_epoch=epoch, parallel_mode="DDP",
+    step_contract="ALL", native_library=trusted_library_path,
+) as callbacks:
+    step_completed = callbacks.bind_phase("STEP", parallel_group="world")
+    collective_completed = callbacks.bind_phase("COLLECTIVE", parallel_group="world")
+    run_training(step_completed, collective_completed)
+```
+
+Build the optional Linux extension from the repository root with `make -C sdk/framework training`. Use CPython 3.10 or newer with development headers, C++20, nlohmann JSON and OpenSSL. Override `TRAINING_PYTHON_INCLUDE` for a separate header tree or `TRAINING_CRYPTO_LIB` for the system libcrypto linker name. Install `libetrace-training.so` under a trusted absolute path, owned by root or the trainer UID, without group or world write access. Keep the library and its parents outside untrusted writable locations. Run the native checks with `ETRACE_TRAINING_LIBRARY="$PWD/bin/sdk/libetrace-training.so" PYTHONPATH=sdk/framework:test/sdk python3 -B -m unittest test_training_native`.
+
+The extension keeps the original process as the datagram sender. It queues one fixed-size record per boundary, computes the original unit digest on a worker, and emits the same JSON phase and positive STEP latency observations. It uses its own provider sequences and receipts. Correlate by the run and unit identifiers, never by sequence numbers across sources. Active CUDA submission scopes use the ordinary callback to retain the resource binding. No contract revision upgrade or GPU synchronization is implicit.
+
+The worker reuses a private JSON document for each provider. Every boundary refreshes both timestamps and gets its own datagram and sequence number. After an empty coalescing interval the worker waits for the next submission, shutdown or receipt heartbeat. Without negotiated receipts, an idle worker needs no periodic wakeup.
+
+The native FIFO has its own `queue_capacity` limit, in addition to the Python queue. During bursts, delivery wakes at 32 records or one quarter of capacity, whichever is smaller, with a minimum of one and a coalescing deadline of 2 ms. Scheduling and backpressure can add further delay. The native sender makes at most 33 nonblocking attempts per event under transient pressure. A full queue records a loss and requests a gap. Stop producers before closing callbacks. Shutdown drains both queues under a shared time budget, permits a bounded in-flight send and final receipts, and reports cancellations. Check callback drops, delivery errors, sender counters and terminal receipts before accepting the capture. Counters from the native worker merge at close. A missing receiver or a process crash can still lose events.
+
+Enable this path first on a small set of workers and compare equivalent workloads, accepted event counts and tail latency. Remove `native_library` to revert to Python delivery while retaining the bound callables. An explicitly selected, unavailable extension fails during binding. If the workload contract is unsupported, the existing latency-only fallback still applies.
+
+Run the concurrent queue and unavailable-receiver regression independently of the Python interpreter under ThreadSanitizer. Use the same JSON headers and crypto linker flags as the extension build.
+
+```sh
+work=$(mktemp -d)
+trap 'rm -f "$work/training_test" && rmdir "$work"' EXIT
+g++ -std=c++20 -O1 -Wall -Wextra -Wpedantic -fsanitize=thread -fno-omit-frame-pointer \
+    -pthread -Isdk/framework test/sdk/training_stream_test.cpp \
+    sdk/framework/training.cpp sdk/framework/publisher.cpp -lcrypto -o "$work/training_test"
+TSAN_OPTIONS=halt_on_error=1 timeout 60 "$work/training_test"
+```
+
 ### Explicit dependencies
 
 For automatic binding, start each step with `step = callbacks.iteration(global_step, parallel_group=group, microbatches=count, pipeline_ranks=ranks, attempt=attempt)`. The structured recorder supports one trainer thread, up to 64 zero-based microbatches, one operation of each kind per microbatch and non-interleaved PP. Supply the rank tuple in stage order for PP only. Use `step.phase(name, begin_ns, end_ns, microbatch=i)` or `with step.span(name, microbatch=i)` around actual operations. For a real pipeline receive wait pass `direction="FORWARD"` or `"BACKWARD"` to PIPELINE_BUBBLE. GRADIENT_ACCUMULATION requires all declared backwards. On the last microbatch, report the synchronization COLLECTIVE after accumulation if it gates OPTIMIZER. STEP consumes the optimizer and observed successful checkpoint joins.

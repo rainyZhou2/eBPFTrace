@@ -32,10 +32,18 @@ struct DeviceRegistration {
 using DeviceCatalog = std::map<std::string, DeviceRegistration, std::less<>>;
 DeviceCatalog load_device_catalog();
 
+struct PublisherEndpoint {
+	std::string path, host, job;
+	uint64_t clock_error_ns;
+	bool receipts;
+};
+
 // One writer per source. Failed sends consume sequence numbers.
 class Publisher {
 public:
 	explicit Publisher(std::string provider, bool background_yield = false, std::string instance = {});
+	Publisher(std::string provider, const PublisherEndpoint& endpoint, bool background_yield,
+	          std::string instance = {});
 	~Publisher();
 	Publisher(const Publisher&) = delete;
 	Publisher& operator=(const Publisher&) = delete;
@@ -47,14 +55,19 @@ public:
 	Json stamp(uint64_t ns) const;
 	Json stamp(uint64_t ns, std::string_view domain, uint64_t uncertainty_ns) const;
 	bool send(Json event, uint64_t ns) noexcept;
+	// The writer supplies a fresh stamp on each call. Rewrites the envelope in
+	// place, including the source and sequence, and never retains the buffer.
+	bool send_stamped(Json& event) noexcept;
 	void gap(uint64_t count, std::string_view reason) noexcept;
 	uint64_t dropped() const { return dropped_.load(); }
 	uint64_t gaps() const { return gaps_; }
 	uint64_t sequence() const { return sequence_; }
 	bool receipts() const { return receipts_; }
+	uint64_t receipt_errors() const { return receipt_errors_; }
 	bool pulse(bool final = false) noexcept;
 
 private:
+	bool send_event(Json& event, uint64_t ns) noexcept;
 	std::string provider_, instance_, host_, job_;
 	uint64_t error_, sequence_ = 0, gaps_ = 0;
 	std::atomic<uint64_t> dropped_{0};
@@ -63,7 +76,7 @@ private:
 	pid_t pid_;
 	bool background_yield_ = false;
 	bool receipts_ = false, closed_ = false;
-	uint64_t sent_ = 0, pulse_ = 0;
+	uint64_t sent_ = 0, pulse_ = 0, receipt_errors_ = 0;
 };
 
 template <class Record, class Codec>

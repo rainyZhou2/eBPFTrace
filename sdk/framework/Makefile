@@ -5,19 +5,29 @@ CUPTI_HOME ?= $(CUDA_HOME)/extras/CUPTI
 CUPTI_LIB ?= -L$(CUPTI_HOME)/lib64 -L$(CUDA_HOME)/lib64 -lcupti
 NCCL_HEADERS ?= /usr/local/src/nccl/ext-profiler/example
 VERBS_LIB ?= -libverbs
+TRAINING_CRYPTO_LIB ?= -lcrypto
+TRAINING_PYTHON_INCLUDE ?= $(shell python3 -c 'import sysconfig; print(sysconfig.get_path("include"))')
 CPPFLAGS += -I. -I../cupti -I../rdma
 CXXFLAGS ?= -O2
 CXXFLAGS += -std=c++20 -Wall -Wextra -Wpedantic -fPIC -pthread
 LDFLAGS += -pthread
-.PHONY: all nccl cupti rdma test
+.PHONY: all nccl cupti rdma training test
 all: nccl cupti rdma
 nccl: $(OUT)/libnccl-profiler-etrace.so
 cupti: $(OUT)/libetrace-cupti.so
 rdma: $(OUT)/libetrace-verbs.so
+training: $(OUT)/libetrace-training.so
 $(OUT):
 	mkdir -p $@
 $(OUT)/publisher.o: publisher.cpp publisher.h | $(OUT)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+$(OUT)/training.o: training.cpp training.h publisher.h | $(OUT)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
+$(OUT)/training_binding.o: training_binding.cpp training.h | $(OUT)
+	$(CXX) $(CPPFLAGS) -isystem "$(TRAINING_PYTHON_INCLUDE)" $(CXXFLAGS) -c $< -o $@
+# The interpreter supplies the stable Python ABI at extension load time.
+$(OUT)/libetrace-training.so: $(OUT)/publisher.o $(OUT)/training.o $(OUT)/training_binding.o
+	$(CXX) -shared -Wl,--exclude-libs,ALL $(LDFLAGS) $^ $(TRAINING_CRYPTO_LIB) -o $@
 $(OUT)/nccl.o: ../nccl/plugin.cpp publisher.h etrace_phases.h ../rdma/receive_probe.h | $(OUT)
 	$(CXX) $(CPPFLAGS) -isystem $(NCCL_HEADERS) $(CXXFLAGS) -c $< -o $@
 $(OUT)/stream_order.o: ../cupti/stream_order.cpp ../cupti/stream_order.h | $(OUT)

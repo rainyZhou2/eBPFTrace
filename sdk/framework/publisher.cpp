@@ -7,8 +7,8 @@
 #include <array>
 #include <charconv>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
-#include <format>
 #include <random>
 #include <set>
 #include <stdexcept>
@@ -157,33 +157,51 @@ DeviceCatalog load_device_catalog() {
 	return result;
 }
 
+namespace {
+PublisherEndpoint environment_endpoint(bool background_yield) {
+	PublisherEndpoint endpoint{env("ETRACE_FACT_SOCKET"), env("ETRACE_HOST_ID"), env("ETRACE_JOB_ID"),
+	                           setting("ETRACE_CLOCK_ERROR_NS"), false};
+	if (background_yield && !endpoint.path.empty()) {
+		try {
+			const auto doc =
+			        sdk_document("ETRACE_CAPABILITIES_FILE", 65536, endpoint.path + ".capabilities");
+			endpoint.receipts =
+			        doc.is_object() && doc.contains("stream_receipts") && doc.at("stream_receipts") == 1;
+		} catch (const std::exception&) {
+			endpoint.receipts = false;
+		}
+	}
+	return endpoint;
+}
+}  // namespace
+
 Publisher::Publisher(std::string provider, bool background_yield, std::string instance)
+    : Publisher(std::move(provider), environment_endpoint(background_yield), background_yield, std::move(instance)) {}
+
+Publisher::Publisher(std::string provider, const PublisherEndpoint& endpoint, bool background_yield,
+                     std::string instance)
     : provider_(std::move(provider)),
-      host_(env("ETRACE_HOST_ID")),
-      job_(env("ETRACE_JOB_ID")),
-      error_(setting("ETRACE_CLOCK_ERROR_NS")),
+      host_(endpoint.host),
+      job_(endpoint.job),
+      error_(endpoint.clock_error_ns),
       pid_(getpid()),
-      background_yield_(background_yield) {
-	auto path = env("ETRACE_FACT_SOCKET");
-	if (path.empty() || path.front() != '/' || path.size() >= sizeof(address_.sun_path) || job_.empty() ||
+      background_yield_(background_yield),
+      receipts_(endpoint.receipts) {
+	const auto& path = endpoint.path;
+	if (path.empty() || path.front() != '/' || path.size() >= sizeof(address_.sun_path) ||
+	    path.find('\0') != std::string::npos || job_.empty() || job_.size() > 256 || host_.size() > 256 ||
 	    error_ > INT64_MAX - unix_ns())
 		throw std::invalid_argument("invalid fact socket configuration");
 	if (instance.empty()) {
 		std::random_device random;
-		instance = std::format("{:08x}{:08x}{:08x}{:08x}", random(), random(), random(), random());
+		char hex[33];
+		if (std::snprintf(hex, sizeof(hex), "%08x%08x%08x%08x", random(), random(), random(), random()) != 32)
+			throw std::runtime_error("invalid random source instance");
+		instance = hex;
 	}
 	if (instance.size() > 256)
 		throw std::invalid_argument("invalid source instance");
 	instance_ = std::move(instance);
-	if (background_yield_) {
-		try {
-			const auto doc = sdk_document("ETRACE_CAPABILITIES_FILE", 65536, path + ".capabilities");
-			receipts_ =
-			        doc.is_object() && doc.contains("stream_receipts") && doc.at("stream_receipts") == 1;
-		} catch (const std::exception&) {
-			receipts_ = false;
-		}
-	}
 	address_.sun_family = AF_UNIX;
 	std::memcpy(address_.sun_path, path.c_str(), path.size() + 1);
 	fd_ = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
@@ -212,15 +230,24 @@ bool Publisher::pulse(bool final) noexcept {
 		                                     {"sent", sent_},
 		                                     {"dropped", sequence_ - sent_}}
 		                                        .dump();
-		if (sendto(fd_, data.data(), data.size(), MSG_DONTWAIT | MSG_NOSIGNAL,
-		           reinterpret_cast<const sockaddr*>(&address_),
-		           sizeof(address_)) != static_cast<ssize_t>(data.size()))
-			return false;
-		closed_ = final;
-		return true;
+		for (int retry = 0;; ++retry) {
+			const auto n = sendto(fd_, data.data(), data.size(), MSG_DONTWAIT | MSG_NOSIGNAL,
+			                      reinterpret_cast<const sockaddr*>(&address_), sizeof(address_));
+			if (n == static_cast<ssize_t>(data.size())) {
+				closed_ = final;
+				return true;
+			}
+			if ((!final && pulse_ != 1) || !background_yield_ || retry >= 24 || n >= 0 ||
+			    (errno != EAGAIN && errno != EWOULDBLOCK && errno != ENOBUFS && errno != EINTR))
+				break;
+			std::this_thread::sleep_for(std::chrono::microseconds(200));
+		}
 	} catch (...) {
+		++receipt_errors_;
 		return false;
 	}
+	++receipt_errors_;
+	return false;
 }
 
 Publisher::~Publisher() {
@@ -239,7 +266,7 @@ Json identity(std::string_view kind, std::string_view value, uint64_t generation
 Json Publisher::thread(uint32_t pid, uint32_t tid) const {
 	// TIDs can be reused after thread exit, even while the same process is still publishing.
 	uint64_t start = 0;
-	const auto path = std::format("/proc/{}/task/{}/stat", pid, tid);
+	const auto path = "/proc/" + std::to_string(pid) + "/task/" + std::to_string(tid) + "/stat";
 	const int sfd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
 	if (sfd >= 0) {
 		std::array<char, 1024> buf{};
@@ -275,7 +302,7 @@ Json Publisher::thread(uint32_t pid, uint32_t tid) const {
 			}
 		}
 	}
-	return identity("thread", std::format("{}:{}", pid, tid), start, host_);
+	return identity("thread", std::to_string(pid) + ":" + std::to_string(tid), start, host_);
 }
 Json Publisher::stamp(uint64_t ns) const {
 	return stamp(ns, "unix", error_);
@@ -290,6 +317,12 @@ Json Publisher::stamp(uint64_t ns, std::string_view domain, uint64_t uncertainty
 	        {"calibration_epoch", 1}};
 }
 bool Publisher::send(Json event, uint64_t ns) noexcept {
+	return send_event(event, ns);
+}
+bool Publisher::send_stamped(Json& event) noexcept {
+	return send_event(event, 0);
+}
+bool Publisher::send_event(Json& event, uint64_t ns) noexcept {
 	if (closed_ || sequence_ == UINT64_MAX) {
 		++dropped_;
 		return false;

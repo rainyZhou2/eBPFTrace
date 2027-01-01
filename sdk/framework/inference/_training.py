@@ -5,6 +5,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
+import os
 import time
 
 from etrace_flight_recorder import _number
@@ -96,7 +97,7 @@ class TrainingCallbacks(WorkloadCallbacks):
 class DistributedTraining(TrainingCallbacks):
     """A rank observes only its own phases, even under a global ALL completion contract."""
 
-    def __init__(self, sender, *, parallel_mode, rank, world_size, step_contract, **options):
+    def __init__(self, sender, *, parallel_mode, rank, world_size, step_contract, native_library=None, **options):
         if (_number(rank, 32) >= _number(world_size, 32, 1) or world_size > 65536
                 or parallel_mode not in ("DDP", "FSDP", "TP", "PP", "MOE") or step_contract not in ("LOCAL", "ALL")):
             raise ValueError("invalid distributed training scope")
@@ -104,6 +105,9 @@ class DistributedTraining(TrainingCallbacks):
         digest = hashlib.sha256(json.dumps(ranks, separators=(",", ":")).encode()).hexdigest()
         self._distributed = dict(rank=rank, world_size=world_size, parallel_mode=parallel_mode,
                                  step_contract=step_contract, rank_set_digest=digest)
+        self._native_library = native_library
+        self._native = None
+        self._native_group = None
         super().__init__(sender, **options)
 
     @classmethod
@@ -124,6 +128,52 @@ class DistributedTraining(TrainingCallbacks):
             raise ValueError("training phase belongs to a different rank")
         return dict(self._distributed, global_step=str(unit.global_step), microbatch=str(unit.microbatch),
                     pipeline_stage=unit.pipeline_stage, parallel_group=unit.parallel_group)
+
+    def bind_phase(self, phase, *, parallel_group):
+        """Bind plain synchronous boundaries at microbatch and stage zero to one explicit rank group."""
+        from ._training_native import TrainingStream
+
+        if phase not in ("STEP", "COLLECTIVE"):
+            raise ValueError("unsupported bound training phase")
+        group = label(parallel_group)
+        rank = self._distributed["rank"]
+
+        def ordinary(step, begin_ns, end_ns):
+            self.phase(TrainingUnit(step, 0, 0, group, rank), phase, begin_ns, end_ns)
+
+        self._check_owner()
+        if self._native_library is None or not self._revision:
+            return ordinary
+        candidate = None
+        if self._native is None:
+            if self._observed.get() or self._cuda.get():
+                raise ValueError("bind training phases outside CUDA submission scopes")
+            unit = TrainingUnit(0, 0, 0, group, rank)
+            member = dict(unit_key=unit.token(), branch="main", attempt="1")
+            template = self._phase_event(member, phase, 1, 1, "SATISFIED", self._fields(unit))
+            candidate = TrainingStream(self._native_library, self._sender, template, self._pending.maxlen)
+        try:
+            with self._ready:
+                self._check_owner()
+                if self._native is None:
+                    self._native, candidate = candidate, None
+                    self._native_group = group
+                elif self._native_group != group:
+                    raise ValueError("bound phase group changed")
+                return self._native.bind(self, phase, ordinary)
+        finally:
+            if candidate is not None:
+                candidate.close(self, 1.0)
+
+    def close(self, timeout=5.0):
+        if type(timeout) not in (int, float) or not 0 < timeout <= 300 or self._owner != os.getpid():
+            return super().close(timeout)
+        deadline = time.monotonic() + timeout
+        try:
+            super().close(timeout)
+        finally:
+            if self._native is not None:
+                self._native.close(self, max(0, deadline - time.monotonic()))
 
     def iteration(self, global_step, *, parallel_group, microbatches, pipeline_ranks=(), attempt=1):
         """Bind measured work using the actual step schedule. Use one recorder per trainer thread."""

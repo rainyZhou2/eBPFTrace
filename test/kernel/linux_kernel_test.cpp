@@ -2,6 +2,7 @@
 #include <gtest/gtest.h>
 #include <linux/futex.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
@@ -10,8 +11,10 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
@@ -30,15 +33,23 @@ namespace v1 = causality::v1;
 
 class Capture final : public causality::IEventSink {
 public:
+	explicit Capture(int handoff = -1) : handoff_(handoff) {}
 	std::vector<v1::Event> events;
 	causality::Status emit(v1::Event e) override {
 		if (events.size() >= 20000) {
 			return causality::Status::BudgetExhausted("full");
 		}
 		events.push_back(std::move(e));
+		const auto& last = events.back();
+		if (handoff_ >= 0 && last.id().source_instance() == "pthread_lock" &&
+		    last.wait().completion_relation() == v1::LOCK_RELEASE && eventfd_write(handoff_, 1))
+			return causality::Status::Unavailable("mutex handoff acknowledgment failed");
 		return causality::Status::Ok();
 	}
 	causality::Status flush(std::stop_token) override { return causality::Status::Ok(); }
+
+private:
+	const int handoff_;
 };
 
 struct Descriptor {
@@ -137,21 +148,58 @@ int exercise_services() {
 	return std::getenv("ETRACE_QEMU_KERNEL") ? exercise_disk() : 0;
 }
 
-int exercise_mutex() {
+bool waiting_on_mutex(const std::atomic<pid_t>& waiter, const pthread_mutex_t& mutex) {
+	// A started thread may still be descheduled before it reaches the lock uprobe.
+	const auto base = reinterpret_cast<std::uintptr_t>(&mutex);
+	const auto deadline = std::chrono::steady_clock::now() + 5s;
+	while (std::chrono::steady_clock::now() < deadline) {
+		if (const auto tid = waiter.load(); tid > 0) {
+			std::ifstream call("/proc/self/task/" + std::to_string(tid) + "/syscall");
+			long number;
+			std::uintptr_t address;
+			unsigned operation;
+			if (call >> number >> std::hex >> address >> operation && number == SYS_futex &&
+			    address >= base && address - base < sizeof(mutex) &&
+			    ((operation & FUTEX_CMD_MASK) == FUTEX_WAIT ||
+			     (operation & FUTEX_CMD_MASK) == FUTEX_WAIT_BITSET))
+				return true;
+		}
+		std::this_thread::sleep_for(2ms);
+	}
+	return false;
+}
+
+int exercise_mutex(int handoff) {
 	pthread_mutex_t mutex;
 	if (pthread_mutex_init(&mutex, nullptr) || pthread_mutex_lock(&mutex))
 		return 1;
 	int result = 0;
+	std::atomic<pid_t> tid{0};
 	std::jthread waiter([&] {
-		if (pthread_mutex_lock(&mutex) || pthread_mutex_unlock(&mutex))
+		tid.store(gettid());
+		if (pthread_mutex_lock(&mutex)) {
+			result = 2;
+			return;
+		}
+		// The decoder binds the waiter's identity through /proc while the thread is still alive.
+		pollfd receipt{handoff, POLLIN, 0};
+		if (handoff >= 0 && (poll(&receipt, 1, 5000) != 1 || !(receipt.revents & POLLIN)))
+			result = 18;
+		if (pthread_mutex_unlock(&mutex))
 			result = 2;
 	});
-	std::this_thread::sleep_for(100ms);
+	const bool contended = waiting_on_mutex(tid, mutex);
 	if (pthread_mutex_unlock(&mutex))
 		return 3;
 	waiter.join();
-	if (result || pthread_mutex_destroy(&mutex))
+	if (pthread_mutex_destroy(&mutex))
 		return 4;
+	if (result)
+		return result;
+	if (!contended) {
+		std::fprintf(stderr, "pthread_lock: waiter did not enter the mutex futex before deadline\n");
+		return 17;
+	}
 	int value = 0;
 	timespec timeout{0, 5000000};
 	if (syscall(SYS_futex, &value, FUTEX_WAIT_PRIVATE, 0, &timeout, nullptr, 0) != -1 || errno != ETIMEDOUT)
@@ -161,14 +209,16 @@ int exercise_mutex() {
 
 class Workload {
 public:
-	Workload() {
+	explicit Workload(int handoff = -1) {
 		if (start_ < 0)
 			return;
 		pid_ = fork();
 		if (pid_ == 0) {
 			alarm(30);
 			eventfd_t token;
-			_exit(eventfd_read(start_, &token) ? 6 : exercise_mutex());
+			if (eventfd_read(start_, &token))
+				_exit(6);
+			_exit(exercise_mutex(token == wait_for_capture ? handoff : -1));
 		}
 	}
 	~Workload() {
@@ -183,8 +233,8 @@ public:
 	Workload(const Workload&) = delete;
 	Workload& operator=(const Workload&) = delete;
 	pid_t pid() const { return pid_; }
-	int run() {
-		if (eventfd_write(start_, 1))
+	int run(bool expect_handoff = false) {
+		if (eventfd_write(start_, expect_handoff ? wait_for_capture : 1))
 			return -1;
 		int status;
 		pid_t rc;
@@ -198,6 +248,7 @@ public:
 	}
 
 private:
+	static constexpr eventfd_t wait_for_capture = 2;
 	int start_ = eventfd(0, EFD_CLOEXEC);
 	pid_t pid_ = -1;
 };
@@ -311,13 +362,15 @@ TEST(LinuxKernel, CollectsRealDispatchFutexAndMutexWithScopedProbes) {
 	if (geteuid() != 0 || !std::filesystem::exists("/sys/kernel/btf/vmlinux")) {
 		GTEST_SKIP() << "requires kernel BTF, root and host PID namespace";
 	}
-	Workload workload;
+	Descriptor handoff(eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK));
+	ASSERT_GE(handoff.fd, 0);
+	Workload workload(handoff.fd);
 	const auto target = workload.pid();
 	ASSERT_GT(target, 0);
 	std::ifstream stat("/proc/" + std::to_string(target) + "/stat");
 	std::string line;
 	ASSERT_TRUE(std::getline(stat, line));
-	Capture sink;
+	Capture sink(handoff.fd);
 	Source source(target);
 	EXPECT_EQ(source.usage().map_bytes, 0u);
 	auto status = source.start({.host_id = "test", .job_id = "job", .max_events_per_second = 20000}, sink);
@@ -347,7 +400,8 @@ TEST(LinuxKernel, CollectsRealDispatchFutexAndMutexWithScopedProbes) {
 		std::cout << "ETRACE_PROBE " << cap.name() << ' ' << state << ' ' << cap.version() << ' '
 		          << (cap.unavailable_reason().empty() ? "-" : cap.unavailable_reason()) << '\n';
 	}
-	ASSERT_EQ(workload.run(), 0);
+	const bool mutex_enabled = std::ranges::find(selected, "pthread_lock") != selected.end();
+	ASSERT_EQ(workload.run(mutex_enabled), 0);
 	auto usage = source.usage();
 	EXPECT_EQ(usage.map_bytes, started.map_bytes);
 	EXPECT_GE(usage.ring_saturation, 0.0);
@@ -381,7 +435,7 @@ TEST(LinuxKernel, CollectsRealDispatchFutexAndMutexWithScopedProbes) {
 	EXPECT_TRUE(std::ranges::any_of(sink.events, [](auto& e) {
 		return e.id().source_instance() == "futex_sync" && e.wait().outcome() == v1::TIMED_OUT;
 	}));
-	if (std::ranges::find(selected, "pthread_lock") != selected.end()) {
+	if (mutex_enabled) {
 		verify_mutex_handoff(sink, id, generation);
 		EXPECT_TRUE(std::ranges::any_of(sink.events, [](auto& e) {
 			return e.id().source_instance() == "pthread_lock" &&

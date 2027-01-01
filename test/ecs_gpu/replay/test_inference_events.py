@@ -8,7 +8,7 @@ import tarfile
 import tempfile
 import unittest
 
-from inference_events import capture_inference
+from inference_events import capture_inference, check_streams, read_stream
 from inputs import encode
 
 
@@ -121,6 +121,17 @@ class InferenceEvents(unittest.TestCase):
         self.write()
         with self.assertRaisesRegex(ValueError, "receipt identity"):
             self.read()
+
+    def test_reject_ambiguous_receipts_and_duplicate_json_keys(self):
+        with self.assertRaisesRegex(ValueError, "duplicate JSON field"):
+            read_stream(b'{"closed":false,"closed":true}\n')
+        for receipts in (
+            [self.receipt, dict(self.receipt, closed=False)],
+            [dict(self.receipt, closed=1)],
+            [dict(self.receipt, sent=True)],
+        ):
+            with self.assertRaisesRegex(ValueError, "receipt counters or ordering"):
+                check_streams("trial", self.events, receipts)
 
     def test_wrong_job_or_sequence_gap(self):
         self.events[-1]["job_id"] = "unrelated"

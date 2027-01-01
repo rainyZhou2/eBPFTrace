@@ -91,6 +91,7 @@ def query_report(root):
     data = json.loads((root / "query/index.json").read_bytes())
     rows = data["reports"]
     inference = data["mode"] == "inference_reingest"
+    serving = data["mode"] == "serving_reingest"
     simple = [
         dict(
             operation=row["operation"],
@@ -103,7 +104,7 @@ def query_report(root):
             accepted=row["coverage"]["accepted_events"],
             reasons="|".join(row["reasons"]),
             path=row["path"],
-            **({"token_index": row["token_index"]} if inference else {}),
+            **({"token_index": row["token_index"]} if inference or serving else {}),
         )
         for row in rows
     ]
@@ -112,9 +113,9 @@ def query_report(root):
     complete = sum(r["status"] == "COMPLETE" for r in rows)
     latency = statistics.median(r["request_to_visible_ns"] for r in rows) / 1e6
     lines = [
-        "# 真实事件离线查询",
+        "# 事件离线查询",
         "",
-        f"PASS。{data['source']['events']} 条真实事件经 causality-push、TLS gRPC Collector、"
+        f"PASS。{data['source']['events']} 条事件经 causality-push、TLS gRPC Collector、"
         f"ClickHouse 24.8、graph-worker、HTTPS Query 重放。导出 {count} 份诊断，"
         f"其中 {complete} 份 COMPLETE，{count - complete} 份 PARTIAL。",
         "",
@@ -128,6 +129,24 @@ def query_report(root):
         "当前输入没有独立设备阻塞与完整执行模型，所有报告的 peer_gpu_impact_ns 和 critical_path_delay_ns 均为空。"
         "各时间窗口可能重叠。禁止直接累加 accepted_events 作为独立事件总量。",
     ]
+    if data["mode"] == "rdma_reingest":
+        proof = json.loads((root / "query/rdma.json").read_bytes())
+        lines += [
+            "",
+            f"两个端点均保留 {proof['bytes']} 字节的 RC SEND 载荷。REMOTE_CONSUME 的图版本 "
+            f"{proof['graph_revision']} 包含从 LOCAL_POST 到 REMOTE_VISIBLE、再到 REMOTE_CONSUME 的两条 "
+            "SEMANTIC 传输边。校验包括两端网卡计数器增量、队列对及工作请求的完成和唤醒记录。",
+            "这是归档与本地 Query 导出的一致性检查。不能据此认定 NCCL 使用 RDMA、设备级阻塞或线上运行收益。",
+        ]
+    if serving:
+        source = data["source"]
+        lines += [
+            "",
+            f"{source['engine']} {source['engine_version']} 服务端与网关共匹配 {source['requests']} 次请求尝试。"
+            f"网关声明的流量来源是 {source['declared_origin']}，回放仅检查记录一致性，来源仍需独立确认。",
+            "只对成功请求选择首个和最后一个输出包，单包仅查询一次。失败或取消不会计入成功请求时延。"
+            "server_ttft_ns 从调度器收到请求算起，未覆盖客户端和网关耗时。",
+        ]
     if inference:
         source = data["source"]
         weights = "生成权重" if source["generated_weights"] else "本地检查点"

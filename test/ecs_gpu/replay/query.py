@@ -213,7 +213,7 @@ class Query:
         raise TimeoutError("diagnosis publication")
 
 
-def diagnose(stack, job, cases, rank, fields, before_ms, after_ms):
+def diagnose(stack, job, cases, rank, fields, before_ms, after_ms, *, bounds=None):
     query = Query()
     rows = []
     worker = None
@@ -222,11 +222,12 @@ def diagnose(stack, job, cases, rank, fields, before_ms, after_ms):
         folder = OUT / f"{operation}-{sequence}"
         folder.mkdir()
         stamp = int(event["stamp"]["normalized_ns"])
+        first, last = bounds if bounds is not None else (stamp, stamp)
         body = dict(
             job_id=job,
             target=event["id"],
-            begin_ns=str(stamp - before_ms * 1000000),
-            end_ns=str(stamp + after_ms * 1000000),
+            begin_ns=str(first - before_ms * 1000000),
+            end_ns=str(last + after_ms * 1000000),
         )
         restart = index == 1
         if restart:
@@ -268,6 +269,8 @@ def diagnose(stack, job, cases, rank, fields, before_ms, after_ms):
                 "inference target missing or changed in graph",
             )
             details = dict(unit_key=stage["unit_key"], token_index=int(stage["token_index"]))
+            if "branch" in stage and "attempt" in stage:
+                details.update(branch=stage["branch"], attempt=int(stage["attempt"]))
         rows.append(
             dict(
                 operation=operation,
@@ -299,15 +302,42 @@ def main():
     parser.add_argument("--rank", type=int, default=2)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--fields", action="store_true")
+    mode.add_argument("--rdma", action="store_true")
+    mode.add_argument("--cupti-archive")
     mode.add_argument("--inference-archive")
+    parser.add_argument("--gateway-sha256")
     parser.add_argument("--before-ms", type=int, default=210)
     parser.add_argument("--after-ms", type=int, default=100)
     args = parser.parse_args()
     require(1 <= args.before_ms <= 2000 and 1 <= args.after_ms <= 2000, "invalid query interval")
-    if args.inference_archive is not None:
+    bounds = None
+    replay_mode = "offline_reingest"
+    if args.gateway_sha256 is not None:
+        from serving_events import capture_serving
+
+        replay_mode = "serving_reingest"
+        require(args.inference_archive, "gateway evidence requires an inference archive")
+        sources, metadata, cases = capture_serving(
+            Path("/data"), args.inference_archive, args.job, args.gateway_sha256
+        )
+        rank = None
+    elif args.inference_archive is not None:
         from inference_events import capture_inference
 
+        replay_mode = "inference_reingest"
         sources, metadata, cases = capture_inference(Path("/data"), args.inference_archive, args.job)
+        rank = None
+    elif args.cupti_archive is not None:
+        from cupti_events import capture_cupti
+
+        replay_mode = "cupti_reingest"
+        sources, metadata, cases, bounds = capture_cupti(Path("/data"), args.cupti_archive, args.job)
+        rank = None
+    elif args.rdma:
+        from rdma_events import capture_rdma, verify_rdma
+
+        replay_mode = "rdma_reingest"
+        sources, metadata, cases, endpoints, bounds = capture_rdma(Path("/data"), args.job)
         rank = None
     else:
         sources, metadata = capture(Path("/data"), args.job)
@@ -327,14 +357,25 @@ def main():
         require(push(sources) == metadata["events"], "push count")
         if args.fields:
             verify_storage(sources, OUT)
-        elif args.inference_archive:
+        elif args.inference_archive or args.rdma or args.cupti_archive:
             verify_storage(sources, OUT, identities_only=True)
-        rows = diagnose(stack, args.job, cases, rank, args.fields, args.before_ms, args.after_ms)
+        rows = diagnose(stack, args.job, cases, rank, args.fields, args.before_ms, args.after_ms, bounds=bounds)
+        if args.cupti_archive:
+            require(
+                all(row["coverage"]["accepted_events"] == metadata["events"] for row in rows),
+                "incomplete CUPTI query window",
+            )
+        if args.rdma:
+            require(
+                all(row["coverage"]["accepted_events"] == metadata["events"] for row in rows),
+                "incomplete RDMA query window",
+            )
+            save(OUT / "rdma.json", verify_rdma(OUT, args.job, sources, cases, endpoints))
         save(
             OUT / "index.json",
             dict(
                 status="PASS",
-                mode="inference_reingest" if args.inference_archive else "offline_reingest",
+                mode=replay_mode,
                 source=metadata,
                 reports=rows,
                 before_ms=args.before_ms,

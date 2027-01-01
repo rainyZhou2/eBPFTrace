@@ -10,7 +10,7 @@ from evidence import archive, receipt_audit
 from inputs import identity, require
 
 
-def read_trial(directory, stem, job):
+def read_trial(directory, stem, job, *, extra=()):
     match = re.fullmatch(r"([a-zA-Z0-9][a-zA-Z0-9_-]{0,63})-([01])", stem)
     require(match and re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", job), "invalid inference path")
     for ext in (".sha256", ".tgz"):
@@ -23,12 +23,12 @@ def read_trial(directory, stem, job):
         name.rpartition("/")[0]
         for name in files
         if re.fullmatch(r"(?:[a-zA-Z0-9_-]+/){0,8}events\.jsonl", name)
-        and (match[1] + "/" + name).endswith("/" + job + "/events.jsonl")
+        and ("/" + match[1] + "/" + name).endswith("/" + job + "/events.jsonl")
     ]
     require(len(roots) == 1, "expected one inference run with this job ID")
     prefix = roots[0] + "/" if roots[0] else ""
     trial = {}
-    for filename in ("events.jsonl", "receipts.jsonl", "result.json"):
+    for filename in ("events.jsonl", "receipts.jsonl", "result.json", *extra):
         key = prefix + filename
         require(key in files and files[key], "missing " + filename)
         trial[filename] = files[key]
@@ -58,6 +58,7 @@ def check_streams(job, events, receipts):
             require(payload and payload["run_key"] == job, "wrong workload")
         else:
             require(provider == "etrace-pytorch" and "observation" in event, "unexpected provider")
+    closed = set()
     for receipt in receipts:
         require(
             receipt["job"] == job
@@ -65,6 +66,15 @@ def check_streams(job, events, receipts):
             and receipt["provider"] == streams.get(receipt["source"]),
             "receipt identity mismatch",
         )
+        source = receipt["source"]
+        require(
+            source not in closed
+            and type(receipt["closed"]) is bool
+            and all(type(receipt[k]) is int and receipt[k] >= 0 for k in ("sent", "last", "dropped")),
+            "invalid receipt counters or ordering",
+        )
+        if receipt["closed"]:
+            closed.add(source)
     audit = receipt_audit(events, receipts)
     require(
         not audit["receipt_drops"] and not audit["receipt_mismatches"] and not audit["gap_events"],
@@ -110,7 +120,7 @@ def output_targets(events, result):
 
 def capture_inference(directory, stem, job):
     trial, digests = read_trial(directory, stem, job)
-    result = json.loads(trial["result.json"])
+    result = json.loads(trial["result.json"], object_pairs_hook=unique_fields)
     require(
         result["status"] == "PASS"
         and result["mode"] == "etrace"
@@ -150,6 +160,12 @@ def capture_inference(directory, stem, job):
     return {None: events}, metadata, cases
 
 
+def unique_fields(pairs):
+    record = dict(pairs)
+    require(len(record) == len(pairs), "duplicate JSON field")
+    return record
+
+
 def read_stream(data):
     require(data.count(b"\n") <= 20000, "too many rows")
     lines = data.splitlines()
@@ -157,4 +173,4 @@ def read_stream(data):
         len(lines) <= 20000 and all(0 < len(line) <= 65536 for line in lines),
         "invalid datagram size or count",
     )
-    return [json.loads(line) for line in lines]
+    return [json.loads(line, object_pairs_hook=unique_fields) for line in lines]

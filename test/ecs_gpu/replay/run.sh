@@ -17,9 +17,12 @@ builder=${BUILDER:-etrace-cpp-builder}
 image=${CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:24.8}
 version=$(git -C "$repo" rev-parse HEAD)
 mode=${REPLAY_MODE:-all}
-[[ $mode == all || $mode == query || $mode == scale || $mode == fields || $mode == inference ]] || exit 2
-if [[ $mode == inference ]]; then
+[[ $mode == all || $mode == query || $mode == scale || $mode == fields || $mode == inference || $mode == serving || $mode == rdma || $mode == cupti ]] || exit 2
+if [[ $mode == inference || $mode == serving || $mode == cupti ]]; then
     [[ ${REPLAY_ARCHIVE:-} =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}-[01]$ ]] || exit 2
+fi
+if [[ $mode == serving ]]; then
+    [[ ${REPLAY_GATEWAY_SHA256:-} =~ ^[a-f0-9]{64}$ ]] || exit 2
 fi
 test_id="etrace-replay-$(openssl rand -hex 10)"
 volume=${REPLAY_PRIVATE_BUILD:-}
@@ -80,9 +83,23 @@ if [[ $mode != scale ]]; then
              --before-ms "${REPLAY_BEFORE_MS:-210}" --after-ms "${REPLAY_AFTER_MS:-100}")
     if [[ $mode == fields ]]; then
         command+=(--fields)
-    elif [[ $mode == inference ]]; then
+    elif [[ $mode == cupti ]]; then
+        command+=(--cupti-archive "$REPLAY_ARCHIVE")
+        for module in evidence metrics full_proof; do
+            mounts+=(-v "$repo/test/ecs_gpu/$module.py:/support/$module.py:ro")
+        done
+        mounts+=(-e PYTHONPATH=/support)
+    elif [[ $mode == rdma ]]; then
+        command+=(--rdma)
+        mounts+=(-v "$repo/test/ecs_gpu/evidence.py:/support/evidence.py:ro"
+                 -v "$repo/test/ecs_gpu/fabric:/support/fabric:ro" -e PYTHONPATH=/support)
+    elif [[ $mode == inference || $mode == serving ]]; then
         command+=(--inference-archive "$REPLAY_ARCHIVE")
-        mounts+=(-v "$repo/test/ecs_gpu/evidence.py:/support/evidence.py:ro" -e PYTHONPATH=/support)
+        mounts+=(-v "$repo/test/ecs_gpu/evidence.py:/support/evidence.py:ro" -e PYTHONPATH=/support:/sdk)
+        if [[ $mode == serving ]]; then
+            command+=(--gateway-sha256 "$REPLAY_GATEWAY_SHA256")
+            mounts+=(-v "$repo/sdk/framework:/sdk:ro")
+        fi
     fi
     docker run --rm --network "container:$db" --tmpfs /keys:mode=0700 -e CLICKHOUSE_PASSWORD \
         -v "$repo/configs/causality:/configs:ro" "${mounts[@]}" "$builder" \

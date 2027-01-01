@@ -11,10 +11,11 @@ from lab import ROOT as base
 from lab import fetch, ssh
 
 job = sys.argv[1]
-if not re.fullmatch(r"(old|trace|native|fault|retry|restart|recover|eager)(4|8|16)", job):
+if not re.fullmatch(r"(old|trace|native|fault|retry|restart|recover|eager|ring|tree)(4|8|16)", job):
     raise ValueError("unsupported trial")
 w = str(int(re.search(r"[0-9]+$", job).group()) // 2)
 trace = int(not job.startswith(("native", "fault", "retry")))
+algorithm = next((a for a in ("ring", "tree") if job.startswith(a)), None)
 
 
 def expire(*_):
@@ -52,6 +53,8 @@ try:
             cmd = "export INJECT_EXIT=1; " + cmd
         if job.startswith("eager"):
             cmd = "export NCCL_RUNTIME_CONNECT=0; " + cmd
+        if algorithm:
+            cmd = f"export NCCL_ALGO=allreduce:{algorithm}; " + cmd
         children.append(
             subprocess.Popen(
                 ssh(i) + [cmd],
@@ -89,7 +92,10 @@ try:
     rc = [p.wait(timeout=25) for p in children]
     if any(rc) or not all(x["verified"] == int(w) for x in end):
         raise RuntimeError(rc)
-    Path(job + ".json").write_text(json.dumps(dict(start=start, hosts=init, checks=end, exit=rc)))
+    result = dict(start=start, hosts=init, checks=end, exit=rc)
+    if algorithm:
+        result["allreduce_algorithm_request"] = algorithm
+    Path(job + ".json").write_text(json.dumps(result))
 finally:
     for p in children:
         if p.poll() is None:

@@ -556,6 +556,8 @@ bool peer_copy_service(const ResourceView& view, const v1::Event& done, const v1
 }
 
 bool execution_order(const ResourceView& view, const v1::Event& a, const v1::Event& b, const v1::Identity& r) {
+	if (r.kind() == "cuda_external")
+		return checkpoint_gpu_binding(view, a, b, r);
 	if (r.kind() == "nccl_copy_scope")
 		return a.has_activity() && peer_copy_service(view, b, r);
 	if (r.kind() == "communication_progress") {
@@ -591,6 +593,63 @@ struct VectorEdgeSink final : public IEdgeSink {
 };
 
 }  // namespace
+
+ProxyCompletionCheck check_proxy_completion(const Window& window, const v1::Event& ready, const v1::Event& done) {
+	const auto& c = done.collective();
+	const auto& device = c.device();
+	const auto& op = c.operation().name();
+	if (window.incomplete_index || window.incomplete_candidates ||
+	    (op != "AllReduce" && op != "AllGather" && op != "ReduceScatter") ||
+	    c.sequence_namespace() != "nccl_v5:" + op || c.phase() != v1::DEVICE_COMPLETE ||
+	    c.outcome() != v1::SATISFIED || !stable(device) || device.scope() != done.host_id() ||
+	    ready.id().source_instance() != done.id().source_instance() || ready.id().sequence() >= done.id().sequence() ||
+	    !comparable(ready, ready.stamp(), done, done.stamp()) || !same_runtime(ready, done))
+		return {};
+	for (const auto* phase : {&ready, &done}) {
+		const auto& activity = phase->collective();
+		if (phase->provider() != "etrace-nccl" || phase->contract_revision() != 1 ||
+		    phase->stamp().domain() != "unix_proxy" || activity.phase_origin() != "nccl_proxy_callback" ||
+		    activity.rank_space() != v1::RANK_LOCAL || activity.rank() != c.rank() ||
+		    Collectives::key(activity) != Collectives::key(c) || !stable(activity.device()) ||
+		    key(activity.device()) != key(device) || !window.lifecycle_allows(*phase, device) ||
+		    (phase->has_execution_scope() && key(phase->execution_scope().device()) != key(device)))
+			return {};
+	}
+	const auto* token = local_resource(ready, "cuda_external");
+	if (!token || !stable(*token) || token->generation() != 1 || !window.lifecycle_allows(ready, *token))
+		return {};
+	const auto& text = token->opaque_id();
+	uint64_t value = 0;
+	const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+	if (!value || text.front() == '0' || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size())
+		return {};
+	const auto pair = window.events_for_resource(key(*token));
+	if (pair.size() != 2 || !window.scan_candidates(2))
+		return {};
+	const auto* kernel = pair[0] == &ready ? pair[1] : pair[0];
+	const auto* linked = local_resource(*kernel, "cuda_external");
+	if (!linked || !stable(*linked) || key(*linked) != key(*token) || kernel->host_id() != ready.host_id() ||
+	    kernel->provider() != "etrace-cupti" || kernel->activity().activity_kind() != "cuda_nccl_kernel" ||
+	    (kernel->has_execution_scope() && key(kernel->execution_scope().device()) != key(device)) ||
+	    !cuda_collective(window, *kernel, ready, *token) || !window.lifecycle_allows(*kernel, *token) ||
+	    !window.lifecycle_allows(*kernel, device) || window.gaps.contains(kernel->id().source_instance()) ||
+	    !window.contains_interval(*kernel) || kernel->stamp().domain() != "unix" ||
+	    !elapsed(kernel->stamp(), kernel->activity().end()).value_or(0))
+		return {};
+
+	// A channel callback can precede the last GPU threads. Overlap at launch only permits a
+	// contradiction check, never a positive wait or completion proof without sealed coverage.
+	const auto launch = time_range(kernel->stamp());
+	const auto stop = time_range(kernel->activity().end());
+	const auto start = time_range(ready.stamp());
+	const auto finish = time_range(done.stamp());
+	if (!launch || !stop || !start || !finish || launch->earliest > start->latest ||
+	    launch->latest < start->earliest || launch->earliest > stop->latest || stop->latest < finish->earliest)
+		return {};
+	if (stop->earliest <= finish->latest)
+		return {.overlaps = true};
+	return {.early_kernel = launch->latest < stop->earliest ? kernel : nullptr};
+}
 
 void RuleRegistry::register_rule(std::unique_ptr<ICorrelationRule> rule) {
 	if (rule) {

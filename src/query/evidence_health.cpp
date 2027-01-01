@@ -79,6 +79,10 @@ EvidenceHealth diagnosis_health(const causality::v1::Diagnosis& report) {
 	if (report.coverage().conflicting_ids() || has("conflicting_event_ids"))
 		return {"CONFLICT", "Multiple facts claimed the same identity.",
 		        "Inspect the source instance and restart history. Do not merge conflicting observations."};
+	if (has("nccl_proxy_early_completion"))
+		return {"COLLECTIVE_INCOMPLETE", "The NCCL proxy reported completion before the GPU kernel ended.",
+		        "Compare the proxy and CUPTI records for the same launch token. Check clock bounds and "
+		        "use channel-level measurements to investigate waits."};
 	if (has("unbounded_clock_duration") || has("clock_order_conflict") || has("uncertain_clock_duration"))
 		return {"CLOCK_UNKNOWN", "The observed clock bounds cannot establish event order.",
 		        "Compare raw timestamps, calibration epochs and synchronization error on the affected nodes."};

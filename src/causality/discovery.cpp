@@ -196,6 +196,8 @@ DependencyIndex::DependencyIndex(const Window& window) : window_(window) {
 				add(v1::RDMA_COMPLETION);
 			} else if (r.kind() == "cuda_command" && launch(e)) {
 				add(v1::CUDA_SUBMISSION);
+			} else if (r.kind() == "cuda_external" && e.workload_phase().phase() == "CHECKPOINT_WAIT") {
+				add(v1::EXECUTION_ORDER);
 			} else if (r.kind() == "cuda_external" && device_work(e)) {
 				add(v1::CUDA_COLLECTIVE);
 			} else if (r.kind() == "collective_transfer" && e.collective().phase() == v1::DEVICE_READY) {
@@ -562,6 +564,8 @@ std::vector<v1::Dependency> DependencyIndex::discover(const v1::Event& e, std::s
 			if (!find(r, v1::CUDA_SUBMISSION)) {
 				reasons.insert("missing_cuda_submission");
 			}
+		} else if (r.kind() == "cuda_external" && e.activity().activity_kind() == "cuda_kernel") {
+			find(r, v1::EXECUTION_ORDER);
 		} else if (r.kind() == "cuda_external" && phase == v1::DEVICE_READY) {
 			if (!find(r, v1::CUDA_COLLECTIVE)) {
 				reasons.insert("missing_cuda_command");

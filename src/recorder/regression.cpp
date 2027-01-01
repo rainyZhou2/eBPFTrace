@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <map>
 
-#include "causality/solver_policy.h"
 #include "causality/v1/shadow.pb.h"
 #include "core/causality/facts.h"
 #include "platform/digest.h"
@@ -202,7 +201,8 @@ void reproduce(ArchiveWriter& out, const pb::FrameEntry& frame, const std::strin
 	if (lineage)
 		*receipt.mutable_derivation() = *lineage;
 	receipt.set_window_id(id);
-	receipt.set_algorithm_build(std::string(causality::kSolverAlgorithm) + "/" + causality::kExecutionRules);
+	const auto& policy = input.solver_policy();
+	receipt.set_algorithm_build(policy.algorithm_version() + "/" + policy.rule_version());
 	receipt.set_policy_digest(input.manifest().policy_digest());
 	receipt.set_view_version("etrace.result/v1");
 	receipt.set_claimed_scope("unverified_input");

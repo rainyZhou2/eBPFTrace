@@ -72,8 +72,7 @@ Snapshot snapshot(const ArchiveReader& reader, recorder::SealedWindow& sealed, b
                   const causality::SolveBudget& budget) {
 	const auto& w = sealed.input;
 	const auto& policy = w.solver_policy();
-	const bool saved = baseline && (policy.rule_version() != causality::kExecutionRules ||
-	                                policy.algorithm_version() != causality::kSolverAlgorithm);
+	const bool saved = baseline && !causality::supported_archive_policy(w);
 	auto d = saved ? saved_baseline(reader, sealed, budget) : replay(w, {budget});
 	if (d.status() == "FAILED")
 		throw InvalidInput("rule comparison replay failed");

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <limits>
 
+#include "causality/rules.h"
 #include "platform/digest.h"
 
 namespace etrace::causality::detail {
@@ -10,6 +11,11 @@ namespace {
 
 using Op = Collectives::Operation;
 using Group = Collectives::Group;
+
+bool proxy_interval(const v1::Event& event) {
+	return event.stamp().domain() == "unix_proxy" && event.provider() == "etrace-nccl" &&
+	       event.collective().phase_origin() == "nccl_proxy_callback";
+}
 
 const v1::Identity* group_resource(const v1::Event& event) {
 	const auto& c = event.collective();
@@ -358,62 +364,93 @@ bool CollectiveGraph::build(const GateKey& gate_key, Gate& gate, const Group& gr
 	return true;
 }
 
-bool CollectiveGraph::discover(size_t output) {
+void CollectiveGraph::record_early_proxy(const v1::Event& ready, const v1::Event& done, const v1::Event& kernel) {
+	auto& out = result_.diagnosis;
+	reasons_.insert(kEarlyProxy);
+	evidence_.insert(key(ready.id()));
+	evidence_.insert(key(kernel.id()));
+	if (out.evidence_gaps_size() >= kMaxEvidenceGaps)
+		return;
+	v1::EvidenceGap gap;
+	gap.set_code(kEarlyProxy);
+	gap.set_affected_claim("nccl_device_completion");
+	gap.set_begin_ns(time_range(done.stamp())->latest);
+	gap.set_end_ns(time_range(kernel.activity().end())->earliest);
+	*gap.mutable_scope() = done.collective().device();
+	gap.set_recoverability("requires_correction");
+	for (const auto* fact : {&done, &ready, &kernel})
+		*gap.add_evidence_refs() = fact->id();
+	if (window_.admit_witness(v1::Diagnosis::kEvidenceGapsFieldNumber, gap))
+		*out.add_evidence_gaps() = std::move(gap);
+}
+
+CollectiveGraph::Completion CollectiveGraph::discover(size_t output) {
 	const auto& event = *result_.events[output];
 	const auto& c = event.collective();
 	if (c.phase() != v1::DEVICE_COMPLETE)
-		return false;
+		return Completion::unavailable;
 	if (window_.incomplete_index) {
 		reasons_.insert("window_too_large");
-		return false;
+		return Completion::unavailable;
 	}
 	const auto* group = window_.collectives.find(c);
 	if (!group || group->conflict || group->incomplete || group->operation == Op::pair)
-		return false;
+		return Completion::unavailable;
 	const auto op = group->operation;
 	if (op == Op::unknown || ((op == Op::from_root || op == Op::to_root) && !c.operation().has_root())) {
 		reasons_.insert("unverified_collective_semantics");
-		return false;
+		return Completion::unavailable;
 	}
 	if (c.outcome() != v1::SATISFIED || !covered(window_, event)) {
 		reasons_.insert("unverified_collective_completion");
-		return false;
+		return Completion::unavailable;
 	}
 	if ((op == Op::from_root && c.operation().root() == c.rank()) ||
 	    (op == Op::to_root && c.operation().root() != c.rank()))
-		return false;
+		return Completion::unavailable;
 	const bool per_output = op == Op::from_root || op == Op::exchange;
 	auto [it, inserted] =
 	        gates_.try_emplace({Collectives::key(c), per_output ? std::optional(c.rank()) : std::nullopt});
 	auto& gate = it->second;
-	if (inserted && !build(it->first, gate, *group, event)) {
+	const bool built = !inserted || build(it->first, gate, *group, event);
+	const bool proxy = proxy_interval(event);
+	const auto* ready = proxy && op == Op::all ? group->ready(c.rank()) : nullptr;
+	const auto* early = ready && !window_.stopped() && covered(window_, *ready)
+	                            ? check_proxy_completion(window_, *ready, event).early_kernel
+	                            : nullptr;
+	if (early) {
+		gate.early_proxy = true;
+		record_early_proxy(*ready, event, *early);
+	}
+	if (!built) {
+		const auto state = early ? Completion::rejected : Completion::unavailable;
 		gates_.erase(it);
-		return false;
+		return state;
 	}
 	auto& out = result_.diagnosis;
 	const auto& node = out.aggregate_nodes(gate.index);
-	if (!node.complete())
-		return false;
 	const auto& finish = start(event);
 	const auto raw = gate.latest_raw.find({event.host_id(), finish.domain(), finish.calibration_epoch()});
 	// The NCCL proxy stores the midpoint of a callback bracket, not a clock reading of device completion.
-	const bool proxy_interval = finish.domain() == "unix_proxy" && event.provider() == "etrace-nccl" &&
-	                            c.phase_origin() == "nccl_proxy_callback";
-	if (node.maximum_ready_ns() > time_range(finish)->latest ||
-	    (!proxy_interval && raw != gate.latest_raw.end() && raw->second > finish.raw_ns())) {
+	const bool clock_conflict =
+	        node.complete() && (node.maximum_ready_ns() > time_range(finish)->latest ||
+	                            (!proxy && raw != gate.latest_raw.end() && raw->second > finish.raw_ns()));
+	if (clock_conflict)
 		reasons_.insert("clock_order_conflict");
-		return false;
-	}
+	if (early)
+		return Completion::rejected;
+	if (!node.complete() || clock_conflict || window_.stopped())
+		return Completion::unavailable;
 	if (remaining_edges() <= (gate.outputs.empty() ? static_cast<size_t>(node.members_size()) : 0)) {
 		mark_boundary(out, event.id(), "aggregate_edge_budget_exhausted");
-		return false;
+		return Completion::unavailable;
 	}
 	v1::NodeRef ref;
 	ref.set_aggregate_id(node.aggregate_id());
 	if (gate.outputs.empty()) {
 		for (const auto& member : node.members()) {
 			if (window_.interrupted())
-				return false;
+				return Completion::unavailable;
 			const auto* input = window_.find_event(key(member.evidence()));
 			auto [position, fresh] = result_.positions.emplace(key(input->id()), result_.events.size());
 			if (fresh) {
@@ -423,11 +460,11 @@ bool CollectiveGraph::discover(size_t output) {
 			}
 			gate.inputs.push_back(position->second);
 			if (!edge(window_, out, node_ref(result_, position->second), ref))
-				return false;
+				return Completion::unavailable;
 		}
 	}
 	gate.outputs.push_back(output);
-	return edge(window_, out, ref, node_ref(result_, output));
+	return edge(window_, out, ref, node_ref(result_, output)) ? Completion::linked : Completion::unavailable;
 }
 
 void CollectiveGraph::link() {
@@ -439,6 +476,41 @@ void CollectiveGraph::link() {
 		result_.graph[index].prerequisites = std::move(gate.inputs);
 		for (auto output : gate.outputs)
 			result_.graph[output].prerequisites.push_back(index);
+	}
+}
+
+bool CollectiveGraph::compatible_peers(const v1::CollectiveSummary& summary) const {
+	const auto count = static_cast<size_t>(summary.phases_size());
+	if (count > window_.scans_left() || !window_.scan_candidates(count))
+		return false;
+	for (const auto& phase : summary.phases()) {
+		if (window_.interrupted())
+			return false;
+		if (phase.phase() != v1::DEVICE_COMPLETE)
+			continue;
+		const auto* done = window_.find_event(key(phase.evidence()));
+		if (!done)
+			return false;
+		if (reached_.contains(done) || !proxy_interval(*done))
+			continue;
+		const auto* group = window_.collectives.find(done->collective());
+		const auto* ready = group ? group->ready(phase.rank()) : nullptr;
+		if (!ready || !covered(window_, *done) || !covered(window_, *ready) || window_.scans_left() < 2 ||
+		    !check_proxy_completion(window_, *ready, *done).overlaps)
+			return false;
+	}
+	return true;
+}
+
+void CollectiveGraph::check_completion_skew() const {
+	// Summaries include unvisited ranks. Spend only leftover scans on this optional group metric.
+	for (auto& summary : *result_.diagnosis.mutable_collectives()) {
+		const auto& ns = summary.sequence_namespace();
+		if (!summary.has_device_complete_skew() ||
+		    (ns != "nccl_v5:AllReduce" && ns != "nccl_v5:AllGather" && ns != "nccl_v5:ReduceScatter"))
+			continue;
+		if (result_.diagnosis.truncated() || !compatible_peers(summary))
+			summary.clear_device_complete_skew();
 	}
 }
 
@@ -457,6 +529,11 @@ void CollectiveGraph::annotate() {
 		const auto& node = result_.diagnosis.aggregate_nodes(gate.index);
 		auto& summary = *summaries.at(key.first);
 		summary.add_aggregate_ids(node.aggregate_id());
+		if (gate.early_proxy) {
+			summary.set_incomplete(true);
+			summary.clear_device_complete_skew();
+			summary.add_reason_codes(kEarlyProxy);
+		}
 		if (!node.complete()) {
 			summary.set_incomplete(true);
 			summary.add_reason_codes(node.reason());

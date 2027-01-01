@@ -257,6 +257,41 @@ TEST_F(RegressionArchiveTest, ReductionHonorsCancellationAndNeverResealsInvalidP
 	EXPECT_FALSE(fs::exists(destination));
 }
 
+TEST_F(RegressionArchiveTest, OfflineV4ReplayCannotReinterpretCollectivesOrBypassReaderLimits) {
+	auto w = handoff();
+	w.mutable_solver_policy()->set_algorithm_version("graph-v4");
+	causality::seal_snapshot(w, 1000);
+	const auto sealed = w.SerializeAsString();
+	EXPECT_NO_THROW(toolkit::replay(w));
+	EXPECT_EQ(w.SerializeAsString(), sealed);
+	causality::SolveBudget reader;
+	EXPECT_FALSE(causality::restore_solver_policy(w, reader));
+	reader.max_events = 1;
+	EXPECT_THROW(toolkit::replay(w, {reader}), toolkit::Unsupported);
+	for (bool sequence : {false, true}) {
+		auto context = w;
+		auto* event = sequence ? context.add_sequence_context() : context.add_lifecycle_context();
+		event->mutable_collective()->set_phase(fv::DEVICE_COMPLETE);
+		causality::seal_snapshot(context, 1000);
+		EXPECT_THROW(toolkit::replay(context), toolkit::Unsupported);
+	}
+	auto checkpoint = w;
+	checkpoint.mutable_events(0)->mutable_workload_phase()->set_phase("CHECKPOINT_WAIT");
+	checkpoint.mutable_events(0)->add_resources()->set_kind("cuda_external");
+	causality::seal_snapshot(checkpoint, 1000);
+	EXPECT_THROW(toolkit::replay(checkpoint), toolkit::Unsupported);
+	auto explicit_order = w;
+	auto* dep = explicit_order.mutable_events(0)->add_dependencies();
+	dep->set_relation(fv::EXECUTION_ORDER);
+	dep->mutable_resource()->set_kind("cuda_external");
+	causality::seal_snapshot(explicit_order, 1000);
+	EXPECT_THROW(toolkit::replay(explicit_order), toolkit::Unsupported);
+	w.mutable_events(0)->mutable_collective()->set_phase(fv::DEVICE_COMPLETE);
+	EXPECT_THROW(toolkit::replay(w), toolkit::InvalidInput);
+	causality::seal_snapshot(w, 1000);
+	EXPECT_THROW(toolkit::replay(w), toolkit::Unsupported);
+}
+
 TEST_F(RegressionArchiveTest, PreservesWindowAndBindsOptionalReceiptToRawEvidence) {
 	ArchiveReader input(golden);
 	const auto digest = regression(input, path);
@@ -274,6 +309,10 @@ TEST_F(RegressionArchiveTest, PreservesWindowAndBindsOptionalReceiptToRawEvidenc
 	pb::ExplanationIndex index;
 	validation::parse(receipt, get(reader, pb::REPLAY_RECEIPT));
 	validation::parse(index, get(reader, pb::EXPLANATION_INDEX));
+	fv::WindowInput original;
+	validation::parse(original, get(input, pb::WINDOW_INPUT));
+	EXPECT_EQ(receipt.algorithm_build(), original.solver_policy().algorithm_version() + "/" +
+	                                             original.solver_policy().rule_version());
 	EXPECT_EQ(receipt.window_id(), index.window_id());
 	EXPECT_EQ(receipt.policy_digest().size(), 64u);
 	EXPECT_EQ(receipt.normalized_result_digest().size(), 64u);

@@ -83,7 +83,30 @@ void pin_solver_policy(v1::WindowInput& input, const SolveBudget& b) {
 		       std::tie(rhs.host(), rhs.device(), rhs.source());
 	});
 }
-bool restore_solver_policy(const v1::WindowInput& input, SolveBudget& budget) {
+bool supported_archive_policy(const v1::WindowInput& input) {
+	const auto& p = input.solver_policy();
+	if (p.rule_version() != kExecutionRules)
+		return false;
+	if (p.algorithm_version() == kSolverAlgorithm)
+		return true;
+	// V5 reinterprets collective completions and CUDA external correlations.
+	const auto affected = [](const v1::Event& event) {
+		return event.has_collective() ||
+		       std::ranges::any_of(event.resources(), [](const auto& id) { return id.kind() == "cuda_external"; }) ||
+		       std::ranges::any_of(event.dependencies(), [](const auto& dep) {
+			       return dep.relation() == v1::EXECUTION_ORDER && dep.resource().kind() == "cuda_external";
+		       });
+	};
+	return p.algorithm_version() == "graph-v4" && input.has_manifest() &&
+	       std::ranges::none_of(input.events(), affected) &&
+	       std::ranges::none_of(input.lifecycle_context(), affected) &&
+	       std::ranges::none_of(input.sequence_context(), affected);
+}
+
+namespace {
+enum class Reader { current, archive };
+
+bool restore(const v1::WindowInput& input, SolveBudget& budget, Reader reader) {
 	if (!verify_manifest(input))
 		return false;
 	if (!input.has_solver_policy())
@@ -94,7 +117,8 @@ bool restore_solver_policy(const v1::WindowInput& input, SolveBudget& budget) {
 	if (paged && (!input.has_manifest() || count > partition::max_shards * kDeviceSourceLimit ||
 	              count > p.max_events() || p.ByteSizeLong() > p.max_input_bytes()))
 		return false;
-	if (p.rule_version() != kExecutionRules || p.algorithm_version() != kSolverAlgorithm || !p.max_events() ||
+	if ((reader == Reader::current && p.algorithm_version() != kSolverAlgorithm) ||
+	    !supported_archive_policy(input) || !p.max_events() ||
 	    p.max_events() > budget.max_events || !p.max_edges() || p.max_edges() > budget.max_edges ||
 	    !p.max_input_bytes() || p.max_input_bytes() > budget.max_input_bytes || !p.max_result_bytes() ||
 	    p.max_result_bytes() > budget.max_result_bytes || !p.max_branches() ||
@@ -154,5 +178,14 @@ bool restore_solver_policy(const v1::WindowInput& input, SolveBudget& budget) {
 		return false;
 	budget = std::move(b);
 	return true;
+}
+}  // namespace
+
+bool restore_solver_policy(const v1::WindowInput& input, SolveBudget& budget) {
+	return restore(input, budget, Reader::current);
+}
+
+bool restore_archive_policy(const v1::WindowInput& input, SolveBudget& budget) {
+	return restore(input, budget, Reader::archive);
 }
 }  // namespace etrace::causality

@@ -9,6 +9,8 @@ struct Trial;
 
 namespace etrace::causality::detail {
 
+constexpr int kMaxEvidenceGaps = 64;
+
 struct Solved {
 	v1::Diagnosis diagnosis;
 	std::vector<DagNode> graph;

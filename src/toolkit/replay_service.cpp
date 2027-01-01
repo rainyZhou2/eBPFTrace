@@ -48,7 +48,9 @@ facts::Diagnosis replay(const facts::WindowInput& input, ReplayOptions options) 
 	}
 	if (options.preceding)
 		return replay_stages(*options.preceding, input, budget);
-	if (!restore_solver_policy(input, budget))
+	const bool restored = options.impact || options.shadow ? restore_solver_policy(input, budget)
+	                                                       : restore_archive_policy(input, budget);
+	if (!restored)
 		throw Unsupported("unsupported solver policy or budget");
 	if (!options.legacy) {
 		// Imported policies describe the producer, they cannot grant the reader ownership.

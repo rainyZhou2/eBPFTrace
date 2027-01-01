@@ -70,7 +70,12 @@ def main():
         target.write_text(json.dumps(report["target"]))
         run("analyze", "--input", f, "--target", target, code=2)
         derived = json.loads(run("analyze", "--input", f, "--derive", "--target", target))
-        assert derived["derived"] and derived["input_digest"] == report["input_digest"]
+        # The sealed fixture pins graph-v4. A fresh derivation fingerprints the current policy.
+        assert derived["derived"] and not report["derived"]
+        assert report["algorithm"] == "graph-v4" and derived["algorithm"] == "graph-v5"
+        assert derived["rules"] == report["rules"]
+        assert derived["input_digest"] != report["input_digest"]
+        assert derived["policy_digest"] != report["policy_digest"]
         target.write_text("{}")
         run("analyze", "--input", f, "--derive", "--target", target, code=2)
         regression = root / "regression.etrace"
@@ -98,6 +103,9 @@ def main():
         assert not reruled.exists()
         changed = json.loads(run(*rule_args, "--rules", report["rules"], "--reason", "validation"))
         assert changed["derivation"]["parent_window_digest"] == report["window_digest"]
+        current = json.loads(run("analyze", "--input", reruled))
+        assert current["policy_digest"] == derived["policy_digest"]
+        assert current["input_digest"] == derived["input_digest"]
         target.write_text(json.dumps(report["target"]))
         invalid = root / "invalid.etrace"
         run("export", "--input", f, "--format", "negative-archive", "--remove-evidence", target,

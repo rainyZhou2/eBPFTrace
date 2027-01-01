@@ -113,6 +113,7 @@ etrace_library(etrace_causality
           src/core/causality/requirements.cpp src/core/causality/epoch_ledger.cpp
           src/core/causality/rolling_budget.cpp src/core/causality/admission_plan.cpp
           src/causality/workload_graph.cpp src/causality/solver_policy.cpp src/causality/incremental.cpp src/causality/report.cpp src/causality/replay.cpp src/causality/replay_evidence.cpp src/causality/window.cpp src/causality/rules.cpp src/causality/discovery.cpp src/causality/collective_graph.cpp src/causality/resource_graph.cpp
+          src/causality/checkpoint_gpu.cpp
           src/causality/partition/frontier.cpp src/causality/partition/run.cpp
           src/causality/partition/window_graph.cpp src/causality/partition/shard.cpp src/causality/partition/execution.cpp src/causality/partition/components.cpp src/causality/partition/collective_reduction.cpp src/causality/partition/invalidation.cpp
           src/causality/manifest.cpp src/causality/stage_replay.cpp src/causality/interval_bounds.cpp src/causality/engine.cpp src/causality/impact.cpp src/causality/impact_delay.cpp

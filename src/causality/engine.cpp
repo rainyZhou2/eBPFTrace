@@ -318,9 +318,13 @@ static void build_graph(Solved& result, const Window& window, const v1::WindowIn
 		    (event.has_execution() && event.execution().kind() == v1::TARGET_BOUNDARY && i != 0)) {
 			result.calibrated_dag_replayable = false;
 		}
-		const bool gated = aggregates.discover(i);
+		const auto completion = aggregates.discover(i);
 		if (window.stopped())
 			return;
+		// A contradicted completion cannot fall back to a cached, explicit or rank-local phase edge.
+		if (completion == CollectiveGraph::Completion::rejected)
+			continue;
+		const bool gated = completion == CollectiveGraph::Completion::linked;
 		const auto remaining = aggregates.remaining_edges();
 		const auto* cached = cache && !event.has_workload_phase() && event.collective().bridge_id().empty()
 		                             ? cache->lookup(event)
@@ -586,6 +590,7 @@ static void build_graph(Solved& result, const Window& window, const v1::WindowIn
 		out.clear_peer_partition_impact_ns();
 		out.clear_peer_partition_impact_upper_ns();
 	}
+	aggregates.check_completion_skew();
 	finish_report(result, window, path, evidence, reasons, budget);
 }
 
@@ -614,8 +619,10 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 		return solved;
 	size_t remaining = budget.max_result_bytes - std::min(budget.max_result_bytes, out.ByteSizeLong());
 	for (const auto& reason : out.unknown_reasons()) {
-		if (out.evidence_gaps_size() >= 64 || reason.size() > 128)
+		if (out.evidence_gaps_size() >= kMaxEvidenceGaps || reason.size() > 128)
 			break;
+		if (std::ranges::any_of(out.evidence_gaps(), [&](const auto& gap) { return gap.code() == reason; }))
+			continue;
 		v1::EvidenceGap gap;
 		gap.set_code(reason);
 		gap.set_affected_claim(impact ? "downstream_impact" : "critical_path");
@@ -640,6 +647,7 @@ Solved build(const v1::WindowInput& input, const SolveBudget& budget, GraphCache
 			*gap.add_evidence_refs() = plan.capability_evidence();
 			break;
 		}
+		// Preserve the v4 fallback gap allowance for byte-stable replay of bounded archives.
 		const auto size = gap.ByteSizeLong() + 8;
 		if (remaining < size)
 			break;

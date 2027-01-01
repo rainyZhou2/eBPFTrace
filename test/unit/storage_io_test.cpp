@@ -8,6 +8,7 @@
 #include "causality/impact.h"
 #include "causality/incremental.h"
 #include "core/causality/facts.h"
+#include "platform/digest.h"
 
 namespace etrace::causality {
 namespace {
@@ -590,6 +591,162 @@ TEST(StorageIO, CheckpointOverlapUsesCriticalPathNotSum) {
 	IncrementalDag dag({{100, {}}, {70, {}}, {60, {}}, {0, {0, 1, 2}}, {80, {}}, {0, {3, 4}}, {20, {5}}}, 6);
 	EXPECT_EQ(dag.duration(), 120U);
 	EXPECT_EQ(dag.replay({{0, 50}}), 100U);
+}
+
+class CheckpointGpu : public testing::Test, public StorageTrace {
+protected:
+	static void at(v1::ClockStamp& stamp, uint64_t ns) {
+		stamp.set_domain("unix");
+		stamp.set_calibration_epoch(1);
+		stamp.set_raw_ns(ns);
+		stamp.set_normalized_ns(ns);
+		stamp.set_uncertainty_ns(0);
+	}
+
+	void SetUp() override {
+		join(replica("a", 90));
+		for (auto& event : *input.mutable_events()) {
+			event.set_capture_ref("capture");
+			at(*event.mutable_stamp(), event.stamp().raw_ns());
+			if (event.storage_io().has_end())
+				at(*event.mutable_storage_io()->mutable_end(), event.storage_io().end().raw_ns());
+		}
+		auto& consume = *input.mutable_events(3);
+		at(*consume.mutable_storage_io()->mutable_join_begin(), 100);
+		auto& wait = *input.add_events();
+		wait = consume;
+		wait.clear_resources();
+		wait.set_provider("etrace-workload");
+		wait.mutable_id()->set_source_instance("wait");
+		at(*wait.mutable_stamp(), 100);
+		auto& w = *wait.mutable_workload_phase();
+		w.set_workload_kind("training");
+		w.set_phase("CHECKPOINT_WAIT");
+		w.set_measurement_scope("training");
+		w.set_engine_version("storage-v1");
+		w.set_engine_epoch(1);
+		w.set_global_step(7);
+		w.set_rank(0);
+		w.set_run_key("job");
+		w.set_unit_key(sha256_hex(R"(["checkpoint","shard",1])"));
+		w.set_attempt(1);
+		w.set_result(v1::SATISFIED);
+		*w.mutable_boundary_ref() = consume.id();
+		*w.mutable_end() = consume.stamp();
+		const std::string uuid(32, 'd');
+		const std::string context = std::string(32, 'a') + ":22";
+		const std::string stream = context + ":4";
+		*wait.add_resources() = identity("cuda_external", "123", "trainer");
+		*wait.add_resources() = identity("checkpoint_gpu", uuid, "trainer");
+		*wait.add_resources() = identity("checkpoint_process", "boot:6:77", "trainer");
+		*wait.add_resources() = identity("checkpoint_stream", stream, "trainer");
+		auto& kernel = *input.add_events();
+		kernel = consume;
+		kernel.clear_capture_ref();
+		kernel.clear_resources();
+		kernel.set_provider("etrace-cupti");
+		kernel.mutable_id()->set_source_instance("device");
+		at(*kernel.mutable_stamp(), 160);
+		auto& activity = *kernel.mutable_activity();
+		activity.set_activity_kind("cuda_kernel");
+		activity.set_stream_sequence(1);
+		activity.set_predecessors_complete(true);
+		at(*activity.mutable_end(), 180);
+		auto& scope = *kernel.mutable_execution_scope();
+		scope.set_host_boot_id("boot");
+		scope.set_host_tgid(20);
+		scope.set_namespace_tgid(6);
+		scope.set_pid_namespace(77);
+		*scope.mutable_process() = identity("process", "boot:20", "trainer");
+		*scope.mutable_device() = identity("gpu", uuid, "trainer");
+		*scope.mutable_physical_device() = scope.device();
+		*scope.mutable_context() = identity("cuda_context", context, "trainer");
+		*scope.mutable_stream() = identity("cuda_stream", stream, "trainer");
+		*kernel.mutable_actor() = scope.stream();
+		for (const auto* id : {&scope.device(), &scope.context(), &scope.stream(), &wait.resources(0)})
+			*kernel.add_resources() = *id;
+		*input.mutable_target() = kernel.id();
+		for (const auto& event : input.events())
+			ASSERT_TRUE(valid(event)) << event.DebugString();
+	}
+
+	static bool linked(const v1::Diagnosis& d) {
+		return std::ranges::any_of(d.edges(), [](const auto& edge) {
+			return edge.grade() == v1::SEMANTIC && edge.relation() == v1::EXECUTION_ORDER &&
+			       edge.prerequisite().source_instance() == "wait" &&
+			       edge.dependent().source_instance() == "device";
+		});
+	}
+};
+
+TEST_F(CheckpointGpu, DiscoversTheJoinedFutureOfOneTaggedLaunch) {
+	const auto report = solve(input);
+	ASSERT_TRUE(linked(report)) << report.DebugString();
+	EXPECT_EQ(report.status(), "COMPLETE") << report.DebugString();
+	EXPECT_EQ(report.edges_size(), 5);
+	EXPECT_FALSE(report.has_peer_gpu_impact_ns());
+}
+
+TEST_F(CheckpointGpu, RejectsAmbiguousAndRecycledLaunches) {
+	for (int i = 0; i < 16; ++i) {
+		auto copy = input;
+		auto& wait = *copy.mutable_events(4);
+		auto& kernel = *copy.mutable_events(5);
+		switch (i) {
+			case 0:
+				wait.mutable_resources(2)->set_generation(2);
+				break;
+			case 1:
+				wait.mutable_resources(3)->set_generation(2);
+				break;
+			case 2:
+				wait.mutable_resources(1)->set_opaque_id(std::string(32, 'f'));
+				break;
+			case 3:
+				*wait.add_resources() = wait.resources(0);
+				break;
+			case 4:
+				*copy.add_events() = kernel;
+				copy.mutable_events(6)->mutable_id()->set_sequence(2);
+				break;
+			case 5:
+				kernel.mutable_stamp()->set_uncertainty_ns(40);
+				break;
+			case 6:
+				copy.mutable_events(3)->mutable_storage_io()->set_joined(false);
+				break;
+			case 7:
+				wait.mutable_workload_phase()->set_unit_key("different");
+				break;
+			case 8:
+				wait.clear_resources();
+				break;
+			case 9:
+				kernel.mutable_activity()->set_launch_instance(5);
+				break;
+			case 10:
+				wait.set_capture_ref("unrelated");
+				break;
+			case 11:
+				wait.mutable_resources(0)->set_opaque_id("0");
+				kernel.mutable_resources(3)->set_opaque_id("0");
+				break;
+			case 12:
+				wait.mutable_workload_phase()->mutable_end()->set_normalized_ns(106);
+				break;
+			case 13:
+				copy.mutable_events(3)->mutable_stamp()->set_uncertainty_ns(80);
+				break;
+			case 14:
+				copy.mutable_events(2)->set_capture_ref("other-capture");
+				break;
+			case 15:
+				kernel.mutable_execution_scope()->mutable_context()->set_generation(2);
+				kernel.mutable_resources(1)->set_generation(2);
+				break;
+		}
+		EXPECT_FALSE(linked(solve(copy))) << i;
+	}
 }
 
 }  // namespace

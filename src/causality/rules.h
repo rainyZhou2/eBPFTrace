@@ -26,6 +26,13 @@ enum class LinuxObservation {
 uint64_t peer_copy_bytes(const v1::Event& event, bool sending);
 LinuxObservation linux_observation(const v1::Event& event);
 const v1::Identity* local_resource(const v1::Event& event, std::string_view kind);
+struct ProxyCompletionCheck {
+	const v1::Event* early_kernel = nullptr;
+	bool overlaps = false;
+};
+ProxyCompletionCheck check_proxy_completion(const Window& window, const v1::Event& ready, const v1::Event& done);
+bool checkpoint_gpu_binding(const ResourceView& view, const v1::Event& wait, const v1::Event& kernel,
+                            const v1::Identity& token);
 
 class RuleRegistry {
 public:

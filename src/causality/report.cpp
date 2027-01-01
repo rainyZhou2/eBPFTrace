@@ -386,6 +386,10 @@ size_t proof_bytes(const v1::Diagnosis& out) {
 	add(D::kEdgesFieldNumber, out.edges());
 	add(D::kAggregateEdgesFieldNumber, out.aggregate_edges());
 	add(D::kAggregateNodesFieldNumber, out.aggregate_nodes());
+	// Only a contradiction with event witnesses is proof. Generic recovery hints are result metadata.
+	for (const auto& gap : out.evidence_gaps())
+		if (gap.code() == kEarlyProxy)
+			total += witness_size(D::kEvidenceGapsFieldNumber, gap);
 	add(D::kCollectivesFieldNumber, out.collectives());
 	add(D::kWaitCyclesFieldNumber, out.wait_cycles());
 	add(D::kClaimsFieldNumber, out.claims());

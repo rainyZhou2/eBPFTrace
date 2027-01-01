@@ -79,6 +79,64 @@ protected:
 		resource->set_generation(1);
 		resource->set_scope(event.job_id());
 	}
+
+	void proxy_capture() {
+		auto& ready = phase(0, v1::DEVICE_READY, 2, "AllReduce");
+		phase(1, v1::DEVICE_READY, 2, "AllReduce");
+		auto& done = phase(0, v1::DEVICE_COMPLETE, 2, "AllReduce");
+		for (auto& event : *input.mutable_events()) {
+			event.set_provider("etrace-nccl");
+			event.set_contract_revision(1);
+			event.mutable_id()->set_source_instance(event.host_id() + "-nccl");
+			event.mutable_stamp()->set_domain("unix_proxy");
+			event.mutable_stamp()->set_uncertainty_ns(10);
+			auto* c = event.mutable_collective();
+			c->set_rank_space(v1::RANK_LOCAL);
+			c->set_phase_origin("nccl_proxy_callback");
+			c->set_sequence_namespace("nccl_v5:AllReduce");
+			if (c->phase() == v1::DEVICE_READY)
+				c->clear_outcome();
+			auto* device = c->mutable_device();
+			device->set_kind("gpu");
+			device->set_scope(event.host_id());
+			device->set_opaque_id("GPU-0");
+			device->set_generation(3);
+		}
+		done.mutable_id()->set_sequence(2);
+		*input.mutable_target() = done.id();
+		auto* token = ready.add_resources();
+		token->set_kind("cuda_external");
+		token->set_scope(ready.host_id());
+		token->set_opaque_id("123");
+		token->set_generation(1);
+		auto& kernel = *input.add_events();
+		kernel.set_schema_version(1);
+		kernel.set_job_id(input.job_id());
+		kernel.set_provider("etrace-cupti");
+		kernel.set_host_id(ready.host_id());
+		kernel.mutable_id()->set_source_instance("activities");
+		kernel.mutable_id()->set_sequence(1);
+		*kernel.add_resources() = *token;
+		*kernel.add_resources() = ready.collective().device();
+		*kernel.mutable_stamp() = ready.stamp();
+		kernel.mutable_stamp()->set_domain("unix");
+		auto& activity = *kernel.mutable_activity();
+		activity.set_activity_kind("cuda_nccl_kernel");
+		activity.set_predecessors_complete(true);
+		*activity.mutable_end() = kernel.stamp();
+		activity.mutable_end()->set_raw_ns(50021);
+		activity.mutable_end()->set_normalized_ns(50021);
+	}
+
+	v1::Event& other_completion() {
+		auto& other = *input.add_events();
+		other = input.events(2);
+		other.set_host_id("h1");
+		other.mutable_id()->set_source_instance(input.events(1).id().source_instance());
+		other.mutable_collective()->set_rank(1);
+		other.mutable_collective()->mutable_device()->set_scope("h1");
+		return other;
+	}
 };
 
 TEST_F(CollectiveGraphTest, ReverseAttributionAuthenticatesEveryInputOfTheReplayedGate) {
@@ -999,6 +1057,282 @@ TEST_F(CollectiveGraphTest, NcclProxyMidpointsDoNotOrderOverlappingObservations)
 	EXPECT_TRUE(local.aggregate_edges().empty());
 }
 
+TEST_F(CollectiveGraphTest, NcclProxyEarlyCompletionPreservesBothClockAndKernelEvidence) {
+	proxy_capture();
+	auto& late = *input.mutable_events(1)->mutable_stamp();
+	late.set_raw_ns(60000);
+	late.set_normalized_ns(60000);
+	auto* dependency = input.mutable_events(2)->add_dependencies();
+	dependency->set_relation(v1::COLLECTIVE_PHASE);
+	*dependency->mutable_prerequisite() = input.events(0).id();
+	*dependency->mutable_resource() = input.events(0).resources(0);
+	const auto raw = input.SerializeAsString();
+	const auto report = solve(input);
+	EXPECT_EQ(input.SerializeAsString(), raw);
+	EXPECT_EQ(report.status(), "PARTIAL");
+	EXPECT_EQ(std::ranges::count(report.unknown_reasons(), "clock_order_conflict"), 1);
+	EXPECT_EQ(std::ranges::count(report.unknown_reasons(), "nccl_proxy_early_completion"), 1);
+	EXPECT_TRUE(report.aggregate_edges().empty());
+	EXPECT_TRUE(std::ranges::none_of(report.edges(), [](const auto& e) { return e.grade() == v1::SEMANTIC; }));
+	ASSERT_EQ(report.aggregate_nodes_size(), 1);
+	EXPECT_TRUE(report.aggregate_nodes(0).complete());
+	ASSERT_EQ(report.collectives_size(), 1);
+	EXPECT_TRUE(report.collectives(0).incomplete());
+	EXPECT_TRUE(report.root_candidates().empty());
+	EXPECT_FALSE(report.has_peer_gpu_impact_ns());
+	EXPECT_FALSE(report.has_critical_path_delay_ns());
+	const auto& gaps = report.evidence_gaps();
+	auto matches = [](const auto& gap) { return gap.code() == "nccl_proxy_early_completion"; };
+	ASSERT_EQ(std::ranges::count_if(gaps, matches), 1);
+	const auto& gap = *std::ranges::find_if(gaps, matches);
+	EXPECT_EQ(key(gap.scope()), key(input.events(0).collective().device()));
+	EXPECT_EQ(gap.begin_ns(), 50010);
+	EXPECT_EQ(gap.end_ns(), 50011);
+	ASSERT_EQ(gap.evidence_refs_size(), 3);
+	for (auto index : {0, 2, 3}) {
+		const auto id = key(input.events(index).id());
+		auto exact = [&](const auto& ref) { return key(ref) == id; };
+		EXPECT_EQ(std::ranges::count_if(gap.evidence_refs(), exact), 1);
+		EXPECT_EQ(std::ranges::count_if(report.evidence_refs(), exact), 1);
+	}
+	std::reverse(input.mutable_events()->begin(), input.mutable_events()->end());
+	EXPECT_EQ(solve(input).SerializeAsString(), report.SerializeAsString());
+}
+
+TEST_F(CollectiveGraphTest, NcclProxyUsesStrictDisjointBoundsOnEachReplay) {
+	proxy_capture();
+	IncrementalSolver solver;
+	auto& end = *input.mutable_events(3)->mutable_activity()->mutable_end();
+	for (uint64_t uncertainty : {11, 10, 12}) {
+		end.set_uncertainty_ns(uncertainty);
+		input.set_revision(input.revision() + 1);
+		const auto report = solver.solve(input);
+		EXPECT_EQ(report.SerializeAsString(), solve(input).SerializeAsString());
+		const bool early = uncertainty == 10;
+		EXPECT_EQ(report.aggregate_edges_size(), early ? 0 : 3);
+		EXPECT_EQ(std::ranges::count(report.unknown_reasons(), "nccl_proxy_early_completion"), early);
+		EXPECT_EQ(report.status(), early ? "PARTIAL" : "COMPLETE");
+		EXPECT_FALSE(report.has_peer_gpu_impact_ns());
+	}
+}
+
+TEST_F(CollectiveGraphTest, NcclProxyRejectsAmbiguousOrForeignKernelEvidence) {
+	proxy_capture();
+	auto reject = [&](auto change) {
+		auto copy = input;
+		change(copy);
+		const auto report = solve(copy);
+		EXPECT_EQ(std::ranges::count(report.unknown_reasons(), "nccl_proxy_early_completion"), 0);
+	};
+	reject([](auto& w) {
+		auto& second = *w.add_events();
+		second = w.events(3);
+		second.mutable_id()->set_sequence(2);
+	});
+	reject([](auto& w) { *w.mutable_events(0)->add_resources() = w.events(0).resources(1); });
+	reject([](auto& w) { *w.mutable_events(3)->add_resources() = w.events(3).resources(1); });
+	reject([](auto& w) { w.mutable_events(3)->mutable_resources(1)->set_generation(4); });
+	reject([](auto& w) { w.mutable_events(3)->mutable_resources(0)->set_partial(true); });
+	reject([](auto& w) { w.mutable_events(3)->set_host_id("h1"); });
+	reject([](auto& w) { w.mutable_events(3)->set_provider("other"); });
+	reject([](auto& w) { w.mutable_events(3)->mutable_activity()->set_activity_kind("cuda_kernel"); });
+	reject([](auto& w) { w.mutable_events(3)->mutable_activity()->mutable_end()->set_calibration_epoch(2); });
+	reject([](auto& w) { w.mutable_events(3)->mutable_stamp()->set_normalized_ns(310); });
+	reject([](auto& w) { w.mutable_events(0)->set_contract_revision(0); });
+	reject([](auto& w) { w.mutable_events(0)->mutable_collective()->set_phase_origin("host_callback"); });
+	reject([](auto& w) { w.mutable_events(0)->mutable_id()->set_source_instance("other"); });
+	reject([](auto& w) { w.mutable_events(2)->mutable_collective()->mutable_device()->set_generation(4); });
+	reject([](auto& w) { w.set_targeted_slice(true); });
+}
+
+TEST_F(CollectiveGraphTest, NcclProxyRequiresConsistentScopeWhenPresent) {
+	proxy_capture();
+	auto& scope = *input.mutable_events(0)->mutable_execution_scope();
+	scope.set_host_boot_id("boot");
+	scope.set_host_tgid(7);
+	scope.set_namespace_tgid(7);
+	scope.set_pid_namespace(1);
+	auto& process = *scope.mutable_process();
+	process.set_kind("process");
+	process.set_scope("h0");
+	process.set_opaque_id("boot:7");
+	process.set_generation(1);
+	*scope.mutable_device() = input.events(0).collective().device();
+	*input.mutable_events(2)->mutable_execution_scope() = scope;
+	auto conflicts = [&] {
+		const auto report = solve(input);
+		EXPECT_EQ(report.coverage().rejected_events(), 0u);
+		return std::ranges::count(report.unknown_reasons(), "nccl_proxy_early_completion");
+	};
+	EXPECT_EQ(conflicts(), 0);
+	auto& kernel = *input.mutable_events(3)->mutable_execution_scope();
+	kernel = scope;
+	*kernel.mutable_physical_device() = scope.device();
+	EXPECT_EQ(conflicts(), 1);
+	kernel.mutable_process()->set_generation(2);
+	EXPECT_EQ(conflicts(), 0);
+}
+
+TEST_F(CollectiveGraphTest, NcclProxyLocalContradictionSurvivesMissingRemoteReady) {
+	proxy_capture();
+	input.mutable_events()->DeleteSubrange(1, 1);
+	const auto report = solve(input);
+	EXPECT_EQ(report.status(), "PARTIAL");
+	EXPECT_EQ(std::ranges::count(report.unknown_reasons(), "missing_device_ready"), 1);
+	EXPECT_EQ(std::ranges::count(report.unknown_reasons(), "nccl_proxy_early_completion"), 1);
+	EXPECT_TRUE(report.aggregate_edges().empty());
+	EXPECT_TRUE(std::ranges::none_of(report.edges(), [](const auto& e) { return e.grade() == v1::SEMANTIC; }));
+}
+
+TEST_F(CollectiveGraphTest, NcclProxyDoesNotPublishSkewFromAnUnvisitedEarlyPeer) {
+	proxy_capture();
+	*input.mutable_target() = other_completion().id();
+	const auto report = solve(input);
+	ASSERT_EQ(report.status(), "COMPLETE") << report.DebugString();
+	ASSERT_EQ(report.collectives_size(), 1);
+	EXPECT_TRUE(report.collectives(0).has_device_ready_skew());
+	EXPECT_FALSE(report.collectives(0).has_device_complete_skew());
+	EXPECT_TRUE(report.evidence_gaps().empty());
+	ASSERT_EQ(report.aggregate_edges_size(), 3);
+	EXPECT_EQ(key(report.aggregate_edges(2).dependent().event()), key(input.target()));
+	EXPECT_EQ(report.aggregate_edges(2).grade(), v1::SEMANTIC);
+
+	input.mutable_events(3)->mutable_activity()->mutable_end()->set_uncertainty_ns(11);
+	const auto compatible = solve(input);
+	ASSERT_EQ(compatible.status(), "COMPLETE");
+	ASSERT_EQ(compatible.collectives_size(), 1);
+	EXPECT_TRUE(compatible.collectives(0).has_device_complete_skew());
+	ASSERT_GT(compatible.candidate_scans(), 0u);
+	SolveBudget budget;
+	budget.max_candidate_scans = compatible.candidate_scans() - 1;
+	const auto limited = solve(input, budget);
+	ASSERT_EQ(limited.status(), "COMPLETE");
+	EXPECT_FALSE(limited.truncated());
+	EXPECT_LE(limited.candidate_scans(), budget.max_candidate_scans);
+	ASSERT_EQ(limited.collectives_size(), 1);
+	EXPECT_FALSE(limited.collectives(0).has_device_complete_skew());
+	EXPECT_EQ(limited.aggregate_edges_size(), 3);
+}
+
+TEST_F(CollectiveGraphTest, NcclProxyRequiresCanonicalExternalTokensOnBothSides) {
+	proxy_capture();
+	auto conflicts = [&](const char* token, uint64_t generation) {
+		auto* ready = input.mutable_events(0)->mutable_resources(1);
+		auto* kernel = input.mutable_events(3)->mutable_resources(0);
+		for (auto* id : {ready, kernel}) {
+			id->set_opaque_id(token);
+			id->set_generation(generation);
+		}
+		const auto report = solve(input);
+		EXPECT_EQ(report.coverage().rejected_events(), 0u);
+		return std::ranges::count(report.unknown_reasons(), "nccl_proxy_early_completion");
+	};
+	for (const char* token : {"0", "00123", "+123", "-123", "123a", "18446744073709551616"}) {
+		SCOPED_TRACE(token);
+		EXPECT_EQ(conflicts(token, 1), 0);
+	}
+	EXPECT_EQ(conflicts("123", 2), 0);
+	EXPECT_EQ(conflicts("18446744073709551615", 1), 1);
+}
+
+TEST_F(CollectiveGraphTest, NcclProxyCannotUseALocalEdgeWhenTheAggregateDoesNotFit) {
+	proxy_capture();
+	for (bool explicit_edge : {false, true}) {
+		SCOPED_TRACE(explicit_edge);
+		if (explicit_edge) {
+			auto* binding = input.mutable_events(2)->add_dependencies();
+			binding->set_relation(v1::COLLECTIVE_PHASE);
+			*binding->mutable_prerequisite() = input.events(0).id();
+			*binding->mutable_resource() = input.events(0).resources(0);
+		}
+		SolveBudget events;
+		events.max_events = input.events_size();
+		SolveBudget edges;
+		edges.max_edges = 2;
+		for (const auto& budget : {events, edges}) {
+			auto result = solve(input, budget);
+			EXPECT_EQ(result.status(), "PARTIAL");
+			EXPECT_TRUE(result.truncated());
+			EXPECT_TRUE(result.aggregate_edges().empty());
+			EXPECT_EQ(std::ranges::count(result.unknown_reasons(), "nccl_proxy_early_completion"), 1);
+			EXPECT_TRUE(std::ranges::none_of(result.edges(), [](const auto& e) {
+				return e.grade() == v1::SEMANTIC;
+			}));
+			for (auto index : {0, 2, 3})
+				EXPECT_EQ(std::ranges::count_if(result.evidence_refs(), [&](const auto& ref) {
+					return key(ref) == key(input.events(index).id());
+				}), 1);
+		}
+	}
+}
+
+TEST_F(CollectiveGraphTest, NcclProxyCountsContradictionProofButNotOperationalGapMetadata) {
+	proxy_capture();
+	auto report = solve(input);
+	ASSERT_GE(report.evidence_gaps_size(), 2);
+	v1::Diagnosis proof;
+	*proof.mutable_collectives() = report.collectives();
+	*proof.mutable_aggregate_nodes() = report.aggregate_nodes();
+	*proof.mutable_critical_path() = report.critical_path();
+	for (const auto& gap : report.evidence_gaps())
+		if (gap.code() == "nccl_proxy_early_completion")
+			*proof.add_evidence_gaps() = gap;
+	ASSERT_EQ(proof.evidence_gaps_size(), 1);
+	const auto bytes = proof.ByteSizeLong();
+	ASSERT_EQ(report.witness_bytes(), bytes);
+	SolveBudget budget;
+	budget.max_witness_bytes = bytes;
+	EXPECT_EQ(solve(input, budget).SerializeAsString(), report.SerializeAsString());
+	v1::Diagnosis scratch;
+	Window window(input, budget, scratch);
+	detail::bound_report(report, window, budget, nullptr);
+	EXPECT_FALSE(report.truncated());
+	EXPECT_EQ(report.witness_bytes(), bytes);
+	for (size_t limit : {bytes - 1, size_t{0}}) {
+		budget.max_witness_bytes = limit;
+		const auto partial = solve(input, budget);
+		EXPECT_TRUE(partial.truncated());
+		EXPECT_LE(partial.witness_bytes(), limit);
+		EXPECT_LE(partial.ByteSizeLong(), budget.max_result_bytes);
+		EXPECT_EQ(std::ranges::count(partial.unknown_reasons(), "witness_byte_budget_exhausted"), 1);
+		EXPECT_TRUE(std::ranges::none_of(partial.evidence_gaps(), [](const auto& gap) {
+			return gap.code() == "nccl_proxy_early_completion";
+		}));
+	}
+}
+
+TEST_F(CollectiveGraphTest, NcclProxyLimitsLookupsAndPreservesIndependentOutputs) {
+	proxy_capture();
+	auto& other = other_completion();
+	SolveBudget budget;
+	budget.max_candidate_scans = 4;
+	detail::Solved result;
+	Window window(input, budget, result.diagnosis);
+	std::set<const v1::Event*> reached;
+	std::set<EventKey> evidence;
+	std::set<std::string> reasons;
+	result.events = {&input.events(2), &other};
+	result.graph.resize(2);
+	detail::CollectiveGraph graph(window, budget, result, reached, evidence, reasons);
+	EXPECT_EQ(graph.discover(0), detail::CollectiveGraph::Completion::rejected);
+	EXPECT_EQ(graph.discover(1), detail::CollectiveGraph::Completion::linked);
+	graph.link();
+	EXPECT_EQ(window.candidate_scans(), 4u);
+	EXPECT_TRUE(result.graph[0].prerequisites.empty());
+	EXPECT_EQ(result.graph[1].prerequisites.size(), 1u);
+	EXPECT_EQ(result.diagnosis.aggregate_edges_size(), 3);
+	EXPECT_EQ(result.diagnosis.evidence_gaps_size(), 1);
+	budget.max_candidate_scans = 3;
+	detail::Solved limited;
+	Window sliced(input, budget, limited.diagnosis);
+	limited.events.push_back(&input.events(2));
+	detail::CollectiveGraph bounded(sliced, budget, limited, reached, evidence, reasons);
+	EXPECT_EQ(bounded.discover(0), detail::CollectiveGraph::Completion::unavailable);
+	EXPECT_EQ(sliced.limit_reason(), "candidate_scan_budget_exhausted");
+	EXPECT_TRUE(limited.diagnosis.aggregate_edges().empty());
+	EXPECT_TRUE(limited.diagnosis.evidence_gaps().empty());
+}
+
 TEST_F(CollectiveGraphTest, MultipleConsumersShareOneZeroDurationGate) {
 	constexpr uint32_t size = 32;
 	for (uint32_t rank = 0; rank < size; ++rank) {
@@ -1022,7 +1356,7 @@ TEST_F(CollectiveGraphTest, MultipleConsumersShareOneZeroDurationGate) {
 	}
 	detail::CollectiveGraph graph(window, budget, result, reached, evidence, reasons);
 	for (size_t i = 0; i < size; ++i)
-		EXPECT_TRUE(graph.discover(i));
+		EXPECT_EQ(graph.discover(i), detail::CollectiveGraph::Completion::linked);
 	graph.link();
 	EXPECT_TRUE(reasons.empty());
 	EXPECT_EQ(result.diagnosis.aggregate_nodes_size(), 1);

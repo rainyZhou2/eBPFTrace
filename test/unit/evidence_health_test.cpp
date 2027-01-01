@@ -7,6 +7,19 @@ namespace etrace::query {
 namespace {
 namespace v1 = causality::v1;
 
+TEST(EvidenceHealth, ContradictedNcclCompletionExplainsClockConflict) {
+	v1::Diagnosis report;
+	report.set_status("PARTIAL");
+	for (const auto* reason : {"clock_order_conflict", "incomplete_collective", "nccl_proxy_early_completion"})
+		report.add_unknown_reasons(reason);
+	const auto health = diagnosis_health(report);
+	EXPECT_EQ(health.state, "COLLECTIVE_INCOMPLETE");
+	EXPECT_NE(health.summary.find("NCCL"), std::string_view::npos);
+	EXPECT_NE(health.action.find("CUPTI"), std::string_view::npos);
+	report.set_truncated(true);
+	EXPECT_EQ(diagnosis_health(report).state, "TRUNCATED");
+}
+
 TEST(EvidenceHealth, FreshnessUsesFullIntervalAndSeparatesInactiveSources) {
 	constexpr int64_t now = 100'000'000'000;
 	v1::Event event;

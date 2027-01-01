@@ -1152,6 +1152,17 @@ TEST_F(LocalSolver, ProofLimitCountsBranchesAndPreservesOnlyObservedDirectEviden
 	EXPECT_EQ(zero.candidate_scans(), 1u);
 }
 
+TEST_F(LocalSolver, EarlierCompletionSemanticsNeedTheOriginalSolver) {
+	slice("root", 10, 20);
+	SolveBudget reader;
+	pin_solver_policy(input, reader);
+	seal_snapshot(input, input.end_ns());
+	EXPECT_TRUE(restore_solver_policy(input, reader));
+	input.mutable_solver_policy()->set_algorithm_version("graph-v4");
+	seal_snapshot(input, input.end_ns());
+	EXPECT_FALSE(restore_solver_policy(input, reader));
+}
+
 TEST_F(LocalSolver, SealedScanAndWitnessLimitsCannotExpandReaderCaps) {
 	slice("root", 10, 20);
 	SolveBudget pinned{.max_candidate_scans = 17, .max_witness_bytes = 123};

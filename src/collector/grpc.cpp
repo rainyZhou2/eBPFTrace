@@ -4,6 +4,7 @@
 
 #include <set>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 
 #include <algorithm>
@@ -77,6 +78,39 @@ void decode_fields(config::Fields& f, EvidenceGrant& g) {
 	f("job", g.job)("host", g.host)("token", g.token)("provider", g.provider);
 }
 
+void decode_fields(config::Fields& f, HostRackMapping& m) {
+	f("host", m.host)("rack", m.rack);
+}
+
+void decode_fields(config::Fields& f, StormGrantPolicy& p) {
+	f("enabled", p.enabled)("allocation_epoch", p.allocation_epoch)("cluster_uid", p.cluster_uid)(
+	        "global_limit", p.global_limit)("cluster_limit", p.cluster_limit)("rack_limit", p.rack_limit)(
+	        "tenant_in_cluster_limit", p.tenant_in_cluster_limit)("host_limit", p.host_limit)("max_ttl", p.max_ttl)(
+	        "clock_skew_guard", p.clock_skew_guard)("host_racks", p.host_racks);
+}
+
+void StormGrantPolicy::validate() const {
+	if (!enabled)
+		return;
+	if (allocation_epoch.empty() || allocation_epoch.size() > 128 || cluster_uid.empty() ||
+	    cluster_uid.size() > 128)
+		throw Error("invalid storm grant identity");
+	if (!global_limit || !cluster_limit || cluster_limit > global_limit || !rack_limit ||
+	    rack_limit > cluster_limit || !tenant_in_cluster_limit || tenant_in_cluster_limit > cluster_limit ||
+	    !host_limit || host_limit > rack_limit)
+		throw Error("invalid hierarchical storm grant limits");
+	if (max_ttl < 1s || max_ttl > 5min || clock_skew_guard < 0s || clock_skew_guard > 30s)
+		throw Error("invalid storm grant ttl or clock skew guard");
+	if (host_racks.size() > 10000)
+		throw Error("too many storm grant host rack mappings");
+	std::set<std::string_view> seen;
+	for (const auto& entry : host_racks) {
+		if (entry.host.empty() || entry.host.size() > 256 || entry.rack.empty() || entry.rack.size() > 256 ||
+		    !seen.insert(entry.host).second)
+			throw Error("invalid or duplicate storm grant host rack mapping");
+	}
+}
+
 void decode_fields(config::Fields& f, FactPolicy& p) {
 	auto& t = p.thresholds;
 	f("trigger_wait_ns", t.wait_ns)("trigger_p99_ns", t.p99_ns)("trigger_step_ns", t.step_ns)(
@@ -85,10 +119,11 @@ void decode_fields(config::Fields& f, FactPolicy& p) {
 	        "job_quota", p.job_quota);
 	f("max_inflight", p.max_inflight)("auto_diagnose", p.auto_diagnose)("job_rate", p.job_rate)(
 	        "tenant_rate", p.tenant_rate)("coverage_tokens", p.coverage_tokens)(
-	        "evidence_grants", p.evidence_grants)("plan_host_limit", p.plan_host_limit)("plan_k8s_enabled",
-	                                                                                    p.plan_k8s_enabled);
+	        "evidence_grants", p.evidence_grants)("plan_host_limit", p.plan_host_limit)(
+	        "plan_k8s_enabled", p.plan_k8s_enabled)("storm_grants", p.storm_grants);
 }
 void FactPolicy::validate() const {
+	storm_grants.validate();
 	if (!plan_host_limit || plan_host_limit > 256)
 		throw Error("invalid tenant plan budget");
 	if (std::max({thresholds.wait_ns, thresholds.p99_ns, thresholds.step_ns, thresholds.ttft_ns,
@@ -144,6 +179,31 @@ GrpcHandler::GrpcHandler(Ingester& ing, Auth auth, wire::Limits limits, log::Log
 	if (policy.quota_slots)
 		share_.emplace(*leases, ns, tenant_, policy.quota_slots,
 		               quota_scope(policy.tenant_quota, policy.job_quota));
+	if (policy.storm_grants.enabled) {
+		causality::HierarchicalLimits h_limits{
+		        .global = policy.storm_grants.global_limit,
+		        .cluster = policy.storm_grants.cluster_limit,
+		        .rack = policy.storm_grants.rack_limit,
+		        .tenant_in_cluster = policy.storm_grants.tenant_in_cluster_limit,
+		        .host = policy.storm_grants.host_limit,
+		};
+		const int64_t ttl_ns =
+		        std::chrono::duration_cast<std::chrono::nanoseconds>(policy.storm_grants.max_ttl).count();
+		const int64_t guard_ns =
+		        std::chrono::duration_cast<std::chrono::nanoseconds>(policy.storm_grants.clock_skew_guard)
+		                .count();
+		storm_grants_ = std::make_unique<coordinator::FencedGrantStore>(policy.storm_grants.allocation_epoch,
+		                                                                h_limits, ttl_ns, guard_ns);
+		std::unordered_map<std::string, std::string> rack_by_host;
+		for (const auto& entry : policy.storm_grants.host_racks) {
+			rack_by_host.emplace(entry.host, entry.rack);
+		}
+		quota_.attach_storm_grants(storm_grants_.get(), policy.storm_grants.cluster_uid,
+		                           [racks = std::move(rack_by_host)](std::string_view host) {
+			                           const auto it = racks.find(std::string(host));
+			                           return it != racks.end() ? it->second : std::string("unknown_rack");
+		                           });
+	}
 }
 
 bool GrpcHandler::fact_ready() const {
@@ -343,6 +403,10 @@ grpc::Status GrpcHandler::ReportPlanOutcome(grpc::ServerContext* ctx, const caus
 		const auto bytes = receipt->SerializeAsString();
 		repo->save_artifact(tenant_, receipt->diagnosis_id(), receipt->revision(), 0,
 		                    causality::ArtifactKind::plan_outcome, {sha256_hex(bytes), bytes});
+		if (!correction && state != "ACCEPTED" && state != "APPLIED") {
+			(void)quota_.confirm_withdrawn(tenant_, receipt->job_id(), receipt->host(),
+			                               receipt->observed_ns());
+		}
 		if (decisions_ && !correction)
 			decisions_
 			        ->Add({{"planner_version", plan.planner_version().empty() ? "v1"

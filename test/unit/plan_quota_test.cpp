@@ -1,11 +1,19 @@
 #include "collector/causality/plan_quota.h"
+#include <grpcpp/grpcpp.h>
 #include <gtest/gtest.h>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <set>
+#include <thread>
 #include "analysis/probe_plan.h"
+#include "app/collector.h"
+#include "collector/grpc.h"
 #include "coordinator/grant_store.h"
 #include "graph_worker/k8s_lease.h"
 #include "platform/digest.h"
+#include "platform/grpc.h"
+#include "storage/causality.h"
+#include "testutil.h"
 
 namespace etrace::collector {
 namespace {
@@ -263,6 +271,243 @@ TEST(PlanQuota, HierarchicalStormGateFencesReallocationUntilWithdrawalConfirmed)
 
 	EXPECT_TRUE(quota.confirm_withdrawn("tenant", "job-1", "h1", now + 3));
 	EXPECT_GT(quota.reserve("tenant", "job-3", "h3", "plan-3", 20, now + 4, until), 0u);
+}
+
+TEST(PlanQuota, ConcurrentHierarchicalStormReservationsAndWithdrawalsAreRaceFree) {
+	causality::HierarchicalLimits limits{};
+	limits.global = 80;
+	limits.cluster = 4;
+	limits.rack = 2;
+	limits.tenant_in_cluster = 4;
+	limits.host = 1;
+	coordinator::FencedGrantStore store("epoch-concurrent", limits, 20'000'000'000LL, 1'000'000'000LL);
+
+	PlanQuota quota(8);
+	quota.attach_storm_grants(&store, "cluster-a", [](std::string_view host) {
+		return host.ends_with("0") || host.ends_with("2") ? std::string("rack-even") : std::string("rack-odd");
+	});
+
+	std::atomic<uint32_t> granted{0};
+	std::vector<std::jthread> workers;
+	for (int t = 0; t < 8; ++t) {
+		workers.emplace_back([&, t] {
+			const std::string host = "h" + std::to_string(t % 4);
+			const std::string job = "job-" + std::to_string(t % 4);
+			for (int round = 0; round < 20; ++round) {
+				const int64_t ts = 10'000'000'000LL + round * 1'000'000LL + t * 1000LL;
+				const std::string plan = "plan-" + std::to_string(t) + "-" + std::to_string(round);
+				const auto fence =
+				        quota.reserve("tenant", job, host, plan, 10, ts, ts + 5'000'000'000LL);
+				if (fence > 0) {
+					++granted;
+					const auto ref = causality::fenced_plan_id(sha256_hex(plan), fence * 2);
+					(void)quota.revoke("tenant", job, host, ref, ts + 100);
+					(void)quota.confirm_withdrawn("tenant", job, host, ts + 200);
+				}
+			}
+		});
+	}
+	workers.clear();
+	EXPECT_GT(granted.load(), 0u);
+}
+
+class FakeIngester final : public Ingester {
+public:
+	bool ingest(const model::Batch&) override { return false; }
+};
+
+class PlanRepo final : public causality::Repository {
+public:
+	std::mutex mu;
+	std::map<std::string, std::vector<causality::Artifact>> stored;
+	std::map<std::string, std::string> diag_jobs;
+
+	causality::v1::PlanAssignment probe_plan(std::string_view, const causality::v1::PlanRequest& req) override {
+		std::lock_guard lock(mu);
+		causality::v1::PlanAssignment out;
+		const auto ts = unix_nano(etrace::now());
+		const auto did = sha256_hex("diag-" + req.job_id());
+		diag_jobs[did] = req.job_id();
+		out.set_diagnosis_id(did);
+		out.set_revision(1);
+		out.set_issued_ns(ts);
+		out.set_expires_ns(ts + 10'000'000'000LL);
+		auto* p = out.mutable_plan();
+		p->set_host(req.host_id());
+		p->set_provider("etrace-linux");
+		p->add_sources("futex_sync");
+		p->add_covered_gaps("missing_mutex_release");
+		p->set_ttl_seconds(10);
+		return out;
+	}
+
+	std::optional<causality::v1::Diagnosis> diagnosis(std::string_view, std::string_view id,
+	                                                  std::optional<uint64_t>) override {
+		std::lock_guard lock(mu);
+		causality::v1::Diagnosis d;
+		const auto it = diag_jobs.find(std::string(id));
+		d.set_job_id(it != diag_jobs.end() ? it->second : "job-1");
+		d.set_graph_revision(1);
+		d.set_status("PARTIAL");
+		return d;
+	}
+
+	void save_artifact(std::string_view, std::string_view id, uint64_t, int64_t, causality::ArtifactKind,
+	                   const causality::Artifact& item) override {
+		std::lock_guard lock(mu);
+		stored[std::string(id)].push_back(item);
+	}
+
+	std::vector<causality::Artifact> artifacts(std::string_view, std::string_view id, uint64_t, int64_t fence,
+	                                           causality::ArtifactKind, size_t) override {
+		std::lock_guard lock(mu);
+		const auto it = stored.find(std::string(id));
+		if (it == stored.end())
+			return {};
+		if (fence == 0)
+			return it->second;
+		std::vector<causality::Artifact> matching;
+		for (const auto& a : it->second) {
+			causality::v1::PlanAssignment grant;
+			if (grant.ParseFromString(a.data) && static_cast<int64_t>(grant.fence()) == fence) {
+				matching.push_back(a);
+			}
+		}
+		return matching;
+	}
+
+	void write_facts(std::string_view, const causality::v1::FactBatch&) override {}
+	std::vector<causality::Job> pending(std::string_view, size_t) override { return {}; }
+	causality::v1::WindowInput load(std::string_view, const causality::Job&, size_t, size_t) override { return {}; }
+	void publish(std::string_view, const causality::Job&, const causality::v1::Diagnosis&,
+	             std::string_view) override {}
+	void fail_job(std::string_view, const causality::Job&, std::string_view, int64_t) override {}
+	bool cancelled(std::string_view, std::string_view) override { return false; }
+	bool cancel(std::string_view, std::string_view) override { return false; }
+	std::vector<causality::Followup> followups(std::string_view, std::string_view, std::string_view) override {
+		return {};
+	}
+	void submit(std::string_view, std::string_view, const causality::v1::DiagnosisRequest&) override {}
+	std::vector<causality::v1::Event> capabilities(std::string_view, std::string_view, std::string_view) override {
+		return {};
+	}
+	int64_t snapshot_expiration(int64_t cutoff) const override { return cutoff + 3600'000'000'000LL; }
+};
+
+TEST(CollectorStormConfig, DecodesValidatesAndEnforcesRackCapAndWithdrawalThroughGrpcHandler) {
+	const auto cfg = config::parse<app::collector::Config>(R"(
+storage:
+  driver: clickhouse
+  options:
+    addrs: ["127.0.0.1:9000"]
+    causality_enabled: true
+grpc:
+  listen: "127.0.0.1:4317"
+  tls:
+    enabled: true
+    cert_file: "/tmp/s.pem"
+    key_file: "/tmp/s.key"
+tokens: ["tok-h1", "tok-h2", "tok-h3"]
+causality_tenant: "tenant-prod"
+fact_policy:
+  plan_host_limit: 4
+  evidence_grants:
+    - {token: "tok-h1", job: "job-1", host: "h1", provider: "etrace-linux"}
+    - {token: "tok-h2", job: "job-2", host: "h2", provider: "etrace-linux"}
+    - {token: "tok-h3", job: "job-3", host: "h3", provider: "etrace-linux"}
+  storm_grants:
+    enabled: true
+    allocation_epoch: "epoch-7"
+    cluster_uid: "cluster-east"
+    global_limit: 80
+    cluster_limit: 2
+    rack_limit: 1
+    tenant_in_cluster_limit: 2
+    host_limit: 1
+    max_ttl: 20s
+    clock_skew_guard: 1s
+    host_racks:
+      - {host: "h1", rack: "rack-a"}
+      - {host: "h2", rack: "rack-a"}
+)");
+	cfg.validate();
+	EXPECT_TRUE(cfg.fact_policy.storm_grants.enabled);
+	EXPECT_EQ(cfg.fact_policy.storm_grants.cluster_uid, "cluster-east");
+	EXPECT_EQ(cfg.fact_policy.storm_grants.rack_limit, 1U);
+
+	auto invalid_cfg = cfg;
+	invalid_cfg.fact_policy.storm_grants.rack_limit = 5;
+	EXPECT_THROW(invalid_cfg.validate(), Error);
+
+	FakeIngester ing;
+	PlanRepo repo;
+	GrpcHandler handler(ing, Auth(cfg.auth_config()), {}, log::Logger::discard(), &repo, cfg.causality_tenant,
+	                    cfg.fact_policy);
+	grpcx::ServerConfig sc;
+	sc.listen = "127.0.0.1:0";
+	sc.graceful_timeout = 1s;
+	grpcx::Server server(sc, log::Logger::discard());
+	server.register_service(&handler);
+	std::jthread listening([&](std::stop_token stop) { server.run(stop); });
+	ASSERT_TRUE(testing::wait_for([&] { return server.bound_port() != 0; }));
+
+	auto channel = grpc::CreateChannel("127.0.0.1:" + std::to_string(server.bound_port()),
+	                                   grpc::InsecureChannelCredentials());
+	auto stub = etrace::v1::IngestService::NewStub(channel);
+
+	auto poll_as = [&](const std::string& job, const std::string& host, const std::string& tok) {
+		grpc::ClientContext ctx;
+		ctx.AddMetadata("authorization", "Bearer " + tok);
+		causality::v1::PlanRequest req;
+		req.set_job_id(job);
+		req.set_host_id(host);
+		causality::v1::PlanAssignment resp;
+		EXPECT_TRUE(stub->PollPlan(&ctx, req, &resp).ok());
+		return resp;
+	};
+
+	const auto r1 = poll_as("job-1", "h1", "tok-h1");
+	ASSERT_TRUE(r1.has_plan());
+	EXPECT_GT(r1.fence(), 0U);
+
+	const auto r2_blocked = poll_as("job-2", "h2", "tok-h2");
+	EXPECT_FALSE(r2_blocked.has_plan());
+
+	const auto r3_unknown_rack = poll_as("job-3", "h3", "tok-h3");
+	ASSERT_TRUE(r3_unknown_rack.has_plan());
+
+	auto withdraw_grant = [&](const causality::v1::PlanAssignment& g, const std::string& job,
+	                          const std::string& host, const std::string& tok) {
+		for (const char* st : {"ACCEPTED", "APPLIED", "EXPIRED"}) {
+			grpc::ClientContext ctx;
+			ctx.AddMetadata("authorization", "Bearer " + tok);
+			causality::v1::PlanOutcome out;
+			out.set_diagnosis_id(g.diagnosis_id());
+			out.set_plan_id(g.plan_id());
+			out.set_job_id(job);
+			out.set_host(host);
+			out.set_revision(g.revision());
+			out.set_fence(g.fence());
+			out.set_policy_epoch(g.policy_epoch());
+			const auto ts = unix_nano(etrace::now());
+			out.set_observed_ns(ts);
+			if (std::string_view(st) != "ACCEPTED")
+				out.set_started_ns(g.grant_start_ns());
+			if (std::string_view(st) == "APPLIED")
+				out.add_active_probes("futex_sync");
+			if (std::string_view(st) == "EXPIRED")
+				out.set_stopped_ns(ts);
+			out.set_state(st);
+			etrace::v1::PushResponse push_resp;
+			ASSERT_TRUE(stub->ReportPlanOutcome(&ctx, out, &push_resp).ok());
+		}
+	};
+
+	withdraw_grant(r1, "job-1", "h1", "tok-h1");
+	withdraw_grant(r3_unknown_rack, "job-3", "h3", "tok-h3");
+
+	const auto r2_unblocked = poll_as("job-2", "h2", "tok-h2");
+	EXPECT_TRUE(r2_unblocked.has_plan());
 }
 }  // namespace
 }  // namespace etrace::collector

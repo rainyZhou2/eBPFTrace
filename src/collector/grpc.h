@@ -1,5 +1,6 @@
 #pragma once
 
+#include <memory>
 #include <semaphore>
 #include <string>
 #include "platform/ratelimit.h"
@@ -10,6 +11,7 @@
 #include "collector/causality/plan_quota.h"
 #include "collector/causality/quota_slot.h"
 #include "collector/service.h"
+#include "coordinator/grant_store.h"
 #include "core/causality/ingest.h"
 #include "etrace/v1/ingest.grpc.pb.h"
 #include "platform/log.h"
@@ -25,6 +27,28 @@ struct EvidenceGrant {
 };
 void decode_fields(config::Fields& f, EvidenceGrant& grant);
 
+struct HostRackMapping {
+	std::string host;
+	std::string rack;
+};
+void decode_fields(config::Fields& f, HostRackMapping& mapping);
+
+struct StormGrantPolicy {
+	bool enabled = false;
+	std::string allocation_epoch = "epoch-1";
+	std::string cluster_uid = "default";
+	uint32_t global_limit = 80;
+	uint32_t cluster_limit = 4;
+	uint32_t rack_limit = 2;
+	uint32_t tenant_in_cluster_limit = 2;
+	uint32_t host_limit = 1;
+	Duration max_ttl = 20s;
+	Duration clock_skew_guard = 1s;
+	std::vector<HostRackMapping> host_racks;
+	void validate() const;
+};
+void decode_fields(config::Fields& f, StormGrantPolicy& policy);
+
 struct FactPolicy {
 	bool auto_diagnose = false;
 	TriggerThresholds thresholds;
@@ -38,6 +62,7 @@ struct FactPolicy {
 	std::vector<EvidenceGrant> evidence_grants;
 	uint32_t plan_host_limit = 16;
 	bool plan_k8s_enabled = false;
+	StormGrantPolicy storm_grants;
 	void validate() const;
 };
 void decode_fields(config::Fields& f, FactPolicy& policy);
@@ -83,6 +108,7 @@ private:
 	auth::TokenSet coverage_;
 	std::vector<EvidenceGrant> grants_;
 	prometheus::Counter* throttled_;
+	std::unique_ptr<coordinator::FencedGrantStore> storm_grants_;
 	PlanQuota quota_;
 	prometheus::Family<prometheus::Counter>* decisions_;
 	prometheus::Family<prometheus::Histogram>* timings_;

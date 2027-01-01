@@ -7,9 +7,11 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <cstdio>
 #include <cstring>
 #include <format>
+#include <limits>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -67,6 +69,7 @@ struct Record {
 	OperationScope bridge;
 	uint64_t when = 0, epoch = 0, comm = 0, sequence = 0, count = 0;
 	uint64_t cuda_external_id = 0, submitted = 0, copy_scope = 0;
+	uint64_t kernel_channels = 0;
 	int segment = -1;
 	uint64_t segment_bytes = 0;
 	ReceiveTickets receive{};
@@ -80,6 +83,7 @@ struct Record {
 	// Leave room for the communicator and the external CUDA correlation.
 	std::array<PeerChannel, 30> transfer_peers{};
 	bool peer_slot_overflow = false;
+	bool channels_incomplete = false;
 	bool transfer_outgoing = false;
 };
 
@@ -323,6 +327,10 @@ struct Encoder {
 	}
 
 	void operator()(Publisher& out, const Record& r) {
+		if (r.channels_incomplete) {
+			out.gap(1, "nccl_kernel_channels_incomplete");
+			return;
+		}
 		if (r.peer_slot_overflow) {
 			out.gap(1, "peer_slot_overflow");
 			return;
@@ -405,6 +413,10 @@ struct Encoder {
 			        identity(partition ? "gpu_partition" : "gpu", r.device_uuid, gen, out.host());
 		}
 		if (extended) {
+			if (r.kernel_channels)
+				fact["resources"].push_back(identity("nccl_kernel_channels",
+				                                     std::format("v1:{:016x}", r.kernel_channels),
+				                                     r.epoch, out.host()));
 			if (r.copy_scope && r.peer >= 0 && r.phase == PhaseKind::device_complete)
 				fact["resources"].push_back(
 				        identity("nccl_copy_scope", std::to_string(r.copy_scope), 1, out.host()));
@@ -621,8 +633,8 @@ struct TaskSlot {
 	bool host_stopped = false;
 	uint8_t expected_channels = 0;
 	uint32_t active_children = 0;
-	uint32_t kernels_started = 0;
-	uint32_t kernels_completed = 0;
+	uint64_t completed_channels = 0;
+	bool channel_conflict = false;
 	uint64_t earliest_ready_ns = 0;
 	uint64_t latest_complete_ns = 0;
 	uint8_t peer_count = 0;
@@ -631,7 +643,19 @@ struct TaskSlot {
 	std::array<Segment, 256> segments{};
 	size_t segment_count = 0;
 	bool peer_slot_overflow = false;
-	std::array<KernelChHandle, 64> kernels{};
+	std::array<KernelChHandle, std::numeric_limits<uint64_t>::digits> kernels{};
+
+	TaskSlot() {
+		for (uint8_t ch = 0; ch < kernels.size(); ++ch) {
+			kernels[ch].task = this;
+			kernels[ch].channel_id = ch;
+		}
+	}
+
+	bool incomplete_channels_locked() const noexcept {
+		return channel_conflict ||
+		       (expected_channels && std::popcount(completed_channels) != expected_channels);
+	}
 
 	void note_ready_locked(uint64_t ts) noexcept {
 		if (ts && (!earliest_ready_ns || ts < earliest_ready_ns))
@@ -728,16 +752,18 @@ void emit_api_fallback(ApiSlot& slot) noexcept {
 void try_finalize_task(TaskSlot& slot) noexcept {
 	std::vector<Record> to_emit;
 	bool overflow = false;
+	bool channels_incomplete = false;
 	Context* owner = nullptr;
 	{
 		std::lock_guard lock(slot.mu);
 		if (!slot.owner || !slot.host_stopped || slot.active_children != 0 ||
-		    slot.kernels_completed < slot.expected_channels) {
+		    std::popcount(slot.completed_channels) < slot.expected_channels) {
 			return;
 		}
 		owner = slot.owner;
 		overflow = slot.peer_slot_overflow;
-		if (!overflow && slot.earliest_ready_ns > 0) {
+		channels_incomplete = slot.incomplete_channels_locked();
+		if (!overflow && !channels_incomplete && slot.earliest_ready_ns > 0) {
 			try {
 				Record ready = slot.event;
 				ready.when = slot.earliest_ready_ns;
@@ -789,9 +815,11 @@ void try_finalize_task(TaskSlot& slot) noexcept {
 					}
 				}
 
-				if (!ready.peer_slot_overflow && slot.kernels_started > 0 &&
-				    slot.kernels_completed == slot.kernels_started && slot.latest_complete_ns > 0) {
+				if (!ready.peer_slot_overflow && slot.completed_channels &&
+				    slot.latest_complete_ns > 0) {
 					Record done = slot.event;
+					if (slot.expected_channels && done.peer < 0)
+						done.kernel_channels = slot.completed_channels;
 					done.when = slot.latest_complete_ns;
 					done.phase = PhaseKind::device_complete;
 					done.copy_scope = slot.nccl_token;
@@ -809,14 +837,13 @@ void try_finalize_task(TaskSlot& slot) noexcept {
 		slot.host_stopped = false;
 		slot.expected_channels = 0;
 		slot.peer_count = 0;
-		for (auto& k : slot.kernels)
-			k.active = false;
 		slot.used.clear();
 	}
 	if (owner) {
-		if (overflow) {
+		if (overflow || channels_incomplete) {
 			Record gap{};
-			gap.peer_slot_overflow = true;
+			gap.peer_slot_overflow = overflow;
+			gap.channels_incomplete = channels_incomplete;
 			owner->events.push(gap);
 		}
 		for (const auto& rec : to_emit)
@@ -975,6 +1002,11 @@ ncclResult_t start(void* ctx, void** handle, ncclProfilerEventDescr_v5_t* event)
 				r.sequence = state.sequences[p.peer * 2 + (name == "Recv")].fetch_add(1);
 			}
 		}
+		if (valid && n_channels > std::numeric_limits<uint64_t>::digits) {
+			r.channels_incomplete = true;
+			state.events.push(r);
+			return ncclSuccess;
+		}
 		if (valid) {
 			for (auto& slot : state.pending) {
 				if (!slot.used.test_and_set()) {
@@ -988,18 +1020,13 @@ ncclResult_t start(void* ctx, void** handle, ncclProfilerEventDescr_v5_t* event)
 						slot.host_stopped = false;
 						slot.expected_channels = n_channels;
 						slot.active_children = 0;
-						slot.kernels_started = 0;
-						slot.kernels_completed = 0;
+						slot.completed_channels = 0;
+						slot.channel_conflict = false;
 						slot.earliest_ready_ns = 0;
 						slot.latest_complete_ns = 0;
 						slot.peer_count = 0;
 						slot.segment_count = 0;
-						slot.peer_slot_overflow = n_channels > slot.kernels.size();
-						for (uint8_t ch = 0; ch < slot.kernels.size(); ++ch) {
-							slot.kernels[ch].task = &slot;
-							slot.kernels[ch].channel_id = ch;
-							slot.kernels[ch].active = false;
-						}
+						slot.peer_slot_overflow = false;
 					}
 					*handle = &slot;
 					state.events.push(r);
@@ -1016,19 +1043,18 @@ ncclResult_t start(void* ctx, void** handle, ncclProfilerEventDescr_v5_t* event)
 			return ncclSuccess;
 		auto& task = *static_cast<TaskSlot*>(event->parentObj);
 		const uint8_t ch = event->kernelCh.channelId;
-		if (ch >= task.kernels.size()) {
-			std::lock_guard lock(task.mu);
-			if (task.owner)
-				task.peer_slot_overflow = true;
-			return ncclSuccess;
-		}
 		const uint64_t now = unix_ns();
 		std::lock_guard lock(task.mu);
-		if (!task.owner || task.kernels[ch].active)
+		if (task.owner != &state)
 			return ncclSuccess;
+		// nChannels is a count. An operation can occupy non-contiguous physical channel IDs.
+		if (ch >= task.kernels.size() || task.kernels[ch].active ||
+		    (task.completed_channels & (uint64_t{1} << ch))) {
+			task.channel_conflict = true;
+			return ncclSuccess;
+		}
 		task.kernels[ch].active = true;
 		++task.active_children;
-		++task.kernels_started;
 		task.note_ready_locked(now);
 		*handle = &task.kernels[ch];
 		return ncclSuccess;
@@ -1237,7 +1263,7 @@ ncclResult_t stop(void* handle) noexcept {
 				was_active = true;
 				if (task.active_children > 0)
 					--task.active_children;
-				++task.kernels_completed;
+				task.completed_channels |= uint64_t{1} << k.channel_id;
 				task.note_complete_locked(now);
 			}
 		}
@@ -1350,7 +1376,8 @@ ncclResult_t update(void* handle, ncclProfilerEventState_v5_t state, ncclProfile
 		if (k.task) {
 			const uint64_t now = unix_ns();
 			std::lock_guard lock(k.task->mu);
-			k.task->note_complete_locked(now);
+			if (k.active)
+				k.task->note_complete_locked(now);
 		}
 	}
 	return ncclSuccess;
@@ -1370,9 +1397,10 @@ ncclResult_t finalize(void* ctx) noexcept {
 		}
 		for (auto& slot : state->pending) {
 			if (slot.used.test()) {
-				if (slot.peer_slot_overflow) {
+				if (slot.peer_slot_overflow || slot.incomplete_channels_locked()) {
 					Record gap{};
-					gap.peer_slot_overflow = true;
+					gap.peer_slot_overflow = slot.peer_slot_overflow;
+					gap.channels_incomplete = slot.incomplete_channels_locked();
 					state->events.push(gap);
 				} else {
 					state->events.lose(1);

@@ -154,7 +154,8 @@ class AttestationTest(unittest.TestCase):
             ready["id"] = ref("local", 1)
             self.events.append(ready)
             done.update(copy.deepcopy(ready))
-            done["resources"] = []
+            done["resources"] = [dict(ident("nccl_kernel_channels", "v1:0000000000000003"), generation=4)]
+            self.completion = done
             done["id"] = ref("local", 2)
             done["collective"].update(phase="DEVICE_COMPLETE")
             self.events[0]["execution_scope"] = kernel["execution_scope"]
@@ -189,7 +190,7 @@ class AttestationTest(unittest.TestCase):
         digest = self.pin()
         for check, receipt in [(attest, self.receipt), (attest_segments, [self.receipt])]:
             proof = check(self.policy, receipt, self.events, [self.blocked])[-1]
-            self.assertEqual(proof["capture_ref"], "nccl-wait-v1:" + digest)
+            self.assertEqual(proof["capture_ref"], "nccl-wait-v2:0000000000000003:" + digest)
             self.assertEqual(proof["device_stall"]["blocker_refs"], [
                 ref("peer", 1), ref("local", 2), ref("local", 1), ref("dedicated", 2), ref("other", 1)])
         self.blocked["channels"].pop()
@@ -197,6 +198,55 @@ class AttestationTest(unittest.TestCase):
             if repin:
                 self.pin()
             with self.assertRaises(ValueError):
+                attest(self.policy, self.receipt, self.events, [self.blocked])
+
+    def test_native_channel_marker_must_match_even_after_repin(self):
+        from etrace_device_coverage import attest
+        self.native()
+        marker, = self.completion["resources"]
+        for resources in ([], [marker, marker], [dict(marker, scope="other")], [dict(marker, generation=3)],
+                          [dict(marker, partial=True)], [dict(marker, opaque_id="invalid")],
+                          [dict(marker, opaque_id=base64.b64encode(b"v1:0000000000000005").decode())]):
+            self.completion["resources"] = resources
+            self.pin()
+            with self.subTest(resources=resources), self.assertRaisesRegex(ValueError, "channel"):
+                attest(self.policy, self.receipt, self.events, [self.blocked])
+        self.completion["resources"] = [marker]
+        self.blocked["channels"].pop()
+        self.pin()
+        self.policy["nccl_witnesses"][self.blocked["evidence_id"]]["channels"] = 1
+        with self.assertRaisesRegex(ValueError, "channel"):
+            attest(self.policy, self.receipt, self.events, [self.blocked])
+
+    def test_native_uses_physical_channel_ids_and_allows_sparse_masks(self):
+        from etrace_device_coverage import attest
+        self.native()
+        self.completion["resources"][0]["opaque_id"] = base64.b64encode(b"v1:8000000000000002").decode()
+        row = self.blocked["channels"][0]
+        for channel in (1, 64, 2):
+            row["channel"] = channel
+            self.pin()
+            with self.subTest(channel=channel), self.assertRaises(ValueError):
+                attest(self.policy, self.receipt, self.events, [self.blocked])
+        row["channel"] = 63
+        digest = self.pin()
+        proof = attest(self.policy, self.receipt, self.events, [self.blocked])[-1]
+        self.assertEqual(proof["capture_ref"], "nccl-wait-v2:8000000000000002:" + digest)
+        self.assertEqual(len(attest(self.policy, self.receipt, self.events, [])), 2)
+        row["end"] = stamp(89)
+        self.pin()
+        with self.assertRaisesRegex(ValueError, "channel"):
+            attest(self.policy, self.receipt, self.events, [self.blocked])
+
+    def test_native_rejects_observations_incompatible_with_local_kernel(self):
+        from etrace_device_coverage import attest
+        self.native()
+        original = self.blocked["channels"][0]
+        for change in [dict(begin=stamp(19)), dict(end=stamp(96)), dict(peer_rank=0),
+                       dict(begin=dict(stamp(20), calibration_epoch=2))]:
+            self.blocked["channels"][0] = original | change
+            self.pin()
+            with self.subTest(change=change), self.assertRaisesRegex(ValueError, "channel"):
                 attest(self.policy, self.receipt, self.events, [self.blocked])
 
     def test_native_rejects_ambiguous_or_wrong_process_kernel(self):

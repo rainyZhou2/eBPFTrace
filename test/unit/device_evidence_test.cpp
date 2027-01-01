@@ -945,6 +945,16 @@ protected:
 			ASSERT_TRUE(valid(event)) << event.id().DebugString();
 	}
 	std::vector<v1::EventId> kernels;
+	void attest_channels(std::string mask = "8000000000000002") {
+		auto& done = *input.mutable_events(2);
+		auto& marker = *done.add_resources();
+		marker.set_kind("nccl_kernel_channels");
+		marker.set_generation(done.collective().membership_epoch());
+		marker.set_scope(done.host_id());
+		marker.set_opaque_id("v1:" + mask);
+		input.mutable_events(input.events_size() - 1)
+		        ->set_capture_ref("nccl-wait-v2:" + mask + ":" + sha256_hex("observation"));
+	}
 	void seal_rank(int i) {
 		auto& ready = *input.mutable_events(i);
 		const auto device = ready.collective().device();
@@ -1031,6 +1041,63 @@ protected:
 		}
 	}
 };
+
+TEST_F(NativeNcclEvidence, BindsSparseChannelIdsIncludingTheHighestBit) {
+	attest_channels();
+	const auto result = solve(input, budget);
+	ASSERT_TRUE(result.has_peer_gpu_impact_ns()) << result.DebugString();
+	EXPECT_EQ(result.peer_gpu_impact_ns(), 70u);
+}
+
+TEST_F(NativeNcclEvidence, RejectsMissingAmbiguousOrDowngradedChannelProof) {
+	const auto legacy = input.events(input.events_size() - 1).capture_ref();
+	attest_channels();
+	for (int fault = 0; fault < 9; ++fault) {
+		auto copy = input;
+		auto& done = *copy.mutable_events(2);
+		auto& marker = *done.mutable_resources(done.resources_size() - 1);
+		auto& obs = *copy.mutable_events(copy.events_size() - 1);
+		switch (fault) {
+			case 0:
+				done.mutable_resources()->RemoveLast();
+				break;
+			case 1:
+				*done.add_resources() = marker;
+				break;
+			case 2:
+				marker.set_opaque_id("v1:8000000000000001");
+				break;
+			case 3:
+				marker.set_scope("remote");
+				break;
+			case 4:
+				marker.set_generation(2);
+				break;
+			case 5:
+				marker.set_partial(true);
+				break;
+			case 6:
+				obs.set_capture_ref(legacy);
+				break;
+			case 7:
+				obs.mutable_capture_ref()->pop_back();
+				break;
+			case 8:
+				obs.mutable_capture_ref()->at(29) = '-';
+				break;
+		}
+		EXPECT_FALSE(solve(copy, budget).has_peer_gpu_impact_ns()) << fault;
+	}
+}
+
+TEST_F(NativeNcclEvidence, RejectsMatchingButNoncanonicalOrEmptyChannelSets) {
+	const auto original = input;
+	for (const auto* mask : {"0000000000000000", "800000000000000A", "1", "ffffffffffffffff0", ""}) {
+		input = original;
+		attest_channels(mask);
+		EXPECT_FALSE(solve(input, budget).has_peer_gpu_impact_ns()) << mask;
+	}
+}
 
 TEST_F(NativeNcclEvidence, IntersectsSealedDeviceTimeAndMasksIndependentCompute) {
 	const auto d = solve(input, budget);

@@ -31,6 +31,35 @@ const v1::Identity* external(const v1::Event& event) {
 	return token;
 }
 
+bool channel_proof(const v1::Event& done, std::string_view capture) {
+	const v1::Identity* channels = nullptr;
+	for (const auto& resource : done.resources()) {
+		if (resource.kind() != "nccl_kernel_channels")
+			continue;
+		if (channels || !stable(resource) || resource.scope() != done.host_id() ||
+		    resource.generation() != done.collective().membership_epoch())
+			return false;
+		channels = &resource;
+	}
+
+	// Pre-channel captures remain replayable. A marked completion cannot fall back to the old proof.
+	constexpr std::string_view legacy = "nccl-wait-v1:";
+	if (!channels)
+		return capture.starts_with(legacy) && is_lower_hex(capture.substr(legacy.size()), 64);
+
+	constexpr std::string_view prefix = "nccl-wait-v2:";
+	constexpr std::string_view version = "v1:";
+	const std::string_view marker = channels->opaque_id();
+	if (!capture.starts_with(prefix) || !marker.starts_with(version))
+		return false;
+	const auto mask = marker.substr(version.size());
+	capture.remove_prefix(prefix.size());
+	if (!is_lower_hex(mask, 16) || mask == "0000000000000000" || !capture.starts_with(mask))
+		return false;
+	capture.remove_prefix(mask.size());
+	return capture.starts_with(':') && is_lower_hex(capture.substr(1), 64);
+}
+
 bool covered(const CoverageStream& stream, TimeRange begin, TimeRange end) {
 	const auto& cfg = *stream.registration;
 	if (cfg.owner_begin_ns && (begin.earliest < static_cast<int64_t>(cfg.owner_begin_ns) ||
@@ -78,15 +107,13 @@ std::optional<NcclBinding> bind_nccl(const Window& window, const v1::Event& read
 
 bool matches_nccl_wait(const v1::Event& observation, const v1::Event& done, const NcclBinding& local,
                        const NcclBinding& peer, TimeRange begin, TimeRange end) {
-	constexpr std::string_view prefix = "nccl-wait-v1:";
-	const std::string_view capture = observation.capture_ref();
 	const auto& stall = observation.device_stall();
 	const auto& stream = local.coverage->streams.at(local.kernel->id().source_instance());
 	if (!proxy(done) || !same_process(done.execution_scope(), local.ready->execution_scope()) ||
 	    done.id().source_instance() != local.ready->id().source_instance() ||
 	    observation.provider() != "etrace-device-coverage" || observation.contract_revision() != 1 ||
-	    observation.id().source_instance() != stream.registration->attestor || !capture.starts_with(prefix) ||
-	    !is_lower_hex(capture.substr(prefix.size()), 64))
+	    observation.id().source_instance() != stream.registration->attestor ||
+	    !channel_proof(done, observation.capture_ref()))
 		return false;
 	const std::array refs{peer.ready, &done, local.ready, local.kernel, peer.kernel};
 	if (!std::ranges::equal(stall.blocker_refs(), refs,

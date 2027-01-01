@@ -11,6 +11,7 @@
 #include <fstream>
 #include <set>
 #include <thread>
+#include <vector>
 
 extern "C" ncclProfiler_v5_t ncclProfiler_v5;
 extern "C" int etrace_nccl_operation_begin(uint64_t token, uint32_t attempt);
@@ -140,6 +141,7 @@ void test_callbacks(int socket, bool overflow, bool sending = false) {
 			transfers.insert(row["resources"][1]["opaque_id"].get<std::string>());
 		} else if (row["collective"]["phase"] == "DEVICE_COMPLETE") {
 			complete = row.at("point_predecessors_complete").get<bool>();
+			assert(row.at("resources").size() == 1);
 		}
 	}
 	if (overflow) {
@@ -147,6 +149,100 @@ void test_callbacks(int socket, bool overflow, bool sending = false) {
 	} else {
 		assert(transfers.size() == 3 && segments.size() == 4 && complete && !gap);
 	}
+}
+
+void test_channel_coverage(int socket) {
+	void* context = nullptr;
+	int mask = 0;
+	assert(ncclProfiler_v5.init(&context, 77, &mask, nullptr, 1, 2, 0, nullptr) == ncclSuccess);
+	ncclProfilerEventDescr_v5_t call{};
+	call.type = ncclProfileColl;
+	call.coll.func = "AllReduce";
+	call.coll.count = 16;
+	call.coll.datatype = "ncclFloat32";
+	auto begin = [&](uint8_t count) {
+		call.coll.nChannels = count;
+		++call.coll.seqNumber;
+		void* task = nullptr;
+		assert(ncclProfiler_v5.startEvent(context, &task, &call) == ncclSuccess && task);
+		return task;
+	};
+	auto channel = [context](void* task, uint8_t id) {
+		ncclProfilerEventDescr_v5_t event{};
+		event.type = ncclProfileKernelCh;
+		event.parentObj = task;
+		event.kernelCh.channelId = id;
+		void* handle = nullptr;
+		assert(ncclProfiler_v5.startEvent(context, &handle, &event) == ncclSuccess);
+		return handle;
+	};
+	auto stop = [](void* handle) { assert(handle && ncclProfiler_v5.stopEvent(handle) == ncclSuccess); };
+	timeval limit{3, 0};
+	assert(setsockopt(socket, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof(limit)) == 0);
+	std::vector<Json> rows;
+	std::jthread receiver([&] {
+		constexpr size_t expected = 7 * 2 + 2 * 2 + 6;  // Host pairs, device pairs, gaps.
+		char bytes[65536];
+		while (rows.size() < expected) {
+			const auto n = recv(socket, bytes, sizeof(bytes), 0);
+			assert(n > 0);
+			rows.push_back(Json::parse(bytes, bytes + n));
+		}
+	});
+	auto* sparse = begin(2);
+	stop(sparse);
+	{
+		std::jthread first([&] { stop(channel(sparse, 63)); });
+		std::jthread second([&] { stop(channel(sparse, 1)); });
+	}
+	auto* reused = begin(1);
+	stop(channel(reused, 0));
+	stop(reused);
+	auto* duplicate = begin(2);
+	stop(channel(duplicate, 5));
+	assert(!channel(duplicate, 5));
+	stop(duplicate);
+	auto* concurrent = begin(1);
+	auto* active = channel(concurrent, 1);
+	assert(!channel(concurrent, 1));
+	stop(active);
+	stop(concurrent);
+	auto* extra = begin(1);
+	stop(channel(extra, 0));
+	stop(channel(extra, 1));
+	stop(extra);
+	auto* missing = begin(2);
+	stop(channel(missing, 3));
+	stop(missing);
+	auto* invalid = begin(1);
+	assert(!channel(invalid, 64));
+	stop(invalid);
+	call.coll.nChannels = 65;
+	void* oversized = nullptr;
+	assert(ncclProfiler_v5.startEvent(context, &oversized, &call) == ncclSuccess && !oversized);
+	assert(ncclProfiler_v5.finalize(context) == ncclSuccess);
+	receiver.join();
+	unsigned gaps = 0;
+	std::set<int> ready, completed;
+	for (const auto& row : rows) {
+		assert(!row.contains("device_stall"));
+		if (row.contains("gap")) {
+			assert(row.at("gap").at("reason") == "nccl_kernel_channels_incomplete");
+			++gaps;
+			continue;
+		}
+		const auto& collective = row.at("collective");
+		const auto seq = collective.at("sequence").get<int>();
+		if (collective.at("phase") == "DEVICE_READY")
+			ready.insert(seq);
+		if (collective.at("phase") == "DEVICE_COMPLETE") {
+			assert(completed.insert(seq).second);
+			const auto value = seq == 1 ? "v1:8000000000000002" : "v1:0000000000000001";
+			assert(row.at("resources").back() ==
+			       etrace::sdk::identity("nccl_kernel_channels", value, 9, "node"));
+		}
+	}
+	assert(gaps == 6 && ready == std::set<int>({1, 2}) && completed == ready);
 }
 
 void test_large_group(int socket) {
@@ -222,6 +318,7 @@ int main() {
 	assert(unlink(mapping.c_str()) == 0);
 	test_callbacks(fd, false, true);
 	test_callbacks(fd, true);
+	test_channel_coverage(fd);
 	test_large_group(fd);
 	close(fd);
 }

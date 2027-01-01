@@ -63,21 +63,46 @@ def _kernel(ready, kernel, counts):
     return begin, end
 
 
-def _channels(item, pin, rank, start, end):
+def _channel_mask(done, channels):
+    markers = [r for r in done.get("resources", []) if r["kind"] == "nccl_kernel_channels"]
+    if len(markers) != 1:
+        raise ValueError("missing or ambiguous NCCL kernel channel marker")
+    marker = markers[0]
+    mask = 0
+    for row in channels:
+        bit = 1 << _integer(row["channel"], 6)
+        if mask & bit:
+            raise ValueError("duplicate NCCL protocol channel")
+        mask |= bit
+    encoded = f"{mask:016x}"
+    if (marker.get("partial", False) is not False or marker["scope"] != done["host_id"]
+            or _integer(marker["generation"], minimum=1) != _integer(done["collective"]["membership_epoch"])
+            or marker["opaque_id"] != base64.b64encode(f"v1:{encoded}".encode()).decode()):
+        raise ValueError("NCCL kernel channel coverage mismatch")
+    return encoded
+
+
+def _channels(item, pin, done, rank, claimed, kernel):
     channels = item["channels"]
     count = _integer(pin["channels"], 16, 1)
-    if (not isinstance(channels, list) or len(channels) != count or count > 256 or not pin["observer"]
-            or item["observer"] != pin["observer"] or item["sealed"] is not True or item["sampled"] is not False
-            or _integer(item["dropped"]) or {_integer(r["channel"], 16) for r in channels} != set(range(count))):
+    observer = pin["observer"]
+    if (not isinstance(channels, list) or len(channels) != count or count > 64
+            or not isinstance(observer, str) or not observer.isprintable() or not 0 < len(observer.encode()) <= 256
+            or item["observer"] != observer or item["sealed"] is not True or item["sampled"] is not False
+            or _integer(item["dropped"])):
         raise ValueError("incomplete NCCL protocol witness")
+    mask = _channel_mask(done, channels)
     for row in channels:
         for name in ("begin", "end"):
             _receipt_time(row[name])
             if _integer(row[name]["calibration_epoch"]) != _integer(item[name]["calibration_epoch"]):
                 raise ValueError("NCCL channel clock changed")
-        if (_integer(row["peer_rank"], 32) != rank or _bounds({"stamp": row["begin"]})[1] > start[0]
-                or _bounds({"stamp": row["end"]})[0] < end[1]):
+        begin = _bounds({"stamp": row["begin"]})[1]
+        end = _bounds({"stamp": row["end"]})[0]
+        if (_integer(row["peer_rank"], 32) != rank
+                or not kernel[0] <= begin <= claimed[0] or not claimed[1] <= end <= kernel[1]):
             raise ValueError("channel does not corroborate the entire blocked interval")
+    return mask
 
 
 class NativeWitnesses:
@@ -112,7 +137,8 @@ class NativeWitnesses:
         if (arrival[1] > start[0] or end[1] > min(upstream[0], finish[0])
                 or not _bounds(done)[0] <= finish[0] <= finish[1] <= _bounds(done)[1]):
             raise ValueError("NCCL interval exceeds verified kernel bounds")
-        _channels(item, pin, _integer(peer["collective"].get("rank", 0), 32), start, end)
+        mask = _channels(item, pin, done, _integer(peer["collective"].get("rank", 0), 32),
+                         (start[0], end[1]), (arrival[0], finish[1]))
         records = [peer, done, ready, local, remote]
         body = dict(job_id=self.policy["job_id"], source=self.policy["source"], epoch=_integer(self.policy["epoch"]),
                     observation=item, records=records)
@@ -121,4 +147,4 @@ class NativeWitnesses:
         digest = hashlib.sha256(raw).hexdigest()
         if self.remaining < 0 or digest != pin["sha256"]:
             raise ValueError("NCCL witness digest or size conflict")
-        return "nccl-wait-v1:" + digest, [_id(record) for record in records]
+        return f"nccl-wait-v2:{mask}:{digest}", [_id(record) for record in records]

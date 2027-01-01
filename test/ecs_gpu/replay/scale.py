@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import random
+import re
 import resource
 import statistics
 import subprocess
@@ -70,7 +71,7 @@ def expand_membership(events, job, begin, end):
         c = event["collective"]
         del c["members"]
         c.update(rank=rank, group_uuid=group, membership_ref=leader["digest"])
-        # Proxy transfer endpoints belong to the original communicator, not the projected one.
+        # Proxy endpoints and physical channel participation belong to the original communicator.
         event["resources"] = [
             dict(scope=job, kind="collective_group", generation=epoch, opaque_id=field(group)),
             mappings[rank]["process"],
@@ -92,6 +93,30 @@ def expand_membership(events, job, begin, end):
         )
 
 
+def validate_channel_marker(event, marker):
+    c = event["collective"]
+    epoch = c["membership_epoch"]
+    token = marker.get("opaque_id")
+    require(
+        event["provider"] == "etrace-nccl" and event.get("contract_revision") == 1
+        and c["phase"] == "DEVICE_COMPLETE" and c.get("outcome") == "SATISFIED"
+        and c.get("phase_origin") == "nccl_proxy_callback"
+        and marker.get("scope") == event["host_id"] and marker.get("partial", False) is False
+        and type(epoch) is int and 0 < epoch < 1 << 64
+        and type(marker.get("generation")) is int and marker["generation"] == epoch
+        and isinstance(token, str) and len(token) == 28,
+        "invalid NCCL channel marker binding",
+    )
+    try:
+        value = base64.b64decode(token, validate=True).decode("ascii")
+    except ValueError as exc:
+        raise ValueError("invalid NCCL channel marker encoding") from exc
+    require(
+        re.fullmatch(r"v1:[0-9a-f]{16}", value) and int(value[3:], 16) and field(value) == token,
+        "invalid NCCL channel marker mask",
+    )
+
+
 def projection(seed, hosts, gpus, wide=False):
     """Preserve event times. Use either independent groups or one expanded communicator."""
     size = len(seed)
@@ -110,6 +135,7 @@ def projection(seed, hosts, gpus, wide=False):
             original = c["group_uuid"]
             c["group_uuid"] = group
             c["device"].update(scope=host, opaque_id=field(f"gpu{index}"))
+            channel_marker = False
             for ref in event["resources"]:
                 if ref["kind"] == "collective_group":
                     ref.update(scope=job, opaque_id=field(group))
@@ -119,6 +145,11 @@ def projection(seed, hosts, gpus, wide=False):
                     ref.update(scope=job, opaque_id=field(group + transfer[len(original) :]))
                 elif ref["kind"] == "cuda_external":
                     ref.update(scope=host, opaque_id=field(str(index + 1)))
+                elif ref["kind"] == "nccl_kernel_channels":
+                    require(not channel_marker, "duplicate NCCL channel marker")
+                    validate_channel_marker(template, ref)
+                    channel_marker = True
+                    ref["scope"] = host
                 else:
                     raise ValueError("unmapped identity in projection")
             require(

@@ -55,6 +55,49 @@ class FrameworkTests(unittest.TestCase):
         self.assertGreater(final["pulse"], opened["pulse"])
         self.assertFalse(sender._heartbeat.is_alive())
 
+    def test_terminal_receipt_uses_one_frozen_snapshot_and_bounded_retry(self):
+        with open(self.path + ".capabilities", "w") as metadata:
+            json.dump(dict(stream_receipts=1), metadata)
+        for transient, limit, expected in ((errno.EAGAIN, 1, 0), (errno.ENOBUFS, 100, 1), (errno.EACCES, 1, 1)):
+            sender = sdk.EventSender(self.path, job_id="j", clock_error_ns=7)
+            sent = []
+
+            def write(payload):
+                if payload.startswith(b"ETRACE/1 ") and json.loads(payload[9:])["closed"]:
+                    sent.append(payload)
+                    if len(sent) <= limit:
+                        raise OSError(transient, "simulated socket pressure")
+                return len(payload)
+
+            with patch.object(sender, "_write_datagram", side_effect=write), sender:
+                self.assertTrue(sender.emit_latency("TTFT", 10, 20))
+            self.assertEqual(len(set(sent)), 1)
+            self.assertEqual(sender.receipt_errors, expected)
+            self.assertEqual(sender.delivery_retries, len(sent) - 1)
+            self.assertLessEqual(len(sent), 26)
+            if transient == errno.EACCES:
+                self.assertEqual(len(sent), 1)
+            self.assertFalse(sender._heartbeat.is_alive())
+
+    def test_opening_receipt_and_first_fact_share_budget_and_sequence(self):
+        with open(self.path + ".capabilities", "w") as metadata:
+            json.dump(dict(stream_receipts=1), metadata)
+        with sdk.EventSender(self.path, job_id="j", clock_error_ns=7) as sender:
+            payloads = []
+
+            def write(payload):
+                payloads.append(payload)
+                if len(payloads) in (1, 3):
+                    raise BlockingIOError(errno.EAGAIN, "busy")
+                return len(payload)
+
+            with patch.object(sender, "_write_datagram", side_effect=write):
+                self.assertTrue(sender.emit_latency("TTFT", 10, 20, allow_yield=True, retry_budget_ms=100))
+            self.assertEqual((sender.receipt_errors, sender.delivery_retries), (0, 2))
+            self.assertEqual(payloads[::2], payloads[1::2])
+            self.assertEqual(json.loads(payloads[0][9:])["last"], 0)
+            self.assertEqual(json.loads(payloads[-1])["id"]["sequence"], 1)
+
     def test_wire_identity_phase_and_sequence(self):
         self.assertTrue(self.sender.emit(self.op, "HOST_ARRIVAL", 101))
         self.assertTrue(self.sender.emit(self.op, "ENQUEUED", 103))

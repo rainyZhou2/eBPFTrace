@@ -13,6 +13,8 @@ from etrace_capabilities import supports
 from etrace_flight_recorder import _identity, _number
 from ._activity import open_activity
 
+_DELIVERY_RETRY_MS = 25
+
 
 def label(value):
     if not isinstance(value, str) or not re.fullmatch(r"[A-Za-z0-9._:/+-]{1,64}", value):
@@ -68,6 +70,7 @@ class WorkloadCallbacks:
         self._reported = 0
         self.dropped = 0
         self.delivery_errors = 0
+        self._backpressured = False
         self.unsupported_contract = 0
         self._worker = threading.Thread(target=self._deliver, name="etrace-workload", daemon=True)
         self._worker.start()
@@ -193,13 +196,28 @@ class WorkloadCallbacks:
         self._pending.append((event if self._revision else None, latency, members))
         self._ready.notify()
 
-    def _phase(self, member, phase, begin, end, *, result="SATISFIED", latency=None, **details):
+    def _phase_event(self, member, phase, begin, end, result, details):
         if (result not in ("SATISFIED", "ERROR", "TIMED_OUT", "CANCELLED")
                 or _number(begin, 63, 1) > _number(end, 63, 1)):
             raise ValueError("invalid phase result or interval")
         body = dict(self._run, **member, workload_kind=self._kind, measurement_scope=self._scope,
                     phase=phase, end=self._stamp(end), result=result, **details)
-        self._enqueue(self._event(begin, workload_phase=body), latency)
+        return self._event(begin, workload_phase=body)
+
+    def _phase(self, member, phase, begin, end, *, result="SATISFIED", latency=None, **details):
+        self._enqueue(self._phase_event(member, phase, begin, end, result, details), latency)
+
+    def _publish(self, send, *args):
+        # Only the background worker waits. Once a budget is exhausted, probe once
+        # per item until the socket recovers instead of stalling the entire queue.
+        try:
+            delivered = send(*args) if self._backpressured else send(
+                *args, allow_yield=True, retry_budget_ms=_DELIVERY_RETRY_MS)
+        except (ValueError, RuntimeError, OSError, TypeError, OverflowError):
+            delivered = False
+        self._backpressured = not delivered
+        if not delivered:
+            self.delivery_errors += 1
 
     def _deliver(self):
         while True:
@@ -219,12 +237,14 @@ class WorkloadCallbacks:
                     gap = dict(first_missing=str(self._reported + 1), last_missing=str(self._reported + count),
                                reason=reason)
                     self._reported += count
-            try:
-                if gap and not self._sender._send(self._event(time.time_ns(), gap=gap)):
+            if gap:
+                try:
+                    gap_event = self._event(time.time_ns(), gap=gap)
+                except (ValueError, OverflowError):
                     self.delivery_errors += 1
-                if event and not self._sender._send(event):
-                    self.delivery_errors += 1
-                if latency and not self._sender.emit_latency(*latency):
-                    self.delivery_errors += 1
-            except (ValueError, RuntimeError, OSError, TypeError, OverflowError):
-                self.delivery_errors += 1
+                else:
+                    self._publish(self._sender._send, gap_event)
+            if event:
+                self._publish(self._sender._send, event)
+            if latency:
+                self._publish(self._sender.emit_latency, *latency)

@@ -32,6 +32,9 @@ def _number(value, bits=64, minimum=0):
 
 
 LATENCY_KINDS = ("STEP", "TTFT", "TPOT")
+_PRESSURE_ERRORS = (errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS)
+_DATAGRAM_ATTEMPTS = 26
+_FINAL_RECEIPT_SECONDS = .025
 
 
 def validate_latency(kind, begin_ns, end_ns, clock_error_ns):
@@ -324,20 +327,41 @@ class EventSender:
     def _write_datagram(self, payload):
         return self._socket.sendto(payload, self.path)
 
-    def _receipt(self, provider, closed=False):
-        if not self._heartbeat or self._pid != os.getpid():
-            return
+    def _receipt_payload(self, provider, closed):
         self._pulse += 1
         source, last = self._sources[provider]
         sent = self._sent.get(provider, 0)
         doc = dict(job=self.job, host=self.host, provider=provider, source=source, pulse=self._pulse,
                    closed=closed, first=int(last != 0), last=last, sent=sent, dropped=last-sent, watermark=last)
-        payload = b"ETRACE/1 " + json.dumps(doc, separators=(",", ":")).encode()
+        return b"ETRACE/1 " + json.dumps(doc, separators=(",", ":")).encode()
+
+    def _receipt(self, provider):
+        if not self._heartbeat or self._pid != os.getpid():
+            return
+        payload = self._receipt_payload(provider, False)
         try:
             if self._write_datagram(payload) != len(payload):
                 self.receipt_errors += 1
         except OSError:
             self.receipt_errors += 1
+
+    def _final_receipt(self, payload, deadline):
+        for attempt in range(_DATAGRAM_ATTEMPTS):
+            try:
+                if self._write_datagram(payload) == len(payload):
+                    return
+                break
+            except OSError as error:
+                if error.errno not in _PRESSURE_ERRORS or attempt + 1 == _DATAGRAM_ATTEMPTS:
+                    break
+                cap = min(.0002 * (1 << attempt), .002, deadline - time.monotonic())
+                if cap <= 0:
+                    break
+                time.sleep(random.uniform(cap / 2, cap))
+                if time.monotonic() >= deadline:
+                    break
+                self.delivery_retries += 1
+        self.receipt_errors += 1
 
     def _pulses(self):
         with self._lock:
@@ -360,9 +384,14 @@ class EventSender:
             if self._closed:
                 return
             self._closed = True
-            for provider in self._sources:
-                self._receipt(provider, True)
+            # Freeze counters before waking pending senders. No waits under the sender lock.
+            final = [self._receipt_payload(p, True) for p in self._sources] if self._heartbeat else []
             self._lock.notify_all()
+        try:
+            deadline = time.monotonic() + _FINAL_RECEIPT_SECONDS
+            for payload in final:
+                self._final_receipt(payload, deadline)
+        finally:
             self._socket.close()
         if self._heartbeat:
             self._heartbeat.join(timeout=1)
@@ -385,15 +414,33 @@ class EventSender:
         finally:
             self._retrying.remove(provider)
 
-    def _advance(self, provider, count):
+    def _write_locked(self, provider, payload, allow_yield, deadline, retry_budget_ms):
+        attempts = _DATAGRAM_ATTEMPTS if allow_yield else 1
+        for attempt in range(attempts):
+            try:
+                return self._write_datagram(payload) == len(payload)
+            except OSError as error:
+                if error.errno not in _PRESSURE_ERRORS or attempt + 1 == attempts:
+                    return False
+                if not self._backoff(provider, attempt, deadline, retry_budget_ms):
+                    return False
+                self.delivery_retries += 1
+        return False
+
+    def _advance(self, provider, count, *, deadline=None, retry_budget_ms=None):
+        opening = None
         if provider not in self._sources:
             self._sources[provider] = (uuid.uuid4().hex, 0)
-            if not self._closed:
-                self._receipt(provider)
+            if self._heartbeat and not self._closed:
+                opening = self._receipt_payload(provider, False)
         source, previous = self._sources[provider]
-        self._sources[provider] = (source, previous + count)
+        # Reserve this sequence before a retry releases the lock or close snapshots the stream.
+        current = (source, previous + count)
+        self._sources[provider] = current
         self.sequence += count
-        return self._sources[provider]
+        if opening and not self._write_locked(provider, opening, deadline is not None, deadline, retry_budget_ms):
+            self.receipt_errors += 1
+        return current
 
     def _skip_latency(self, count):
         with self._lock:
@@ -408,35 +455,21 @@ class EventSender:
             if key is not None and key in self._seen:
                 return False
             provider = fact["provider"]
-            source, sequence = self._advance(provider, 1)
+            source, sequence = self._advance(provider, 1, deadline=deadline, retry_budget_ms=retry_budget_ms)
             if self._closed or provider in self._retrying:
                 self.dropped += 1
                 return False
             fact["id"] = dict(source_instance=source, sequence=sequence)
             payload = json.dumps(fact, separators=(",", ":"), ensure_ascii=False).encode()
-            if len(payload) <= 65536:
-                attempts = 26 if allow_yield else 1
-                for attempt in range(attempts):
-                    try:
-                        if self._write_datagram(payload) == len(payload):
-                            self._sent[provider] = self._sent.get(provider, 0) + 1
-                            if key is not None:
-                                self._seen[key] = None
-                                if len(self._seen) > 65536:
-                                    self._seen.popitem(last=False)
-                            return True
-                        break
-                    except OSError as exc:
-                        if allow_yield and attempt + 1 < attempts and exc.errno in (
-                                errno.EAGAIN, errno.EWOULDBLOCK, errno.ENOBUFS):
-                            if not self._backoff(provider, attempt, deadline, retry_budget_ms):
-                                break
-                            self.delivery_retries += 1
-                            continue
-                        self.dropped += 1
-                        return False
-            self.dropped += 1
-            return False
+            if len(payload) > 65536 or not self._write_locked(provider, payload, allow_yield, deadline, retry_budget_ms):
+                self.dropped += 1
+                return False
+            self._sent[provider] = self._sent.get(provider, 0) + 1
+            if key is not None:
+                self._seen[key] = None
+                if len(self._seen) > 65536:
+                    self._seen.popitem(last=False)
+            return True
 
     def _publish_group(self, fact, group):
         header = {k: group[k] for k in ("group_uuid", "epoch", "rank_space", "count", "digest")}

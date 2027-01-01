@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+import errno
 import json
 import os
 from fractions import Fraction
@@ -158,14 +159,49 @@ class WorkloadTest(unittest.TestCase):
         self.assertNotEqual(phases[0]["unit_key"], phases[1]["unit_key"])
         self.assertEqual([e["observation"]["kind"] for e in events if "observation" in e], ["STEP"])
 
+    def test_background_delivery_retries_identical_datagrams(self):
+        write = self.sender._write_datagram
+        attempts = []
+
+        def congested(payload):
+            attempts.append(payload)
+            if len(attempts) % 2:
+                raise BlockingIOError(errno.ENOBUFS, "busy")
+            return write(payload)
+
+        self.sender._write_datagram = congested
+        with self.callbacks(contract_revision=1) as cb:
+            request = cb.request("a", 1)
+            cb.output(request, 2, token_index=0)
+            cb.finish(request, 3)
+        self.assertEqual(cb.delivery_errors, 0)
+        self.assertEqual(self.sender.delivery_retries, 4)
+        self.assertEqual(attempts[::2], attempts[1::2])
+        self.assertEqual([e["id"]["sequence"] for e in self.read()], [1, 2, 1, 3])
+
+    def test_persistent_backpressure_does_not_multiply_drain_timeout(self):
+        attempts = []
+
+        def saturated(payload):
+            attempts.append(payload)
+            raise BlockingIOError(errno.EAGAIN, "full")
+
+        self.sender._write_datagram = saturated
+        with self.callbacks(contract_revision=1) as cb:
+            for i in range(64):
+                cb.request(str(i), i + 1)
+        self.assertEqual((cb.delivery_errors, self.sender.dropped), (64, 64))
+        self.assertGreater(len(attempts), 64)
+        self.assertLessEqual(len(attempts), 64 + 25)
+
     def test_bounded_nonblocking_overflow_and_shutdown(self):
         entered, release = threading.Event(), threading.Event()
         send = self.sender._send
 
-        def blocked(fact):
+        def blocked(fact, **options):
             entered.set()
             release.wait(2)
-            return send(fact)
+            return send(fact, **options)
 
         self.sender._send = blocked
         cb = self.callbacks(contract_revision=1, queue_capacity=1)

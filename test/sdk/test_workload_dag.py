@@ -20,7 +20,7 @@ class Capture:
     def __init__(self):
         self.events = []
 
-    def _send(self, event):
+    def _send(self, event, *, allow_yield=False, retry_budget_ms=None):
         if os.environ.get("ETRACE_PROTO_TEST"):
             from causality.v1.events_pb2 import Event
             from google.protobuf.json_format import ParseDict
@@ -28,7 +28,7 @@ class Capture:
         self.events.append(event)
         return True
 
-    def emit_latency(self, *args):
+    def emit_latency(self, *args, allow_yield=False, retry_budget_ms=None):
         self.events.append(dict(latency=args))
         return True
 

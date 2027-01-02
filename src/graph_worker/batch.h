@@ -52,6 +52,12 @@ public:
 
 private:
 	struct InflightItem;
+	struct Account {
+		uint64_t debt = 0;
+		uint64_t pending = 0;
+		uint64_t estimate = 0;
+	};
+	void prepare_accounts_locked(std::span<const Job> candidates);
 	void worker_loop(std::stop_token stop, size_t slot);
 
 	std::vector<IncrementalSolver> solvers_;
@@ -61,9 +67,7 @@ private:
 	std::condition_variable_any idle_cv_;
 	std::deque<std::shared_ptr<InflightItem>> ready_;
 	std::set<std::pair<std::string, uint64_t>> inflight_;
-	std::map<std::string, uint64_t> debt_;
-	std::map<std::string, uint64_t> pending_;
-	std::map<std::string, uint64_t> estimates_;
+	std::map<std::string, Account, std::less<>> accounts_;
 	DispatchStats usage_;
 	size_t active_or_queued_ = 0;
 	size_t confirmed_total_ = 0;

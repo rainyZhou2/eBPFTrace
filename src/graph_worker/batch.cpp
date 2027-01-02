@@ -265,7 +265,40 @@ WorkerSlotPool::~WorkerSlotPool() {
 	idle_cv_.notify_all();
 }
 
+void WorkerSlotPool::prepare_accounts_locked(std::span<const Job> candidates) {
+	// Never evict a reservation or a visible job's service debt. At most one extra account
+	// per busy slot can survive a completely disjoint poll.
+	std::set<std::string_view> visible;
+	for (const auto& job : candidates) {
+		const auto& group = job.request.job_id();
+		if (group.empty() || group.size() > 256 || job.window_reads)
+			throw Error("invalid worker accounting scope");
+		visible.emplace(group);
+	}
+	size_t missing = 0;
+	for (const auto& group : visible)
+		missing += !accounts_.contains(group);
+	if (accounts_.size() + missing > options_.capacity) {
+		std::vector<decltype(accounts_)::iterator> idle;
+		for (auto it = accounts_.begin(); it != accounts_.end(); ++it) {
+			if (!it->second.pending && !visible.contains(it->first))
+				idle.push_back(it);
+		}
+		std::stable_sort(idle.begin(), idle.end(),
+		                 [](auto a, auto b) { return a->second.debt < b->second.debt; });
+		for (auto it : idle) {
+			if (accounts_.size() + missing <= options_.capacity)
+				break;
+			accounts_.erase(it);
+		}
+	}
+	for (const auto& group : visible)
+		accounts_.try_emplace(std::string(group));
+}
+
 size_t WorkerSlotPool::submit_available(std::span<const Job> candidates, const Task& task) {
+	if (options_.enabled && candidates.size() > options_.capacity)
+		throw Error("worker dispatch capacity exceeded");
 	if (candidates.empty()) {
 		return 0;
 	}
@@ -275,6 +308,8 @@ size_t WorkerSlotPool::submit_available(std::span<const Job> candidates, const T
 		if (closing_ || active_or_queued_ >= solvers_.size()) {
 			return 0;
 		}
+		if (options_.enabled)
+			prepare_accounts_locked(candidates);
 		std::map<std::string, uint64_t> weight_by_job;
 		for (const auto& share : options_.weights) {
 			weight_by_job.emplace(share.job, share.weight);
@@ -286,10 +321,6 @@ size_t WorkerSlotPool::submit_available(std::span<const Job> candidates, const T
 			if (c.id.empty() || inflight_.contains({c.id, c.revision})) {
 				continue;
 			}
-			if (options_.enabled &&
-			    (c.request.job_id().empty() || c.request.job_id().size() > 256 || c.window_reads)) {
-				continue;
-			}
 			order.push_back(i);
 		}
 		if (options_.enabled && order.size() > 1) {
@@ -297,8 +328,9 @@ size_t WorkerSlotPool::submit_available(std::span<const Job> candidates, const T
 				auto rank_of = [&](size_t idx) {
 					const auto& j = candidates[idx];
 					const auto& gid = j.request.job_id();
-					const uint64_t svc = debt_.contains(gid) ? debt_.at(gid) : 0;
-					const uint64_t pend = pending_.contains(gid) ? pending_.at(gid) : 0;
+					const auto& account = accounts_.at(gid);
+					const auto svc = account.debt;
+					const auto pend = account.pending;
 					uint64_t discount = 0;
 					if (options_.aging_credit_per_second > 0 && j.queued_ns > 0) {
 						const uint64_t sec = static_cast<uint64_t>(j.queued_ns) / 1000000000ULL;
@@ -320,9 +352,6 @@ size_t WorkerSlotPool::submit_available(std::span<const Job> candidates, const T
 				break;
 			}
 			const auto& src = candidates[idx];
-			if (!inflight_.emplace(src.id, src.revision).second) {
-				continue;
-			}
 			auto item = std::make_shared<InflightItem>();
 			item->job = src;
 			item->task = task;
@@ -330,18 +359,25 @@ size_t WorkerSlotPool::submit_available(std::span<const Job> candidates, const T
 				item->group_id = src.request.job_id();
 				const auto wit = weight_by_job.find(item->group_id);
 				item->weight = wit != weight_by_job.end() ? wit->second : 1;
-				const auto eit = estimates_.find(item->group_id);
-				item->reservation =
-				        eit != estimates_.end() ? eit->second : units(weight_scale, item->weight);
-				pending_[item->group_id] += item->reservation;
+				const auto estimate = accounts_.at(item->group_id).estimate;
+				item->reservation = estimate ? estimate : units(weight_scale, item->weight);
+				item->job.window_reads = std::make_shared<WindowReadUsage>();
 			}
-			ready_.push_back(std::move(item));
+			const auto [inserted, fresh] = inflight_.emplace(src.id, src.revision);
+			if (!fresh)
+				continue;
+			try {
+				ready_.push_back(item);
+			} catch (...) {
+				inflight_.erase(inserted);
+				throw;
+			}
+			if (options_.enabled)
+				accounts_.at(item->group_id).pending += item->reservation;
 			++active_or_queued_;
 			++admitted;
+			work_cv_.notify_one();
 		}
-	}
-	if (admitted > 0) {
-		work_cv_.notify_all();
 	}
 	return admitted;
 }
@@ -363,12 +399,9 @@ void WorkerSlotPool::worker_loop(std::stop_token stop, size_t slot) {
 		}
 
 		std::optional<uint64_t> start_cpu;
-		std::shared_ptr<WindowReadUsage> reads;
-		if (options_.enabled) {
-			reads = std::make_shared<WindowReadUsage>();
-			item->job.window_reads = reads;
+		const auto reads = item->job.window_reads;
+		if (options_.enabled)
 			start_cpu = thread_cpu_ns();
-		}
 		bool confirmed = false;
 		try {
 			confirmed = item->task(item->job, solvers_[slot]);
@@ -378,7 +411,9 @@ void WorkerSlotPool::worker_loop(std::stop_token stop, size_t slot) {
 		if (options_.enabled) {
 			item->job.window_reads.reset();
 		}
-		const auto end_cpu = options_.enabled ? thread_cpu_ns() : std::nullopt;
+		std::optional<uint64_t> end_cpu;
+		if (options_.enabled)
+			end_cpu = thread_cpu_ns();
 
 		bool became_idle = false;
 		{
@@ -398,23 +433,24 @@ void WorkerSlotPool::worker_loop(std::stop_token stop, size_t slot) {
 				usage_.missing_cpu += !measured;
 				usage_.missing_reads += missing;
 				usage_.saturated += overflow || reads->saturated || cost > max_units;
-				auto& pend = pending_[item->group_id];
+				auto& account = accounts_.at(item->group_id);
+				auto& pend = account.pending;
 				pend = pend >= item->reservation ? pend - item->reservation : 0;
 				auto charge = units(std::min(cost, max_units) * weight_scale, item->weight);
 				if (missing || !measured || !confirmed) {
 					charge = std::max(charge, item->reservation);
 				}
-				auto& svc = debt_[item->group_id];
+				auto& svc = account.debt;
 				svc = std::min(svc + charge, max_units * weight_scale);
-				estimates_[item->group_id] = charge;
-				if (debt_.size() > 1) {
+				account.estimate = charge;
+				if (accounts_.size() > 1) {
 					uint64_t floor = UINT64_MAX;
-					for (const auto& [_, val] : debt_) {
-						floor = std::min(floor, val);
+					for (const auto& [_, val] : accounts_) {
+						floor = std::min(floor, val.debt);
 					}
 					if (floor > 0) {
-						for (auto& [_, val] : debt_) {
-							val -= floor;
+						for (auto& [_, val] : accounts_) {
+							val.debt -= floor;
 						}
 					}
 				}

@@ -27,6 +27,19 @@ Missed slots, drops, receipt errors and observation failures fail the trial. Kee
 
 With a queue, `attempts_per_second` and `enqueue_cost` measure the callback. Report the time through `drained_ns` separately. `admitted` counts queued records and `sent` counts successful socket submissions after draining. Neither measure includes the later database checks. A record rejected when full or discarded on expiry retains its position in the source sequence.
 
+## Local replay of an archived CUPTI capture
+
+Use a Linux `etrace` executable matching the local `etrace-cpp-builder` image, the cached ClickHouse 24.8 image and a recent archive in the format consumed by `test/ecs_gpu/replay`. Keep the original timestamps within the 24-hour Query window. Use a new private output directory for every attempt.
+
+```sh
+bash benchmark/fleet/run_local_replay.sh /path/to/linux/etrace /path/to/archive-directory full12e-0 bin/local-replay-01 --waves 32 --width 4
+PYTHONPATH=benchmark/fleet python3 -B -m unittest test_local_replay
+```
+
+The runner shares an isolated loopback network between the database and test processes. It restarts the Collector, resubmits the same capture and compares stored identities and payload digests. It pauses a warm Worker, verifies queued requests, kills that process and checks publication after replacement. Every submission also checks an idempotent retry and a conflicting retry. The Worker uses four slots, cost scheduling, slot refill and up to four outstanding coalesced reads.
+
+Choose 2–128 waves of 1–4 requests. The first wave measures recovery. Later waves measure closed-loop visibility including retries, serial polling and the client's rate limit. Keep `query/timeline.jsonl`, the per-request exports, the plan, image IDs and logs for each attempt. An interrupted run or missing result is a failed trial. The timing describes this single-host process drill only. A PARTIAL report can meet the delivery checks without establishing GPU impact, production capacity or cross-host availability.
+
 ## Distributed windows and failover on Linux arm64, 2026-12-29
 
 The [window report](window-20261229.json) separates the initial run, the change to lease reuse, the later cross-worker calculation, and the queue trials. The [synchronous samples](window-reference-20261229.jsonl), [initial burst](window-burst-20261229.jsonl) and [final burst](window-burst-checked-20261229.jsonl) record one row per completed trial. The tests used containers on one Docker VM. They did not exercise independent hosts, zonal outages, a production retention interval or GPU workloads.

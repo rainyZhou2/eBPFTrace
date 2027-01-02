@@ -188,6 +188,46 @@ class TrainingBoundaries(unittest.TestCase):
                 lib.close(handle, 0)
 
     @unittest.skipUnless(os.environ.get("ETRACE_TRAINING_LIBRARY"), "requires the native training extension")
+    def test_native_replaces_stale_identity_and_clock_fields_in_template(self):
+        from inference._training_native import _library
+
+        lib = _library(os.environ["ETRACE_TRAINING_LIBRARY"])
+        _, drain = self.receive()
+        unit = TrainingUnit(0, 0, 0, "world", 2)
+        stale = dict(host_id="other", job_id=88, provider=[], schema_version=42,
+                     id=dict(source_instance="other", sequence=4, extra=True))
+        stamp = dict(domain="unix", raw_ns=99, normalized_ns="incorrect", calibration_epoch="1",
+                     uncertainty_ns="1000")
+        template = dict(stale, stamp=stamp, workload_phase=dict(
+            end=stamp, unit_key=unit.token(), parallel_group="world", rank=2, global_step=4, phase=False))
+        observation = dict(stale, id=dict(source_instance=4, sequence="old"),
+                           observation=dict(kind="STEP", end={}))
+        config = dict(host="host", job="train", path=self.path, clock_error_ns=1000, capacity=10,
+                      receipts=True, phase=template, observation=observation)
+        handle = lib.open(json.dumps(config).encode())
+        records = [(2**64 - 1, 2**62), (0, 1)]
+        try:
+            for step, begin in records:
+                self.assertTrue(lib.push(handle, True, step, begin, begin + 2))
+        finally:
+            counters = lib.close(handle, 2000)
+        self.assertEqual(counters, (0, 0, 0, 4, 0))
+        events, receipts = drain()
+        sources = {row["provider"]: row["source"] for row in receipts if row["closed"]}
+        self.assertEqual(len(events), 4)
+        for index, (step, begin) in enumerate(records):
+            phase, latency = events[2 * index:2 * index + 2]
+            for provider, event in (("etrace-workload", phase), ("etrace-pytorch", latency)):
+                self.assertEqual(event["id"], dict(source_instance=sources[provider], sequence=index + 1))
+                self.assertEqual((event["provider"], event["host_id"], event["job_id"], event["schema_version"]),
+                                 (provider, "host", "train", 1))
+            payload = phase["workload_phase"]
+            self.assertEqual((payload["global_step"], payload["phase"]), (str(step), "STEP"))
+            self.assertEqual(payload["unit_key"], TrainingUnit(step, 0, 0, "world", 2).token())
+            for field, value in ((phase["stamp"], begin), (payload["end"], begin + 2)):
+                self.assertEqual(field, dict(stamp, raw_ns=str(value), normalized_ns=str(value)))
+
+    @unittest.skipUnless(os.environ.get("ETRACE_TRAINING_LIBRARY"), "requires the native training extension")
     def test_collective_only_and_noop_do_not_invent_streams(self):
         _, drain = self.receive()
         for count in (0, 1):
@@ -249,6 +289,38 @@ class TrainingBoundaries(unittest.TestCase):
         events, _ = drain()
         self.assertGreater(cb.dropped, 0)
         self.assertTrue(any("gap" in e for e in events) or cb.delivery_errors)
+
+    @unittest.skipUnless(os.environ.get("ETRACE_TRAINING_LIBRARY"), "requires the native training extension")
+    def test_overflow_follows_previously_admitted_boundaries(self):
+        self.receiver.settimeout(2)
+        with self.callback(os.environ["ETRACE_TRAINING_LIBRARY"], queue_capacity=2) as cb:
+            emit = cb.bind_phase("COLLECTIVE", parallel_group="world")
+            for step in range(1000):
+                emit(step, 1, 2)
+                if cb.dropped:
+                    break
+            self.assertEqual(cb.dropped, 1)
+            opened = self.receiver.recv(65536)
+            self.assertTrue(opened.startswith(b"ETRACE/1 "))
+            events = [json.loads(self.receiver.recv(65536)) for _ in range(step + 1)]
+            self.assertEqual(events[-1].get("gap"), dict(first_missing=step + 1, last_missing=step + 1,
+                                                         reason="workload_queue_overflow"))
+            self.assertEqual(events[-1]["id"]["sequence"], step + 2)
+            self.assertEqual([(e["id"]["sequence"], int(e["workload_phase"]["global_step"])) for e in events[:-1]],
+                             [(i + 1, i) for i in range(step)])
+            # Cycle both slots and verify that no earlier gap is reported a second time.
+            for i in range(step + 1, step + 4):
+                emit(i, 3, 4)
+                event = json.loads(self.receiver.recv(65536))
+                self.assertEqual(event["workload_phase"]["global_step"], str(i))
+                self.assertEqual(event["id"]["sequence"], i + 2)
+        closed = self.receiver.recv(65536)
+        self.assertTrue(closed.startswith(b"ETRACE/1 "))
+        receipt = json.loads(closed[9:])
+        self.assertTrue(receipt["closed"])
+        self.assertEqual(receipt["source"], json.loads(opened[9:])["source"])
+        self.assertEqual((receipt["last"], receipt["sent"], receipt["dropped"]), (step + 5, step + 4, 1))
+        self.assertEqual((cb.dropped, cb.delivery_errors, self.sender.receipt_errors), (1, 0, 0))
 
     @unittest.skipUnless(os.environ.get("ETRACE_TRAINING_LIBRARY"), "requires the native training extension")
     def test_native_close_during_production(self):

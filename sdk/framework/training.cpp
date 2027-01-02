@@ -5,6 +5,8 @@
 #include <unistd.h>
 #include <algorithm>
 #include <array>
+#include <charconv>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -25,27 +27,53 @@ using namespace std::chrono_literals;
 struct Boundary {
 	uint64_t step, begin, end;
 	bool completed_step;
+	uint64_t missing_after = 0;
 };
 
-std::string unit_suffix(const Json& phase) {
-	auto suffix = Json::array({0, 0, phase.at("parallel_group"), phase.at("rank")}).dump();
-	suffix.front() = ',';
-	return suffix;
+using Decimal = std::array<char, std::numeric_limits<uint64_t>::digits10 + 1>;
+
+std::string_view decimal(Decimal& digits, uint64_t value) {
+	const auto [end, error] = std::to_chars(digits.data(), digits.data() + digits.size(), value);
+	if (error != std::errc{})
+		throw std::runtime_error("training number conversion failed");
+	return {digits.data(), end};
 }
 
-std::string unit_token(const std::string& step, const std::string& suffix) {
-	const auto scope = "[" + step + suffix;
-	std::array<unsigned char, 32> digest{};
-	if (!SHA256(reinterpret_cast<const unsigned char*>(scope.data()), scope.size(), digest.data()))
-		throw std::runtime_error("training unit digest unavailable");
-	static constexpr char digits[] = "0123456789abcdef";
-	std::string token(2 * digest.size(), '0');
-	for (size_t i = 0; i < digest.size(); ++i) {
-		token[2 * i] = digits[digest[i] >> 4];
-		token[2 * i + 1] = digits[digest[i] & 15];
-	}
-	return token;
+void refresh_stamp(Json& stamp, uint64_t ns) {
+	Decimal digits;
+	const auto text = decimal(digits, ns);
+	assign_json_text(stamp["raw_ns"], text);
+	assign_json_text(stamp["normalized_ns"], text);
 }
+
+// The worker owns this scratch space. Each step still hashes the complete canonical training tuple.
+class UnitToken {
+public:
+	explicit UnitToken(const Json& phase)
+	    : suffix_(Json::array({0, 0, phase.at("parallel_group"), phase.at("rank")}).dump()) {
+		suffix_.front() = ',';
+		input_.reserve(1 + Decimal{}.size() + suffix_.size());
+		if (phase.at("unit_key") != compute("0"))
+			throw std::invalid_argument("invalid training unit key");
+	}
+
+	const std::string& compute(std::string_view step) {
+		input_.assign(1, '[').append(step).append(suffix_);
+		std::array<unsigned char, 32> digest{};
+		if (!SHA256(reinterpret_cast<const unsigned char*>(input_.data()), input_.size(), digest.data()))
+			throw std::runtime_error("training unit digest unavailable");
+		static constexpr char digits[] = "0123456789abcdef";
+		for (size_t i = 0; i < digest.size(); ++i) {
+			token_[2 * i] = digits[digest[i] >> 4];
+			token_[2 * i + 1] = digits[digest[i] & 15];
+		}
+		return token_;
+	}
+
+private:
+	std::string suffix_, input_;
+	std::string token_ = std::string(64, '0');
+};
 
 struct EndpointConfig {
 	PublisherEndpoint endpoint;
@@ -70,7 +98,6 @@ EndpointConfig read_config(std::string_view input) {
 	        json_uint(doc.at("capacity"))};
 	const auto& body = cfg.phase.at("workload_phase");
 	if (cfg.capacity < 1 || cfg.capacity > 16384 || !body.at("end").is_object() ||
-	    body.at("unit_key") != unit_token("0", unit_suffix(body)) ||
 	    cfg.endpoint.clock_error_ns > INT64_MAX - unix_ns() || !cfg.phase.at("stamp").is_object() ||
 	    !cfg.observation.at("observation").at("end").is_object())
 		throw std::invalid_argument("invalid training template");
@@ -85,7 +112,7 @@ public:
 	      endpoint_(std::move(cfg.endpoint)),
 	      phase_(std::move(cfg.phase)),
 	      observation_(std::move(cfg.observation)),
-	      suffix_(unit_suffix(phase_.at("workload_phase"))),
+	      token_(phase_.at("workload_phase")),
 	      queue_(cfg.capacity),
 	      batch_(std::min<size_t>(32, std::max<size_t>(1, cfg.capacity / 4))),
 	      worker_([this] { run(); }) {}
@@ -106,18 +133,23 @@ public:
 		if (!begin || end < begin || end > INT64_MAX - endpoint_.clock_error_ns ||
 		    (complete != 0 && complete != 1))
 			return -1;
-		std::lock_guard guard(mutex_);
+		std::unique_lock guard(mutex_);
 		if (closing_)
 			return -1;
 		if (size_ == queue_.size()) {
+			// The producer was linearized after the tail. Earlier enqueues
+			// must reach the wire before this gap consumes sequence numbers.
+			++queue_[tail_ ? tail_ - 1 : queue_.size() - 1].missing_after;
 			++overflow_;
-			++missing_;
 			return 0;
 		}
-		queue_[(head_ + size_) % queue_.size()] = {step, begin, end, complete != 0};
+		queue_[tail_] = {step, begin, end, complete != 0};
+		tail_ = next(tail_);
 		++size_;
-		if (size_ == wake_at_)
+		if (size_ == wake_at_) {
+			guard.unlock();
 			ready_.notify_one();
+		}
 		return 1;
 	}
 
@@ -150,6 +182,8 @@ public:
 	}
 
 private:
+	size_t next(size_t index) const { return index + 1 == queue_.size() ? 0 : index + 1; }
+
 	Publisher& phases() {
 		if (!phases_)
 			phases_.emplace("etrace-workload", endpoint_, true);
@@ -176,14 +210,13 @@ private:
 
 	void encode(const Boundary& record) {
 		auto& body = phase_.at("workload_phase");
-		auto step = std::to_string(record.step);
-		body["unit_key"] = unit_token(step, suffix_);
-		body["global_step"] = std::move(step);
-		body["phase"] = record.completed_step ? "STEP" : "COLLECTIVE";
-		auto& start = phase_.at("stamp");
-		auto& finish = body.at("end");
-		start["raw_ns"] = start["normalized_ns"] = std::to_string(record.begin);
-		finish["raw_ns"] = finish["normalized_ns"] = std::to_string(record.end);
+		Decimal digits;
+		const auto step = decimal(digits, record.step);
+		assign_json_text(body["unit_key"], token_.compute(step));
+		assign_json_text(body["global_step"], step);
+		assign_json_text(body["phase"], record.completed_step ? "STEP" : "COLLECTIVE");
+		refresh_stamp(phase_.at("stamp"), record.begin);
+		refresh_stamp(body.at("end"), record.end);
 		phases().send_stamped(phase_);
 		if (record.completed_step && record.begin < record.end)
 			send_latency(record);
@@ -192,10 +225,11 @@ private:
 	void run() noexcept {
 		auto pulse = endpoint_.receipts ? Clock::now() + 5s : Clock::time_point::max();
 		bool active = false;
+		uint64_t reported_overflow = 0;
 		try {
 			for (;;) {
 				Boundary current{};
-				uint64_t missing = 0;
+				uint64_t cancelled_overflow = 0;
 				bool done = false;
 				{
 					std::unique_lock lock(mutex_);
@@ -213,19 +247,19 @@ private:
 					}
 					if (closing_ && Clock::now() >= deadline_) {
 						cancelled_ = size_;
+						cancelled_overflow = overflow_ - reported_overflow;
 						size_ = 0;
 					}
-					missing = std::exchange(missing_, 0);
 					done = closing_ && !size_;
 					if (size_) {
 						current = queue_[head_];
-						head_ = (head_ + 1) % queue_.size();
+						head_ = next(head_);
 						--size_;
 					}
 				}
-				if (missing)
-					phases().gap(missing, "workload_queue_overflow");
 				if (done) {
+					if (cancelled_overflow)
+						phases().gap(cancelled_overflow, "workload_queue_overflow");
 					if (cancelled_)
 						phases().gap(cancelled_, "workload_shutdown_timeout");
 					return;
@@ -246,6 +280,10 @@ private:
 						if (phases_)
 							phases_->gap(1, "workload_encode_error");
 					}
+					if (current.missing_after) {
+						phases().gap(current.missing_after, "workload_queue_overflow");
+						reported_overflow += current.missing_after;
+					}
 				}
 			}
 		} catch (...) {
@@ -264,15 +302,15 @@ private:
 	PublisherEndpoint endpoint_;
 	std::optional<Publisher> phases_, latency_;
 	Json phase_, observation_;
-	const std::string suffix_;
+	UnitToken token_;
 	std::vector<Boundary> queue_;
 	const size_t batch_;
 	std::mutex mutex_;
 	std::condition_variable ready_;
-	size_t head_ = 0, size_ = 0, wake_at_ = 0;
+	size_t head_ = 0, tail_ = 0, size_ = 0, wake_at_ = 0;
 	bool closing_ = false;
 	Clock::time_point deadline_{};
-	uint64_t missing_ = 0, overflow_ = 0, failures_ = 0, cancelled_ = 0;
+	uint64_t overflow_ = 0, failures_ = 0, cancelled_ = 0;
 	std::jthread worker_;
 };
 }  // namespace

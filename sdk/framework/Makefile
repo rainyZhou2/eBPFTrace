@@ -58,7 +58,8 @@ test-transport: $(OUT)/transport_test
 .PHONY: test-nccl
 test-nccl: $(OUT)/nccl_test
 $(OUT)/nccl_test: ../../test/sdk/nccl_test.cpp $(OUT)/publisher.o $(OUT)/nccl.o
-	$(CXX) $(CPPFLAGS) -isystem $(NCCL_HEADERS) $(CXXFLAGS) -UNDEBUG $(LDFLAGS) $^ -ldl -o $@
+	$(CXX) $(CPPFLAGS) -isystem $(NCCL_HEADERS) $(CXXFLAGS) -UNDEBUG $(LDFLAGS) \
+	    -Wl,--export-dynamic-symbol=etrace_activity_nccl_enter,--export-dynamic-symbol=etrace_activity_nccl_exit $^ -ldl -o $@
 .PHONY: test-coverage
 test-coverage: $(OUT)/coverage_test
 $(OUT)/coverage_test: ../../test/sdk/coverage_test.cpp $(OUT)/publisher.o $(OUT)/stream_order.o $(OUT)/cupti_coverage.o $(OUT)/cupti_codec.o $(OUT)/cupti_memset.o

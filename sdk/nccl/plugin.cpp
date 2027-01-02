@@ -17,6 +17,7 @@
 #include <mutex>
 #include <random>
 #include <set>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -622,6 +623,8 @@ struct GroupLaunchSlot {
 	bool holds_cupti_scope = false;
 };
 
+enum class HostProgress { active, stopping, enqueued };
+
 struct TaskSlot {
 	HandleBase base{HandleKind::task};
 	std::atomic_flag used{};
@@ -630,7 +633,7 @@ struct TaskSlot {
 	Record event{};
 	uint64_t nccl_token = 0;
 	bool cupti_scope_active = false;
-	bool host_stopped = false;
+	HostProgress host = HostProgress::active;
 	uint8_t expected_channels = 0;
 	uint32_t active_children = 0;
 	uint64_t completed_channels = 0;
@@ -732,16 +735,16 @@ size_t api_op_bucket(std::string_view func) noexcept {
 void emit_api_fallback(ApiSlot& slot) noexcept {
 	Context* owner = slot.owner;
 	if (owner && !slot.has_task_child.load(std::memory_order_relaxed)) {
-		Record arrival = slot.event;
+		std::array<Record, 2> pair{slot.event, slot.event};
+		auto& [arrival, enqueued] = pair;
 		const uint64_t seq = owner->api_sequences[api_op_bucket(arrival.name)].fetch_add(1);
 		arrival.sequence = seq;
 		arrival.phase = PhaseKind::host_arrival;
-		Record enqueued = arrival;
+		enqueued.sequence = seq;
 		enqueued.when = std::max(arrival.when, slot.enqueued_ns ? slot.enqueued_ns : unix_ns());
 		enqueued.phase = PhaseKind::enqueued;
 		enqueued.tid = 0;
-		owner->events.push(arrival);
-		owner->events.push(enqueued);
+		owner->events.push_batch(pair);
 	}
 	slot.owner = nullptr;
 	slot.group = nullptr;
@@ -749,106 +752,111 @@ void emit_api_fallback(ApiSlot& slot) noexcept {
 	slot.used.clear();
 }
 
-void try_finalize_task(TaskSlot& slot) noexcept {
-	std::vector<Record> to_emit;
-	bool overflow = false;
-	bool channels_incomplete = false;
-	Context* owner = nullptr;
-	{
-		std::lock_guard lock(slot.mu);
-		if (!slot.owner || !slot.host_stopped || slot.active_children != 0 ||
-		    std::popcount(slot.completed_channels) < slot.expected_channels) {
-			return;
+// The caller holds slot.mu. Each transfer consumes at most one slot between the two device phases.
+size_t device_records(const TaskSlot& slot, bool extended, std::span<Record> records) noexcept {
+	size_t used = 0;
+	auto& ready = records[used++];
+	ready = slot.event;
+	ready.when = slot.earliest_ready_ns;
+	ready.phase = PhaseKind::device_ready;
+	ready.cuda_external_id = slot.nccl_token;
+	ready.satisfied = false;
+	ready.transfer_outgoing = true;
+	ready.transfer_peer_count = 0;
+	const bool reserve_cuda = (ready.size > 4096 || ready.bridge.token) && ready.peer < 0 && ready.cuda_external_id;
+	for (uint8_t i = 0; i < slot.peer_count; ++i) {
+		const auto& p = slot.peers[i];
+		if (!p.is_send || !p.steps)
+			continue;
+		if (ready.transfer_peer_count == ready.transfer_peers.size() - (reserve_cuda ? 1 : 0)) {
+			ready.peer_slot_overflow = true;
+			return used;
 		}
-		owner = slot.owner;
-		overflow = slot.peer_slot_overflow;
-		channels_incomplete = slot.incomplete_channels_locked();
-		if (!overflow && !channels_incomplete && slot.earliest_ready_ns > 0) {
-			try {
-				Record ready = slot.event;
-				ready.when = slot.earliest_ready_ns;
-				ready.phase = PhaseKind::device_ready;
-				ready.cuda_external_id = slot.nccl_token;
-				ready.satisfied = false;
-				ready.transfer_outgoing = true;
-				ready.transfer_peer_count = 0;
-				for (uint8_t i = 0; i < slot.peer_count; ++i) {
-					const auto& p = slot.peers[i];
-					if (p.is_send && p.steps > 0) {
-						if (ready.transfer_peer_count ==
-						    ready.transfer_peers.size() -
-						            ((ready.size > 4096 || ready.bridge.token) &&
-						                             ready.peer < 0 && ready.cuda_external_id
-						                     ? 1
-						                     : 0)) {
-							ready.peer_slot_overflow = true;
-							break;
-						}
-						ready.transfer_peers[ready.transfer_peer_count++] = {p.peer, p.channel};
-					}
-				}
-				to_emit.push_back(ready);
+		ready.transfer_peers[ready.transfer_peer_count++] = {p.peer, p.channel};
+	}
 
-				auto transfer = [&](const PeerAggregate& peer, uint64_t when, int segment,
-				                    uint64_t bytes) {
-					Record xfer = slot.event;
-					xfer.when = when;
-					xfer.segment = segment;
-					xfer.segment_bytes = bytes;
-					xfer.phase = PhaseKind::transfer;
-					xfer.transfer_outgoing = peer.is_send;
-					xfer.transfer_peer_count = 1;
-					xfer.transfer_peers[0] = {peer.peer, peer.channel};
-					to_emit.push_back(xfer);
-				};
-				if (owner->extended) {
-					for (size_t i = 0; !ready.peer_slot_overflow && i < slot.segment_count; ++i) {
-						const auto& s = slot.segments[i];
-						transfer(slot.peers[s.peer_index], s.when, s.number, s.bytes);
-						to_emit.back().receive = s.receive;
-					}
-				} else {
-					for (uint8_t i = 0; !ready.peer_slot_overflow && i < slot.peer_count; ++i) {
-						const auto& p = slot.peers[i];
-						if (!p.is_send && p.steps > 0 && p.ready_or_recv_ns > 0)
-							transfer(p, p.ready_or_recv_ns, -1, 0);
-					}
-				}
+	auto transfer = [&](const PeerAggregate& peer, uint64_t when, int segment, uint64_t bytes) -> Record& {
+		auto& xfer = records[used++];
+		xfer = slot.event;
+		xfer.when = when;
+		xfer.segment = segment;
+		xfer.segment_bytes = bytes;
+		xfer.phase = PhaseKind::transfer;
+		xfer.transfer_outgoing = peer.is_send;
+		xfer.transfer_peer_count = 1;
+		xfer.transfer_peers[0] = {peer.peer, peer.channel};
+		return xfer;
+	};
+	if (extended) {
+		for (size_t i = 0; i < slot.segment_count; ++i) {
+			const auto& s = slot.segments[i];
+			transfer(slot.peers[s.peer_index], s.when, s.number, s.bytes).receive = s.receive;
+		}
+	} else {
+		for (uint8_t i = 0; i < slot.peer_count; ++i) {
+			const auto& p = slot.peers[i];
+			if (!p.is_send && p.steps > 0 && p.ready_or_recv_ns > 0)
+				transfer(p, p.ready_or_recv_ns, -1, 0);
+		}
+	}
+	if (slot.completed_channels && slot.latest_complete_ns > 0) {
+		auto& done = records[used++];
+		done = slot.event;
+		if (slot.expected_channels && done.peer < 0)
+			done.kernel_channels = slot.completed_channels;
+		done.when = slot.latest_complete_ns;
+		done.phase = PhaseKind::device_complete;
+		done.copy_scope = slot.nccl_token;
+		done.satisfied = true;
+		done.transfer_peer_count = 0;
+	}
+	return used;
+}
 
-				if (!ready.peer_slot_overflow && slot.completed_channels &&
-				    slot.latest_complete_ns > 0) {
-					Record done = slot.event;
-					if (slot.expected_channels && done.peer < 0)
-						done.kernel_channels = slot.completed_channels;
-					done.when = slot.latest_complete_ns;
-					done.phase = PhaseKind::device_complete;
-					done.copy_scope = slot.nccl_token;
-					done.satisfied = true;
-					done.transfer_peer_count = 0;
-					to_emit.push_back(done);
-				}
-			} catch (...) {
-				owner->events.lose(1);
+void try_finalize_task(TaskSlot& slot, bool enqueued = false) noexcept {
+	std::unique_lock lock(slot.mu);
+	// A last kernel callback can race with CUPTI scope exit. Keep the slot pinned until ENQUEUED is in the FIFO.
+	if (enqueued)
+		slot.host = HostProgress::enqueued;
+	if (!slot.owner || slot.host != HostProgress::enqueued || slot.active_children != 0 ||
+	    std::popcount(slot.completed_channels) < slot.expected_channels)
+		return;
+
+	auto& owner = *slot.owner;
+	std::array<Record, 2> endpoints;
+	std::vector<Record> expanded;
+	std::span<Record> records(endpoints);
+	size_t count = 0;
+	bool allocation_failed = false;
+	const bool incomplete = slot.incomplete_channels_locked();
+	if (slot.peer_slot_overflow || incomplete) {
+		endpoints[0].peer_slot_overflow = slot.peer_slot_overflow;
+		endpoints[0].channels_incomplete = incomplete;
+		count = 1;
+	} else if (slot.earliest_ready_ns) {
+		const auto transfers = owner.extended ? slot.segment_count : slot.peer_count;
+		try {
+			if (transfers) {
+				expanded.resize(transfers + endpoints.size());
+				records = expanded;
 			}
+			count = device_records(slot, owner.extended, records);
+		} catch (...) {
+			allocation_failed = true;
 		}
-		slot.owner = nullptr;
-		slot.nccl_token = 0;
-		slot.cupti_scope_active = false;
-		slot.host_stopped = false;
-		slot.expected_channels = 0;
-		slot.peer_count = 0;
-		slot.used.clear();
 	}
-	if (owner) {
-		if (overflow || channels_incomplete) {
-			Record gap{};
-			gap.peer_slot_overflow = overflow;
-			gap.channels_incomplete = channels_incomplete;
-			owner->events.push(gap);
-		}
-		for (const auto& rec : to_emit)
-			owner->events.push(rec);
-	}
+	slot.owner = nullptr;
+	slot.nccl_token = 0;
+	slot.cupti_scope_active = false;
+	slot.host = HostProgress::active;
+	slot.expected_channels = 0;
+	slot.peer_count = 0;
+	slot.used.clear();
+	lock.unlock();
+	if (allocation_failed)
+		owner.events.lose(1);
+	else
+		owner.events.push_batch(records.first(count));
 }
 
 ncclResult_t init(void** context, uint64_t id, int* mask, const char*, int, int n, int rank,
@@ -1017,7 +1025,7 @@ ncclResult_t start(void* ctx, void** handle, ncclProfilerEventDescr_v5_t* event)
 						slot.event = r;
 						slot.nccl_token = active_tok;
 						slot.cupti_scope_active = true;
-						slot.host_stopped = false;
+						slot.host = HostProgress::active;
 						slot.expected_channels = n_channels;
 						slot.active_children = 0;
 						slot.completed_channels = 0;
@@ -1230,9 +1238,9 @@ ncclResult_t stop(void* handle) noexcept {
 		bool release_scope = false;
 		{
 			std::lock_guard lock(slot.mu);
-			if (slot.host_stopped || !slot.owner)
+			if (slot.host != HostProgress::active || !slot.owner)
 				return ncclSuccess;
-			slot.host_stopped = true;
+			slot.host = HostProgress::stopping;
 			if (slot.cupti_scope_active) {
 				release_scope = true;
 				slot.cupti_scope_active = false;
@@ -1245,7 +1253,7 @@ ncclResult_t stop(void* handle) noexcept {
 		if (release_scope)
 			exit_thread_cupti_scope();
 		owner->events.push(enqueued);
-		try_finalize_task(slot);
+		try_finalize_task(slot, true);
 		return ncclSuccess;
 	}
 

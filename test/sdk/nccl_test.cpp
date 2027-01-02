@@ -6,11 +6,13 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <array>
 #include <cassert>
 #include <cstring>
 #include <fstream>
 #include <set>
 #include <thread>
+#include <utility>
 #include <vector>
 
 extern "C" ncclProfiler_v5_t ncclProfiler_v5;
@@ -20,6 +22,86 @@ extern "C" int etrace_nccl_operation_end(uint64_t token);
 using etrace::sdk::Json;
 
 namespace {
+struct ExitHook {
+	bool enabled = false;
+	void* channel = nullptr;
+};
+thread_local ExitHook on_exit_scope;
+}  // namespace
+
+extern "C" int etrace_activity_nccl_enter(uint64_t) {
+	return on_exit_scope.enabled ? 0 : -1;
+}
+
+extern "C" int etrace_activity_nccl_exit(uint64_t) {
+	auto* last = std::exchange(on_exit_scope.channel, nullptr);
+	assert(last);
+	std::jthread proxy([last] { assert(ncclProfiler_v5.stopEvent(last) == ncclSuccess); });
+	return 0;
+}
+
+namespace {
+void test_api_fallback_pairs(int socket) {
+	void* context = nullptr;
+	int mask = 0;
+	assert(ncclProfiler_v5.init(&context, 77, &mask, nullptr, 1, 2, 0, nullptr) == ncclSuccess);
+	ncclProfilerEventDescr_v5_t api{};
+	api.type = ncclProfileCollApi;
+	api.collApi.func = "AllReduce";
+	api.collApi.count = 16;
+	api.collApi.datatype = "ncclFloat32";
+	for (int i = 0; i < 2; ++i) {
+		void* handle = nullptr;
+		assert(ncclProfiler_v5.startEvent(context, &handle, &api) == ncclSuccess && handle);
+		assert(ncclProfiler_v5.stopEvent(handle) == ncclSuccess);
+	}
+	assert(ncclProfiler_v5.finalize(context) == ncclSuccess);
+	for (int i = 0; i < 4; ++i) {
+		std::array<char, 65536> bytes;
+		const auto n = recv(socket, bytes.data(), bytes.size(), MSG_DONTWAIT);
+		assert(n > 0);
+		const auto row = Json::parse(bytes.data(), bytes.data() + n);
+		const auto& collective = row.at("collective");
+		assert(row.at("id").at("sequence") == i + 1 && collective.at("sequence") == i / 2);
+		assert(collective.at("phase_origin") == "nccl_api_callback");
+		assert(collective.at("phase") == (i % 2 ? "ENQUEUED" : "HOST_ARRIVAL"));
+		assert(row.contains("actor") == (i % 2 == 0));
+	}
+}
+
+void test_device_finishes_during_host_exit(int socket) {
+	void* context = nullptr;
+	int mask = 0;
+	assert(ncclProfiler_v5.init(&context, 77, &mask, nullptr, 1, 2, 0, nullptr) == ncclSuccess);
+	ncclProfilerEventDescr_v5_t call{};
+	call.type = ncclProfileColl;
+	call.coll.func = "AllReduce";
+	call.coll.count = 16;
+	call.coll.datatype = "ncclFloat32";
+	call.coll.nChannels = 1;
+	void* task = nullptr;
+	on_exit_scope.enabled = true;
+	assert(ncclProfiler_v5.startEvent(context, &task, &call) == ncclSuccess && task);
+	ncclProfilerEventDescr_v5_t kernel{};
+	kernel.type = ncclProfileKernelCh;
+	kernel.parentObj = task;
+	assert(ncclProfiler_v5.startEvent(context, &on_exit_scope.channel, &kernel) == ncclSuccess);
+	assert(on_exit_scope.channel);
+	assert(ncclProfiler_v5.stopEvent(task) == ncclSuccess);
+	assert(!on_exit_scope.channel);
+	on_exit_scope.enabled = false;
+	assert(ncclProfiler_v5.finalize(context) == ncclSuccess);
+	unsigned sequence = 0;
+	for (const auto* phase : {"HOST_ARRIVAL", "ENQUEUED", "DEVICE_READY", "DEVICE_COMPLETE"}) {
+		std::array<char, 65536> bytes;
+		const auto n = recv(socket, bytes.data(), bytes.size(), MSG_DONTWAIT);
+		assert(n > 0);
+		const auto row = Json::parse(bytes.data(), bytes.data() + n);
+		++sequence;
+		assert(row.at("id").at("sequence") == sequence);
+		assert(row.at("collective").at("phase") == phase);
+	}
+}
 
 void test_callbacks(int socket, bool overflow, bool sending = false) {
 	void* context = nullptr;
@@ -319,6 +401,8 @@ int main() {
 	test_callbacks(fd, false, true);
 	test_callbacks(fd, true);
 	test_channel_coverage(fd);
+	test_device_finishes_during_host_exit(fd);
+	test_api_fallback_pairs(fd);
 	test_large_group(fd);
 	close(fd);
 }

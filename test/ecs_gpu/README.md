@@ -98,6 +98,8 @@ python3 "$LAB_SRC/training_stability.py" abrun1 abrun2 abrun3 abrun4 \
     --steps 500 --native-sha256 "${PIN:?}" --hca erdma_0:1 --hca erdma_1:1
 ```
 
+控制机可预先登记一个无符号 64 位种子。四次启动分别传入相同的 `--schedule-seed` 和从 0 到 3 的 `--restart`，两机保持一致。复核时给 `training_stability.py` 传入同一 `--schedule-seed`，作业按启动顺序列出。四轮的首臂均衡，每轮保持六对先开、六对先关。省略两项参数沿用旧归档的顺序。
+
 测量环境波动时，两机以相同的 `--steps` 和 `--cpu-plan` 参数另跑 `--noise-control`，两臂均关闭采集，不指定原生库或常驻接收器。用 `business.py --training-job abnoise --noise-control --steps 500 --hca erdma_0:1 --hca erdma_1:1` 复算。这份报告只用于评估波动，不得从实测开销中扣除。
 
 在全新目录分别使用 `python3 -B trials.py` 和 `python3 -B trials.py --timing-only`。输出目录分别为 `trials` 和 `timing`。回传后分别调用 `metrics.ab(host)` 和 `metrics.ab(host, "timing", timing_only=True)`。每臂 38 步，前 6 步只预热。每个采集步都须有完整的 H2D、D2D、内核、D2H 活动和关闭回执。计时模式必须携带模式标识，禁止将其结果计入完整因果模式验收。

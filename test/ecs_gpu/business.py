@@ -12,6 +12,7 @@ import statistics
 
 from evidence import archive, require, receipt_audit
 from metrics import interval, percentile, write_csv
+from paired_plan import check_schedule
 
 
 def rows(raw):
@@ -187,7 +188,7 @@ def overlap(raw):
     return dict(kernels=len(kernels), nccl=len(nccl), overlap_us=total)
 
 
-def verify_training_events(files, prefix, window, steps):
+def verify_training_events(files, prefix, window, steps, *, job=None):
     events = rows(files[prefix + "events.jsonl"])
     require(
         len(events) == 3 * steps and window["evidence"]["events"] == len(events),
@@ -201,7 +202,7 @@ def verify_training_events(files, prefix, window, steps):
     ).hexdigest()
     for event in events:
         begin = int(event["stamp"]["raw_ns"])
-        require(event["job_id"] == f"arm-{window['pair']}", "wrong training arm")
+        require(event["job_id"] == (job or f"arm-{window['pair']}"), "wrong training arm")
         if "workload_phase" in event:
             phase = event["workload_phase"]
             step = int(phase["global_step"])
@@ -249,9 +250,21 @@ def verify_training_events(files, prefix, window, steps):
         all(a[1] <= b[0] for a, b in zip(ordered, ordered[1:])),
         "overlapping training steps",
     )
+    for name, kind in (("ddp", "STEP"), ("reduce", "COLLECTIVE")):
+        if name not in window:
+            continue
+        sample = window[name]
+        spans = [phases[kind, i] for i in range(steps)]
+        require(
+            spans[-1][1] - spans[0][0] <= sample["elapsed"]
+            and len(sample["steps"]) == steps
+            and all(end - begin <= dt for (begin, end), dt in zip(spans, sample["steps"], strict=True)),
+            "training timing does not enclose captured phases",
+        )
+    return phases
 
 
-def rank_groups(job, field, *, steps=100, library_sha256=None):
+def rank_groups(job, field, *, steps=100, library_sha256=None, schedule_seed=None, restart=None):
     require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", job), "invalid job")
     require(
         library_sha256 is None or re.fullmatch(r"[0-9a-f]{64}", library_sha256),
@@ -284,6 +297,9 @@ def rank_groups(job, field, *, steps=100, library_sha256=None):
                 "bad paired order",
             )
             require(len({r["uuid"] for r in records}) == 1, "GPU reassignment")
+            if training and (schedule_seed is not None or restart is not None or
+                             any("schedule_seed" in r or "restart" in r for r in records)):
+                check_schedule(records, schedule_seed, restart, field)
             devices.add(records[0]["uuid"])
             orders.add(order)
             for r in records:
@@ -375,11 +391,12 @@ def session_overhead(groups):
     return dict(growth_percent=interval(growth), close_p50_ns=statistics.median(closes))
 
 
-def training_report(job, library_sha256, steps, ports, *, noise_control=False):
+def training_report(job, library_sha256, steps, ports, *, noise_control=False, schedule_seed=None, restart=None):
     require(type(steps) is int and 100 <= steps <= 500, "invalid measurement length")
     require(not noise_control or library_sha256 is None, "noise controls require no library")
     groups, first, profile = rank_groups(
-        job, "second_control" if noise_control else "traced", steps=steps, library_sha256=library_sha256
+        job, "second_control" if noise_control else "traced", steps=steps, library_sha256=library_sha256,
+        schedule_seed=schedule_seed, restart=restart,
     )
     data = training_pairs(groups, first, steps)
     report = dict(
@@ -393,6 +410,8 @@ def training_report(job, library_sha256, steps, ports, *, noise_control=False):
         },
         combined_capture_session=session_overhead(groups),
     )
+    if schedule_seed is not None:
+        report.update(schedule_seed=schedule_seed, restart=restart)
     if ports:
         from fabric import nccl_routes
 
@@ -452,6 +471,8 @@ def checkpoints():
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--training-job")
+    parser.add_argument("--schedule-seed", type=int)
+    parser.add_argument("--restart", type=int)
     parser.add_argument("--noise-control", action="store_true")
     parser.add_argument("--native-sha256")
     parser.add_argument("--steps", type=int, default=100)
@@ -459,11 +480,12 @@ def main():
     args = parser.parse_args()
     if args.training_job is not None:
         report = training_report(
-            args.training_job, args.native_sha256, args.steps, args.hca, noise_control=args.noise_control
+            args.training_job, args.native_sha256, args.steps, args.hca, noise_control=args.noise_control,
+            schedule_seed=args.schedule_seed, restart=args.restart,
         )
         print(json.dumps(report, allow_nan=False, indent=2))
         return
-    if args.native_sha256 is not None or args.hca or args.steps != 100 or args.noise_control:
+    if any(v is not None for v in (args.native_sha256, args.schedule_seed, args.restart)) or args.hca or args.steps != 100 or args.noise_control:
         parser.error("training options require --training-job")
     if Path("abfast-0.tgz").exists() and Path("inferfast-0.tgz").exists():
         fast, kineto = distributed("abfast")

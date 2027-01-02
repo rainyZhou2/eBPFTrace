@@ -105,6 +105,17 @@ class TrainingWindowTests(unittest.TestCase):
         }
         verify_training_events(files, "r/", self.window, 1)
 
+    def test_reported_step_times_must_enclose_measured_phases(self):
+        self.window.update(ddp=dict(steps=[2],elapsed=2),reduce=dict(steps=[3],elapsed=3))
+        self.check_window()
+        for key in ("ddp","reduce"):
+            current = self.window[key]
+            for short in (dict(steps=[1],elapsed=3),dict(steps=[3],elapsed=1)):
+                self.window[key]=short
+                with self.subTest(key=key),self.assertRaisesRegex(ValueError,"timing"):
+                    self.check_window()
+            self.window[key]=current
+
     def test_matching_evidence(self):
         self.check_window()
 

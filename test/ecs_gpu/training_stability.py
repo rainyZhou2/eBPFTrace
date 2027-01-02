@@ -11,9 +11,7 @@ import statistics
 from business import rows, summarize, training_report
 from evidence import archive, require
 from metrics import percentile
-
-RESTARTS = 4
-PAIRS = 12
+from paired_plan import PAIRS, RESTARTS
 
 
 def receiver_lifecycle(files, rank, windows):
@@ -44,6 +42,10 @@ def receiver_lifecycle(files, rank, windows):
 def check_arm(files, rank, pair, hosts, sources):
     arm = f"arm-{pair}"
     prefix = f"{rank}/{arm}/"
+    check_delivery(files, prefix, arm, hosts, sources)
+
+
+def check_delivery(files, prefix, arm, hosts, sources):
     identities, closed = {}, set()
     pulses, watermarks = Counter(), Counter()
     for item in rows(files[prefix + "receipts.jsonl"]):
@@ -90,6 +92,9 @@ def check_arm(files, rank, pair, hosts, sources):
 def check_rank(files, rank, hosts, sources):
     windows = rows(files[f"{rank}/windows.jsonl"])
     require(len(windows) == 2 * PAIRS, "missing windows")
+    pid = windows[0]["pid"]
+    require(type(pid) is int and pid > 0 and all(type(w["pid"]) is int and w["pid"] == pid for w in windows),
+            "training worker changed across windows")
     receiver = receiver_lifecycle(files, rank, windows)
     placement = set()
     for row in windows:
@@ -99,7 +104,7 @@ def check_rank(files, rank, hosts, sources):
         if row["traced"]:
             check_arm(files, rank, row["pair"], hosts, sources)
     require(len(placement) == 1, "training placement changed")
-    return placement.pop(), receiver, windows[0]["pid"]
+    return placement.pop(), receiver, pid
 
 
 def placement_proof(report, sources):
@@ -153,13 +158,14 @@ def comparison(reports, case):
     )
 
 
-def review(jobs, library, steps, ports):
+def review(jobs, library, steps, ports, *, schedule_seed=None):
     require(len(set(jobs)) == len(jobs) == RESTARTS, "four distinct launch names required")
     sources, comms = set(), set()
     reports = []
     baseline = None
-    for job in jobs:
-        report = training_report(job, library, steps, ports)
+    for i, job in enumerate(jobs):
+        report = training_report(job, library, steps, ports, schedule_seed=schedule_seed,
+                                 restart=i if schedule_seed is not None else None)
         comm = report["network"]["comm_id"]
         require(comm not in comms, "repeated NCCL communicator")
         comms.add(comm)
@@ -180,7 +186,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("jobs", nargs=RESTARTS)
     parser.add_argument("--native-sha256", required=True)
+    parser.add_argument("--schedule-seed", type=int)
     parser.add_argument("--steps", type=int, default=500)
     parser.add_argument("--hca", action="append", required=True)
     args = parser.parse_args()
-    print(json.dumps(review(args.jobs, args.native_sha256, args.steps, args.hca), allow_nan=False, indent=2))
+    result = review(args.jobs, args.native_sha256, args.steps, args.hca, schedule_seed=args.schedule_seed)
+    print(json.dumps(result, allow_nan=False, indent=2))

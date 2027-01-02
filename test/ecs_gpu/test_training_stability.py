@@ -161,6 +161,52 @@ class PlacementTests(unittest.TestCase):
                 audit.check_arm({**self.files, key: jsonl(records)}, 0, 0, {"first"}, set())
 
 
+class RestartOrderTests(unittest.TestCase):
+    def test_plan_rebalances_cold_starts_and_preserves_legacy_order(self):
+        from paired_plan import schedule
+        import random
+
+        legacy = [(True, False), (False, True)] * 6
+        random.Random(3778).shuffle(legacy)
+        self.assertEqual(schedule(), legacy)
+        plans = [schedule(847, index) for index in range(4)]
+        self.assertEqual(len(set(map(tuple, plans))), 4)
+        self.assertEqual(sum(p[0][0] for p in plans), 2)
+        for i, order in enumerate(plans):
+            self.assertEqual(order.count((True, False)), 6)
+            self.assertEqual(order.count((False, True)), 6)
+            self.assertEqual(order, schedule(847, i))
+        for seed, index in [(True, 0), (2**64, 0), (-1, 0), (5, 4), (5, None), (None, 0)]:
+            with self.assertRaises(ValueError):
+                schedule(seed, index)
+
+    def test_rejects_unplanned_restart_order_or_silent_legacy_fallback(self):
+        from paired_plan import schedule, check_schedule
+
+        windows = [
+            dict(pair=i, traced=arm, restart=1, schedule_seed=99)
+            for i, order in enumerate(schedule(99, 1)) for arm in order
+        ]
+        check_schedule(windows, 99, 1)
+        noise = [dict(**{k: v for k, v in w.items() if k != "traced"},
+                      traced=False, second_control=w["traced"]) for w in windows]
+        check_schedule(noise, 99, 1, "second_control")
+        for seed, restart in [(99, 2), (None, None), (98, 1)]:
+            with self.assertRaises(ValueError):
+                check_schedule(windows, seed, restart)
+        windows[0], windows[1] = windows[1], windows[0]
+        with self.assertRaises(ValueError):
+            check_schedule(windows, 99, 1)
+
+    def test_receiver_worker_cannot_change_between_measured_windows(self):
+        files = host_files("first")
+        windows = rows(files["0/windows.jsonl"])
+        windows[-1]["pid"] += 42
+        files["0/windows.jsonl"] = jsonl(windows)
+        with self.assertRaisesRegex(ValueError, "worker"):
+            audit.check_rank(files, 0, {"first"}, set())
+
+
 class StabilityTests(unittest.TestCase):
     def test_repeated_job(self):
         with self.assertRaisesRegex(ValueError, "four distinct"):

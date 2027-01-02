@@ -7,7 +7,6 @@ import os
 from contextlib import ExitStack, nullcontext
 from datetime import timedelta
 from pathlib import Path
-import random
 import time
 
 import torch
@@ -15,11 +14,11 @@ from torch import distributed as dist, nn
 
 from facts import capture, audit
 from inference import DistributedTraining, TrainingUnit
+from paired_plan import PAIRS, schedule
 from placement import assigned, layout
 
 WARM = 12
 MEASURE = 100
-PAIRS = 12
 
 
 def workload(rank, local):
@@ -88,7 +87,8 @@ def timed(action, rank, cb, phase, steps, emit):
 
 
 def compare(
-    out, local, native_library=None, placement=None, steps=MEASURE, *, reuse_collector=False, noise_control=False
+    out, local, native_library=None, placement=None, steps=MEASURE, *, reuse_collector=False, noise_control=False,
+    schedule_seed=None, restart=None,
 ):
     rank = dist.get_rank()
     if dist.get_world_size() != 16 or local != rank % 8:
@@ -101,8 +101,7 @@ def compare(
         if native_library
         else None
     )
-    schedule = [(True, False), (False, True)] * (PAIRS // 2)
-    random.Random(3778).shuffle(schedule)
+    orders = schedule(schedule_seed, restart)
     collector = None
     with ExitStack() as run, (out / "windows.jsonl").open("x", buffering=1) as fp:
         if reuse_collector:
@@ -113,7 +112,7 @@ def compare(
         capture_cpus = placement.capture if placement else None
         if collector and capture_cpus:
             capture_cpus = capture_cpus[1:]
-        for n, pair in enumerate(schedule):
+        for n, pair in enumerate(orders):
             for treatment in pair:
                 traced = treatment and not noise_control
                 reset()
@@ -186,6 +185,8 @@ def compare(
                 )
                 if noise_control:
                     row["second_control"] = treatment
+                if schedule_seed is not None:
+                    row.update(schedule_seed=schedule_seed, restart=restart)
                 if traced:
                     evidence = audit(dest)
                     row.update(evidence=evidence, delivery=counts)
@@ -230,6 +231,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--steps", type=int, default=MEASURE)
+    parser.add_argument("--schedule-seed", type=int)
+    parser.add_argument("--restart", type=int)
     parser.add_argument(
         "--cpu-plan", help="JSON arrays of disjoint logical CPUs, one per local rank"
     )
@@ -239,6 +242,9 @@ if __name__ == "__main__":
     mode.add_argument("--checkpoints", action="store_true")
     mode.add_argument("--noise-control", action="store_true", help="measure two uninstrumented arms only")
     args = parser.parse_args()
+    schedule(args.schedule_seed, args.restart)
+    if args.checkpoints and args.schedule_seed is not None:
+        parser.error("restart plans require the training benchmark")
     if args.noise_control and args.reuse_collector:
         parser.error("noise controls cannot launch a collector")
     if not MEASURE <= args.steps <= 500 or (
@@ -268,6 +274,7 @@ if __name__ == "__main__":
             compare(
                 args.output, local, args.native_library, placement, args.steps,
                 reuse_collector=args.reuse_collector, noise_control=args.noise_control,
+                schedule_seed=args.schedule_seed, restart=args.restart,
             )
     finally:
         dist.destroy_process_group()

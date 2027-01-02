@@ -49,9 +49,12 @@ class InflightWindowCoalescer {
 public:
 	static constexpr size_t kHardMaxCacheBytes = 64ULL << 20;
 	static constexpr size_t kMaxWorkers = 8;
+	static constexpr size_t kMaxInflight = 1024;
+	static constexpr size_t kMaxCacheEntries = 4096;
 	using Loader = std::function<v1::WindowInput(std::stop_token)>;
 
-	explicit InflightWindowCoalescer(size_t max_cache_bytes = 0, size_t max_workers = 4);
+	// A cancelled read holds its slot until its loader exits. Followers share the same slot.
+	explicit InflightWindowCoalescer(size_t max_cache_bytes = 0, size_t max_inflight = 4);
 	~InflightWindowCoalescer() noexcept;
 	InflightWindowCoalescer(const InflightWindowCoalescer&) = delete;
 	InflightWindowCoalescer& operator=(const InflightWindowCoalescer&) = delete;
@@ -59,12 +62,12 @@ public:
 	std::shared_ptr<const v1::WindowInput> load(const WindowCacheKey& key, std::stop_token stop,
 	                                            const Loader& loader);
 	size_t cached_bytes() const;
+	// Outstanding readers may finish, but cannot populate the new cache generation.
 	void clear();
 
 private:
 	struct Flight {
-		std::mutex mu;
-		std::condition_variable cv;
+		std::condition_variable_any cv;
 		std::stop_source shared_stop;
 		size_t active_waiters = 0;
 		bool abandoned = false;
@@ -86,14 +89,16 @@ private:
 	};
 
 	struct SharedState {
-		explicit SharedState(size_t cap) : max_cache_bytes(cap) {}
+		SharedState(size_t cap, size_t limit) : max_cache_bytes(cap), max_inflight(limit) {}
 
 		void insert_cache_locked(const WindowCacheKey& key, std::shared_ptr<const v1::WindowInput> value,
 		                         size_t bytes);
 
-		size_t max_cache_bytes = 0;
+		const size_t max_cache_bytes;
+		const size_t max_inflight;
+		size_t outstanding = 0;
 		std::mutex mu;
-		std::condition_variable work_cv;
+		std::condition_variable_any work_cv;
 		bool shutting_down = false;
 		size_t cached_bytes = 0;
 		std::deque<TaskItem> queue;
@@ -102,7 +107,7 @@ private:
 		std::unordered_map<WindowCacheKey, std::shared_ptr<Flight>, WindowCacheKeyHash> inflight;
 	};
 
-	static void worker_loop(std::shared_ptr<SharedState> state);
+	static void worker_loop(std::stop_token stop, std::shared_ptr<SharedState> state);
 
 	std::shared_ptr<SharedState> state_;
 	std::vector<std::jthread> workers_;

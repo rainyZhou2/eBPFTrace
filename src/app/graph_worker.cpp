@@ -108,8 +108,9 @@ void Config::validate() const {
 	    batch_limit > 256 || !task_concurrency || task_concurrency > causality::WorkerBatch::max_concurrency ||
 	    references.size() > 256 || budget.max_result_bytes < 4096 || budget.max_result_bytes > 8 * 1024 * 1024)
 		throw Error("invalid worker limits");
-	if (read_coalesce_max_bytes > (64ULL << 20) || (read_coalesce_enabled && !read_coalesce_max_bytes) ||
-	    !read_coalesce_max_inflight || read_coalesce_max_inflight > 1024)
+	if (read_coalesce_max_bytes > causality::InflightWindowCoalescer::kHardMaxCacheBytes ||
+	    (read_coalesce_enabled && !read_coalesce_max_bytes) || !read_coalesce_max_inflight ||
+	    read_coalesce_max_inflight > causality::InflightWindowCoalescer::kMaxInflight)
 		throw Error("invalid worker read coalescer limits");
 	if (slow_window_ring_capacity > 4096)
 		throw Error("invalid slow window ring capacity");

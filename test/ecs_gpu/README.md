@@ -102,6 +102,31 @@ python3 "$LAB_SRC/training_stability.py" abrun1 abrun2 abrun3 abrun4 \
 
 测量环境波动时，两机以相同的 `--steps` 和 `--cpu-plan` 参数另跑 `--noise-control`，两臂均关闭采集，不指定原生库或常驻接收器。用 `business.py --training-job abnoise --noise-control --steps 500 --hca erdma_0:1 --hca erdma_1:1` 复算。这份报告只用于评估波动，不得从实测开销中扣除。
 
+#### 训练、CUPTI 与 NCCL 同进程联合采集
+
+本试验要求两台独占的八卡主机、各两个独立 IB 端口以及预先核验的 GPU UUID 和 NVML 序号顺序。预先固定种子、步数、CPU 布局、环境和三个动态库的 SHA-256。采集臂在 CUDA 初始化前启用完整 Activity 和原生 NCCL 插件，训练阶段单独保留发送回执。每个 rank 只暴露一张卡。对照臂使用新的进程和通信组，禁止继承探针。每臂先预热再计时，会话耗时另报，包含初始化和排空。第一次运行先用独立目录做一次 100 步双臂试跑，检查日志格式、采集完整性和空间，禁止计入正式样本。
+
+按 `restart=0..3`、`pair=0..11`、`side=0..1` 嵌套顺序执行。每臂在两机同步运行以下命令，确认两端成功退出后再启动下一臂。一个完整矩阵每台机器共启动 96 次。使用短路径的私有工作目录，避免超过 Unix 套接字路径长度。保持部署时的工作目录结构，`LIBRARY` 取原生训练库绝对路径。
+
+```bash
+job="abj${seed}r${restart}p${pair}a${side}"
+bash distributed_ab.sh "$NODE" "$MASTER" "$job" --joint \
+  --schedule-seed "$seed" --restart "$restart" --pair "$pair" --side "$side" \
+  --steps 500 --cpu-plan "$CPU_PLAN" --native-library "$LIBRARY"
+```
+
+在控制机独立目录中按 `ROOT/节点序号/作业名/` 保存两端原件及清单，节点序号取 0、1。先核对传输摘要，保留所有 rank 目录、启动和 NCCL 日志。单个 rank 的 GPU 事件文件上限 256 MiB，设备覆盖回执上限 50,000 条活动。遇到超限或缺失时保留完整失败样本。不得截断、降采样或用计时模式补齐。
+
+```bash
+python3 "$LAB_SRC/joint_review.py" "$ROOT" --schedule-seed "$seed" --steps 500 \
+  --libraries "$TRAINING_SHA256" "$CUPTI_SHA256" "$NCCL_PROFILER_SHA256" \
+  --hca erdma_0:1 --hca erdma_1:1
+```
+
+复核程序按进程、流序、命令、训练阶段、通信组和 NCCL 通道掩码核验，跨 rank 核对集合操作及最终参数。证据不一致时拒绝计算，任一负载未达到上面的稳定性门槛时返回非零。该试验覆盖到本地原始接收端。端口路由、通道参与和代理回调无法单独证明 GPUDirect、全通道阻塞或 GPU 净损失。Agent、eBPF、后端并发运行的总开销及无探针的独立收益需要另行实测。回退时去掉 `--joint` 并恢复原训练参数，历史记录单独核验。
+
+#### 独立 CUPTI 微基准
+
 在全新目录分别使用 `python3 -B trials.py` 和 `python3 -B trials.py --timing-only`。输出目录分别为 `trials` 和 `timing`。回传后分别调用 `metrics.ab(host)` 和 `metrics.ab(host, "timing", timing_only=True)`。每臂 38 步，前 6 步只预热。每个采集步都须有完整的 H2D、D2D、内核、D2H 活动和关闭回执。计时模式必须携带模式标识，禁止将其结果计入完整因果模式验收。
 
 完整模式还要运行 `python3 "$LAB_SRC/full_proof.py" "$EVIDENCE" trials`。两机分别检查 12 个配对中的采集窗口和 6 个单列压力窗口。包括每步的 API、设备操作、事件记录和完成时序、流顺序、等待与门控、覆盖心跳及回执。该校验针对固定的 GPU 试验程序，不能推断其它负载或 NCCL 内部所有通道都有相同覆盖。查询导出见[离线回放](replay/README.md)。

@@ -45,7 +45,7 @@ def end(event):
     return stamp((event["wait"] if "wait" in event else event["activity"])["end"])
 
 
-def check_streams(events, receipts, stats, identity):
+def check_streams(events, receipts, stats, identity, *, job="gpuab"):
     audit = receipt_audit(events, receipts)
     require(
         stats["closed"] is True
@@ -68,7 +68,7 @@ def check_streams(events, receipts, stats, identity):
         require(
             row["provider"] == "etrace-cupti"
             and row["host"] == identity["host"]
-            and row["job"] == "gpuab"
+            and row["job"] == job
             and src not in closed
             and row["pulse"] == pulses[src]
             and row["dropped"] == 0
@@ -84,7 +84,7 @@ def check_streams(events, receipts, stats, identity):
     return (closed - {identity["source"]}).pop()
 
 
-def check_coverage(receipt, heartbeat, pulses, devices, fence, identity):
+def check_coverage(receipt, heartbeat, pulses, devices, fence, identity, *, job="gpuab"):
     device = resource(devices[0], "gpu")
     context = resource(fence, "cuda_context")
     source = identity["source"]
@@ -93,7 +93,7 @@ def check_coverage(receipt, heartbeat, pulses, devices, fence, identity):
     context_id = int(decoded(context).rsplit(":", 1)[1])
     require(
         receipt["host_id"] == heartbeat["host_id"] == identity["host"]
-        and receipt["job_id"] == heartbeat["job_id"] == "gpuab"
+        and receipt["job_id"] == heartbeat["job_id"] == job
         and receipt["epoch"] == device["generation"] == 1
         and receipt["device"] == receipt["physical_device"] == device
         and decoded(device) == identity["device"]

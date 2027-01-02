@@ -55,6 +55,21 @@ class NcclRoutes(unittest.TestCase):
     def audit(self):
         return routes.audit(self.root, "ab16", ["erdma_0:1", "erdma_1:1"], width=1)
 
+    def test_single_visible_rank_log_matches_host(self):
+        hosts = [files(i) for i in range(2)]
+        for rank, data in enumerate(hosts):
+            name = f"{rank}/windows.jsonl"
+            data[name] = json.dumps(dict(json.loads(data[name]), host=f"node{rank}")).encode()
+
+        def verify():
+            return routes.audit_nodes("ab16", ["erdma_0:1", "erdma_1:1"], hosts.__getitem__,
+                                      width=1, single_visible_gpu=True)
+
+        self.assertEqual(verify()["comm_id"], "0x123")
+        hosts[1]["1/windows.jsonl"] = hosts[1]["1/windows.jsonl"].replace(b"node1", b"node0")
+        with self.assertRaises(ValueError):
+            verify()
+
     def test_two_devices_and_socket_bootstrap(self):
         report = self.audit()
         self.assertEqual(report["status"], "NCCL_IB_ROUTES_VERIFIED")

@@ -174,6 +174,17 @@ def counters(pair, first, last, slot):
 
 
 def audit(root, job, hcas, width=8, probes=()):
+    def read_node(node):
+        for suffix, limit in (("tgz", 256 << 20), ("sha256", 8 << 20)):
+            path = root / f"{job}-{node}.{suffix}"
+            require(not path.is_symlink() and path.is_file() and path.stat().st_size <= limit,
+                    "invalid archive or manifest")
+        return archive(root, job, node)
+
+    return audit_nodes(job, hcas, read_node, width=width, probes=probes)
+
+
+def audit_nodes(job, hcas, read_node, *, width=8, probes=(), single_visible_gpu=False):
     require(re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}", job), "invalid job")
     require(type(width) is int and width in (1, 2, 4, 8), "unsupported width")
     expected = set(hcas)
@@ -192,11 +203,7 @@ def audit(root, job, hcas, width=8, probes=()):
     routes = {"send": {}, "receive": {}}
     totals = []
     for node in range(2):
-        for suffix, limit in (("tgz", 256 << 20), ("sha256", 8 << 20)):
-            path = root / f"{job}-{node}.{suffix}"
-            require(not path.is_symlink() and path.is_file() and path.stat().st_size <= limit,
-                    "invalid archive or manifest")
-        files = archive(root, job, node)
+        files = read_node(node)
         pids, pci, names, qps = set(), set(), set(), set()
         counts = Counter()
         slots = {}
@@ -205,7 +212,11 @@ def audit(root, job, hcas, width=8, probes=()):
             pid, gpu, begin, end = owner(files.get(f"{rank}/windows.jsonl", b""), rank)
             first, last = min(first, begin), max(last, end)
             host, comm, bus, links, pairs, current = rank_log(
-                files.get(f"{pid}.nccl.log", b""), pid, rank, width, expected)
+                files.get(f"{pid}.nccl.log", b""), pid, rank, width, expected,
+                single_visible_gpu=single_visible_gpu)
+            if single_visible_gpu:
+                require(all(parse(line)["host"] == host for line in files[f"{rank}/windows.jsonl"].splitlines()),
+                        "rank log host mismatch")
             require(not slots or current == slots, "inconsistent PCI mapping across ranks")
             slots = current
             require(pid not in pids and bus not in pci and gpu not in devices and qps.isdisjoint(pairs),

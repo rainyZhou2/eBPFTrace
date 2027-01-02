@@ -201,8 +201,8 @@ make fmt-check        # clang-format verification
 
 | Profile | Baseline ops | eTrace ops | Throughput Delta | Agent CPU |
 |---|---:|---:|---:|---|
-| Full (`sample_percent=100`) | 335,998,103 | 288,703,204 | -14.1% | 0.43–0.52% of 1 core |
-| Always-on (`sample_percent=10`) | 329,601,589 | 321,907,378 | -2.3% | 0.40–0.42% of 1 core |
+| Full (`sample_percent=100`) | 385,950,670 | 347,032,898 | -10.08% | 0.33–0.38% of 1 core |
+| Always-on (`sample_percent=10`) | 382,926,292 | 375,984,685 | -1.81% | 0.33–0.73% of 1 core |
 
 ### Status & Known Limitations
 - **Pre-1.0**: Unit tests, deterministic replay matrix (`etrace_replay_tests`), ClickHouse storage tests, e2e stack, and QEMU Linux 5.15/6.8 kernel tests run in CI.

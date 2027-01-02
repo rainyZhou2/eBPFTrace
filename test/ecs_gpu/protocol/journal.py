@@ -59,6 +59,32 @@ def coverage(spans):
     )
 
 
+def single_peer_intervals(by_peer, common):
+    # Receive and send-credit lanes can be blocked on different neighbors at once.
+    # Keep only portions of the all-channel intersection with one active peer.
+    edges = []
+    for peer, observations in by_peer.items():
+        for start, stop in union(observations):
+            edges.extend(((start, True, peer), (stop, False, peer)))
+    active, exclusive = set(), {}
+    previous = 0
+    for at, entering, peer in sorted(edges):
+        if previous < at and len(active) == 1:
+            owner = next(iter(active))
+            exclusive.setdefault(owner, []).append((previous, at))
+        if entering:
+            active.add(peer)
+        else:
+            active.remove(peer)
+        previous = at
+    result = {}
+    for peer, spans in sorted(exclusive.items()):
+        matching = intersection(spans, common)
+        if matching:
+            result[str(peer)] = matching
+    return result
+
+
 @dataclass
 class Lane:
     last_poll: int
@@ -117,6 +143,7 @@ def read_lanes(records, version, channels, nonce, rank, world, first, last):
     lanes = {d: {ch: Lane(first) for ch in channels} for d in directions}
     kinds = tuple(Kind) if version == 2 else (Kind.RECEIVE,)
     spans = {k: {c: [] for c in channels} for k in kinds}
+    by_peer = {}
     counts = {k: dict(rows=0, failed_polls=0) for k in kinds}
     for record in records:
         require(isinstance(record, list) and len(record) == 12, "invalid wait row")
@@ -144,6 +171,7 @@ def read_lanes(records, version, channels, nonce, rank, world, first, last):
         # A single failure or two reads on the same timer tick prove no duration.
         if polls >= 2 and begin < end:
             spans[kind][channel].append((begin, end))
+            by_peer.setdefault(peer, []).append((begin, end))
     elements = ring.receive_elements(ELEMENTS, world)
     for direction, tracks in lanes.items():
         require(
@@ -157,7 +185,7 @@ def read_lanes(records, version, channels, nonce, rank, world, first, last):
             require(
                 rx.slices == tx.slices and rx.slices % (4 * (world - 1)) == 0, "incomplete Ring slice count"
             )
-    return lanes, spans, counts
+    return lanes, spans, counts, by_peer
 
 
 def check_sequence(previous, current):
@@ -209,11 +237,14 @@ def probe_summary(probe, nonce, rank, nranks=2):
     )
     require(0 < lo <= hi <= lo2 <= hi2 and 0 < first < last, "invalid calibration bounds")
     channels = [c for c in range(64) if entered & (1 << c)]
-    lanes, spans, counts = read_lanes(records, version, channels, nonce, rank, world, first, last)
+    lanes, spans, counts, by_peer = read_lanes(records, version, channels, nonce, rank, world, first, last)
     rx = lanes["receive"]
     # Distinct lanes can be stalled simultaneously. Combining durations would
     # double count, and intersecting kinds separately would miss mixed stalls.
     merged = {c: [span for kind_spans in spans.values() for span in kind_spans[c]] for c in channels}
+    combined = coverage(merged)
+    single = single_peer_intervals(by_peer, combined["intersection_globaltimer"])
+    assigned = sum(stop - start for ranges in single.values() for start, stop in ranges)
     # Endpoint brackets bound local clock disagreement, not network skew.
     delta_min = lo2 - hi - (last - first)
     delta_max = hi2 - lo - (last - first)
@@ -226,7 +257,9 @@ def probe_summary(probe, nonce, rank, nranks=2):
         channel_received_elements={str(c): t.elements for c, t in rx.items()},
         predecessors={str(c): t.peer for c, t in rx.items()},
         steps={d: {str(c): [t.first_step, t.step] for c, t in tracks.items()} for d, tracks in lanes.items()},
-        **coverage(merged),
+        **combined,
+        single_peer_globaltimer=single,
+        mixed_peer_wait_ns=combined["all_channel_lower_ns"] - assigned,
         calibration_span_ns=last - first,
         unix_minus_global_elapsed_bounds_ns=[delta_min, delta_max],
         minimum_calibration_disagreement_ns=max(0, delta_min, -delta_max),

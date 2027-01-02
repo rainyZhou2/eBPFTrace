@@ -7,7 +7,6 @@ import hashlib
 import json
 import os
 import random
-import re
 import resource
 import statistics
 import subprocess
@@ -17,7 +16,7 @@ import time
 from pathlib import Path
 
 from etrace_membership import registrations
-from inputs import capture, encode, require, save, targets
+from inputs import capture, encode, require, save, targets, validate_channel_marker
 
 BINARY = "/build/etrace"
 LIMIT = 32 * 1024 * 1024
@@ -91,30 +90,6 @@ def expand_membership(events, job, begin, end):
                 group_membership=membership,
             )
         )
-
-
-def validate_channel_marker(event, marker):
-    c = event["collective"]
-    epoch = c["membership_epoch"]
-    token = marker.get("opaque_id")
-    require(
-        event["provider"] == "etrace-nccl" and event.get("contract_revision") == 1
-        and c["phase"] == "DEVICE_COMPLETE" and c.get("outcome") == "SATISFIED"
-        and c.get("phase_origin") == "nccl_proxy_callback"
-        and marker.get("scope") == event["host_id"] and marker.get("partial", False) is False
-        and type(epoch) is int and 0 < epoch < 1 << 64
-        and type(marker.get("generation")) is int and marker["generation"] == epoch
-        and isinstance(token, str) and len(token) == 28,
-        "invalid NCCL channel marker binding",
-    )
-    try:
-        value = base64.b64decode(token, validate=True).decode("ascii")
-    except ValueError as exc:
-        raise ValueError("invalid NCCL channel marker encoding") from exc
-    require(
-        re.fullmatch(r"v1:[0-9a-f]{16}", value) and int(value[3:], 16) and field(value) == token,
-        "invalid NCCL channel marker mask",
-    )
 
 
 def projection(seed, hosts, gpus, wide=False):

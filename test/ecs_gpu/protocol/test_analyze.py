@@ -100,6 +100,8 @@ class WaitTest(unittest.TestCase):
         self.assertEqual(result["steps"]["send"]["63"], [10, 16])
         self.assertEqual(result["intersection_globaltimer"], [(150, 200), (300, 600)])
         self.assertEqual(result["all_channel_lower_ns"], 350)
+        self.assertEqual(result["single_peer_globaltimer"], {"1": [(150, 200), (300, 600)]})
+        self.assertEqual(result["mixed_peer_wait_ns"], 0)
         self.assertEqual(result["by_kind"]["direct_write"]["all_channel_lower_ns"], 50)
         self.assertEqual(result["by_kind"]["receive"]["all_channel_lower_ns"], 100)
         self.assertEqual(result["by_kind"]["send_credit"]["all_channel_lower_ns"], 0)
@@ -107,6 +109,39 @@ class WaitTest(unittest.TestCase):
         without_slots = audit.probe_summary(duplex(slot=False), 123, 0)
         self.assertEqual(without_slots["by_kind"]["direct_write"]["rows"], 0)
         self.assertEqual(without_slots["all_channel_lower_ns"], 300)
+
+    def test_different_ring_neighbors_do_not_support_single_peer_wait(self):
+        row = next(operation_rows("measured", 0, 16))
+        result = audit.probe_summary(row["probe"], row["nonce"], 0, 16)
+        self.assertEqual(result["all_channel_lower_ns"], 300)
+        self.assertEqual(result["single_peer_globaltimer"], {})
+        self.assertEqual(result["mixed_peer_wait_ns"], 300)
+
+    def test_concurrent_send_to_another_peer_remains_unassigned(self):
+        sample = duplex()
+        sample["header"][15] = 16
+        expanded = []
+        for row in sample["records"]:
+            kind = row[1] >> 8
+            if kind in (1, 2, 4):
+                row[3] = 15
+            if kind != 2 and row[11]:
+                row[11] = 32768
+            expanded.append(row)
+            if row[4] == 16:
+                for step in range(18, 130, 2):
+                    extension = row.copy()
+                    extension[4:11] = [step, 0, 0, step, 0, 0, 0]
+                    if step % 4 == 2:
+                        extension[1] -= 3 << 8
+                        extension[11] = 32768
+                    expanded.append(extension)
+        sample["records"] = expanded
+        sample["header"][2] = len(expanded)
+        result = audit.probe_summary(sample, 123, 0, 16)
+        self.assertEqual(result["all_channel_lower_ns"], 350)
+        self.assertEqual(result["single_peer_globaltimer"], {"15": [(150, 200)]})
+        self.assertEqual(result["mixed_peer_wait_ns"], 300)
 
     def test_invalid_duplex_lane_or_record_fails_closed(self):
         for index, field, value in (
@@ -573,12 +608,18 @@ class AnalyzeTest(unittest.TestCase):
             {"partial": True},
             {"generation": 2},
             {"opaque_id": base64.b64encode(b"v1:0000000000000000").decode()},
+            {"opaque_id": base64.b64encode(b"v1:8000000000000002").decode()[:-3] + "h=="},
         ):
             files = capture("measured", 0)
             events = audit.read_rows(files["events.jsonl"])
             events[0]["resources"][0].update(change)
             files["events.jsonl"] = lines(events)
             self.assertEqual(audit.sdk_evidence(files, rows)["status"], "UNVERIFIED")
+        files = capture("measured", 0)
+        events = audit.read_rows(files["events.jsonl"])
+        events[0]["collective"]["attempt"] = 1
+        files["events.jsonl"] = lines(events)
+        self.assertEqual(audit.sdk_evidence(files, rows)["status"], "UNVERIFIED")
         files = capture("measured", 0)
         files["streams.jsonl"] = files["streams.jsonl"].replace(b'"sent": 19', b'"sent": 18')
         self.assertEqual(audit.sdk_evidence(files, rows)["status"], "UNVERIFIED")

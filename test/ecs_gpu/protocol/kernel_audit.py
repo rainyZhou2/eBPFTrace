@@ -14,23 +14,13 @@ import analyze
 from analyze import OPERATIONS, ROUNDS, geometry, read_rows, uint, unique
 from attribution import api_audit, ref, token
 from evidence import distribution, require
+from replay.inputs import clock_bounds as bounds
 
 
 @dataclass
 class Registry:
     tokens: set = field(default_factory=set)
     sources: set = field(default_factory=set)
-
-
-def bounds(stamp, domain):
-    at = uint(stamp["raw_ns"], 1)
-    error = uint(stamp["uncertainty_ns"])
-    require(
-        stamp["domain"] == domain and uint(stamp["normalized_ns"]) == at
-        and uint(stamp["calibration_epoch"], 1) and error <= at and at + error < 1 << 63,
-        "unbounded or unmapped clock",
-    )
-    return at - error, at + error
 
 
 def gpu(device, identity):

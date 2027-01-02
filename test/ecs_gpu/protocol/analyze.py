@@ -16,6 +16,7 @@ from control import geometry
 from erdma import RingNetwork, placement
 from evidence import archive, distribution, receipt_audit, require
 from journal import ELEMENTS, check_sequence, probe_summary, uint
+from replay.inputs import validate_channel_marker
 import ring
 
 
@@ -131,19 +132,12 @@ def operations(files, job, variant, rank, nranks=2):
 def channel_marker(event, row):
     markers = [r for r in event["resources"] if r["kind"] == "nccl_kernel_channels"]
     require(len(markers) == 1, "missing or duplicate channel marker")
-    marker = markers[0]
-    token = base64.b64decode(marker["opaque_id"], validate=True).decode("ascii")
-    require(
-        re.fullmatch("v1:[0-9a-f]{16}", token)
-        and marker.get("partial", False) is False
-        and marker["scope"] == row["host"]
-        and uint(marker["generation"], 1) == event["collective"]["membership_epoch"]
-        and bin(int(token[3:], 16)).count("1") == row["channels"],
-        "invalid channel marker",
-    )
-    if "wait" in row and row["wait"]["mask"] != token[3:]:
+    mask = validate_channel_marker(event, markers[0])
+    require(event["host_id"] == row["host"] and mask.bit_count() == row["channels"], "invalid channel marker")
+    encoded = f"{mask:016x}"
+    if "wait" in row and row["wait"]["mask"] != encoded:
         raise ConflictingMask("journal and SDK channel masks disagree")
-    return token[3:]
+    return encoded
 
 
 def sdk_channels(files, rows):
@@ -199,6 +193,7 @@ def sdk_channels(files, rows):
             event["provider"] == "etrace-nccl"
             and uint(event["contract_revision"]) == 1
             and data["rank_space"] == "RANK_LOCAL"
+            and uint(data.get("attempt", 0)) == 0
             and uint(data["rank"]) == first["rank"]
             and sorted(map(uint, data["members"])) == list(range(first["nranks"]))
             and sequence < OPERATIONS

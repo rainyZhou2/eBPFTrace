@@ -1,5 +1,6 @@
 """Read a bounded, read-only SDK capture. Never unpack archive paths to disk."""
 
+import base64
 import hashlib
 import json
 import re
@@ -13,6 +14,46 @@ MAX_TOTAL = 256 * 1024 * 1024
 def require(condition, message):
     if not condition:
         raise ValueError(message)
+
+
+def clock_bounds(stamp, domain):
+    at, normalized = stamp["raw_ns"], stamp["normalized_ns"]
+    error, epoch = stamp.get("uncertainty_ns"), stamp["calibration_epoch"]
+    require(
+        stamp["domain"] == domain
+        and type(epoch) is int and 0 < epoch < 1 << 64
+        and type(at) is type(normalized) is int and at == normalized > 0
+        and type(error) is int and 0 <= error <= at and at + error < 1 << 63,
+        "unbounded or unmapped clock",
+    )
+    return at - error, at + error
+
+
+def validate_channel_marker(event, marker):
+    c = event["collective"]
+    epoch = c["membership_epoch"]
+    token = marker.get("opaque_id")
+    require(
+        event["provider"] == "etrace-nccl"
+        and type(event.get("contract_revision")) is int and event["contract_revision"] == 1
+        and c["phase"] == "DEVICE_COMPLETE" and c.get("outcome") == "SATISFIED"
+        and c.get("phase_origin") == "nccl_proxy_callback"
+        and marker.get("kind") == "nccl_kernel_channels"
+        and marker.get("scope") == event["host_id"] and marker.get("partial", False) is False
+        and type(epoch) is int and 0 < epoch < 1 << 64
+        and type(marker.get("generation")) is int and marker["generation"] == epoch
+        and isinstance(token, str) and len(token) == 28,
+        "invalid NCCL channel marker binding",
+    )
+    try:
+        value = base64.b64decode(token, validate=True).decode("ascii")
+    except ValueError as exc:
+        raise ValueError("invalid NCCL channel marker encoding") from exc
+    require(
+        re.fullmatch(r"v1:[0-9a-f]{16}", value) and int(value[3:], 16) and base64.b64encode(value.encode()).decode() == token,
+        "invalid NCCL channel marker mask",
+    )
+    return int(value[3:], 16)
 
 
 def encode(value):

@@ -36,6 +36,12 @@ private:
 		uint32_t ordinal = 0;
 		uint64_t completed = 0, sequence = 0;
 	};
+	struct ContextResource {
+		uint32_t id = 0;
+		std::string source, host;
+		Json resource;
+	};
+	ContextResource last_context_;
 	DeviceCatalog catalog_;
 	std::map<uint32_t, Device> devices_;
 	std::map<uint32_t, Context> contexts_;

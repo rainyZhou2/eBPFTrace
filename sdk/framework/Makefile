@@ -32,7 +32,7 @@ $(OUT)/nccl.o: ../nccl/plugin.cpp publisher.h etrace_phases.h ../rdma/receive_pr
 	$(CXX) $(CPPFLAGS) -isystem $(NCCL_HEADERS) $(CXXFLAGS) -c $< -o $@
 $(OUT)/stream_order.o: ../cupti/stream_order.cpp ../cupti/stream_order.h | $(OUT)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
-$(OUT)/cupti_%.o: ../cupti/cupti_%.cpp ../cupti/cupti_codec.h ../cupti/cupti_coverage.h ../cupti/stream_order.h ../cupti/etrace_activity.h publisher.h | $(OUT)
+$(OUT)/cupti_%.o: ../cupti/cupti_%.cpp ../cupti/cupti_codec.h ../cupti/cupti_memset.h ../cupti/cupti_coverage.h ../cupti/stream_order.h ../cupti/etrace_activity.h publisher.h | $(OUT)
 	$(CXX) $(CPPFLAGS) -isystem $(CUDA_HOME)/include -isystem $(CUPTI_HOME)/include $(CXXFLAGS) -c $< -o $@
 $(OUT)/verbs_tracker.o: ../rdma/verbs_tracker.cpp ../rdma/verbs_tracker.h publisher.h | $(OUT)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
@@ -42,7 +42,7 @@ $(OUT)/transport.o: ../rdma/transport.cpp ../rdma/etrace_verbs.h ../rdma/queue_p
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -c $< -o $@
 $(OUT)/libnccl-profiler-etrace.so: $(OUT)/publisher.o $(OUT)/nccl.o
 	$(CXX) -shared -Wl,-z,defs,--exclude-libs,ALL $(LDFLAGS) $^ -ldl -o $@
-$(OUT)/libetrace-cupti.so: $(OUT)/publisher.o $(OUT)/stream_order.o $(OUT)/cupti_coverage.o $(OUT)/cupti_codec.o $(OUT)/cupti_session.o
+$(OUT)/libetrace-cupti.so: $(OUT)/publisher.o $(OUT)/stream_order.o $(OUT)/cupti_coverage.o $(OUT)/cupti_codec.o $(OUT)/cupti_memset.o $(OUT)/cupti_session.o
 	$(CXX) -shared -Wl,-z,defs,-z,nodelete,--exclude-libs,ALL $(LDFLAGS) $^ $(CUPTI_LIB) -ldl -o $@
 $(OUT)/libetrace-verbs.so: $(OUT)/publisher.o $(OUT)/verbs.o $(OUT)/verbs_tracker.o $(OUT)/transport.o
 	$(CXX) -shared -Wl,-z,defs,--exclude-libs,ALL $(LDFLAGS) $^ $(VERBS_LIB) -o $@
@@ -61,7 +61,7 @@ $(OUT)/nccl_test: ../../test/sdk/nccl_test.cpp $(OUT)/publisher.o $(OUT)/nccl.o
 	$(CXX) $(CPPFLAGS) -isystem $(NCCL_HEADERS) $(CXXFLAGS) -UNDEBUG $(LDFLAGS) $^ -ldl -o $@
 .PHONY: test-coverage
 test-coverage: $(OUT)/coverage_test
-$(OUT)/coverage_test: ../../test/sdk/coverage_test.cpp $(OUT)/publisher.o $(OUT)/stream_order.o $(OUT)/cupti_coverage.o $(OUT)/cupti_codec.o
+$(OUT)/coverage_test: ../../test/sdk/coverage_test.cpp $(OUT)/publisher.o $(OUT)/stream_order.o $(OUT)/cupti_coverage.o $(OUT)/cupti_codec.o $(OUT)/cupti_memset.o
 	$(CXX) $(CPPFLAGS) -isystem $(CUDA_HOME)/include -isystem $(CUPTI_HOME)/include $(CXXFLAGS) -UNDEBUG $(LDFLAGS) $^ -o $@
 test test-rdma test-transport test-nccl test-coverage test-publisher:
 	@set -eu; work=$$(mktemp -d); trap 'rm -f "$$work/test.sock" "$$work/test.sock.capabilities" "$$work/membership.json" "$$work/test.sock.gpu" "$$work/test.sock.receipt" "$$work/test.sock.receipt.heartbeat" "$$work/test.sock.captured" "$$work/test.sock.incomplete" "$$work/test.sock.stale" "$$work/test.sock.incomplete.heartbeat" "$$work/test.sock.stale.heartbeat"; rmdir "$$work"' EXIT; \

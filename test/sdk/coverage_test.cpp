@@ -1,17 +1,126 @@
 // SPDX-License-Identifier: Apache-2.0
 #include "cupti_codec.h"
+#include "cupti_memset.h"
 
 #include <sys/socket.h>
 #include <unistd.h>
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cstring>
 #include <fstream>
+#include <span>
 #include <stdexcept>
 
 using namespace etrace::sdk;
 
+namespace {
+void check_activity_batches() {
+	struct Target {
+		size_t seen = 0;
+		uint64_t lost = 0;
+		void push_batch(std::span<const ActivityRecord> records) {
+			assert(!lost && !records.empty() && records.size() <= 16);
+			for (const auto& record : records) {
+				assert(record.kind == CUPTI_ACTIVITY_KIND_MEMSET);
+				++seen;
+				assert(record.correlation == seen);
+			}
+		}
+		void lose(uint64_t count) { lost += count; }
+	};
+	enum class End { complete, invalid, stalled, null_record };
+	std::array<CUpti_ActivityMemset4, 33> entries{};
+	for (size_t i = 0; i < entries.size(); ++i) {
+		entries[i].kind = CUPTI_ACTIVITY_KIND_MEMSET;
+		entries[i].correlationId = i + 1;
+	}
+	for (size_t length : {1, 15, 16, 17, 31, 32, 33}) {
+		for (auto end : {End::complete, End::invalid, End::stalled, End::null_record}) {
+			Target target;
+			size_t cursor = 0;
+			auto next = [&](CUpti_Activity** record) {
+				assert(cursor <= length);
+				assert(*record ==
+				       (cursor ? reinterpret_cast<CUpti_Activity*>(&entries[cursor - 1]) : nullptr));
+				if (cursor < length) {
+					*record = reinterpret_cast<CUpti_Activity*>(&entries[cursor++]);
+					return CUPTI_SUCCESS;
+				}
+				++cursor;
+				if (end == End::null_record)
+					*record = nullptr;
+				if (end == End::invalid)
+					return CUPTI_ERROR_INVALID_KIND;
+				return end == End::complete ? CUPTI_ERROR_MAX_LIMIT_REACHED : CUPTI_SUCCESS;
+			};
+			drain_activities(target, length * sizeof(entries[0]), next);
+			assert(target.seen == length && target.lost == (end != End::complete));
+		}
+	}
+	Target target;
+	size_t calls = 0;
+	auto cycle = [&](CUpti_Activity** record) {
+		assert(calls < 3);
+		*record = reinterpret_cast<CUpti_Activity*>(&entries[calls++ % 2]);
+		return CUPTI_SUCCESS;
+	};
+	drain_activities(target, 0, cycle);
+	assert(!calls && !target.seen && !target.lost);
+	drain_activities(target, 2 * sizeof(CUpti_ActivityKind), cycle);
+	assert(calls == 3 && target.seen == 2 && target.lost == 1);
+}
+
+void check_memset_callbacks() {
+	assert(memset_callbacks().size() == 16);
+	for (const auto& entry : memset_callbacks())
+		assert(find_memset(entry.domain, entry.id) == &entry);
+	assert(!find_memset(CUPTI_CB_DOMAIN_DRIVER_API, CUPTI_DRIVER_TRACE_CBID_cuLaunchKernel));
+	assert(!find_memset(CUPTI_CB_DOMAIN_RUNTIME_API, CUPTI_RUNTIME_TRACE_CBID_cudaMemcpy_v3020));
+	auto* runtime = find_memset(CUPTI_CB_DOMAIN_RUNTIME_API, CUPTI_RUNTIME_TRACE_CBID_cudaMemsetAsync_ptsz_v7000);
+	auto* driver = find_memset(CUPTI_CB_DOMAIN_DRIVER_API, CUPTI_DRIVER_TRACE_CBID_cuMemsetD16Async);
+	auto* sync = find_memset(CUPTI_CB_DOMAIN_DRIVER_API, CUPTI_DRIVER_TRACE_CBID_cuMemsetD32_v2_ptds);
+	assert(runtime && runtime->per_thread && driver && !driver->per_thread && sync && sync->per_thread);
+	cudaMemsetAsync_ptsz_v7000_params args{};
+	args.stream = cudaStreamPerThread;
+	cuMemsetD16Async_params params{};
+	params.hStream = CU_STREAM_LEGACY;
+	assert(runtime->stream(&args) == CU_STREAM_PER_THREAD);
+	assert(driver->stream(&params) == CU_STREAM_LEGACY);
+	assert(!sync->stream(nullptr));
+}
+void reject_recovered_stream_without_open(const std::string& socket_path, const std::string& receipt,
+                                          const std::string& part, const std::string& card) {
+	std::ofstream(socket_path + ".capabilities")
+	        << R"({"contract_revision":1,"payload_tags":[32],"stream_receipts":1})";
+	assert(!unlink(receipt.c_str()));
+	assert(!unlink(socket_path.c_str()));
+	Publisher writer("etrace-cupti");
+	CuptiCoverage coverage;
+	coverage.open(writer, 1);
+	coverage.device(writer, 0, part, card);
+	coverage.context(writer, 0, 22);
+	const auto fd = socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+	sockaddr_un addr{};
+	addr.sun_family = AF_UNIX;
+	assert(socket_path.size() < sizeof(addr.sun_path));
+	std::memcpy(addr.sun_path, socket_path.c_str(), socket_path.size() + 1);
+	assert(fd >= 0 && !bind(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)));
+	coverage.send(writer, 0, 22, {{"activity", {{"activity_kind", "cuda_kernel"}, {"end", writer.stamp(10)}}}}, 8);
+	coverage.synchronized(22, 11, 1);
+	coverage.finish(writer, 0, false);
+	assert(!writer.dropped() && !writer.gaps());
+	std::ifstream stream(receipt);
+	assert(Json::parse(stream).at("receipts").empty());
+	std::ifstream heartbeat(receipt + ".heartbeat");
+	assert(Json::parse(heartbeat).at("devices").at(0).at("invalidated") == true);
+	close(fd);
+}
+}  // namespace
+
 int main() {
+	check_activity_batches();
+	check_memset_callbacks();
 	const std::string socket_path(std::getenv("ETRACE_FACT_SOCKET"));
 	const std::string config = socket_path + ".gpu";
 	const std::string receipt = socket_path + ".receipt";
@@ -141,6 +250,50 @@ int main() {
 		assert(rejected_timing);
 	}
 	assert(!unsetenv("ETRACE_COVERAGE_RECEIPT"));
+	{
+		auto order = std::make_shared<StreamOrderTracker>();
+		CuptiCodec tracked(order);
+		tracked(out, *decode(&device));
+		tracked(out, *decode(&context));
+		auto fill = set;
+		fill.streamId = 3;
+		for (uint32_t index = 1; index <= 3; ++index) {
+			fill.correlationId = index;
+			order->on_enqueue_enter(index, fill.contextId, fill.streamId, false);
+			order->on_enqueue_exit(index, index != 2, fill.contextId, fill.streamId, false);
+			if (index == 2)
+				continue;
+			tracked(out, *decode(&fill));
+			const auto activity = read().at("activity");
+			assert(activity.at("activity_kind") == "cuda_memset");
+			assert(activity.at("stream_sequence") == (index == 1 ? 1 : 2));
+			assert(activity.at("predecessors_complete") == true);
+		}
+	}
+	{
+		CuptiCoverage coverage;
+		coverage.device(out, 0, part, card);
+		Publisher alternate("etrace-cupti", false, "second");
+		Publisher remote("etrace-cupti", PublisherEndpoint{socket_path, "remote", "job", 1000, false}, false,
+		                 "second");
+		auto check_context = [&](Publisher& source, uint32_t context) {
+			coverage.send(source, 0, context, Json::object(), 103);
+			const auto event = read();
+			const auto& resources = event.at("resources");
+			assert(resources.size() == (context ? 3 : 2));
+			if (context)
+				assert(resources.front() == identity("cuda_context",
+				                                     source.instance() + ":" + std::to_string(context),
+				                                     1, source.host()));
+		};
+		check_context(out, 22);
+		check_context(out, 22);
+		check_context(out, 23);
+		check_context(alternate, 23);
+		check_context(remote, 23);
+		check_context(out, 0);
+		check_context(out, 22);
+	}
 	Publisher timer("etrace-cupti");
 	CuptiCodec timing(nullptr, CuptiMode::timing_v1);
 	assert(!timing.heartbeats());
@@ -246,6 +399,7 @@ int main() {
 	std::ifstream expired(stale);
 	assert(Json::parse(expired).at("receipts").empty());
 	assert(out.gaps() > 0);
+	reject_recovered_stream_without_open(socket_path, stale, part, card);
 	assert(!setenv("ETRACE_COVERAGE_CAPABILITIES_FILE", "/missing", 1));
 	CuptiCodec old;
 	old(out, start);

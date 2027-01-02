@@ -49,10 +49,13 @@ class SessionTests(unittest.TestCase):
         device = ctypes.c_void_p()
         host = ctypes.c_int(42)
         size = ctypes.c_size_t(ctypes.sizeof(host))
-        self.assertEqual(cuda.cudaMalloc(ctypes.byref(device), size), 0)
+        buffer_size = ctypes.c_size_t(4096)
+        self.assertEqual(cuda.cudaMalloc(ctypes.byref(device), buffer_size), 0)
         try:
             with session.prerequisite() as token:
                 self.assertEqual(cuda.cudaMemcpy(device, ctypes.byref(host), size, host_to_device), 0)
+            self.assertEqual(cuda.cudaMemset(device, 0, buffer_size), 0)
+            self.assertEqual(cuda.cudaMemsetAsync(device, 7, buffer_size, ctypes.c_void_p()), 0)
             self.assertEqual(cuda.cudaDeviceSynchronize(), 0)
         finally:
             self.assertEqual(cuda.cudaFree(device), 0)
@@ -91,6 +94,16 @@ class SessionTests(unittest.TestCase):
                 facts = result.result(timeout=5)
             copies = [e for e in facts if e.get("activity", {}).get("activity_kind") == "cuda_memcpy"]
             self.assertEqual(len(copies), 1)
+            fills = [e for e in facts if e.get("activity", {}).get("activity_kind") == "cuda_memset"]
+            self.assertEqual(len(fills), 2)
+            self.assertEqual(sorted(e["activity"]["stream_sequence"] for e in fills),
+                             [copies[0]["activity"]["stream_sequence"] + i for i in (1, 2)])
+            for fill in fills:
+                self.assertEqual(fill["actor"], copies[0]["actor"])
+                self.assertIs(fill["activity"]["predecessors_complete"], True)
+                producer, = [r for r in fill["resources"] if r["kind"] == "cuda_command"]
+                self.assertEqual(sum(e.get("activity", {}).get("activity_kind") == "cuda_api"
+                                     and producer in e["resources"] for e in facts), 1)
             resources = copies[0]["resources"]
             self.assertEqual([base64.b64decode(r["opaque_id"]) for r in resources if r["kind"] == "cuda_memcpy_kind"],
                              [b"H2D"])

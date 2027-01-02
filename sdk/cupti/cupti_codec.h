@@ -1,9 +1,11 @@
 #pragma once
 #include <cupti.h>
+#include <array>
 #include <deque>
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -39,6 +41,39 @@ struct ActivityRecord {
 
 bool ends_context_generation(CUpti_ActivityKind kind, uint32_t cbid) noexcept;
 std::optional<ActivityRecord> decode(const void* source) noexcept;
+
+template <class Queue, class Next>
+void drain_activities(Queue& queue, size_t valid, Next next) noexcept {
+	CUpti_Activity* activity = nullptr;
+	std::array<ActivityRecord, 16> batch;
+	size_t filled = 0;
+	auto flush = [&] {
+		if (filled)
+			queue.push_batch(std::span(batch).first(filled));
+		filled = 0;
+	};
+	// The previous pointer is CUPTI's input cursor. Every record occupies at least its kind tag.
+	size_t remaining = valid / sizeof(CUpti_ActivityKind);
+	while (valid) {
+		const auto* previous = activity;
+		const auto rc = next(&activity);
+		if (rc == CUPTI_ERROR_MAX_LIMIT_REACHED)
+			break;
+		if (rc != CUPTI_SUCCESS || !activity || activity == previous || !remaining) {
+			flush();
+			queue.lose(1);
+			return;
+		}
+		--remaining;
+		if (auto r = decode(activity)) {
+			batch[filled++] = *r;
+			if (filled == batch.size())
+				flush();
+		}
+	}
+	flush();
+}
+
 enum class CuptiMode { full, timing_v1 };
 class CuptiCodec {
 public:

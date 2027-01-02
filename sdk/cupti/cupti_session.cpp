@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 #include "cupti_codec.h"
+#include "cupti_memset.h"
 
 #if CUPTI_API_VERSION != 26 && CUPTI_API_VERSION != 130001
 #error "Supported CUPTI ABIs: CUDA 12.8 and 13.0"
@@ -122,21 +123,12 @@ void CUPTIAPI request(uint8_t** buffer, size_t* size, size_t* limit) noexcept {
 void CUPTIAPI complete(CUcontext context, uint32_t stream, uint8_t* buffer, size_t size, size_t valid) noexcept {
 	const bool is_shed = (size == kShedBufferBytes);
 	if (auto q = session().queue.load()) {
-		CUpti_Activity* activity = nullptr;
 		if (valid > size) {
 			q->lose(1);
 		} else if (!is_shed) {
-			while (valid) {
-				auto rc = cuptiActivityGetNextRecord(buffer, valid, &activity);
-				if (rc == CUPTI_ERROR_MAX_LIMIT_REACHED)
-					break;
-				if (rc != CUPTI_SUCCESS || !activity) {
-					q->lose(1);
-					break;
-				}
-				if (auto r = decode(activity))
-					q->push(*r);
-			}
+			drain_activities(*q, valid, [&](CUpti_Activity** activity) {
+				return cuptiActivityGetNextRecord(buffer, valid, activity);
+			});
 		}
 		size_t count = 0;
 		if (cuptiActivityGetNumDroppedRecords(context, stream, &count) != CUPTI_SUCCESS)
@@ -462,8 +454,20 @@ void CUPTIAPI subscriber(void*, CUpti_CallbackDomain domain, CUpti_CallbackId cb
 	if (!tracker || !cbdata)
 		return;
 	const auto* info = static_cast<const CUpti_CallbackData*>(cbdata);
-	const auto parsed = domain == CUPTI_CB_DOMAIN_DRIVER_API ? parse_driver_callback(cbid, info)
-	                                                         : parse_runtime_callback(cbid, info);
+	auto parsed = domain == CUPTI_CB_DOMAIN_DRIVER_API ? parse_driver_callback(cbid, info)
+	                                                   : parse_runtime_callback(cbid, info);
+	if (parsed.action == CallbackAction::none) {
+		if (auto* fill = find_memset(domain, cbid)) {
+			if (!info->functionParams) {
+				if (auto q = session().queue.load())
+					q->lose(1);
+				return;
+			}
+			parsed.action = CallbackAction::launch;
+			parsed.per_thread = fill->per_thread;
+			parsed.stream = fill->stream(info->functionParams);
+		}
+	}
 	if (parsed.action == CallbackAction::none) {
 		const auto kind =
 		        domain == CUPTI_CB_DOMAIN_DRIVER_API ? CUPTI_ACTIVITY_KIND_DRIVER : CUPTI_ACTIVITY_KIND_RUNTIME;
@@ -763,6 +767,10 @@ int start_session(CuptiMode mode) {
 		        CUPTI_RUNTIME_TRACE_CBID_cudaStreamDestroy_v5050,
 		};
 		if (!timing) {
+			for (const auto& fill : memset_callbacks()) {
+				if (cuptiEnableCallback(1, state.subscriber, fill.domain, fill.id) != CUPTI_SUCCESS)
+					return fail("cupti_callback_enable_error");
+			}
 			for (auto id : driver_cbids) {
 				if (cuptiEnableCallback(1, state.subscriber, CUPTI_CB_DOMAIN_DRIVER_API, id) !=
 				    CUPTI_SUCCESS)

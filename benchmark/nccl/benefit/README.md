@@ -13,7 +13,7 @@ models, driver, PyTorch, CUDA, NCCL and runtime settings. Expose the same number
 of GPUs (2–8) per machine. Each split runs single-host training. Use Python 3.10+
 and the same checkout for the planner, both observers and the offline evaluator.
 Disable profilers and injection. Keep the private evidence directory outside Git.
-Retain the plan, observer JSONL, rank files, NCCL logs and review with independently
+Retain the plan, observer JSONL, launch files, rank files, NCCL logs and review with independently
 stored SHA-256 pins. Limit write access to the appropriate operator at each stage.
 Pins detect drift. An operator controlling both evidence and trusted pins could
 replace both. An external scheduler or reviewer must establish allocation identity,
@@ -47,6 +47,21 @@ isolation, timing of the seals and custody. Retain failed launches.
    the registered noise floor, clock resolution and median absolute rollback
    drift for that method. Each wall rollback must be within 10% of A. The
    training baseline and signed delta must each be within 10% of the holdout.
+
+Keep each run's original `launch.json` and `rank-<i>.json` alongside the NCCL
+logs. The evaluator compares their exact bytes with the registered launch,
+attempt and pinned observer records. It checks that the slowest interior steps
+fit between the last rank finishing the first step and the first rank starting
+the final step. This check uses a shared host clock within a launch. The audit
+code is part of the plan digest. Use the registered checkout to reproduce an
+older result and register a new plan when changing the evaluator.
+
+Each rank log must show one completed communicator initialization and its
+matching destruction, with the same process, rank, local device and PCI bus ID.
+All ranks must agree on the host and communicator. NVML indices and PCI bus IDs
+must each be unique across ranks, and the placement must stay fixed across
+launches in a split. An aborted, truncated or ambiguous lifecycle blocks the
+result. Auditing older logs with new checks is supplemental evidence only.
 
 Run from the repository root. Set `D` to the local private evidence directory on
 each machine. Use empty output paths. Transfer the same sealed plan to both hosts

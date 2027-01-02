@@ -9,6 +9,7 @@ from statistics import fmean, median
 
 from contract import MIN_PAIRS, SPLITS, TIMEOUT_S, launches, load_plan
 from assurance import cli, digest, encoded, number, read, require, rows, save, sha
+from communicator import communicator
 from multihost.training_effect import compare
 from score import bootstrap
 
@@ -21,30 +22,36 @@ class Placement:
     runtime: str
     settings: str
     observer: int
+    topology: tuple = ()
 
 
-def communicator(root, row):
-    directory = root / row["run_id"]
+def check_artifacts(directory, spec, row):
     require(not directory.is_symlink(), "symlink in evidence")
-    world = len(row["ranks"])
-    logs, ids = [], set()
-    for i, pid in enumerate(row["worker_pids"]):
-        data = read(directory / f"nccl-{i}.log", 8 << 20)
-        logs.append(digest(data))
-        completed = re.findall(
-            rb"^[^: \n]{1,255}:(\d+):\d+ \[\d+\] NCCL INFO ncclCommInitRank\w* comm \S+ "
-            rb"rank (\d+) nranks (\d+) cudaDev (\d+) [^\n]{1,256} commId (0x[0-9a-fA-F]+) - Init COMPLETE",
-            data, re.MULTILINE)
-        require(len(completed) == 1 and tuple(map(int, completed[0][:4])) == (pid, i, world, i),
-                "missing or mismatched NCCL initialization")
-        ids.add(int(completed[0][4], 16))
-    require(logs == row["nccl_logs"] and len(ids) == 1, "NCCL logs or communicator changed")
-    return ids.pop()
+    expected = dict(**spec, attempt_id=sha(row["attempt_id"]))
+    require(read(directory / "launch.json", 16384) == encoded(expected), "launch artifact mismatch")
+    for i, rank in enumerate(row["ranks"]):
+        require(read(directory / f"rank-{i}.json", 65536) == encoded(rank),
+                f"rank artifact mismatch at rank {i}")
+
+
+def check_fences(ranks, step_maxima):
+    if len(step_maxima) == 1:
+        require(all(r["last_ns"] - r["first_ns"] == r["step_ns"][0] for r in ranks),
+                "single step differs from rank window")
+        return
+    # Each step starts after a group barrier. Even with zero barrier latency, the
+    # slowest interior steps must fit between these two same-host boundaries.
+    first_finished = max(r["first_ns"] + r["step_ns"][0] for r in ranks)
+    last_started = min(r["last_ns"] - r["step_ns"][-1] for r in ranks)
+    require(first_finished + sum(step_maxima[1:-1]) <= last_started,
+            "inconsistent synchronized step windows")
 
 
 def pair_metrics(triple, steps):
     arms = [triple[k] for k in "ABR"]
     result = compare(*(arm["ranks"] for arm in arms))
+    for arm, maxima in zip(arms, result["step_maxima_ns"], strict=True):
+        check_fences(arm["ranks"], maxima)
     initial = {sha(row["initial_sha256"]) for arm in arms for row in arm["ranks"]}
     final = {sha(row["final_sha256"]) for arm in arms for row in arm["ranks"]}
     require(len(initial) == len(final) == 1 and initial != final, "divergent or unchanged model")
@@ -58,6 +65,8 @@ def pair_metrics(triple, steps):
 def check_arm(root, spec, row, previous_end, communicators):
     world = spec["workload"]["job"]["expected_world_size"]
     require(row["run_id"] == spec["run_id"] and len(row["ranks"]) == world, "wrong run or missing ranks")
+    directory = root / spec["run_id"]
+    check_artifacts(directory, spec, row)
     begin = number(row["start_ns"], "start", previous_end + 1)
     end = number(row["end_ns"], "end", begin + 1, begin + TIMEOUT_S * 10**9)
     number(row["resolution_ns"], "clock resolution", 1, 10**9)
@@ -84,16 +93,17 @@ def check_arm(root, spec, row, previous_end, communicators):
         devices.append(device)
     require(len(runtime) == len(host) == 1 and len(set(devices)) == world, "unstable runtime or rank placement")
     node, boot = next(iter(host))
+    topology = ()
     if spec["backend"] == "nccl":
         sha(node)
         sha(boot)
         sha(row["ranks"][0]["driver"])
-        comm = communicator(root, row)
+        comm, topology = communicator(directory, row)
         require(comm not in communicators, "communicator replay")
         communicators.add(comm)
     else:
         require(row["nccl_logs"] == [], "unexpected NCCL logs")
-    return Placement(node, boot, tuple(devices), digest(next(iter(runtime))), sha(row["settings"]), observer)
+    return Placement(node, boot, tuple(devices), digest(next(iter(runtime))), sha(row["settings"]), observer, topology)
 
 
 def read_split(root, pin, registered, split, training_pin, attempts, communicators, starts):

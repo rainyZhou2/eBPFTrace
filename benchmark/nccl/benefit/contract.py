@@ -20,7 +20,7 @@ TIMEOUT_S = 180
 
 
 def implementation():
-    files = [HERE / name for name in ("contract.py", "audit.py", "observe.py", "worker.py")]
+    files = [HERE / name for name in ("contract.py", "audit.py", "communicator.py", "observe.py", "worker.py")]
     files += [DIAGNOSIS / name for name in (
         "assurance.py", "intervention_review.py", "score.py", "multihost/layout_spec.py",
         "multihost/training.py", "multihost/training_effect.py",

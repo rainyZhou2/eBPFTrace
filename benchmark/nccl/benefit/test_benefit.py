@@ -14,7 +14,9 @@ from observe import observe
 def fixture(root, registered, split, training_pin, mutate=None):
     root.mkdir()
     payload = []
+    specs = {}
     for seq, spec in enumerate(launches(registered, split, training_pin), 1):
+        specs[spec["run_id"]] = spec
         directory = root / spec["run_id"]
         directory.mkdir()
         workload = spec["workload"]
@@ -37,7 +39,9 @@ def fixture(root, registered, split, training_pin, mutate=None):
                 final_loss=.5, initial_sha256=digest(encoded([seed])), final_sha256=digest(encoded([seed, 1])),
                 release_eligible=False))
             log = (f"test:{pid}:1 [{i}] NCCL INFO ncclCommInitRankConfig comm 0x1 rank {i} nranks 2 "
-                   f"cudaDev {i} nvmlDev {i} busId 1 commId 0x{attempt[:16]} - Init COMPLETE\n").encode()
+                   f"cudaDev {i} nvmlDev {i} busId {i+1} commId 0x{attempt[:16]} - Init COMPLETE\n"
+                   f"test:{pid}:1 [{i}] NCCL INFO comm 0x1 rank {i} nranks 2 "
+                   f"cudaDev {i} busId {i+1} - Destroy COMPLETE\n").encode()
             (directory / f"nccl-{i}.log").write_bytes(log)
             logs.append(digest(log))
         row = dict(run_id=spec["run_id"], attempt_id=attempt, worker_pids=pids, observer_pid=1000,
@@ -46,6 +50,12 @@ def fixture(root, registered, split, training_pin, mutate=None):
         payload.append(row)
     if mutate:
         mutate(payload)
+    for row in payload:
+        directory = root / row["run_id"]
+        launch = dict(**specs[row["run_id"]], attempt_id=row["attempt_id"])
+        (directory / "launch.json").write_bytes(encoded(launch))
+        for rank in row["ranks"]:
+            (directory / f"rank-{rank['rank']}.json").write_bytes(encoded(rank))
     journal = b"".join(map(encoded, payload))
     (root / "observer.jsonl").write_bytes(journal)
     return digest(journal)
@@ -110,6 +120,24 @@ class Audit(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing ranks"):
             verify(self.plan, self.folders, self.fixtures(lambda p: p[1]["ranks"].pop()))
 
+    def test_synchronized_ranks_cannot_spend_the_same_slack_twice(self):
+        def mutate(payload):
+            durations = payload[0]["ranks"][0]["step_ns"]
+            durations[1] += 1
+            durations[2] -= 1
+
+        with self.assertRaisesRegex(ValueError, "synchronized step"):
+            verify(self.plan, self.folders, self.fixtures(mutate))
+
+    def test_single_step_must_fill_its_rank_window(self):
+        self.plan = plan("1"*64, "nccl", 2, 2, 1, 10, 5)
+
+        def mutate(payload):
+            payload[0]["ranks"][1]["step_ns"][0] -= 1
+
+        with self.assertRaisesRegex(ValueError, "single step"):
+            verify(self.plan, self.folders, self.fixtures(mutate))
+
     def test_observer_scope(self):
         def mutate(payload):
             payload[1]["observer_pid"] = payload[1]["worker_pids"][0]
@@ -126,6 +154,55 @@ class Audit(unittest.TestCase):
         path = next(self.folders["holdout"].glob("*/nccl-0.log"))
         path.write_bytes(b"")
         with self.assertRaisesRegex(ValueError, "NCCL initialization"):
+            verify(self.plan, self.folders, pins)
+
+    def altered_log(self, change):
+        def mutate(payload):
+            first = payload[0]
+            log = self.folders["holdout"] / first["run_id"] / "nccl-1.log"
+            altered = change(log.read_bytes())
+            self.assertNotEqual(altered, log.read_bytes())
+            log.write_bytes(altered)
+            first["nccl_logs"][1] = digest(altered)
+        with self.assertRaisesRegex(ValueError, "NCCL|placement"):
+            verify(self.plan, self.folders, self.fixtures(mutate))
+
+    def test_missing_communicator_destroy(self):
+        self.altered_log(lambda data: data.splitlines(keepends=True)[0])
+
+    def test_reversed_communicator_lifecycle(self):
+        self.altered_log(lambda data: b"".join(reversed(data.splitlines(keepends=True))))
+
+    def test_replaced_communicator_at_shutdown(self):
+        self.altered_log(lambda data: data.replace(b"INFO comm 0x1", b"INFO comm 0x2"))
+
+    def test_rank_pci_collision(self):
+        self.altered_log(lambda data: data.replace(b"busId 2", b"busId 1"))
+
+    def test_rank_pci_drift_across_arms(self):
+        self.altered_log(lambda data: data.replace(b"busId 2", b"busId 3"))
+
+    def test_foreign_nccl_host(self):
+        self.altered_log(lambda data: data.replace(b"test:", b"other:"))
+
+    def test_runtime_abort_invalidates_completed_communicator(self):
+        self.altered_log(lambda data: data + data.splitlines(keepends=True)[1].replace(b"Destroy", b"Abort"))
+
+    def test_swapped_launch_artifact(self):
+        pins = self.fixtures()
+        first, second, *_ = self.folders["training"].glob("*/launch.json")
+        first.write_bytes(second.read_bytes())
+        with self.assertRaisesRegex(ValueError, "launch artifact"):
+            verify(self.plan, self.folders, pins)
+
+    def test_holdout_rank_file_must_match_journal(self):
+        pins = self.fixtures()
+        rank = next(self.folders["holdout"].glob("*/rank-1.json"))
+        rank.write_bytes((rank.parent / "rank-0.json").read_bytes())
+        with self.assertRaisesRegex(ValueError, "rank artifact"):
+            verify(self.plan, self.folders, pins)
+        rank.unlink()
+        with self.assertRaises(FileNotFoundError):
             verify(self.plan, self.folders, pins)
 
     def test_negative_noise_drift_and_shared_placement(self):

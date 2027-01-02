@@ -26,6 +26,10 @@ std::string env(const char* key) {
 std::string base64(std::string_view data) {
 	constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 	std::string out;
+	const auto groups = data.size() / 3 + (data.size() % 3 != 0);
+	if (groups > out.max_size() / 4)
+		throw std::length_error("identity too large");
+	out.reserve(groups * 4);
 	uint32_t bits = 0;
 	int available = 0;
 	for (unsigned char byte : data) {
@@ -157,6 +161,13 @@ DeviceCatalog load_device_catalog() {
 	return result;
 }
 
+void assign_json_text(Json& field, std::string_view value) {
+	if (auto* text = field.get_ptr<std::string*>())
+		text->assign(value);
+	else
+		field = std::string(value);
+}
+
 namespace {
 PublisherEndpoint environment_endpoint(bool background_yield) {
 	PublisherEndpoint endpoint{env("ETRACE_FACT_SOCKET"), env("ETRACE_HOST_ID"), env("ETRACE_JOB_ID"),
@@ -257,11 +268,13 @@ Publisher::~Publisher() {
 }
 
 Json identity(std::string_view kind, std::string_view value, uint64_t generation, std::string_view scope) {
-	return {{"kind", kind},
-	        {"opaque_id", base64(value)},
-	        {"scope", scope},
-	        {"generation", generation},
-	        {"partial", generation == 0}};
+	Json resource = Json::object();
+	resource.emplace("kind", kind);
+	resource.emplace("opaque_id", base64(value));
+	resource.emplace("scope", scope);
+	resource.emplace("generation", generation);
+	resource.emplace("partial", generation == 0);
+	return resource;
 }
 Json Publisher::thread(uint32_t pid, uint32_t tid) const {
 	// TIDs can be reused after thread exit, even while the same process is still publishing.
@@ -310,11 +323,13 @@ Json Publisher::stamp(uint64_t ns) const {
 Json Publisher::stamp(uint64_t ns, std::string_view domain, uint64_t uncertainty_ns) const {
 	if (!ns || uncertainty_ns > INT64_MAX || ns > INT64_MAX - uncertainty_ns)
 		throw std::invalid_argument("invalid provider timestamp");
-	return {{"raw_ns", ns},
-	        {"domain", domain},
-	        {"normalized_ns", ns},
-	        {"uncertainty_ns", uncertainty_ns},
-	        {"calibration_epoch", 1}};
+	Json result = Json::object();
+	result.emplace("raw_ns", ns);
+	result.emplace("domain", domain);
+	result.emplace("normalized_ns", ns);
+	result.emplace("uncertainty_ns", uncertainty_ns);
+	result.emplace("calibration_epoch", 1);
+	return result;
 }
 bool Publisher::send(Json event, uint64_t ns) noexcept {
 	return send_event(event, ns);
@@ -329,13 +344,17 @@ bool Publisher::send_event(Json& event, uint64_t ns) noexcept {
 	}
 	++sequence_;
 	try {
-		event["id"] = {{"source_instance", instance_}, {"sequence", sequence_}};
+		auto& id = event["id"];
+		if (id.size() != 2 || !id.contains("source_instance") || !id.contains("sequence"))
+			id = Json::object();
+		assign_json_text(id["source_instance"], instance_);
+		id["sequence"] = sequence_;
 		if (!event.contains("stamp"))
 			event["stamp"] = stamp(ns);
-		event["host_id"] = host_;
-		event["job_id"] = job_;
+		assign_json_text(event["host_id"], host_);
+		assign_json_text(event["job_id"], job_);
 		event["schema_version"] = 1;
-		event["provider"] = provider_;
+		assign_json_text(event["provider"], provider_);
 		auto bytes = event.dump();
 		if (pid_ == getpid() && bytes.size() <= 65536) {
 			const int max_attempts = background_yield_ ? 33 : 1;
@@ -366,6 +385,8 @@ void Publisher::gap(uint64_t count, std::string_view reason) noexcept {
 	if (!count)
 		return;
 	if (closed_ || count >= UINT64_MAX - sequence_) {
+		// No sequence remains for a gap. Never seal this stream with a clean watermark.
+		closed_ = true;
 		++dropped_;
 		return;
 	}

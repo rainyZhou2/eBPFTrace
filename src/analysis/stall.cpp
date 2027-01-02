@@ -5,8 +5,11 @@
 #include "causality/window.h"
 
 #include <algorithm>
+#include <map>
 #include <optional>
 #include <ranges>
+#include <set>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -138,7 +141,34 @@ struct Gate {
 	bool bounded = true;
 };
 
-using Blockers = std::map<EventKey, std::vector<const v1::Event*>>;
+struct Blockers {
+	std::vector<const v1::Event*> observations;
+	bool conflicting_proof = false;
+};
+
+std::map<EventKey, Blockers> index_blockers(const Events& events) {
+	std::map<EventKey, Blockers> result;
+	std::map<std::pair<std::string_view, std::string_view>, const v1::Event*> pins;
+	for (const auto& [id, event] : events) {
+		if (!event->has_device_stall())
+			continue;
+		auto& group = result[key(event->device_stall().blocked_phase())];
+		group.observations.push_back(event);
+		if (event->provider() != "etrace-device-coverage" || event->capture_ref().empty())
+			continue;
+		const auto [it, inserted] = pins.try_emplace({id.first, event->capture_ref()}, event);
+		if (inserted)
+			continue;
+		// A native witness pins one observation and its exact kernel/phase bindings, not a reusable token.
+		const auto& first = *it->second;
+		if (first.stamp().SerializeAsString() != event->stamp().SerializeAsString() ||
+		    first.device_stall().SerializeAsString() != event->device_stall().SerializeAsString()) {
+			group.conflicting_proof = true;
+			result.at(key(first.device_stall().blocked_phase())).conflicting_proof = true;
+		}
+	}
+	return result;
+}
 
 bool intersects(const Intervals& work, Interval interval) {
 	const auto start = std::ranges::upper_bound(work, interval.first, {}, &Interval::second);
@@ -164,6 +194,13 @@ void record_interval(Assessment& assessment, Assessment::Kind kind, Interval spa
 struct Exposure {
 	Intervals lower, upper;
 };
+
+bool declares_progress(const v1::Event& event) {
+	const auto& c = event.collective();
+	return c.has_progress_service() || !c.progress_services().empty() ||
+	       std::ranges::any_of(event.resources(),
+	                           [](const auto& r) { return r.kind() == "communication_progress"; });
+}
 
 bool subtract(const Intervals& waits, const Intervals& work, Intervals& result, size_t& scans, Assessment* audit) {
 	for (auto [cursor, stop] : waits) {
@@ -202,8 +239,9 @@ std::optional<uint64_t> overlap(const Intervals& work, Interval range, size_t& s
 }
 
 std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate, const v1::Event& done,
-                                const std::vector<const v1::Event*>& blocked, Interval inner, Interval outer,
-                                v1::CoverageAssessment& assessment, std::set<EventKey>& evidence, size_t& scans) {
+                                const Blockers& blocked, Interval inner, Interval outer,
+                                const std::set<EventKey>& verified_progress, v1::CoverageAssessment& assessment,
+                                std::set<EventKey>& evidence, size_t& scans) {
 	auto fail = [&](const char* reason, const char* state = "PARTIAL") -> std::optional<Exposure> {
 		assessment.set_state(state);
 		assessment.add_reason_codes(reason);
@@ -234,10 +272,12 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 		*assessment.add_evidence_refs() = marker->id();
 	}
 	const bool native = done.provider() == "etrace-nccl";
+	if (native && blocked.conflicting_proof)
+		return fail("nccl_protocol_conflict", "CONFLICT");
 	bool native_wait = false;
 	std::set<EventKey> additional;
 	Intervals waits, possible;
-	for (auto* event : blocked) {
+	for (auto* event : blocked.observations) {
 		const auto& s = event->device_stall();
 		if (s.evidence_version() != 1 || s.interval_kind() != v1::DeviceStall::PROTOCOL_BLOCKED)
 			continue;
@@ -339,9 +379,11 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 	const bool opaque = !holes.empty() || intersects(uncertain, outer);
 	const bool missing = intersects(coverage.unknown, outer);
 	const bool expired = intersects(coverage.expired, outer);
+	// A declared but unverified service can hide a wait even when CUPTI sealed the other activity classes.
+	const bool unverified_progress = !verified_progress.contains(key(done.id())) && declares_progress(done);
 	if (outer == requested && !missing && !expired)
 		for (auto name : coverage.classes)
-			if (!opaque || name != "communication")
+			if ((!opaque && !unverified_progress) || name != "communication")
 				assessment.add_verified_classes(std::string(name));
 	if (coverage.classes.size() != 3)
 		return fail("incomplete_activity_classes");
@@ -355,13 +397,15 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 		}
 		return true;
 	};
-	if (opaque)
+	if (opaque && !unverified_progress)
 		assessment.add_reason_codes("communication_progress_unknown");
 	if (missing)
 		assessment.add_reason_codes(coverage.partial_issue.empty() ? "incomplete_device_window"
 		                                                           : std::string(coverage.partial_issue));
 	if (expired)
 		assessment.add_reason_codes("heartbeat_expired");
+	if (unverified_progress)
+		return fail("communication_progress_unknown");
 	if (!include(uncertain) || !include(coverage.unknown) || !include(coverage.expired))
 		return fail("activity_budget_exhausted");
 	merge_slices(holes);
@@ -394,7 +438,9 @@ std::optional<Exposure> exposed(const DeviceCoverage& coverage, const Gate& gate
 	return result;
 }
 
-void progress_service(v1::Diagnosis& out, const Events& events, std::map<ResourceKey, DeviceCoverage>& devices) {
+std::set<EventKey> progress_service(v1::Diagnosis& out, const Events& events,
+                                    std::map<ResourceKey, DeviceCoverage>& devices) {
+	std::set<EventKey> verified;
 	std::map<EventKey, std::set<EventKey>> linked;
 	std::map<EventKey, size_t> uses;
 	for (const auto& edge : out.edges()) {
@@ -447,6 +493,7 @@ void progress_service(v1::Diagnosis& out, const Events& events, std::map<Resourc
 				device.proof.push_back(events.at(ref));
 			device.work.insert(device.work.end(), outer.begin(), outer.end());
 			device.inner_work.insert(device.inner_work.end(), inner.begin(), inner.end());
+			verified.insert(id);
 		}
 	}
 	if (!linked.empty())
@@ -454,6 +501,7 @@ void progress_service(v1::Diagnosis& out, const Events& events, std::map<Resourc
 			merge_slices(device.work);
 			merge_slices(device.inner_work);
 		}
+	return verified;
 }
 
 void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Window& window, std::set<EventKey>& evidence,
@@ -493,11 +541,8 @@ void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Window& wi
 			gate.hi.add(ready, at->latest);
 		}
 	}
-	progress_service(out, events, coverage);
-	Blockers blockers;
-	for (const auto& [_, e] : events)
-		if (e->has_device_stall())
-			blockers[key(e->device_stall().blocked_phase())].push_back(e);
+	const auto verified_progress = progress_service(out, events, coverage);
+	auto blockers = index_blockers(events);
 
 	struct Totals {
 		bool complete = true;
@@ -585,7 +630,8 @@ void gpu_wait(v1::Diagnosis& out, const v1::WindowInput& input, const Window& wi
 			assessment.add_reason_codes(std::string(device->second.issue));
 		} else {
 			const auto& d = device->second;
-			auto proved = exposed(d, gate, done, blockers[id], inner, outer, assessment, evidence, scans);
+			auto proved = exposed(d, gate, done, blockers[id], inner, outer, verified_progress, assessment,
+			                      evidence, scans);
 			auto overlap_claim = [&](const char* name, const char* kind, const Intervals& inside,
 			                         const Intervals& outside) {
 				if (assessment.state() == "CONFLICT" ||

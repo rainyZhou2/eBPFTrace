@@ -346,6 +346,11 @@ TEST_F(DeviceEvidence, ProgressServiceRequiresUniqueDeviceBoundParent) {
 	EXPECT_EQ(solve(input, budget).peer_gpu_impact_ns(), 50u);
 	work.mutable_resources(0)->set_generation(2);
 	EXPECT_FALSE(linked());
+	const auto stale = solve(input, budget);
+	EXPECT_FALSE(stale.has_peer_gpu_impact_ns());
+	EXPECT_FALSE(stale.has_peer_gpu_impact_upper_ns());
+	ASSERT_NE(lookup(stale, "exposed_wait_ns"), nullptr);
+	EXPECT_FALSE(lookup(stale, "exposed_wait_ns")->has_bounds());
 }
 
 TEST_F(DeviceEvidence, MeasuredProgressUnionsIntervalsAndRejectsAnIncompleteSet) {
@@ -367,15 +372,41 @@ TEST_F(DeviceEvidence, MeasuredProgressUnionsIntervalsAndRejectsAnIncompleteSet)
 	interval(3, 30, 40);
 	interval(4, 36, 42);
 	interval(5, 55, 65);
-	auto report = solve(input);
+	activity(1, 34, 39);
+	attest();
+	auto report = solve(input, budget);
 	const auto* service = lookup(report, "communication_service_ns");
 	ASSERT_NE(service, nullptr);
 	EXPECT_EQ(service->bounds().lower_ns(), 22u);
+	ASSERT_TRUE(report.has_peer_gpu_impact_ns());
+	EXPECT_EQ(report.peer_gpu_impact_ns(), 38u);
+	EXPECT_EQ(report.peer_gpu_impact_upper_ns(), 38u);
+	auto reordered = input;
+	std::reverse(reordered.mutable_events()->begin(), reordered.mutable_events()->end());
+	EXPECT_EQ(solve(reordered, budget).peer_gpu_impact_ns(), 38u);
+	auto expect_unverified = [&]() {
+		const auto diagnosis = solve(input, budget);
+		EXPECT_FALSE(lookup(diagnosis, "communication_service_ns"));
+		EXPECT_FALSE(diagnosis.has_peer_gpu_impact_ns());
+		EXPECT_FALSE(diagnosis.has_peer_gpu_impact_upper_ns());
+		const auto* compute = lookup(diagnosis, "overlapped_compute_ns");
+		ASSERT_NE(compute, nullptr);
+		EXPECT_EQ(compute->bounds().lower_ns(), 5u);
+		const auto* loss = lookup(diagnosis, "exposed_wait_ns");
+		ASSERT_NE(loss, nullptr);
+		EXPECT_FALSE(loss->has_bounds());
+		EXPECT_NE(std::ranges::find(loss->reason_codes(), "communication_progress_unknown"),
+		          loss->reason_codes().end());
+	};
 	input.mutable_events(4)->mutable_resources(0)->set_generation(2);
 	EXPECT_FALSE(lookup(solve(input), "communication_service_ns"));
+	expect_unverified();
 	input.mutable_events(4)->mutable_resources(0)->set_generation(1);
 	done.mutable_collective()->mutable_progress_services(1)->set_sequence(20);
 	EXPECT_FALSE(lookup(solve(input), "communication_service_ns"));
+	expect_unverified();
+	done.mutable_collective()->clear_progress_services();
+	expect_unverified();
 }
 
 TEST_F(DeviceEvidence, SeparatesElapsedSkewAndLoss) {
@@ -1047,6 +1078,28 @@ TEST_F(NativeNcclEvidence, BindsSparseChannelIdsIncludingTheHighestBit) {
 	const auto result = solve(input, budget);
 	ASSERT_TRUE(result.has_peer_gpu_impact_ns()) << result.DebugString();
 	EXPECT_EQ(result.peer_gpu_impact_ns(), 70u);
+}
+
+TEST_F(NativeNcclEvidence, OnePinnedObservationCannotCertifyTwoDifferentIntervals) {
+	attest_channels();
+	const int left = input.events_size() - 1;
+	auto right = input.events(left);
+	right.mutable_id()->set_sequence(4);
+	*input.add_events() = right;
+	EXPECT_EQ(solve(input, budget).peer_gpu_impact_ns(), 70u);
+
+	stamp(input.mutable_events(left)->mutable_device_stall()->mutable_end(), 40);
+	stamp(input.mutable_events(left + 1)->mutable_stamp(), 40);
+	const auto conflict = solve(input, budget);
+	EXPECT_FALSE(conflict.has_peer_gpu_impact_ns());
+	EXPECT_FALSE(conflict.has_peer_gpu_impact_upper_ns());
+	ASSERT_EQ(conflict.coverage_assessments_size(), 1);
+	EXPECT_EQ(conflict.coverage_assessments(0).state(), "CONFLICT");
+
+	input.mutable_events(left + 1)->set_capture_ref("nccl-wait-v2:8000000000000002:" + sha256_hex("right"));
+	const auto separate = solve(input, budget);
+	EXPECT_EQ(separate.peer_gpu_impact_ns(), 70u);
+	EXPECT_EQ(separate.peer_gpu_impact_upper_ns(), 70u);
 }
 
 TEST_F(NativeNcclEvidence, RejectsMissingAmbiguousOrDowngradedChannelProof) {

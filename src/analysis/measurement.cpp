@@ -106,11 +106,13 @@ std::optional<uint64_t> total_length(const std::vector<HalfOpenInterval>& spans)
 }
 
 HalfOpenInterval expand_gap(HalfOpenInterval gap, uint64_t eps_ns, HalfOpenInterval bounds) noexcept {
-	const int64_t clamped_eps = eps_ns > static_cast<uint64_t>(std::numeric_limits<int64_t>::max())
-	                                    ? std::numeric_limits<int64_t>::max()
-	                                    : static_cast<int64_t>(eps_ns);
-	const int64_t lo = gap.begin_ns - bounds.begin_ns > clamped_eps ? gap.begin_ns - clamped_eps : bounds.begin_ns;
-	const int64_t hi = bounds.end_ns - gap.end_ns > clamped_eps ? gap.end_ns + clamped_eps : bounds.end_ns;
+	// The difference of two signed timestamps can span the entire uint64_t range.
+	const auto lo = span_length({bounds.begin_ns, gap.begin_ns}) > eps_ns
+	                        ? static_cast<int64_t>(static_cast<uint64_t>(gap.begin_ns) - eps_ns)
+	                        : bounds.begin_ns;
+	const auto hi = span_length({gap.end_ns, bounds.end_ns}) > eps_ns
+	                        ? static_cast<int64_t>(static_cast<uint64_t>(gap.end_ns) + eps_ns)
+	                        : bounds.end_ns;
 	return {lo, hi};
 }
 
@@ -145,18 +147,22 @@ DeviceExposureResult compute_device_exposure_bounds(const DeviceExposureInput& i
 
 	const auto b_minus = normalize_intervals(input.definite_blocked, input.requested_window);
 	const auto b_plus = normalize_intervals(input.possible_blocked, input.requested_window);
-	if (b_minus.empty() && b_plus.empty()) {
+	if (covered.empty() || b_plus.empty() || !subtract_intervals(b_minus, b_plus).empty()) {
 		return out;
 	}
 
 	const auto w_minus = normalize_intervals(input.definite_work, input.requested_window);
 	const auto w_plus = normalize_intervals(input.possible_work, input.requested_window);
+	const auto potential = intersect_intervals(b_plus, covered);
+	if (potential.empty() || !subtract_intervals(w_minus, w_plus).empty()) {
+		return out;
+	}
 
 	const auto lower_slices = subtract_intervals(intersect_intervals(b_minus, covered), w_plus);
 	out.lower_verified_ns = total_length(lower_slices);
 
 	if (out.unknown_slices.empty()) {
-		const auto upper_slices = subtract_intervals(intersect_intervals(b_plus, covered), w_minus);
+		const auto upper_slices = subtract_intervals(potential, w_minus);
 		const auto upper = total_length(upper_slices);
 		if (out.lower_verified_ns && upper && *out.lower_verified_ns <= *upper) {
 			out.upper_verified_ns = upper;
@@ -187,15 +193,20 @@ AggregatedGpuExposure aggregate_physical_gpu_exposure(const std::vector<DeviceEx
 			return out;
 		}
 		const auto& phys = item.physical_device.ByteSizeLong() > 0 ? item.physical_device : item.device;
-		if (!stable(phys) || !seen_physical.insert(key(phys)).second) {
+		if (!stable(item.device) || !stable(phys) || key(item.device) != key(phys) ||
+		    !seen_physical.insert(key(phys)).second) {
 			out.valid = false;
 			out.rejection_reason = "duplicate_or_unstable_physical_device";
 			return out;
 		}
+		if (item.upper_verified_ns &&
+		    (!item.lower_verified_ns || *item.lower_verified_ns > *item.upper_verified_ns)) {
+			out.valid = false;
+			out.rejection_reason = "exposure_bounds_conflict";
+			return out;
+		}
 		if (!item.lower_verified_ns.has_value()) {
-			if (!item.unknown_slices.empty()) {
-				all_upper_closed = false;
-			}
+			all_upper_closed = false;
 			continue;
 		}
 		any_measured = true;

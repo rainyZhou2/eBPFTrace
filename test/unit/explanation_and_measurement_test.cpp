@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -158,6 +159,78 @@ TEST(FalsifiabilityAudit, VerifiesSoleProofDeletionDecoyInvarianceConflictQuaran
 
 	const auto dual_audit = audit_falsifiability(dual_window);
 	EXPECT_TRUE(dual_audit.passed);
+}
+
+TEST(DeviceExposureMeasurement, MissingGpuEvidenceCannotCloseFleetUpperBound) {
+	DeviceExposureInput measured;
+	measured.device = make_resource("gpu", "GPU-0");
+	measured.requested_window = {0, 100};
+	measured.verified_coverage = measured.definite_blocked = measured.possible_blocked = {{0, 100}};
+	const auto known = compute_device_exposure_bounds(measured);
+	auto other = measured;
+	other.device = make_resource("gpu", "GPU-1");
+	other.verified_coverage.clear();
+	const auto unobserved = compute_device_exposure_bounds(other);
+	EXPECT_FALSE(unobserved.lower_verified_ns);
+	EXPECT_FALSE(unobserved.upper_verified_ns);
+	other.verified_coverage = {{0, 100}};
+	other.definite_blocked.clear();
+	other.possible_blocked.clear();
+	const auto aggregate = aggregate_physical_gpu_exposure({known, compute_device_exposure_bounds(other)});
+	EXPECT_TRUE(aggregate.valid);
+	EXPECT_EQ(aggregate.lower_ns, 100U);
+	EXPECT_FALSE(aggregate.upper_ns);
+	EXPECT_FALSE(aggregate.upper_gpu_seconds);
+
+	auto alias = known;
+	alias.physical_device = other.device;
+	EXPECT_FALSE(aggregate_physical_gpu_exposure({known, alias}).valid);
+	auto inverted = known;
+	inverted.upper_verified_ns = 99u;
+	EXPECT_FALSE(aggregate_physical_gpu_exposure({inverted}).valid);
+}
+
+TEST(DeviceExposureMeasurement, ContradictorySlicesCannotEstablishExposureEvenWithPlausibleTotals) {
+	DeviceExposureInput input;
+	input.device = make_resource("gpu", "GPU-0");
+	input.requested_window = {0, 100};
+	input.verified_coverage = {{0, 100}};
+	input.definite_blocked = {{0, 20}};
+	input.possible_blocked = {{20, 100}};
+	const auto disjoint = compute_device_exposure_bounds(input);
+	EXPECT_FALSE(disjoint.lower_verified_ns);
+	EXPECT_FALSE(disjoint.upper_verified_ns);
+	input.possible_blocked = {{40, 100}, {0, 40}};
+	input.definite_work = {{10, 20}};
+	input.possible_work = {{30, 40}};
+	const auto mismatch = compute_device_exposure_bounds(input);
+	EXPECT_FALSE(mismatch.lower_verified_ns);
+	EXPECT_FALSE(mismatch.upper_verified_ns);
+	input.possible_work.push_back({10, 20});
+	const auto valid = compute_device_exposure_bounds(input);
+	EXPECT_EQ(valid.lower_verified_ns, 10U);
+	EXPECT_EQ(valid.upper_verified_ns, 90U);
+}
+
+TEST(DeviceExposureMeasurement, GapExpansionAcrossTheSignedClockRangeIsSaturating) {
+	DeviceExposureInput input;
+	constexpr auto first = std::numeric_limits<int64_t>::min();
+	constexpr auto last = std::numeric_limits<int64_t>::max();
+	input.device = make_resource("gpu", "GPU-0");
+	input.requested_window = {first, last};
+	input.verified_coverage = input.definite_blocked = input.possible_blocked = {{first, last}};
+	input.unverified_gaps = {{1, 2}};
+	input.gap_uncertainty_ns = 2;
+	const auto partial = compute_device_exposure_bounds(input);
+	EXPECT_EQ(partial.lower_verified_ns, std::numeric_limits<uint64_t>::max() - 5);
+	ASSERT_EQ(partial.unknown_slices.size(), 1u);
+	EXPECT_EQ(partial.unknown_slices[0].begin_ns, -1);
+	EXPECT_EQ(partial.unknown_slices[0].end_ns, 4);
+	input.gap_uncertainty_ns = std::numeric_limits<uint64_t>::max();
+	const auto absent = compute_device_exposure_bounds(input);
+	EXPECT_FALSE(absent.lower_verified_ns);
+	ASSERT_EQ(absent.unknown_slices.size(), 1u);
+	EXPECT_EQ(absent.unknown_slices[0], input.requested_window);
 }
 
 TEST(DeviceExposureMeasurement, MatchesHandCalculatedVectorCoverageHoleAndNullSemantics) {
